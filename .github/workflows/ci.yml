@@ -1,0 +1,35 @@
+# master에 올라온 커밋과 풀 리퀘스트마다 서식, 린트, 테스트를 돌린다.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      # 판과 구성 요소(clippy, rustfmt)는 rust-toolchain.toml에 적힌 것을 쓴다.
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace

@@ -22,16 +22,28 @@ foreach ($folder in @($workspace, $cargoHome, $rustupHome)) {
     icacls $folder /grant "${user}:(OI)(CI)M" /T /Q | Out-Null
 }
 
+$profile = Join-Path (Split-Path $env:USERPROFILE) $user
 $out = Join-Path $workspace 'test-output.txt'
 $code = Join-Path $workspace 'test-exit-code.txt'
 $script = Join-Path $workspace 'test-as-user.cmd'
 @"
 @echo off
+rem 환경 변수는 러너 계정의 것을 물려받는다. 이 사용자의 폴더로 바꾼다.
+set USERNAME=$user
+set USERPROFILE=$profile
+set HOMEDRIVE=$($profile.Substring(0, 2))
+set HOMEPATH=$($profile.Substring(2))
+set LOCALAPPDATA=$profile\AppData\Local
+set APPDATA=$profile\AppData\Roaming
+set TEMP=$profile\AppData\Local\Temp
+set TMP=$profile\AppData\Local\Temp
+if not exist "%TEMP%" mkdir "%TEMP%"
 set CARGO_HOME=$cargoHome
 set RUSTUP_HOME=$rustupHome
 set PATH=$cargoHome\bin;%PATH%
 cd /d "$workspace"
 whoami > "$out" 2>&1
+echo %USERPROFILE% %TEMP% >> "$out"
 cargo test --workspace --no-fail-fast >> "$out" 2>&1
 echo %ERRORLEVEL% > "$code"
 "@ | Set-Content -Path $script -Encoding ascii

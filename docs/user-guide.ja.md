@@ -158,7 +158,7 @@ sudo dnf install @development               # こう書いても同じ
 - `dnf` は、取得したパッケージの署名(GPG)をリポジトリの鍵で確認した後にインストールする。
 - Python の `multiprocessing`、sqlite のように、プロセス同士でメモリを共有したりファイルをロックしたりするプログラムも動く。
 - Linux プログラムには `/proc` と `/sys` が見える(`/proc/stat`、`/proc/meminfo`、`/proc/cpuinfo`、`/proc/net/dev`、`/proc/<pid>/stat`、`/sys/class/net` など)。Windows が報告する値から作った読み取り専用の情報であり、プロセスは Windows のプロセスである(`chrome.exe` のような名前)。EPEL の `btop` が CPU、メモリ、ディスク、ネットワーク、プロセスを表示し、`top` `free` `uptime` `vmstat` `ip addr` `ip route` が動く。ロードアベレージは CPU 使用率から見積もった値であり、温度、コアごとの周波数、バッテリー、ディスク入出力は表示されない。
-- パッケージのツールとシェルに入っているツールの名前が同じなら(`sed`、`ls`、`grep`、`bash` など。`coreutils` は他のパッケージを入れるときに一緒に入る)、シェルのものを使う。プロセスを起動しないのでずっと速く、Windows のパスを知っている。`sed --version` が `sed (zacosh)` と答えるのはそのためである。パッケージのものを使うには、ルートフォルダー側のパスで呼ぶ: `"$(cygpath -u "$LOCALAPPDATA")/zacosh/root/usr/bin/sed" --version`。
+- パッケージのツールとシェルに入っているツールの名前が同じなら(`sed`、`ls`、`grep`、`bash` など。`coreutils` は他のパッケージを入れるときに一緒に入る)、シェルのものを使う。プロセスを起動しないのでずっと速く、Windows のパスを知っている。`sed --version` が `sed (zacosh)` と答えるのはそのためである。パッケージのものを使うには、ルートフォルダー側のパスで呼ぶ: `/c/Users/名前/AppData/Local/zacosh/root/usr/bin/sed --version`。
 - Linux プログラムのターミナル設定がコンソールに反映される: 行単位の入力と文字単位(raw)の入力、エコー、Ctrl+C をシグナルとして受け取るか文字として受け取るか。raw 方式ではキーが UNIX のターミナルのようにエスケープシーケンスで届き、色とカーソル移動が使える。設定は Linux と同じく、プログラムが終わっても残る(`stty -echo` は `stty echo` をするまで続く)。ウィンドウサイズが変わるとプログラムに知らせる(`SIGWINCH`)。`nano`、`vi`、`less`(パイプで受けたものも)が動く。
 - まだできないこと: Lua で書かれたインストールスクリプト。詳しくは `docs/linux-runtime.md` と `docs/tool-differences.md` の rpm、dnf の節にある。
 

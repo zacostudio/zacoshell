@@ -1556,12 +1556,33 @@ impl Kernel {
             }
             // TIOCGPGRP
             0x540F => {
-                self.write_bytes(address, &self.process.to_le_bytes())?;
+                let group = self
+                    .courier
+                    .foreground()
+                    .map_or(self.group, |front| front.0);
+                self.write_bytes(address, &group.to_le_bytes())?;
+                Ok(0)
+            }
+            // TIOCSPGRP: 작업 제어를 하는 쉘(`zsh`)이 터미널의 앞쪽에 둘 작업을 정한다. Ctrl+Z가 그 작업을
+            // 멈춘다.
+            0x5410 => {
+                let bytes: [u8; 4] = self
+                    .read_bytes(address, 4)?
+                    .try_into()
+                    .map_err(|_| Errno::EFAULT)?;
+                let group = u32::from_le_bytes(bytes);
+                // 쉘이 띄운 자식도 제 그룹을 앞에 세우려고 부른다. 그때 작업을 다루는 쉘은 그 부모다.
+                let shell = if group == self.group && self.courier.signal(self.parent, 0) {
+                    self.parent
+                } else {
+                    self.known_as
+                };
+                self.courier.set_foreground(group, shell);
                 Ok(0)
             }
             // TIOCSCTTY, TIOCSPGRP: 터미널을 쥔 프로세스 그룹은 하나뿐이다. 작업 제어를 하는 쉘(`zsh`)이
             // 자기를 앞에 세우려고 부른다. 받아들인다.
-            0x540E | 0x5410 => Ok(0),
+            0x540E => Ok(0),
             // TIOCGWINSZ
             0x5413 => {
                 let (rows, columns) = size.unwrap_or((24, 80));

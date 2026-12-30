@@ -97,6 +97,18 @@ impl Child {
 }
 
 impl Child {
+    /// 자식이 끝나기를 `timeout`까지 기다린다. 그때까지 끝나지 않았으면 `None`이다.
+    pub fn wait_for(&self, timeout: std::time::Duration) -> Result<Option<u32>, Win32Error> {
+        let handle = self.process.as_raw_handle();
+        let wait = timeout.as_millis().min(u128::from(INFINITE - 1)) as u32;
+        // SAFETY: `handle`은 `self.process`가 소유한 유효한 프로세스 핸들이다.
+        match unsafe { WaitForSingleObject(handle, wait) } {
+            WAIT_OBJECT_0 => self.wait().map(Some),
+            WAIT_TIMEOUT => Ok(None),
+            _ => Err(Win32Error::last()),
+        }
+    }
+
     /// 자식이 끝났으면 종료 코드를, 아직 돌고 있으면 `None`을 돌려준다. 기다리지 않는다.
     pub fn try_wait(&self) -> Result<Option<u32>, Win32Error> {
         let handle = self.process.as_raw_handle();
@@ -555,6 +567,146 @@ pub fn spawn(request: &SpawnRequest<'_>) -> Result<Child, Win32Error> {
         id: info.dwProcessId,
         counted: std::sync::atomic::AtomicBool::new(false),
     })
+}
+
+// ---- 멈춤과 재개 (작업 제어) ----
+
+/// 프로세스를 멈추거나 다시 돌리는 권한.
+const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
+/// 그 프로세스의 모든 스레드를 멈춘다. 다시 돌릴 때까지 아무것도 하지 못한다.
+pub fn suspend(process_id: u32) -> Result<(), Win32Error> {
+    let process = open(process_id, PROCESS_SUSPEND_RESUME)?;
+    // SAFETY: `process`는 멈출 권한으로 연 유효한 핸들이다.
+    if unsafe { NtSuspendProcess(process.as_raw_handle()) } < 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
+/// [`suspend`]로 멈춘 프로세스를 다시 돌린다. 멈춘 적이 없으면 아무 일도 없다.
+pub fn resume(process_id: u32) -> Result<(), Win32Error> {
+    let process = open(process_id, PROCESS_SUSPEND_RESUME)?;
+    // SAFETY: `process`는 다시 돌릴 권한으로 연 유효한 핸들이다.
+    if unsafe { NtResumeProcess(process.as_raw_handle()) } < 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
+/// 이 프로세스의 ID.
+pub fn own_id() -> u32 {
+    // SAFETY: 인자가 없고 실패하지 않는다.
+    unsafe { GetCurrentProcessId() }
+}
+
+/// 프로세스가 만들어진 때 (FILETIME의 눈금). 알 수 없으면 `None`이다.
+pub fn created(process_id: u32) -> Option<u64> {
+    let process = open(process_id, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: `process`는 유효한 핸들이고, 네 포인터는 이 호출 동안 살아 있는 쓰기 가능한 FILETIME이다.
+    let ok = unsafe {
+        GetProcessTimes(
+            process.as_raw_handle(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    (ok != 0).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// 지금 있는 프로세스들의 (ID, 부모의 ID).
+fn family() -> Vec<(u32, u32)> {
+    let mut all = Vec::new();
+    // SAFETY: 인자는 값 둘뿐이다.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return all;
+    }
+    // SAFETY: 호출이 성공했으므로 이 프로세스가 새로 소유한 유효한 핸들이다.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    // SAFETY: PROCESSENTRY32W는 정수와 정수 배열로만 이루어져 0으로 채운 값이 유효하다.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: `snapshot`은 유효하고 `entry`는 `dwSize`를 채운, 이 호출 동안 살아 있는 구조체다.
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    while more {
+        all.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        // SAFETY: 위와 같다.
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    }
+    all
+}
+
+/// 그 프로세스와 그것이 띄운 프로세스들(자식, 손자…)의 ID. 부모부터다.
+///
+/// Windows는 부모의 ID만 적어 두고, 끝난 프로세스의 ID는 다른 프로세스가 다시 쓴다. 그래서 부모보다 먼저
+/// 만들어진 "자식"은 같은 번호를 쓰던 다른 프로세스의 자식이라고 보고 뺀다.
+pub fn tree(process_id: u32) -> Vec<u32> {
+    let family = family();
+    let mut found = vec![process_id];
+    let mut at = 0;
+    while at < found.len() {
+        let parent = found[at];
+        at += 1;
+        let Some(born) = created(parent) else {
+            continue;
+        };
+        for (child, of) in &family {
+            if *of == parent
+                && *child != 0
+                && !found.contains(child)
+                && created(*child).is_some_and(|later| later >= born)
+            {
+                found.push(*child);
+            }
+        }
+    }
+    found
+}
+
+/// 그 프로세스와 그것이 띄운 프로세스들을 모두 멈춘다. 멈춘 것의 수를 돌려준다.
+///
+/// 부모부터 멈추고, 멈추는 사이에 새로 생긴 것이 없을 때까지 다시 훑는다.
+pub fn suspend_tree(process_id: u32) -> usize {
+    let mut stopped: Vec<u32> = Vec::new();
+    for _ in 0..8 {
+        let fresh: Vec<u32> = tree(process_id)
+            .into_iter()
+            .filter(|id| !stopped.contains(id))
+            .collect();
+        if fresh.is_empty() {
+            break;
+        }
+        for id in fresh {
+            if suspend(id).is_ok() {
+                stopped.push(id);
+            } else if !stopped.contains(&id) {
+                // 끝났거나 열 수 없는 프로세스: 다시 보지 않는다.
+                stopped.push(id);
+            }
+        }
+    }
+    stopped.len()
+}
+
+/// [`suspend_tree`]로 멈춘 것들을 다시 돌린다. 자식부터다.
+pub fn resume_tree(process_id: u32) {
+    for id in tree(process_id).into_iter().rev() {
+        let _ = resume(id);
+    }
 }
 
 #[cfg(test)]

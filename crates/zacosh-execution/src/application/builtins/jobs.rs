@@ -236,7 +236,11 @@ pub(crate) fn describe(
     } else {
         ' '
     };
-    let suffix = if job.status().is_some() { "" } else { " &" };
+    let suffix = if job.status().is_some() || job.is_stopped() {
+        ""
+    } else {
+        " &"
+    };
     let state = state_text(job);
     if long {
         format!(
@@ -251,6 +255,7 @@ pub(crate) fn describe(
 /// 작업의 상태를 `jobs`가 보여 주는 말로 적는다.
 fn state_text(job: &Job) -> String {
     match job.status() {
+        None if job.is_stopped() => "Stopped".to_string(),
         None => "Running".to_string(),
         Some(status) if status.is_success() => "Done".to_string(),
         Some(status) => match job.control.killed() {
@@ -309,8 +314,7 @@ pub fn jobs(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
     let (current, previous) = table(context).current();
     for job in &selected {
         let finished = job.status().is_some();
-        // 멈춘 작업은 없다 (Windows에는 프로세스를 멈추는 신호가 없다).
-        if stopped || (running && finished) {
+        if (stopped && !job.is_stopped()) || (running && (finished || job.is_stopped())) {
             continue;
         }
         if pids {
@@ -374,6 +378,10 @@ pub fn kill(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
     if targets.is_empty() {
         context.raw(format_args!("kill: usage: {KILL_USAGE}"));
         return Ok(ExitStatus::SHELL_ERROR);
+    }
+    // 멈추는 신호와 다시 돌리는 신호.
+    if matches!(signal, 18..=22) {
+        return Ok(stop_or_continue(context, signal, targets));
     }
     // 다른 프로세스와 작업에는 "끝내라"는 뜻으로 옮길 수 있는 신호만 보낼 수 있다.
     // 쉘 자신에게는 어떤 신호든 보낼 수 있다: `trap`이 받는다.
@@ -552,15 +560,191 @@ pub fn disown(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
     Ok(status)
 }
 
-/// `fg`와 `bg`: 작업을 멈추고 이어 가는 기능이 Windows에 없어서, 작업 제어가 꺼진 bash와 같은 말로 알린다.
-pub fn foreground(context: &mut BuiltinContext<'_>, _: &[String]) -> BuiltinResult {
-    context.error("fg", "no job control");
-    Ok(FAILURE)
+/// `kill -STOP`, `-TSTP`, `-TTIN`, `-TTOU`(멈춘다)와 `-CONT`(다시 돌린다).
+fn stop_or_continue(
+    context: &mut BuiltinContext<'_>,
+    signal: u8,
+    targets: &[String],
+) -> ExitStatus {
+    const CONTINUE: u8 = 18;
+    let mut status = ExitStatus::SUCCESS;
+    for target in targets {
+        if let Some(job) = find(context, target) {
+            if job.status().is_some() {
+                context.error("kill", format_args!("({}) - No such process", job.pid));
+                status = FAILURE;
+                continue;
+            }
+            let processes = job.processes();
+            if processes.is_empty() {
+                // 쉘 안에서 스레드로 도는 작업은 멈출 수 없다.
+                context.error(
+                    "kill",
+                    format_args!("{target}: this job runs inside the shell and cannot be stopped"),
+                );
+                status = FAILURE;
+                continue;
+            }
+            for process in processes {
+                if signal == CONTINUE {
+                    context.launcher.resume(process);
+                } else {
+                    context.launcher.stop_one(process, signal);
+                }
+            }
+            job.set_stopped(signal != CONTINUE);
+            if signal != CONTINUE {
+                let (current, previous) = table(context).current();
+                let line = describe(&job, current, previous, false);
+                context.raw(format_args!("\n{line}"));
+            }
+            continue;
+        }
+        if target.starts_with('%') {
+            context.error("kill", format_args!("{target}: no such job"));
+            status = FAILURE;
+            continue;
+        }
+        let Ok(process_id) = target.parse::<u32>() else {
+            context.error(
+                "kill",
+                format_args!("{target}: arguments must be process or job IDs"),
+            );
+            status = FAILURE;
+            continue;
+        };
+        if process_id == context.state.process_id {
+            // 쉘 자신은 멈추지 않는다 (대화형 bash도 SIGTSTP을 무시한다).
+            continue;
+        }
+        if !context.launcher.is_running(process_id) {
+            context.error("kill", format_args!("({process_id}) - No such process"));
+            status = FAILURE;
+        } else if signal == CONTINUE {
+            context.launcher.resume(process_id);
+        } else {
+            context.launcher.stop_one(process_id, signal);
+        }
+    }
+    status
 }
 
-pub fn background(context: &mut BuiltinContext<'_>, _: &[String]) -> BuiltinResult {
-    context.error("bg", "no job control");
-    Ok(FAILURE)
+/// `fg`와 `bg`가 다룰 작업: 인자가 가리키는 것, 없으면 지금 작업(가장 최근에 멈춘 것 먼저).
+fn job_for(context: &mut BuiltinContext<'_>, name: &str, arguments: &[String]) -> Option<Job> {
+    if context.state.foreground.is_none() {
+        context.error(name, "no job control");
+        return None;
+    }
+    let arguments = match arguments {
+        [first, rest @ ..] if first == "--" => rest,
+        all => all,
+    };
+    let (found, shown) = match arguments.first() {
+        Some(target) => {
+            let spec = target.strip_prefix('%').unwrap_or(target);
+            (table(context).by_spec(spec).cloned(), target.clone())
+        }
+        None => {
+            let table = table(context);
+            let jobs = table.jobs();
+            let stopped = jobs.iter().rev().find(|job| job.is_stopped());
+            (stopped.or(jobs.last()).cloned(), "current".to_string())
+        }
+    };
+    match found {
+        Some(job) if job.status().is_none() => Some(job),
+        Some(_) => {
+            context.error(name, "job has terminated");
+            None
+        }
+        None => {
+            context.error(name, format_args!("{shown}: no such job"));
+            None
+        }
+    }
+}
+
+/// `fg`: 작업을 앞쪽으로 가져와 다시 돌리고 끝나기(또는 다시 멈추기)를 기다린다.
+pub fn foreground(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
+    const STOP_POLL: Duration = Duration::from_millis(25);
+    const INTERRUPT: u8 = 2;
+    let Some(job) = job_for(context, "fg", arguments) else {
+        return Ok(FAILURE);
+    };
+    let _ = writeln!(context.stdout, "{}", job.command);
+    let _ = context.stdout.flush();
+    let launcher = context.launcher;
+    let shell_modes = launcher.terminal_modes();
+    if let Some(modes) = job.terminal_modes() {
+        launcher.set_terminal_modes(modes);
+    }
+    let processes = job.processes();
+    launcher.set_foreground(processes.first().copied());
+    job.set_stopped(false);
+    for process in &processes {
+        launcher.resume(*process);
+    }
+    let status = loop {
+        if let Some(status) = job.wait_for(STOP_POLL) {
+            report_killed(context, &job);
+            table(context).remove(job.number);
+            break status;
+        }
+        let live = job.processes();
+        if !live.is_empty()
+            && live
+                .iter()
+                .all(|process| launcher.stopped(*process).is_some())
+        {
+            job.set_stopped(true);
+            job.set_terminal_modes(launcher.terminal_modes());
+            context.raw(format_args!(
+                "\n[{}]+  {:<24}{}",
+                job.number, "Stopped", job.command
+            ));
+            break ExitStatus::new(148);
+        }
+        if !live.is_empty() && context.signals.suspend_key() {
+            launcher.stop(&live);
+        }
+        // `&`로 시작한 작업의 프로그램에는 콘솔의 Ctrl+C가 닿지 않는다. 쉘이 대신 끝낸다.
+        if (live.is_empty() || job.control.group().is_some())
+            && context.state.pending_signal(context.signals) == Some(INTERRUPT)
+        {
+            job.control.kill(INTERRUPT);
+        }
+    };
+    if let Some(modes) = shell_modes {
+        launcher.set_terminal_modes(modes);
+    }
+    launcher.set_foreground(None);
+    Ok(status)
+}
+
+/// `bg`: 멈춘 작업을 뒤에서 다시 돌린다.
+pub fn background(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
+    let Some(job) = job_for(context, "bg", arguments) else {
+        return Ok(FAILURE);
+    };
+    if !job.is_stopped() {
+        context.error(
+            "bg",
+            format_args!("job {} already in background", job.number),
+        );
+        return Ok(ExitStatus::SUCCESS);
+    }
+    job.set_stopped(false);
+    for process in job.processes() {
+        context.launcher.resume(process);
+    }
+    let (current, _) = table(context).current();
+    let mark = if Some(job.number) == current {
+        '+'
+    } else {
+        '-'
+    };
+    let _ = writeln!(context.stdout, "[{}]{mark} {} &", job.number, job.command);
+    Ok(ExitStatus::SUCCESS)
 }
 
 // ---- times ----

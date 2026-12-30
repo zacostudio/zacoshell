@@ -154,6 +154,12 @@ pub struct ShellState {
     pub last_background: Option<u32>,
     /// 이 쉘 상태가 백그라운드 작업 안에서 돌고 있으면 그 작업의 손잡이.
     pub job: Option<Arc<JobControl>>,
+    /// 터미널의 앞쪽에서 도는 명령의 기록. 대화형 쉘에만 있다: 있으면 Ctrl+Z로 명령을 멈출 수 있다.
+    pub foreground: Option<Arc<crate::domain::model::Foreground>>,
+    /// 이 쉘 상태가 파이프라인의 단계(스레드)인가.
+    pub stage: bool,
+    /// 멈춘 작업이 있다고 `exit`가 이미 한 번 알렸다. 다음 `exit`는 그대로 끝낸다.
+    pub exit_warned: bool,
     /// 대화형 쉘인가. 오류가 쉘을 끝내지 않고, Ctrl+C가 지금 명령만 그만두게 한다.
     pub interactive: bool,
     /// 지금 풀고 있는 별명들. 같은 별명을 다시 풀지 않게 한다.
@@ -272,6 +278,9 @@ impl ShellState {
             jobs: Arc::default(),
             last_background: None,
             job: None,
+            foreground: None,
+            stage: false,
+            exit_warned: false,
             interactive: false,
             expanding_aliases: Vec::new(),
             traps: Traps::default(),

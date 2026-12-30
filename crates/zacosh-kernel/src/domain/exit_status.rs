@@ -62,6 +62,19 @@ pub fn signal_letter(signal: u32, sender: u32) -> [u8; 8] {
     letter
 }
 
+/// 편지의 신호 번호에 붙는 표시: 보낸 이의 자리에 든 것이 프로세스 그룹의 번호이고, 받은 프로세스가
+/// 그 그룹 전체에 신호를 전해야 한다. 터미널이 낸 신호(Ctrl+Z)를 작업 제어를 하는 쉘에 맡길 때 쓴다.
+pub const TO_GROUP: u32 = 0x8000_0000;
+
+/// 편지의 신호 번호에 붙는 또 하나의 표시: 신호가 아니라, 보낸 이(자식)가 프로세스 그룹을 옮겼다는 알림이다.
+/// 나머지 비트가 그 그룹의 번호다. 부모는 이것으로 어느 자식이 어느 작업에 드는지 안다.
+pub const JOINED_GROUP: u32 = 0x4000_0000;
+
+/// 프로세스 그룹 `group`에 신호를 전해 달라는 글.
+pub fn group_letter(signal: u32, group: u32) -> [u8; 8] {
+    signal_letter(signal | TO_GROUP, group)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

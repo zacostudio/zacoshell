@@ -9,7 +9,7 @@ pub mod traps;
 
 pub use array::{ArrayLiteral, ArrayValue};
 pub use fd_table::FdTable;
-pub use jobs::{Job, JobControl, JobTable};
+pub use jobs::{Foreground, Job, JobControl, JobTable};
 pub use options::ShellOptions;
 pub use shell_state::{
     AssignError, CallFrame, FunctionBody, LetterCase, ProcessFile, ShellState, Variable,

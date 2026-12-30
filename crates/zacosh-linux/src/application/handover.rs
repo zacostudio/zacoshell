@@ -37,6 +37,9 @@ pub(crate) struct Fork {
 pub(crate) struct Handover {
     /// 새 프로그램이 부모로 알 프로세스 (`getppid`).
     pub(crate) parent: u32,
+    /// 프로세스 그룹과, 부모가 이 프로그램을 아는 번호 (0이면 새 프로세스의 번호 그대로).
+    pub(crate) group: u32,
+    pub(crate) known_as: u32,
     /// 누구로 도는가 (사용자 번호).
     pub(crate) user: u32,
     /// 새 파일의 권한에서 뺄 비트 (`umask`).
@@ -98,6 +101,7 @@ impl Handover {
         let mut out = Writer::default();
         out.number(MAGIC);
         out.number(u64::from(self.parent));
+        out.number(u64::from(self.group) | (u64::from(self.known_as) << 32));
         out.number(u64::from(self.user) | (u64::from(self.mask) << 32));
         out.number(self.files.len() as u64);
         for (number, close_on_exec, at) in &self.files {
@@ -219,6 +223,8 @@ impl Handover {
         }
         let parent = input.number()? as u32;
         let packed = input.number()?;
+        let (group, known_as) = (packed as u32, (packed >> 32) as u32);
+        let packed = input.number()?;
         let (user, mask) = (packed as u32, (packed >> 32) as u32 & 0o777);
         let mut files = Vec::new();
         for _ in 0..input.count()? {
@@ -328,6 +334,8 @@ impl Handover {
         };
         Some(Self {
             parent,
+            group,
+            known_as,
             user,
             mask,
             files,
@@ -347,6 +355,8 @@ mod tests {
     fn a_handover_survives_the_trip() {
         let handover = Handover {
             parent: 77,
+            group: 4040,
+            known_as: 5000,
             user: 0,
             mask: 0o022,
             files: vec![(0, false, 0), (5, true, 1), (9, false, 1)],

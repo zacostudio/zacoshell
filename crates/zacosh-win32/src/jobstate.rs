@@ -1,0 +1,172 @@
+//! 작업 제어가 프로세스들 사이에서 나누는 상태: 어느 프로세스가 멈춰 있는가, 터미널의 앞쪽에 있는 것은
+//! 누구인가.
+//!
+//! Windows에는 멈춘 프로세스를 부모에게 알려 주는 것도, 터미널의 앞쪽 프로세스 그룹도 없다. 그래서 작은
+//! 파일로 적어 둔다 (`%LOCALAPPDATA%\zacosh\tty\jobs`). 쉘과 Linux 프로그램을 돌리는 쪽이 함께 본다. 같은
+//! 사용자의 프로세스만 읽고 쓴다.
+
+use std::fs;
+use std::path::PathBuf;
+
+use crate::process;
+
+fn folder() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join("zacosh\\tty\\jobs"))
+}
+
+fn stop_file(process_id: u32) -> Option<PathBuf> {
+    Some(folder()?.join(format!("stop-{process_id}")))
+}
+
+fn write(path: PathBuf, text: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, text);
+}
+
+/// 그 프로세스가 `signal`로 멈췄다고 적는다.
+pub fn mark_stopped(process_id: u32, signal: u8) {
+    // 프로세스 번호는 다시 쓰인다. 만들어진 때를 함께 적어 다른 프로세스의 표시와 헷갈리지 않게 한다.
+    if let (Some(path), Some(born)) = (stop_file(process_id), process::created(process_id)) {
+        write(path, &format!("{signal} {born}"));
+    }
+}
+
+/// 그 프로세스가 다시 돈다 (또는 끝났다).
+pub fn clear_stopped(process_id: u32) {
+    if let Some(path) = stop_file(process_id) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// 그 프로세스가 멈춰 있으면 멈춘 신호. 끝난 프로세스의 표시는 지운다.
+pub fn stopped(process_id: u32) -> Option<u8> {
+    let path = stop_file(process_id)?;
+    let text = fs::read_to_string(&path).ok()?;
+    let marked = text
+        .trim()
+        .split_once(' ')
+        .and_then(|(signal, born)| Some((signal.parse::<u8>().ok()?, born.parse::<u64>().ok()?)));
+    match marked {
+        Some((signal, born))
+            if process::is_running(process_id) && process::created(process_id) == Some(born) =>
+        {
+            Some(signal)
+        }
+        _ => {
+            let _ = fs::remove_file(path);
+            None
+        }
+    }
+}
+
+/// 프로세스와 그것이 띄운 것들을 멈추고 멈췄다고 적는다.
+pub fn stop_tree(process_id: u32, signal: u8) {
+    process::suspend_tree(process_id);
+    mark_stopped(process_id, signal);
+}
+
+/// 이 프로세스가 띄운 것들을 멈추고 이 프로세스도 멈춘다. 다른 프로세스가 다시 돌리면 돌아온다.
+pub fn stop_self() {
+    let own = process::own_id();
+    let mut stopped: Vec<u32> = Vec::new();
+    for _ in 0..8 {
+        let fresh: Vec<u32> = process::tree(own)
+            .into_iter()
+            .filter(|id| *id != own && !stopped.contains(id))
+            .collect();
+        if fresh.is_empty() {
+            break;
+        }
+        for id in fresh {
+            let _ = process::suspend(id);
+            stopped.push(id);
+        }
+    }
+    let _ = process::suspend(own);
+}
+
+/// [`stop_tree`]나 스스로 멈춘 프로세스를 다시 돌린다.
+pub fn continue_tree(process_id: u32) {
+    clear_stopped(process_id);
+    process::resume_tree(process_id);
+}
+
+/// 멈춘 프로세스와 그것이 띄운 것들을 모두 끝낸다. 멈춘 채로 남는 것이 없게 한다.
+pub fn end_tree(process_id: u32) {
+    let tree = process::tree(process_id);
+    for id in &tree {
+        let _ = process::terminate(*id, 129);
+    }
+    // 끝내는 사이에 멈춰 있던 것이 다시 돌 일은 없지만, 끝내지 못한 것이 있으면 멈춘 채로 두지 않는다.
+    for id in tree.iter().rev() {
+        let _ = process::resume(*id);
+        clear_stopped(*id);
+    }
+}
+
+/// 터미널의 앞쪽: 프로세스 그룹의 번호와, 그렇게 정한 프로세스(작업 제어를 하는 쉘)의 ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Foreground {
+    pub group: u32,
+    pub shell: u32,
+}
+
+fn foreground_file() -> Option<PathBuf> {
+    let console = crate::console::identity()?;
+    Some(folder()?.join(format!("fg-{console:x}")))
+}
+
+/// 이 콘솔의 앞쪽을 정한다.
+pub fn set_foreground(foreground: Foreground) {
+    if let Some(path) = foreground_file() {
+        write(path, &format!("{} {}", foreground.group, foreground.shell));
+    }
+}
+
+/// 이 콘솔의 앞쪽. 정한 쉘이 이미 끝났으면 없다.
+pub fn foreground() -> Option<Foreground> {
+    let text = fs::read_to_string(foreground_file()?).ok()?;
+    let (group, shell) = text.trim().split_once(' ')?;
+    let foreground = Foreground {
+        group: group.parse().ok()?,
+        shell: shell.parse().ok()?,
+    };
+    process::is_running(foreground.shell).then_some(foreground)
+}
+
+/// 주인이 사라진 기록을 치운다: 끝난 프로세스의 멈춤 표시와, 끝난 쉘이 남긴 앞쪽 기록.
+pub fn sweep() {
+    let Some(entries) = folder().and_then(|folder| fs::read_dir(folder).ok()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(process_id) = name.strip_prefix("stop-") {
+            match process_id.parse() {
+                // 살아 있는지 물으면 죽은 것의 표시는 지워진다.
+                Ok(process_id) => drop(stopped(process_id)),
+                Err(_) => drop(fs::remove_file(entry.path())),
+            }
+        } else if name.starts_with("fg-") {
+            let alive = fs::read_to_string(entry.path()).ok().and_then(|text| {
+                let shell: u32 = text.trim().split_once(' ')?.1.parse().ok()?;
+                process::is_running(shell).then_some(())
+            });
+            if alive.is_none() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// 이 프로세스가 정해 둔 앞쪽을 지운다 (쉘이 끝날 때).
+pub fn forget_foreground(shell: u32) {
+    if let Some(path) = foreground_file()
+        && foreground().is_none_or(|foreground| foreground.shell == shell)
+    {
+        let _ = fs::remove_file(path);
+    }
+}

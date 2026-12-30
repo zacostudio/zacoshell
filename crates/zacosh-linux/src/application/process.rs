@@ -471,6 +471,10 @@ impl Kernel {
         let handover = Handover::decode(&bytes).ok_or(Errno::EINVAL)?;
         self.adopt_files(&handover);
         self.parent = handover.parent;
+        self.group = handover.group;
+        if handover.known_as != 0 {
+            self.known_as = handover.known_as;
+        }
         self.user = handover.user;
         self.mask = u64::from(handover.mask);
         self.blocked = handover.blocked;
@@ -509,6 +513,8 @@ impl Kernel {
         let (files, opened) = self.pass_files(false);
         let handover = Handover {
             parent: self.process,
+            group: self.group,
+            known_as: 0,
             user: self.user,
             mask: self.mask as u32,
             files,
@@ -615,6 +621,7 @@ impl Kernel {
         let mut kernel = Self::new(memory, host, layout, fork.directory.clone(), process);
         kernel.adopt_files(&handover);
         kernel.parent = parent;
+        kernel.group = handover.group;
         kernel.user = handover.user;
         kernel.mask = u64::from(handover.mask);
         kernel.executable.clone_from(&fork.executable);
@@ -803,6 +810,8 @@ impl Kernel {
         // Linux 프로그램에게는 파일 표를 통째로 넘긴다. 이 자료는 이 프로세스가 끝날 때까지 남아 있는다.
         let bytes = Handover {
             parent: self.parent,
+            group: self.group,
+            known_as: self.known_as,
             user: self.user,
             mask: self.mask as u32,
             files: files.clone(),
@@ -876,12 +885,46 @@ impl Kernel {
     /// `wait4`: 끝난 자식을 거둔다.
     pub(crate) fn wait_child(&mut self, id: u64, status: u64, options: u64) -> Outcome {
         const NO_HANG: u64 = 1;
+        /// `WUNTRACED`: 멈춘 자식도 알린다.
+        const STOPPED: u64 = 2;
         let which = u32::try_from(id as i32).ok().filter(|id| *id != 0);
         let children = Arc::clone(&self.children);
+        // 멈춘 자식: 다시 돌기 전까지 한 번만 알린다.
+        let courier = Arc::clone(&self.courier);
+        self.stops.retain(|child| courier.stopped(*child).is_some());
+        let told = self.stops.clone();
+        let stopped = {
+            let children = Arc::clone(&children);
+            move || {
+                if options & STOPPED == 0 {
+                    return None;
+                }
+                let candidates = match which {
+                    Some(child) => vec![child],
+                    None => children.all(),
+                };
+                candidates
+                    .into_iter()
+                    .filter(|child| !told.contains(child))
+                    .find_map(|child| courier.stopped(child).map(|signal| (child, signal)))
+            }
+        };
+        let report = move |kernel: &mut Kernel, (child, signal): (u32, u32)| {
+            kernel.stops.push(child);
+            if status != 0 {
+                let word: u32 = (signal << 8) | 0x7f;
+                kernel.write_bytes(status, &word.to_le_bytes())?;
+            }
+            Ok(u64::from(child))
+        };
+        if let Some(found) = stopped() {
+            return report(self, found);
+        }
         let finish = move |kernel: &mut Kernel, reaped: Result<Option<(u32, i32)>, Errno>| {
             let Some((id, code)) = reaped? else {
                 return Ok(0);
             };
+            kernel.groups.remove(&id);
             // 신호로 죽은 자식은 그 신호로 죽었다고 알리고, 나머지는 종료 코드를 알린다.
             let signal = kernel
                 .killed
@@ -907,7 +950,12 @@ impl Kernel {
             let reaped = loop {
                 match children.reap(which, false) {
                     Ok(None) if wake.kicked() => break Err(Errno::ERESTARTSYS),
-                    Ok(None) => children.pause(which, Duration::from_millis(10)),
+                    Ok(None) => {
+                        if let Some(found) = stopped() {
+                            return Box::new(move |kernel: &mut Kernel| report(kernel, found));
+                        }
+                        children.pause(which, Duration::from_millis(10));
+                    }
                     reaped => break reaped,
                 }
             };
@@ -925,26 +973,71 @@ impl Kernel {
         if target == self.process as i32 {
             return self.kill(u64::from(signal));
         }
-        if target <= 0 {
+        if target == -1 {
             for child in self.children.all() {
                 let _ = self.send(child, signal);
             }
             return self.kill(u64::from(signal));
         }
+        if target <= 0 {
+            let group = if target == 0 {
+                self.group
+            } else {
+                target.unsigned_abs()
+            };
+            return self.kill_group(group, signal);
+        }
         self.send(target as u32, signal)
+    }
+
+    /// 프로세스 그룹에 신호를 보낸다: 그 그룹에 든 자식들과, 이 프로세스가 그 그룹이면 자기 자신.
+    /// 자식이 띄운 프로세스는 따로 보내지 않아도 자식이 멈추거나 끝날 때 함께 멈추거나 끝난다.
+    pub(crate) fn kill_group(&mut self, group: u32, signal: u32) -> Outcome {
+        let mut found = false;
+        for child in self.children.all() {
+            if self.groups.get(&child).copied().unwrap_or(self.group) == group {
+                let _ = self.send(child, signal);
+                found = true;
+            }
+        }
+        if self.group == group {
+            return self.kill(u64::from(signal));
+        }
+        if found {
+            return Ok(0);
+        }
+        self.send(group, signal)
     }
 
     /// 다른 프로세스에게 신호를 보낸다. Linux 프로그램이면 그 프로그램이 받고, Windows 프로그램인 자식이면
     /// 죽이는 신호일 때 끝낸다(그 신호로 죽은 것으로 적어 둔다).
     fn send(&mut self, id: u32, signal: u32) -> Outcome {
+        const SIGKILL: u32 = 9;
+        const SIGCONT: u32 = 18;
+        // 멈춘 프로세스는 편지를 읽지 못한다. 다시 돌리는 신호와 죽이는 신호는 먼저 깨운다.
+        if signal == SIGCONT || (signal == SIGKILL && self.courier.stopped(id).is_some()) {
+            self.courier.resume(id);
+            // 다시 멈추면 `wait4`가 또 알려야 한다.
+            self.stops.retain(|child| *child != id);
+        }
         if self.courier.signal(id, signal) {
             return Ok(0);
         }
         if !self.children.has(id) {
             return Err(Errno::ESRCH);
         }
+        // 신호를 받지 못하는 자식(Windows 프로그램)은 밖에서 멈춘다.
+        if (19..=22).contains(&signal) {
+            self.courier.stop(id, id, signal);
+            self.raise(
+                super::signals::SIGCHLD,
+                super::signals::Info::sent_by(id),
+                None,
+            );
+            return Ok(0);
+        }
         // 0은 있는지만 묻는다. SIGCHLD, SIGCONT, SIGURG, SIGWINCH와 멈추는 신호는 하는 일이 없다.
-        if matches!(signal, 0 | 17..=23 | 28) {
+        if matches!(signal, 0 | 17 | 18 | 23 | 28) {
             return Ok(0);
         }
         self.children

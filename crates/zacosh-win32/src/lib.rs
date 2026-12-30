@@ -12,6 +12,7 @@ pub mod guest;
 pub mod http;
 pub mod io;
 pub mod job;
+pub mod jobstate;
 pub mod mailbox;
 pub mod network;
 pub mod privilege;

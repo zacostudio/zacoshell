@@ -29,6 +29,10 @@ impl Process for Win32Process {
         Ok(self.0.wait()?)
     }
 
+    fn try_wait(&mut self, timeout: Duration) -> io::Result<Option<u32>> {
+        Ok(self.0.wait_for(timeout)?)
+    }
+
     fn id(&self) -> u32 {
         self.0.id()
     }
@@ -87,6 +91,72 @@ impl ProcessLauncher for Win32ProcessLauncher {
 
     fn parent_id(&self) -> Option<u32> {
         zacosh_win32::process::parent_id()
+    }
+
+    fn stop(&self, processes: &[u32]) {
+        const SIGTSTP: u8 = 20;
+        // 앞에서 도는 것이 작업 제어를 하는 Linux 쉘(zsh 등)이면, 멈출 것은 그 쉘이 앞쪽에 둔 작업이다.
+        // 그 쉘을 돌리는 쪽에 맡긴다.
+        if let Some(front) = zacosh_win32::jobstate::foreground()
+            && front.shell != zacosh_win32::process::own_id()
+        {
+            let letter = exit_status::group_letter(u32::from(SIGTSTP), front.group);
+            if zacosh_win32::mailbox::post(&exit_status::signal_box(front.shell), &letter).is_ok() {
+                return;
+            }
+        }
+        for process_id in processes {
+            // Linux 프로그램은 신호를 받아 스스로 멈춘다 (화면을 되돌려 놓는 프로그램이 있다).
+            if !self.signal(*process_id, SIGTSTP) {
+                zacosh_win32::jobstate::stop_tree(*process_id, SIGTSTP);
+            }
+        }
+    }
+
+    fn tool_program(&self, name: &str) -> Option<String> {
+        let mounts = zacosh_kernel::domain::vpath::mounts();
+        let tools = mounts.tools.replace('\\', "/");
+        let tools = tools.trim_end_matches('/');
+        (!tools.is_empty() && mounts.names_tool(name)).then(|| format!("{tools}/{name}.exe"))
+    }
+
+    fn stop_one(&self, process_id: u32, signal: u8) {
+        if !self.signal(process_id, signal) {
+            zacosh_win32::jobstate::stop_tree(process_id, signal);
+        }
+    }
+
+    fn end(&self, process_id: u32) {
+        zacosh_win32::jobstate::end_tree(process_id);
+    }
+
+    fn stopped(&self, process_id: u32) -> Option<u8> {
+        zacosh_win32::jobstate::stopped(process_id)
+    }
+
+    fn resume(&self, process_id: u32) {
+        const SIGCONT: u8 = 18;
+        zacosh_win32::jobstate::continue_tree(process_id);
+        let _ = self.signal(process_id, SIGCONT);
+    }
+
+    fn set_foreground(&self, process_id: Option<u32>) {
+        // 처음 한 번, 예전 쉘과 프로세스가 남긴 기록을 치운다.
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(zacosh_win32::jobstate::sweep);
+        let own = zacosh_win32::process::own_id();
+        zacosh_win32::jobstate::set_foreground(zacosh_win32::jobstate::Foreground {
+            group: process_id.unwrap_or(own),
+            shell: own,
+        });
+    }
+
+    fn terminal_modes(&self) -> Option<(u32, u32)> {
+        zacosh_win32::console::raw_modes()
+    }
+
+    fn set_terminal_modes(&self, modes: (u32, u32)) {
+        zacosh_win32::console::set_raw_modes(modes);
     }
 
     fn is_elevated(&self) -> bool {

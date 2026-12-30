@@ -72,6 +72,7 @@ pub struct Session {
 impl Session {
     pub fn new(mut state: ShellState, host: Host) -> Self {
         state.interactive = true;
+        state.foreground = Some(Default::default());
         state.options.set_shopt("expand_aliases", true);
         for (name, value) in [("PS1", DEFAULT_PS1), ("PS2", DEFAULT_PS2)] {
             if state.get(name).is_none() {
@@ -268,6 +269,25 @@ impl Session {
         let name = self.state.shell_name.clone();
         let status = Executor::new(&mut self.state, self.host, &name, 0)
             .conclude(Err(Interrupt::Exit(status)));
+        // 멈춘 작업을 그대로 두면 영영 멈춘 프로세스가 남는다. bash가 SIGHUP으로 끝내듯 끝낸다.
+        let stopped: Vec<_> = {
+            let table = self
+                .state
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table
+                .jobs()
+                .iter()
+                .filter(|job| job.is_stopped())
+                .cloned()
+                .collect()
+        };
+        for job in stopped {
+            for process in job.processes() {
+                self.host.launcher.end(process);
+            }
+        }
         finish_background(&mut self.state);
         status
     }

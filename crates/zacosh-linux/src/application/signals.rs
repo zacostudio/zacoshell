@@ -61,9 +61,14 @@ fn bit(signal: u32) -> u64 {
     1 << (signal - 1)
 }
 
-/// 기본 동작이 "무시"인 신호. 멈추는 신호도 여기에 넣는다(프로세스를 멈춰 두지는 못한다).
+/// 기본 동작이 "무시"인 신호.
 fn ignored_by_default(signal: u32) -> bool {
-    matches!(signal, 17 | 18 | 23 | 28 | 19..=22)
+    matches!(signal, 17 | 18 | 23 | 28)
+}
+
+/// 기본 동작이 "멈춤"인 신호: SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU.
+fn stops_by_default(signal: u32) -> bool {
+    (19..=22).contains(&signal)
 }
 
 /// 신호에 딸린 정보 (`siginfo`). 뜻은 신호마다 다르다.
@@ -260,7 +265,8 @@ pub(crate) struct Pump {
     forwarders: Mutex<Option<Forwarders>>,
 }
 
-type Forwarders = (Arc<dyn Courier>, Arc<dyn Children>);
+/// 신호를 넘기는 길, 자식들, 부모가 이 프로세스를 아는 번호, 부모.
+type Forwarders = (Arc<dyn Courier>, Arc<dyn Children>, u32, u32);
 
 impl Pump {
     pub(crate) fn new() -> Self {
@@ -280,11 +286,24 @@ impl Pump {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        if let Some((courier, children)) = forwarders
-            && !courier.signal(target, signal)
-            && signal != 0
-            && !ignored_by_default(signal)
-        {
+        let Some((courier, children, known_as, parent)) = forwarders else {
+            return;
+        };
+        if courier.signal(target, signal) {
+            return;
+        }
+        if signal & exit_status::TO_GROUP == 0 && signal & exit_status::JOINED_GROUP != 0 {
+            return;
+        }
+        // 받지 못하는 프로그램(Windows 프로그램)이다. 그룹에 보낸 신호도 이 프로그램이 받을 것이다.
+        let signal = signal & !exit_status::TO_GROUP;
+        if stops_by_default(signal) {
+            // 작업 제어를 하는 쉘이 있을 때만 멈춘다. 없으면 다시 돌릴 이가 없다.
+            if signal == SIGSTOP || courier.foreground().is_some() {
+                courier.stop(target, known_as, signal);
+                let _ = courier.signal(parent, SIGCHLD);
+            }
+        } else if signal != 0 && !ignored_by_default(signal) {
             let _ = children.kill(target, exit_status::signaled(signal) as i32);
         }
     }
@@ -394,8 +413,12 @@ impl Kernel {
             .pump
             .forwarders
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some((Arc::clone(&self.courier), Arc::clone(&self.children)));
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((
+            Arc::clone(&self.courier),
+            Arc::clone(&self.children),
+            self.known_as,
+            self.parent,
+        ));
         self.pump.proxy.store(child, Ordering::SeqCst);
         self.pump.notify();
     }
@@ -440,6 +463,8 @@ impl Kernel {
             return;
         }
         let (handler, ..) = self.handler_of(signal);
+        // SIGSTOP은 잡지도 무시하지도 못한다.
+        let handler = if signal == SIGSTOP { DEFAULT } else { handler };
         if handler == IGNORE || (handler == DEFAULT && ignored_by_default(signal)) {
             // 무시하는 신호는 버린다. 막아 두었거나 `sigwait`로 기다리는 스레드가 있을 때만 남겨 둔다.
             let wanted = |state: &ThreadSignals| (state.mask | state.waiting) & bit(signal) != 0;
@@ -489,6 +514,17 @@ impl Kernel {
         }
         let info = self.signals.infos.get(&signal).copied().unwrap_or_default();
         Some((signal, info))
+    }
+
+    /// 신호 `signal`의 기본 동작으로 프로세스가 멈춘다. 누가 `SIGCONT`로 다시 돌리면 돌아온다.
+    ///
+    /// 터미널이 내는 멈춤(SIGTSTP, SIGTTIN, SIGTTOU)은 작업 제어를 하는 쉘이 있을 때만 듣는다. 없으면 다시
+    /// 돌릴 이가 없다 (유닉스에서 고아가 된 프로세스 그룹이 멈추지 않는 것과 같다).
+    fn stop(&mut self, signal: u32) {
+        if signal != SIGSTOP && self.courier.foreground().is_none() {
+            return;
+        }
+        self.courier.stop_self(self.known_as, signal, self.parent);
     }
 
     /// 신호 `signal`로 프로세스가 죽는다.
@@ -549,6 +585,10 @@ impl Kernel {
             if handler == IGNORE || (handler == DEFAULT && ignored_by_default(signal)) {
                 continue;
             }
+            if (handler == DEFAULT || signal == SIGSTOP) && stops_by_default(signal) {
+                self.stop(signal);
+                continue;
+            }
             if handler == DEFAULT {
                 self.die(signal);
             }
@@ -605,6 +645,10 @@ impl Kernel {
             };
             let (handler, ..) = self.handler_of(signal);
             if handler == IGNORE || (handler == DEFAULT && ignored_by_default(signal)) {
+                continue;
+            }
+            if (handler == DEFAULT || signal == SIGSTOP) && stops_by_default(signal) {
+                self.stop(signal);
                 continue;
             }
             if handler == DEFAULT {
@@ -1230,6 +1274,14 @@ impl Kernel {
                 let signal = left.trailing_zeros() + 1;
                 left &= left - 1;
                 let (handler, ..) = self.handler_of(signal);
+                // 기본 동작이 "멈춘다"인 신호도 바로 듣는다. 다시 돌면 여기서 이어 간다.
+                if (handler == DEFAULT || signal == SIGSTOP) && stops_by_default(signal) {
+                    self.signals.raised &= !bit(signal);
+                    self.signals_of(thread).raised &= !bit(signal);
+                    process &= !bit(signal);
+                    self.stop(signal);
+                    continue;
+                }
                 if handler == DEFAULT && !ignored_by_default(signal) {
                     self.die(signal);
                 }
@@ -1255,6 +1307,19 @@ impl Kernel {
     fn outside(&mut self, event: Outside) {
         match event {
             Outside::Signal { signal, sender } => {
+                // 터미널이 낸 신호를 이 쉘의 작업(프로세스 그룹 `sender`)에 전해 달라는 부탁이다.
+                // 자식이 프로세스 그룹을 옮겼다는 알림이다.
+                if signal & exit_status::TO_GROUP == 0 && signal & exit_status::JOINED_GROUP != 0 {
+                    if self.children.has(sender) {
+                        self.groups
+                            .insert(sender, signal & !exit_status::JOINED_GROUP);
+                    }
+                    return;
+                }
+                if signal & exit_status::TO_GROUP != 0 {
+                    let _ = self.kill_group(sender, signal & !exit_status::TO_GROUP);
+                    return;
+                }
                 if signal == SIGKILL {
                     self.die(SIGKILL);
                 }

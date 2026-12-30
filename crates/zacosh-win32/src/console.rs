@@ -480,6 +480,96 @@ impl Console {
     }
 }
 
+// ---- 작업 제어: 멈춤 글쇠 ----
+
+/// 멈춤 글쇠(Ctrl+Z)가 내는 글자.
+const SUSPEND: u16 = 0x1A;
+
+/// 콘솔의 입력에 아직 아무도 읽지 않은 Ctrl+Z가 있으면 그것을 빼내고 `true`를 돌려준다.
+///
+/// 앞에서 도는 프로그램이 키보드를 읽지 않을 때(계산 중이거나 기다리는 중) 그 글쇠는 입력에 쌓여 있다.
+/// 프로그램이 스스로 읽어 간 글쇠는 여기서 보이지 않는다. 다른 글쇠는 순서대로 그대로 둔다.
+pub fn take_suspend_key() -> bool {
+    use windows_sys::Win32::System::Console::{
+        GetNumberOfConsoleInputEvents, PeekConsoleInputW, WriteConsoleInputW,
+    };
+    let Ok(input) = OpenOptions::new().read(true).write(true).open("CONIN$") else {
+        return false;
+    };
+    let handle = input.as_raw_handle();
+    let mut waiting = 0u32;
+    // SAFETY: `handle`은 방금 연 콘솔 입력이고 `waiting`은 쓰기 가능한 지역 변수다.
+    if unsafe { GetNumberOfConsoleInputEvents(handle, &mut waiting) } == 0 || waiting == 0 {
+        return false;
+    }
+    let suspends = |record: &INPUT_RECORD| {
+        u32::from(record.EventType) == KEY_EVENT && {
+            // SAFETY: `EventType`이 KEY_EVENT이면 공용체의 `KeyEvent`가 채워져 있다.
+            let key = unsafe { record.Event.KeyEvent };
+            // SAFETY: `uChar`는 두 표현 모두 16비트 정수라 어느 쪽으로 읽어도 유효하다.
+            let unit = unsafe { key.uChar.UnicodeChar };
+            unit == SUSPEND
+        }
+    };
+    let mut records = vec![INPUT_RECORD::default(); (waiting as usize).min(512)];
+    let mut count = 0u32;
+    // SAFETY: `records`는 그 길이만큼 쓸 수 있는 버퍼이고 `count`는 쓰기 가능한 지역 변수다.
+    if unsafe {
+        PeekConsoleInputW(
+            handle,
+            records.as_mut_ptr(),
+            records.len() as u32,
+            &mut count,
+        )
+    } == 0
+        || !records[..count as usize].iter().any(suspends)
+    {
+        return false;
+    }
+    // 들여다본 만큼만 읽어 낸다. 그사이에 프로그램이 가져갔으면 읽히는 것이 달라질 수 있다.
+    // SAFETY: 위와 같다. 읽을 것이 있으므로 기다리지 않는다.
+    if unsafe { ReadConsoleInputW(handle, records.as_mut_ptr(), count, &mut count) } == 0 {
+        return false;
+    }
+    let taken = &records[..count as usize];
+    let found = taken.iter().any(suspends);
+    let rest: Vec<INPUT_RECORD> = taken
+        .iter()
+        .filter(|record| !suspends(record))
+        .copied()
+        .collect();
+    if !rest.is_empty() {
+        let mut written = 0u32;
+        // SAFETY: `rest`는 그 길이만큼의 유효한 기록이고 `written`은 쓰기 가능한 지역 변수다.
+        unsafe { WriteConsoleInputW(handle, rest.as_ptr(), rest.len() as u32, &mut written) };
+    }
+    found
+}
+
+/// 콘솔이 Ctrl+C를 신호로 바꿔 주는 상태인가. 글쇠를 날것으로 받는 프로그램(편집기 등)은 이것을 끈다.
+pub fn processes_input() -> bool {
+    Console::open()
+        .and_then(|console| Ok(console.input_mode()?))
+        .is_ok_and(|mode| mode & ENABLE_PROCESSED_INPUT != 0)
+}
+
+/// 콘솔의 입력과 출력 모드 (날것의 값). 콘솔이 없으면 `None`이다.
+pub fn raw_modes() -> Option<(u32, u32)> {
+    let console = Console::open().ok()?;
+    Some((
+        Console::mode(console.input.as_raw_handle()).ok()?,
+        Console::mode(console.output.as_raw_handle()).ok()?,
+    ))
+}
+
+/// [`raw_modes`]로 읽어 둔 모드로 되돌린다.
+pub fn set_raw_modes(modes: (u32, u32)) {
+    if let Ok(console) = Console::open() {
+        let _ = Console::set_mode(console.input.as_raw_handle(), modes.0);
+        let _ = Console::set_mode(console.output.as_raw_handle(), modes.1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

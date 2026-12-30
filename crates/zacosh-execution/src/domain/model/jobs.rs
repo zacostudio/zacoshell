@@ -5,7 +5,7 @@
 //! 홀수인 가짜 번호와 겹치지 않는다.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -67,6 +67,20 @@ impl JobControl {
 struct Completion {
     status: Mutex<Option<ExitStatus>>,
     finished: Condvar,
+    /// 작업이 멈춰 있다 (Ctrl+Z, `kill -STOP`).
+    stopped: AtomicBool,
+    /// 쉘이 직접 띄운, 아직 끝나지 않은 이 작업의 프로세스들. 멈춘 앞쪽 작업에만 있다.
+    members: Mutex<Members>,
+}
+
+#[derive(Debug, Default)]
+struct Members {
+    live: Vec<u32>,
+    /// 작업의 종료 상태를 정하는 프로세스 (파이프라인의 마지막)와 그 종료 상태.
+    lead: u32,
+    result: Option<ExitStatus>,
+    /// 멈출 때의 터미널 방식. `fg`가 되돌린다.
+    modes: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -119,9 +133,172 @@ impl Job {
         *slot
     }
 
+    /// 멈춰 있는가.
+    pub fn is_stopped(&self) -> bool {
+        self.status().is_none() && self.completion.stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn set_stopped(&self, stopped: bool) {
+        self.completion.stopped.store(stopped, Ordering::SeqCst);
+    }
+
+    fn members(&self) -> std::sync::MutexGuard<'_, Members> {
+        self.completion
+            .members
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 멈추거나 다시 돌릴 프로세스들. 프로그램 하나를 띄운 백그라운드 작업이면 그 프로세스다.
+    pub fn processes(&self) -> Vec<u32> {
+        let live = self.members().live.clone();
+        if live.is_empty() && !self.is_in_process() && self.status().is_none() {
+            return vec![self.pid];
+        }
+        live
+    }
+
+    /// 앞쪽에서 돌던 프로세스가 이 작업에 들어온다.
+    pub fn adopt(&self, process: u32) {
+        let mut members = self.members();
+        if !members.live.contains(&process) {
+            members.live.push(process);
+        }
+        members.lead = process;
+    }
+
+    /// 작업의 프로세스 하나가 끝났다. 마지막 것이 끝나면 작업도 끝난다.
+    pub fn process_done(&self, process: u32, status: ExitStatus) {
+        let finished = {
+            let mut members = self.members();
+            members.live.retain(|live| *live != process);
+            if process == members.lead || members.result.is_none() {
+                members.result = Some(status);
+            }
+            members
+                .live
+                .is_empty()
+                .then(|| members.result.unwrap_or(status))
+        };
+        if let Some(status) = finished {
+            self.finish(status);
+        }
+    }
+
+    pub fn has(&self, process: u32) -> bool {
+        self.members().live.contains(&process)
+    }
+
+    pub fn terminal_modes(&self) -> Option<(u32, u32)> {
+        self.members().modes
+    }
+
+    pub fn set_terminal_modes(&self, modes: Option<(u32, u32)>) {
+        self.members().modes = modes;
+    }
+
     /// 쉘 안에서 스레드로만 도는 작업인가 (가짜 번호를 받았다).
     pub fn is_in_process(&self) -> bool {
         self.pid % 2 == 1
+    }
+}
+
+/// 터미널의 앞쪽에서 도는 명령. 대화형 쉘과 그 파이프라인의 단계들이 함께 쥔다.
+///
+/// 멈춤 글쇠(Ctrl+Z)를 누르면 여기 적힌 프로세스들이 멈추고, 기다리던 쪽은 그것을 작업 표로 넘긴 뒤
+/// 프롬프트로 돌아간다.
+#[derive(Debug, Default)]
+pub struct Foreground {
+    inner: Mutex<ForegroundInner>,
+}
+
+#[derive(Debug, Default)]
+struct ForegroundInner {
+    /// 쉘이 끝나기를 기다리고 있는 프로세스들.
+    running: Vec<u32>,
+    /// 프로세스를 기다리는 중이 아닌 파이프라인 단계의 수. 이런 단계는 멈출 수 없어서(쉘 안에서 도는
+    /// 코드다), 하나라도 있으면 멈춤 글쇠를 받지 않는다.
+    busy: usize,
+    /// 지금 멈추고 있는 명령이 넘어간 작업.
+    job: Option<Job>,
+    /// 작업 표에 보일 명령의 글 (파이프라인 전체).
+    label: Option<String>,
+}
+
+impl Foreground {
+    fn inner(&self) -> std::sync::MutexGuard<'_, ForegroundInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 프로세스를 기다리기 시작한다. `stage`는 파이프라인의 단계 안에서 기다린다는 뜻이다.
+    pub fn enter(&self, process: u32, stage: bool) {
+        let mut inner = self.inner();
+        inner.running.push(process);
+        if stage {
+            inner.busy = inner.busy.saturating_sub(1);
+        }
+    }
+
+    /// 기다리기가 끝났다: 프로세스가 끝났거나(`status`) 작업으로 넘어갔다.
+    pub fn leave(&self, process: u32, stage: bool, status: Option<ExitStatus>) {
+        let mut inner = self.inner();
+        inner.running.retain(|running| *running != process);
+        if stage {
+            inner.busy += 1;
+        }
+        if let (Some(job), Some(status)) = (&inner.job, status)
+            && job.has(process)
+        {
+            job.process_done(process, status);
+        }
+        if inner.running.is_empty() {
+            inner.job = None;
+        }
+    }
+
+    /// 파이프라인의 단계 하나가 시작했다 / 끝났다.
+    pub fn stage_started(&self) {
+        self.inner().busy += 1;
+    }
+
+    pub fn stage_finished(&self) {
+        let mut inner = self.inner();
+        inner.busy = inner.busy.saturating_sub(1);
+    }
+
+    /// 파이프라인을 시작하면서 작업 표에 보일 글을 정한다. 끝나면 `None`으로 지운다.
+    pub fn set_label(&self, label: Option<String>) {
+        self.inner().label = label;
+    }
+
+    /// 멈춤 글쇠를 받아도 되면 멈출 프로세스들.
+    pub fn stoppable(&self) -> Option<Vec<u32>> {
+        let inner = self.inner();
+        (inner.busy == 0 && !inner.running.is_empty()).then(|| inner.running.clone())
+    }
+
+    /// 멈춘 프로세스가 들어갈 작업. 이 명령에서 처음 멈춘 것이면 `create`로 작업을 만든다
+    /// (`create`는 명령의 글을 받는다). 돌려주는 둘째 값은 새로 만들었는가이다.
+    pub fn job_for(
+        &self,
+        process: u32,
+        command: &str,
+        create: impl FnOnce(String) -> Job,
+    ) -> (Job, bool) {
+        let mut inner = self.inner();
+        let (job, created) = match &inner.job {
+            Some(job) => (job.clone(), false),
+            None => {
+                let label = inner.label.clone().unwrap_or_else(|| command.to_string());
+                let job = create(label);
+                inner.job = Some(job.clone());
+                (job, true)
+            }
+        };
+        job.adopt(process);
+        (job, created)
     }
 }
 
@@ -181,6 +358,25 @@ impl JobTable {
         };
         self.jobs.push(job.clone());
         job
+    }
+
+    /// 앞쪽에서 돌다가 멈춘 프로세스를 작업으로 올린다. `$!`는 바꾸지 않는다.
+    pub fn add_process(
+        &mut self,
+        command: String,
+        control: Arc<JobControl>,
+        owner: u32,
+        pid: u32,
+    ) -> Job {
+        let number = self.add(command, control, owner).number;
+        self.set_pid(number, pid);
+        let job = self.jobs.last().cloned();
+        job.expect("the job was just added")
+    }
+
+    /// 멈춘 작업이 있는가.
+    pub fn any_stopped(&self) -> bool {
+        self.jobs.iter().any(Job::is_stopped)
     }
 
     /// 작업이 띄운 프로세스의 ID를 알게 되었다.
@@ -329,6 +525,48 @@ mod tests {
         assert_eq!(waiter.join().unwrap(), Some(ExitStatus::new(3)));
         // 표 안의 사본도 같은 결과를 본다.
         assert_eq!(table.jobs()[0].status(), Some(ExitStatus::new(3)));
+    }
+
+    #[test]
+    fn a_stopped_foreground_command_becomes_a_job() {
+        let table = Mutex::new(JobTable::default());
+        let front = Foreground::default();
+        front.set_label(Some("ping host | cat".to_string()));
+        front.enter(400, false);
+        front.enter(404, false);
+        assert_eq!(front.stoppable(), Some(vec![400, 404]));
+        let create = |label: String| table.lock().unwrap().add_process(label, control(), 0, 400);
+        let (job, created) = front.job_for(400, "ping host", create);
+        assert!(created && job.command == "ping host | cat" && !job.is_in_process());
+        let (same, created) = front.job_for(404, "cat", |_| unreachable!());
+        assert!(!created && same.number == job.number);
+        job.set_stopped(true);
+        assert!(job.is_stopped() && table.lock().unwrap().any_stopped());
+        assert_eq!(job.processes(), vec![400, 404]);
+        front.leave(400, false, None);
+        front.leave(404, false, None);
+        assert_eq!(front.stoppable(), None);
+        // 마지막에 들어온 프로세스(파이프라인의 끝)의 종료 상태가 작업의 종료 상태다.
+        job.process_done(404, ExitStatus::new(7));
+        assert_eq!(job.status(), None);
+        job.process_done(400, ExitStatus::new(1));
+        assert_eq!(job.status(), Some(ExitStatus::new(7)));
+        assert!(!job.is_stopped());
+    }
+
+    #[test]
+    fn a_stage_running_shell_code_blocks_the_stop_key() {
+        let front = Foreground::default();
+        front.stage_started();
+        front.stage_started();
+        // 한 단계는 프로세스를 기다리고, 다른 단계는 쉘 안에서 돈다.
+        front.enter(400, true);
+        assert_eq!(front.stoppable(), None);
+        front.stage_finished();
+        assert_eq!(front.stoppable(), Some(vec![400]));
+        front.leave(400, true, Some(ExitStatus::SUCCESS));
+        front.stage_finished();
+        assert_eq!(front.stoppable(), None);
     }
 
     #[test]

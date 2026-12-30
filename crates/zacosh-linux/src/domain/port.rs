@@ -338,6 +338,37 @@ pub trait Children: Send + Sync {
 pub trait Courier: Send + Sync {
     /// 그 프로세스가 Linux 프로그램이 아니면(받는 곳이 없으면) `false`다. 신호 0은 받는 곳이 있는지만 본다.
     fn signal(&self, process: u32, signal: u32) -> bool;
+
+    // ---- 작업 제어 ----
+
+    /// 신호가 아닌 알림을 보낸다: 편지의 두 자리에 `word`와 `value`를 그대로 싣는다.
+    fn note(&self, _process: u32, _word: u32, _value: u32) -> bool {
+        false
+    }
+
+    /// 이 프로세스가 `signal`로 멈춘다: 부모(`parent`)가 `known_as`라는 번호로 아는 프로세스가 멈췄다고
+    /// 적고, 부모에게 알리고, 이 프로세스가 띄운 것들과 이 프로세스를 멈춘다. 누가 다시 돌리면 돌아온다.
+    fn stop_self(&self, _known_as: u32, _signal: u32, _parent: u32) {}
+
+    /// 신호를 받지 못하는 프로세스(Windows 프로그램)와 그것이 띄운 것들을 멈춘다. 멈춘 것은 `known_as`라는
+    /// 번호로 적는다.
+    fn stop(&self, _process: u32, _known_as: u32, _signal: u32) {}
+
+    /// 멈춘 프로세스와 그것이 띄운 것들을 다시 돌린다. 멈춰 있지 않았으면 아무 일도 없다.
+    fn resume(&self, _process: u32) {}
+
+    /// 그 프로세스가 멈춰 있으면 멈춘 신호.
+    fn stopped(&self, _process: u32) -> Option<u32> {
+        None
+    }
+
+    /// 터미널의 앞쪽에 있는 프로세스 그룹과 그렇게 정한 쉘. 작업 제어를 하는 쉘이 없으면 `None`이다.
+    fn foreground(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// 터미널의 앞쪽을 정한다 (`tcsetpgrp`).
+    fn set_foreground(&self, _group: u32, _shell: u32) {}
 }
 
 /// 프로세스 밖에서 오는 일.

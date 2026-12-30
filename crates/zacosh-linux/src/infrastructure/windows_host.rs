@@ -139,6 +139,59 @@ impl Courier for Mailman {
         let letter = exit_status::signal_letter(signal, std::process::id());
         zacosh_win32::mailbox::post(&exit_status::signal_box(target), &letter).is_ok()
     }
+
+    fn note(&self, target: u32, word: u32, value: u32) -> bool {
+        let letter = exit_status::signal_letter(word, value);
+        zacosh_win32::mailbox::post(&exit_status::signal_box(target), &letter).is_ok()
+    }
+
+    fn stop_self(&self, known_as: u32, signal: u32, parent: u32) {
+        const SIGCHLD: u32 = 17;
+        zacosh_win32::jobstate::mark_stopped(known_as, signal as u8);
+        let _ = self.signal(parent, SIGCHLD);
+        zacosh_win32::jobstate::stop_self();
+    }
+
+    fn stop(&self, process: u32, known_as: u32, signal: u32) {
+        zacosh_win32::process::suspend_tree(process);
+        zacosh_win32::jobstate::mark_stopped(known_as, signal as u8);
+    }
+
+    fn resume(&self, process: u32) {
+        zacosh_win32::jobstate::continue_tree(process);
+    }
+
+    fn stopped(&self, process: u32) -> Option<u32> {
+        zacosh_win32::jobstate::stopped(process).map(u32::from)
+    }
+
+    fn foreground(&self) -> Option<(u32, u32)> {
+        zacosh_win32::jobstate::foreground().map(|front| (front.group, front.shell))
+    }
+
+    fn set_foreground(&self, group: u32, shell: u32) {
+        zacosh_win32::jobstate::set_foreground(zacosh_win32::jobstate::Foreground { group, shell });
+    }
+}
+
+/// 터미널에서 멈춤 글쇠(Ctrl+Z)를 받았다: 앞쪽에 있는 작업에 `SIGTSTP`을 보낸다. 작업 제어를 하는 쉘이
+/// 없으면 아무것도 하지 않고 `false`를 돌려준다.
+fn terminal_stop() -> bool {
+    const SIGTSTP: u32 = 20;
+    let Some(front) = zacosh_win32::jobstate::foreground() else {
+        return false;
+    };
+    let post = |target: u32, letter: [u8; 8]| {
+        zacosh_win32::mailbox::post(&exit_status::signal_box(target), &letter).is_ok()
+    };
+    // 앞쪽을 정한 것이 Linux 쉘이면 그 쉘이 제 작업에 전한다. 아니면(이 쉘의 프롬프트에서 띄운 것이면)
+    // 앞쪽의 프로그램이 직접 받는다.
+    if !post(front.shell, exit_status::group_letter(SIGTSTP, front.group))
+        && !post(front.group, exit_status::signal_letter(SIGTSTP, 0))
+    {
+        zacosh_win32::jobstate::stop_tree(front.group, SIGTSTP as u8);
+    }
+    true
 }
 
 /// 넘기려고 복제한 핸들을 잠깐 쥔다. 놓을 때 닫지 않으려면 [`lend`]로 되돌린다.
@@ -612,7 +665,21 @@ impl File for Standard {
             return Ok(0);
         }
         if self.held().is_empty() {
-            let chunk = self.take()?;
+            let chunk = loop {
+                let chunk = self.take()?;
+                // 콘솔에서 읽었는데 아무것도 오지 않았다: Ctrl+Z를 눌렀다 (Windows의 콘솔은 그것을 입력의
+                // 끝으로 친다). 유닉스의 터미널처럼 다룬다: 신호를 내는 방식이면 앞쪽의 작업을 멈추고,
+                // 아니면(편집기 등) 그 글쇠를 그대로 준다.
+                if !chunk.is_empty() || self.apart() || !self.is_terminal() {
+                    break chunk;
+                }
+                let signals = (*terminal_memory())
+                    .is_none_or(|(_, settings)| settings[12] & 0x1 != 0 && settings[27] != 0);
+                if !(signals && terminal_stop()) {
+                    break vec![0x1a];
+                }
+                // 멈추라는 신호가 오면 이 읽기는 그만두게 된다. 오지 않으면(무시하는 프로그램) 계속 읽는다.
+            };
             // 글자 단위로 받으면서 메아리를 켜 둔 터미널(`stty raw`): 콘솔이 해 주지 않으므로 직접 보여 준다.
             if !chunk.is_empty()
                 && let Some((_, settings)) = *terminal_memory()

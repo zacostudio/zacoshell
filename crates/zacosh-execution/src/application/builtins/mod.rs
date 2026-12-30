@@ -325,6 +325,21 @@ fn exit(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult
         [first, rest @ ..] if first == "--" => rest,
         all => all,
     };
+    // 멈춘 작업이 있으면 bash처럼 한 번은 알리기만 한다. 바로 다시 `exit` 하면 끝낸다.
+    if context.state.foreground.is_some()
+        && context.state.subshell_depth == 0
+        && !context.state.exit_warned
+        && context
+            .state
+            .jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .any_stopped()
+    {
+        context.state.exit_warned = true;
+        let _ = writeln!(context.stderr, "exit\nThere are stopped jobs.");
+        return Ok(FAILURE);
+    }
     match arguments {
         [] => Err(Interrupt::Exit(context.state.last_status)),
         [code, rest @ ..] => match code.trim().parse::<i64>() {

@@ -390,6 +390,12 @@ pub trait Signals: Sync {
     fn count(&self, _number: u8) -> u64 {
         0
     }
+
+    /// 터미널에 아직 아무도 읽지 않은 멈춤 글쇠(Ctrl+Z)가 있으면 그것을 가져가고 `true`를 돌려준다.
+    /// 터미널이 글쇠를 신호로 바꾸는 상태일 때만이다 (글쇠를 날것으로 받는 프로그램이 앞에 있으면 아니다).
+    fn suspend_key(&self) -> bool {
+        false
+    }
 }
 
 /// 대화형 쉘이 기억하는 명령 히스토리. 줄 편집기 쪽에 있고, `history` 내장 명령이 이것으로 들여다본다.
@@ -430,6 +436,10 @@ impl HistoryLog for NoHistory {}
 pub trait Process: Send {
     /// 끝날 때까지 기다린 뒤 Windows 종료 코드를 돌려준다.
     fn wait(&mut self) -> io::Result<u32>;
+    /// `timeout`까지만 기다린다. 그때까지 끝나지 않았으면 `None`이다.
+    fn try_wait(&mut self, _timeout: std::time::Duration) -> io::Result<Option<u32>> {
+        self.wait().map(Some)
+    }
     fn id(&self) -> u32;
 }
 
@@ -478,6 +488,42 @@ pub trait ProcessLauncher: Sync {
     fn parent_id(&self) -> Option<u32> {
         None
     }
+
+    // ---- 작업 제어 ----
+
+    /// 쉘에 든 도구 `name`을 따로 띄울 때 실행할 프로그램. 띄울 수 없으면 `None`이다.
+    fn tool_program(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// 그 프로세스들(과 그것이 띄운 것들)을 멈추라고 한다. Linux 프로그램은 `SIGTSTP`를 받아 스스로 멈추고
+    /// (정리할 틈이 있다), 그 밖의 프로그램은 바로 멈춘다. 멈췄는지는 [`ProcessLauncher::stopped`]로 안다.
+    fn stop(&self, _processes: &[u32]) {}
+
+    /// 프로세스 하나(와 그것이 띄운 것들)를 `signal`로 멈춘다 (`kill -STOP`, `kill -TSTP`).
+    fn stop_one(&self, _process_id: u32, _signal: u8) {}
+
+    /// 멈춘 프로세스와 그것이 띄운 것들을 끝낸다 (쉘이 끝날 때 남은 멈춘 작업).
+    fn end(&self, _process_id: u32) {}
+
+    /// 그 프로세스가 멈춰 있으면 멈춘 신호의 번호.
+    fn stopped(&self, _process_id: u32) -> Option<u8> {
+        None
+    }
+
+    /// 멈춘 프로세스(와 그것이 띄운 것들)를 다시 돌린다. Linux 프로그램에는 `SIGCONT`도 전한다.
+    fn resume(&self, _process_id: u32) {}
+
+    /// 터미널의 앞쪽에 있는 것을 적어 둔다: 그 프로세스가 이끄는 작업, 또는 `None`이면 쉘 자신.
+    /// 터미널을 읽는 Linux 프로그램이 작업 제어를 하는 쉘이 있는지 이것으로 안다.
+    fn set_foreground(&self, _process_id: Option<u32>) {}
+
+    /// 터미널의 입력·출력 방식 (멈춘 작업의 것을 적어 두었다가 `fg`에서 되돌린다).
+    fn terminal_modes(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    fn set_terminal_modes(&self, _modes: (u32, u32)) {}
 
     /// 쉘이 관리자 권한으로 돌고 있는가 (`EUID`가 0이 된다).
     fn is_elevated(&self) -> bool {

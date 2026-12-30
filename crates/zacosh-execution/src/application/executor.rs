@@ -43,11 +43,11 @@ use crate::domain::model::traps::{self, ignored_by_default};
 use crate::domain::model::{
     ArrayLiteral, AssignError, CallFrame, FdTable, FunctionBody, ProcessFile, ShellState, Variable,
 };
-use crate::domain::model::{Job, JobControl, JobTable};
+use crate::domain::model::{Foreground, Job, JobControl, JobTable};
 use crate::domain::port::OpenMode as JobOpenMode;
 use crate::domain::port::{
-    CommandLine, Descriptor, OpenMode, ProcessRequest, Reader, Signals, ToolCall, ToolCommand,
-    ToolLimit, Writer, read_to_end, write_all,
+    CommandLine, Descriptor, OpenMode, Process, ProcessRequest, Reader, Signals, ToolCall,
+    ToolCommand, ToolLimit, Writer, read_to_end, write_all,
 };
 use crate::domain::service::command_search::{
     DEFAULT_PATHEXT, Launch, batch_command_line, classify, find_command,
@@ -59,6 +59,8 @@ const CANNOT_EXECUTE: ExitStatus = ExitStatus::new(126);
 const NOT_FOUND: ExitStatus = ExitStatus::new(127);
 /// 읽는 쪽이 닫힌 파이프에 쓴 쉘의 종료 상태. 유닉스의 `SIGPIPE`(128 + 13)에 맞춘다.
 const BROKEN_PIPE: ExitStatus = ExitStatus::new(141);
+/// 멈춘 명령의 종료 상태: 128 + SIGTSTP.
+const STOPPED: ExitStatus = ExitStatus::new(148);
 
 /// 스크립트가 스크립트를 부르는 깊이의 한도. 자기 자신을 부르는 스크립트를 오류로 끝낸다.
 const MAX_SCRIPT_DEPTH: usize = 64;
@@ -191,6 +193,7 @@ pub(crate) fn capture_output(
     let mut child = state.clone();
     child.descriptors.set(1, writer);
     child.substitution_depth += 1;
+    child.foreground = None;
     child.subshell_depth += 1;
     child.traps.enter_subshell();
     child.parenthesized = false;
@@ -907,6 +910,7 @@ impl<'e> Executor<'e> {
         state.subshell_depth += 1;
         state.traps.enter_subshell();
         state.job = Some(Arc::clone(&control));
+        state.foreground = None;
         state.job_owner = owner;
         // 작업 제어가 없는 bash처럼 백그라운드 명령의 표준 입력은 `/dev/null`이다.
         if let Ok(null) = self.host.streams.open("NUL", JobOpenMode::Read) {
@@ -1048,7 +1052,25 @@ impl<'e> Executor<'e> {
                 self.state.pipe_status = vec![status];
                 status
             }
-            commands => self.run_pipe(commands),
+            commands => {
+                // 멈추면 작업 표에 파이프라인 전체가 보이게 한다.
+                let front = self.front().filter(|_| !self.state.stage);
+                if let Some(front) = &front {
+                    front.set_label(Some(printer::and_or(&AndOr {
+                        first: Pipeline {
+                            negated: false,
+                            timed: None,
+                            commands: commands.to_vec(),
+                        },
+                        rest: Vec::new(),
+                    })));
+                }
+                let status = self.run_pipe(commands);
+                if let Some(front) = &front {
+                    front.set_label(None);
+                }
+                status
+            }
         };
         Ok(if node.negated {
             ExitStatus::new(u8::from(status.is_success()))
@@ -1066,6 +1088,7 @@ impl<'e> Executor<'e> {
             let mut state = self.state.clone();
             state.parenthesized = false;
             state.traps.enter_subshell();
+            state.stage = true;
             if let Some(input) = input.take() {
                 state.descriptors.set(0, input);
             }
@@ -1092,14 +1115,30 @@ impl<'e> Executor<'e> {
                 .into_iter()
                 .zip(commands)
                 .map(|(mut state, command)| {
-                    thread::Builder::new()
+                    // 단계가 프로세스를 기다리는 동안에만 Ctrl+Z로 멈출 수 있다.
+                    let front = state.foreground.clone();
+                    if let Some(front) = &front {
+                        front.stage_started();
+                    }
+                    let finished = front.clone();
+                    let worker = thread::Builder::new()
                         .stack_size(SUBSHELL_STACK_SIZE)
                         .spawn_scoped(scope, move || {
                             let mut executor = Executor::new(&mut state, host, name, depth);
                             executor.line = line;
                             let result = executor.run_command(command);
-                            executor.conclude(result)
-                        })
+                            let status = executor.conclude(result);
+                            // 단계가 쥔 파이프 끝을 먼저 닫는다. 그래야 남은 단계가 끝을 본다.
+                            drop(state);
+                            if let Some(front) = &finished {
+                                front.stage_finished();
+                            }
+                            status
+                        });
+                    if let (Err(_), Some(front)) = (&worker, &front) {
+                        front.stage_finished();
+                    }
+                    worker
                 })
                 .collect();
             workers
@@ -1175,6 +1214,7 @@ impl<'e> Executor<'e> {
         };
         let mut child = self.state.clone();
         child.subshell_depth += 1;
+        child.foreground = None;
         child.traps.enter_subshell();
         child.parenthesized = false;
         child.process_files.clear();
@@ -2137,6 +2177,12 @@ impl<'e> Executor<'e> {
                 };
             }
             if self.host.tools.has(name) {
+                // 프롬프트에서 직접 친 도구는 프로세스로 띄운다. 그래야 Ctrl+Z로 멈출 수 있다.
+                if self.typed_at_prompt(name)
+                    && let Some(program) = self.host.launcher.tool_program(name)
+                {
+                    return self.run_tool_process(program, arguments, line);
+                }
                 return self.run_tool(arguments);
             }
         }
@@ -2151,6 +2197,157 @@ impl<'e> Executor<'e> {
     /// 내장 명령이거나 쉘에 든 도구인가. 둘 다 쉘 안에서 돌고 `PATH`의 프로그램보다 먼저 찾는다.
     pub(crate) fn is_builtin(&self, name: &str) -> bool {
         builtins::is_builtin(name) || self.host.tools.has(name)
+    }
+
+    /// 이 명령을 멈출 수 있으면(대화형 쉘의 앞쪽에서 돈다) 앞쪽의 기록.
+    fn front(&self) -> Option<Arc<Foreground>> {
+        if self.state.job.is_some() || self.state.substitution_depth > 0 {
+            return None;
+        }
+        self.state.foreground.clone()
+    }
+
+    /// 프롬프트에 직접 친 도구인가. 함수와 읽어 들인 파일 안의 명령은 아니다: 거기서는 도구를 수없이
+    /// 부를 수 있어서 쉘 안에서 돌리는 쪽이 훨씬 빠르다. 루프 안에서는 오래 기다리는 도구만 그렇게 본다.
+    fn typed_at_prompt(&self, name: &str) -> bool {
+        /// 끝나기를 오래 기다리게 되는 도구들.
+        const WAITING: [&str; 7] = ["cat", "less", "more", "sleep", "tail", "timeout", "watch"];
+        self.front().is_some()
+            && self.state.function_depth == 0
+            && self.state.source_depth == 0
+            && (self.state.loop_depth == 0 || WAITING.contains(&name))
+    }
+
+    /// 쉘에 든 도구를 따로 띄운 프로세스에서 돌린다.
+    fn run_tool_process(&mut self, program: String, arguments: &[String], line: usize) -> Exec {
+        let request = ProcessRequest {
+            program,
+            command_line: CommandLine::Arguments(arguments.to_vec()),
+            environment: self.state.environment(),
+            directory: self.state.directory().to_string(),
+            group: None,
+        };
+        self.launch(&request, &arguments.join(" "), None, &arguments[0], line)
+    }
+
+    /// 프로그램을 띄우고 끝나기를 기다린다. 대화형 쉘의 앞쪽이면 Ctrl+Z로 멈출 수 있다.
+    fn launch(
+        &mut self,
+        request: &ProcessRequest,
+        command: &str,
+        report: Option<mpsc::Sender<u32>>,
+        name: &str,
+        line: usize,
+    ) -> Exec {
+        let front = self.front();
+        let launcher = self.host.launcher;
+        let modes = front.as_ref().and_then(|_| launcher.terminal_modes());
+        // 자식은 쉘의 fd 0, 1, 2만 물려받는다.
+        let stdio = [0, 1, 2].map(|fd| self.state.descriptors.get(fd));
+        let mut process = match launcher.spawn(request, stdio) {
+            Ok(process) => process,
+            Err(error) => {
+                self.report(line, format_args!("{name}: {error}"));
+                return Ok(CANNOT_EXECUTE);
+            }
+        };
+        if let Some(report) = report {
+            let _ = report.send(process.id());
+        }
+        let outcome = match front {
+            None => process.wait().map(Some),
+            Some(front) => self.wait_in_front(process, &front, command, modes),
+        };
+        match outcome {
+            Ok(Some(code)) => {
+                if exit_status::signal_of(code) == Some(2) && self.state.job.is_none() {
+                    self.interrupted_child();
+                }
+                Ok(exit_status_of(code))
+            }
+            // 멈췄다. bash처럼 루프는 그만두고, 종료 상태는 128 + SIGTSTP이다.
+            Ok(None) => {
+                self.state.last_status = STOPPED;
+                match self.state.loop_depth {
+                    0 => Ok(STOPPED),
+                    depth => Err(Interrupt::Break(depth)),
+                }
+            }
+            Err(error) => {
+                self.report(line, format_args!("{name}: {error}"));
+                Ok(CANNOT_EXECUTE)
+            }
+        }
+    }
+
+    /// 앞쪽에서 도는 프로세스를 기다린다. 끝나면 종료 코드를 돌려주고, 멈추면 작업 표에 올리고
+    /// `None`을 돌려준다. 멈춘 프로세스는 따로 둔 스레드가 끝까지 기다린다.
+    fn wait_in_front(
+        &mut self,
+        mut process: Box<dyn Process>,
+        front: &Arc<Foreground>,
+        command: &str,
+        modes: Option<(u32, u32)>,
+    ) -> std::io::Result<Option<u32>> {
+        const POLL: Duration = Duration::from_millis(25);
+        let launcher = self.host.launcher;
+        let (pid, stage) = (process.id(), self.state.stage);
+        front.enter(pid, stage);
+        launcher.set_foreground(Some(pid));
+        let outcome = loop {
+            match process.try_wait(POLL) {
+                Ok(Some(code)) => {
+                    front.leave(pid, stage, Some(exit_status_of(code)));
+                    break Ok(Some(code));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    front.leave(pid, stage, None);
+                    break Err(error);
+                }
+            }
+            if launcher.stopped(pid).is_none() {
+                if let Some(processes) = front.stoppable()
+                    && self.host.signals.suspend_key()
+                {
+                    launcher.stop(&processes);
+                }
+                continue;
+            }
+            let (table, owner) = (Arc::clone(&self.state.jobs), self.state.job_owner);
+            let (job, created) = front.job_for(pid, command, |label| {
+                let control = Arc::new(JobControl::new(None));
+                table
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .add_process(label, control, owner, pid)
+            });
+            job.set_stopped(true);
+            if created {
+                // 멈춘 프로그램이 바꿔 둔 터미널 방식은 적어 두고(`fg`가 되돌린다) 쉘의 것으로 돌아간다.
+                job.set_terminal_modes(launcher.terminal_modes());
+                if let Some(modes) = modes {
+                    launcher.set_terminal_modes(modes);
+                }
+                print_error(
+                    self.state,
+                    format_args!("\n[{}]+  {:<24}{}", job.number, "Stopped", job.command),
+                );
+            }
+            let holder = thread::Builder::new().spawn(move || {
+                let status = process.wait().map_or(FAILURE, exit_status_of);
+                job.process_done(pid, status);
+                // 멈춘 채로 끝난 프로세스의 표시를 치운다.
+                let _ = launcher.stopped(pid);
+            });
+            front.leave(pid, stage, None);
+            break match holder {
+                Ok(_) => Ok(None),
+                Err(error) => Err(error),
+            };
+        };
+        launcher.set_foreground(None);
+        outcome
     }
 
     /// 쉘에 든 도구를 실행한다. `arguments`의 처음은 도구 이름이다.
@@ -2409,30 +2606,8 @@ impl<'e> Executor<'e> {
             }
         };
 
-        // 자식은 쉘의 fd 0, 1, 2만 물려받는다.
-        let stdio = [0, 1, 2].map(|fd| self.state.descriptors.get(fd));
-        let outcome = self
-            .host
-            .launcher
-            .spawn(&request, stdio)
-            .and_then(|mut process| {
-                if let Some(report) = report {
-                    let _ = report.send(process.id());
-                }
-                process.wait()
-            });
-        match outcome {
-            Ok(code) => {
-                if exit_status::signal_of(code) == Some(2) && self.state.job.is_none() {
-                    self.interrupted_child();
-                }
-                Ok(exit_status_of(code))
-            }
-            Err(error) => {
-                self.report(line, format_args!("{name}: {error}"));
-                Ok(CANNOT_EXECUTE)
-            }
-        }
+        let command = arguments.join(" ");
+        self.launch(&request, &command, report, &arguments[0], line)
     }
 
     /// 자식이 Ctrl+C로 끝났다. 같은 콘솔에 있는 쉘도 Ctrl+C를 받았을 것이다.

@@ -2,7 +2,7 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.21 (unreleased)
+## 0.1.21 (2026-12-31)
 
 - New start option `--init-command 'line'`: the shell reads your startup files, runs that command line once, and then stays at the prompt. Programs that open a ZacoShell tab to run something can use it.
 - `dnf install ./package.rpm` installs a package file you downloaded, from any folder including Windows ones, and fetches what it needs from the repositories.

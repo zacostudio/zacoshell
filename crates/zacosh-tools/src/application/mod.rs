@@ -42,6 +42,7 @@ pub const TOOLS: &[Tool] = &[
     tools::chown::GROUP_TOOL,
     tools::chmod::TOOL,
     tools::chown::TOOL,
+    tools::chsh::TOOL,
     tools::cmp::TOOL,
     tools::comm::TOOL,
     tools::cp::TOOL,

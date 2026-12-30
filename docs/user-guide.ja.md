@@ -74,6 +74,7 @@ sudo touch /etc/my.conf    # [sudo] password for 名前:
 sudo -i                    # root のシェル (プロンプトが # に変わる)。exit で抜ける
 sudo dnf install gcc       # パッケージのインストールは root だけが行う
 passwd                     # 自分のパスワードを変える
+chsh -s /usr/bin/zsh       # ログインシェルを変える (sudo dnf install zsh の後で)
 sudo useradd -m bob && sudo passwd bob
 su - bob                   # bob のパスワードを尋ねる
 sudo chown bob:bob ファイル; chmod 640 ファイル

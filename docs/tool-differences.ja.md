@@ -374,7 +374,7 @@ Linuxのprocpsに似せて作ったツールである。GNUのものではなく
 
 ### ユーザーと権限、sudo
 
-Red Hat Enterprise Linux 9と同じになるように作った。アカウントは`/etc/passwd`・`/etc/group`・`/etc/shadow`に、ルールは`/etc/sudoers`と`/etc/sudoers.d`にあり、ファイルごとに所有者・グループ・権限ビットが記録されていて(`chown`、`chgrp`、`chmod`)、`sudo`はパスワードを尋ねて`root`でコマンドを実行する(`root`はシェルの中でだけ`root`である。下の表)。`useradd`・`usermod`・`userdel`・`groupadd`・`groupmod`・`groupdel`・`gpasswd`・`passwd`・`su`・`visudo`・`getent`・`groups`がある。`sudo`はWindowsに含まれる`sudo.exe`ではなく、zacoshのものである。
+Red Hat Enterprise Linux 9と同じになるように作った。アカウントは`/etc/passwd`・`/etc/group`・`/etc/shadow`に、ルールは`/etc/sudoers`と`/etc/sudoers.d`にあり、ファイルごとに所有者・グループ・権限ビットが記録されていて(`chown`、`chgrp`、`chmod`)、`sudo`はパスワードを尋ねて`root`でコマンドを実行する(`root`はシェルの中でだけ`root`である。下の表)。`useradd`・`usermod`・`userdel`・`groupadd`・`groupmod`・`groupdel`・`gpasswd`・`passwd`・`chsh`・`su`・`visudo`・`getent`・`groups`がある。`sudo`はWindowsに含まれる`sudo.exe`ではなく、zacoshのものである。
 
 同じもの: `wheel`グループが`sudo`を使う。パスワードは5分間、端末ごとに記憶する(`-k`、`-K`、`-v`)。3回間違えると`3 incorrect password attempts`。`env_reset`・`env_keep`・`secure_path`(`/sbin:/bin:/usr/sbin:/usr/bin`)・`always_set_home`、`NOPASSWD:`・エイリアス・`#includedir`・`!コマンド`、`sudo -l`の出力、初めて使うときの案内文、`/etc/shadow`の`$6$` (SHA-512) ハッシュ、権限の検査(祖先ディレクトリの検索権限、所有者・グループ・その他、スティッキービット、setgidディレクトリ、`umask`)。
 
@@ -399,6 +399,7 @@ Red Hat Enterprise Linux 9と同じになるように作った。アカウント
 | `sudo -g グループ` | そのグループで実行 | ルールを確認するだけで、グループは変更しない | |
 | `usermod -u`、`groupmod -g` | ホームのファイルの番号も変更する | アカウントファイルだけを修正する | |
 | `/etc/gshadow`、グループパスワード(`newgrp`、`gpasswd`のパスワード) | ある | ない。`gpasswd`は`-a`、`-d`、`-M`だけ | |
+| ログインシェル (`chsh`) | ログインすると`/etc/passwd`に書かれたシェルが起動する | zacoshがターミナルのいちばん外側のシェルとして起動し、アカウントのシェルがbashでもshでもなければ、そのシェルを起動して一緒に終わる。`ZACOSH_LOGIN_SHELL=0`ならzacoshのままで(例: `cmd /c "set ZACOSH_LOGIN_SHELL=0&& zacosh"`)、そのシェルがないときも同じ | ログインプログラムがなく、ターミナルは常にzacoshを起動する |
 | `useradd`などの場所 | `/usr/sbin` | `/usr/bin` | ツールが1つのフォルダーにある |
 | パスワードの品質検査 | `pwquality`(辞書を含む) | 8文字未満、ユーザー名を含むもの、1文字の繰り返しだけを拒否する (`root`が変更するときは警告だけ) | 辞書がない |
 | `sudoedit`、`sudo -e`、PAM、SELinux、`sudo`のログ(`/var/log/secure`) | ある | ない | |

@@ -8,6 +8,7 @@ pub(crate) mod cat;
 pub(crate) mod checksum;
 pub(crate) mod chmod;
 pub(crate) mod chown;
+pub(crate) mod chsh;
 pub(crate) mod cmp;
 pub(crate) mod comm;
 pub(crate) mod cp;

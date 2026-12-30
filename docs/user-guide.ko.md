@@ -74,6 +74,7 @@ sudo touch /etc/my.conf    # [sudo] password for 이름:
 sudo -i                    # root의 쉘 (프롬프트가 #로 바뀐다). exit로 나온다
 sudo dnf install gcc       # 패키지 설치는 root만 한다
 passwd                     # 자기 암호 바꾸기
+chsh -s /usr/bin/zsh       # 로그인 쉘 바꾸기 (sudo dnf install zsh 뒤에)
 sudo useradd -m bob && sudo passwd bob
 su - bob                   # bob의 암호를 묻는다
 sudo chown bob:bob 파일; chmod 640 파일

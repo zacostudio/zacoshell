@@ -3,6 +3,10 @@
 What changed in each release of ZacoShell, in plain words. Newest first.
 Other languages: [한국어](CHANGELOG.ko.md), [日本語](CHANGELOG.ja.md).
 
+## 0.1.17 (unreleased)
+
+- New command `chsh`. After `chsh -s /usr/bin/zsh`, ZacoShell opens with zsh (or any shell you choose) from the next start.
+
 ## 0.1.16 (2026-12-30)
 
 - Running the setup on a PC that already has ZacoShell now simply updates it. It does not ask anything and leaves your PATH, Windows Terminal profile and Start menu shortcut as they are.

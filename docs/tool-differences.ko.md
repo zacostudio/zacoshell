@@ -374,7 +374,7 @@ Linux의 procps를 닮게 만든 도구다. GNU의 것이 아니고 Windows에�
 
 ### 사용자와 권한, sudo
 
-Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/etc/group`·`/etc/shadow`에, 규칙은 `/etc/sudoers`와 `/etc/sudoers.d`에 있고, 파일마다 소유자·그룹·권한 비트가 적혀 있으며(`chown`, `chgrp`, `chmod`), `sudo`는 암호를 묻고 `root`로 명령을 실행한다(`root`는 쉘 안에서만 `root`다. 아래 표). `useradd`·`usermod`·`userdel`·`groupadd`·`groupmod`·`groupdel`·`gpasswd`·`passwd`·`su`·`visudo`·`getent`·`groups`가 있다. `sudo`는 Windows에 든 `sudo.exe`가 아니라 zacosh의 것이다.
+Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/etc/group`·`/etc/shadow`에, 규칙은 `/etc/sudoers`와 `/etc/sudoers.d`에 있고, 파일마다 소유자·그룹·권한 비트가 적혀 있으며(`chown`, `chgrp`, `chmod`), `sudo`는 암호를 묻고 `root`로 명령을 실행한다(`root`는 쉘 안에서만 `root`다. 아래 표). `useradd`·`usermod`·`userdel`·`groupadd`·`groupmod`·`groupdel`·`gpasswd`·`passwd`·`chsh`·`su`·`visudo`·`getent`·`groups`가 있다. `sudo`는 Windows에 든 `sudo.exe`가 아니라 zacosh의 것이다.
 
 같은 것: `wheel` 그룹이 `sudo`를 쓴다. 암호는 5분 동안 터미널마다 기억한다(`-k`, `-K`, `-v`). 세 번 틀리면 `3 incorrect password attempts`. `env_reset`·`env_keep`·`secure_path`(`/sbin:/bin:/usr/sbin:/usr/bin`)·`always_set_home`, `NOPASSWD:`·별칭·`#includedir`·`!명령`, `sudo -l`의 출력, 처음 쓸 때의 안내문, `/etc/shadow`의 `$6$` (SHA-512) 해시, 권한 검사(조상 디렉터리의 검색 권한, 소유자·그룹·그 밖, 끈적 비트, setgid 디렉터리, `umask`).
 
@@ -399,6 +399,7 @@ Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/et
 | `sudo -g 그룹` | 그 그룹으로 실행 | 규칙만 따지고 그룹은 바꾸지 않는다 | |
 | `usermod -u`, `groupmod -g` | 홈의 파일들의 번호도 바꾼다 | 계정 파일만 고친다 | |
 | `/etc/gshadow`, 그룹 암호(`newgrp`, `gpasswd` 암호) | 있다 | 없다. `gpasswd`는 `-a`, `-d`, `-M`만 | |
+| 로그인 쉘 (`chsh`) | 로그인하면 `/etc/passwd`에 적힌 쉘이 뜬다 | zacosh가 터미널의 맨 바깥 쉘로 뜰 때 계정의 쉘이 bash나 sh가 아니면 그 쉘을 띄우고 같이 끝난다. `ZACOSH_LOGIN_SHELL=0`이면 zacosh로 남고(예: `cmd /c "set ZACOSH_LOGIN_SHELL=0&& zacosh"`), 그 쉘이 없을 때도 그렇다 | 로그인 프로그램이 없고 터미널은 늘 zacosh를 띄운다 |
 | `useradd` 등의 자리 | `/usr/sbin` | `/usr/bin` | 도구가 한 폴더에 있다 |
 | 암호 품질 검사 | `pwquality`(사전 포함) | 8자 미만, 사용자 이름이 든 것, 한 글자의 반복만 거절한다 (`root`가 바꿀 때는 경고만) | 사전이 없다 |
 | `sudoedit`, `sudo -e`, PAM, SELinux, `sudo` 로그(`/var/log/secure`) | 있다 | 없다 | |

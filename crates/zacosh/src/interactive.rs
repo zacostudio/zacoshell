@@ -149,6 +149,14 @@ pub fn run(mut session: Session) -> ExitStatus {
 
     greet(&session);
 
+    // 계정의 로그인 쉘이 다른 쉘이면(`chsh -s /usr/bin/zsh`) 그것을 띄우고, 끝나면 같이 끝난다.
+    if let Some(shell) = login_shell(&session) {
+        let quoted = shell.replace('\'', "'\\''");
+        if let Fed::Exit(status) = session.feed(&format!("SHELL='{quoted}' '{quoted}' -l; exit")) {
+            return status;
+        }
+    }
+
     if let Some(limit) = number(&session, "HISTSIZE") {
         HISTORY.lock().set_limit(limit);
     }
@@ -232,6 +240,33 @@ const LOGO: [&str; 6] = [
 ];
 
 /// 로고와 판 번호를 보여 준다. 터미널에서 사람이 처음 띄운 쉘일 때만이다: 쉘 안에서 다시 띄운 쉘
+/// 맨 바깥 쉘이 대신 띄울 로그인 쉘. `/etc/passwd`에 적힌 것이 bash나 sh가 아니고 실제로 있을 때만이다.
+/// `ZACOSH_LOGIN_SHELL=0`이면 띄우지 않는다 (그 쉘이 망가졌을 때 빠져나오는 길).
+fn login_shell(session: &Session) -> Option<String> {
+    use zacosh_kernel::domain::{account, vpath};
+    if session.variable("SHLVL").is_some_and(|level| level != "1")
+        || session
+            .variable("ZACOSH_LOGIN_SHELL")
+            .is_some_and(|value| value == "0")
+    {
+        return None;
+    }
+    let id = session
+        .variable(account::VARIABLE)
+        .and_then(|id| id.parse().ok())
+        .unwrap_or(account::USER);
+    let shell = account::accounts().user_by_id(id)?.shell.clone();
+    let name = shell.rsplit('/').next().unwrap_or("");
+    if matches!(name, "" | "bash" | "sh" | "zacosh" | "nologin" | "false") {
+        return None;
+    }
+    if !std::path::Path::new(&vpath::mounts().to_windows(&shell)).is_file() {
+        eprintln!("zacosh: login shell {shell} not found; staying in zacosh");
+        return None;
+    }
+    Some(shell)
+}
+
 /// (`SHLVL`이 1보다 크다)과 `--no-logo`, `ZACOSH_LOGO=0`, 홈에 `.hushlogin`을 둔 사람(Linux에서 로그인 인사를 끄는 방법)에게는 보여 주지
 /// 않는다.
 fn greet(session: &Session) {

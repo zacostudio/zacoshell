@@ -74,6 +74,7 @@ sudo touch /etc/my.conf    # [sudo] password for name:
 sudo -i                    # root's shell (the prompt changes to #). Leave with exit
 sudo dnf install gcc       # only root installs packages
 passwd                     # change your own password
+chsh -s /usr/bin/zsh       # change your login shell (after sudo dnf install zsh)
 sudo useradd -m bob && sudo passwd bob
 su - bob                   # asks for bob's password
 sudo chown bob:bob file; chmod 640 file

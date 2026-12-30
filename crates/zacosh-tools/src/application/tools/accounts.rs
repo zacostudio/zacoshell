@@ -114,7 +114,7 @@ pub(crate) fn conversation(context: &ToolContext<'_>) -> From {
 }
 
 /// 표준 입력에서 한 줄을 읽는다. 뒤따르는 것은 명령이 읽도록 한 바이트씩만 읽는다. 끝이면 `None`이다.
-fn line(stdin: &mut dyn Read) -> io::Result<Option<String>> {
+pub(crate) fn line(stdin: &mut dyn Read) -> io::Result<Option<String>> {
     let mut bytes = Vec::new();
     let mut byte = [0u8; 1];
     loop {

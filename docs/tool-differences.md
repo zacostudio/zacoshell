@@ -374,7 +374,7 @@ A tool made to resemble procps on Linux. It is not a GNU tool, and it fills in o
 
 ### Users and permissions, sudo
 
-This is made the same as Red Hat Enterprise Linux 9. Accounts are in `/etc/passwd`·`/etc/group`·`/etc/shadow`, rules are in `/etc/sudoers` and `/etc/sudoers.d`, an owner, group and permission bits are recorded for each file (`chown`, `chgrp`, `chmod`), and `sudo` asks for a password and runs the command as `root` (`root` is `root` only inside the shell; see the table below). `useradd`·`usermod`·`userdel`·`groupadd`·`groupmod`·`groupdel`·`gpasswd`·`passwd`·`su`·`visudo`·`getent`·`groups` exist. `sudo` is zacosh's own, not the `sudo.exe` that comes with Windows.
+This is made the same as Red Hat Enterprise Linux 9. Accounts are in `/etc/passwd`·`/etc/group`·`/etc/shadow`, rules are in `/etc/sudoers` and `/etc/sudoers.d`, an owner, group and permission bits are recorded for each file (`chown`, `chgrp`, `chmod`), and `sudo` asks for a password and runs the command as `root` (`root` is `root` only inside the shell; see the table below). `useradd`·`usermod`·`userdel`·`groupadd`·`groupmod`·`groupdel`·`gpasswd`·`passwd`·`chsh`·`su`·`visudo`·`getent`·`groups` exist. `sudo` is zacosh's own, not the `sudo.exe` that comes with Windows.
 
 The same: the `wheel` group uses `sudo`. The password is remembered for 5 minutes per terminal (`-k`, `-K`, `-v`). Three wrong attempts give `3 incorrect password attempts`. `env_reset`·`env_keep`·`secure_path` (`/sbin:/bin:/usr/sbin:/usr/bin`)·`always_set_home`, `NOPASSWD:`·aliases·`#includedir`·`!command`, the output of `sudo -l`, the lecture shown on first use, the `$6$` (SHA-512) hashes of `/etc/shadow`, and the permission checks (search permission on ancestor directories, owner·group·other, the sticky bit, setgid directories, `umask`).
 
@@ -399,6 +399,7 @@ The remaining differences are as follows.
 | `sudo -g group` | Runs as that group | Only checks the rules and does not change the group | |
 | `usermod -u`, `groupmod -g` | Also change the numbers of the files in the home | Only the account files are modified | |
 | `/etc/gshadow`, group passwords (`newgrp`, `gpasswd` passwords) | Present | Absent. `gpasswd` has only `-a`, `-d`, `-M` | |
+| Login shell (`chsh`) | The shell in `/etc/passwd` starts at login | When zacosh starts as the outermost shell in a terminal and the account's shell is not bash or sh, it starts that shell and ends with it. `ZACOSH_LOGIN_SHELL=0` keeps zacosh (for example `cmd /c "set ZACOSH_LOGIN_SHELL=0&& zacosh"`), and so does a shell that is missing | There is no login program; the terminal always starts zacosh |
 | Location of `useradd` and the like | `/usr/sbin` | `/usr/bin` | The tools are in one folder |
 | Password quality check | `pwquality` (with a dictionary) | Refuses only passwords shorter than 8 characters, those containing the user name, and repetitions of one character (only a warning when `root` changes it) | There is no dictionary |
 | `sudoedit`, `sudo -e`, PAM, SELinux, the `sudo` log (`/var/log/secure`) | Present | Absent | |

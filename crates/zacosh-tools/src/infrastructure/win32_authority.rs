@@ -25,7 +25,7 @@ use zacosh_kernel::domain::{account, vpath};
 use zacosh_win32::privilege;
 
 /// 이 프로그램들만 도우미가 관리자 권한으로 실행해 준다.
-pub const PROGRAMS: &[&str] = &["sudo", "su", "passwd"];
+pub const PROGRAMS: &[&str] = &["sudo", "su", "passwd", "chsh"];
 
 /// 시험에서 쓴다: 값이 `test`면 승격 없이 도우미를 쓰고(도우미는 시험이 띄워 둔다) 루트 폴더를 잠그지 않는다.
 const MODE: &str = "ZACOSH_SUDO_HELPER";

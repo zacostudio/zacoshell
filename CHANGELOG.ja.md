@@ -3,6 +3,10 @@
 ZacoShell がリリースごとに何が変わったかを、わかりやすい言葉で書く。新しいものが上にある。
 他の言語: [English](CHANGELOG.md), [한국어](CHANGELOG.ko.md).
 
+## 0.1.17 (unreleased)
+
+- 新しいコマンド `chsh`。`chsh -s /usr/bin/zsh` を実行すると、次から ZacoShell が zsh (または選んだシェル) で開く。
+
 ## 0.1.16 (2026-12-30)
 
 - ZacoShell がすでに入っている PC でセットアップを実行すると、更新だけを行う。何も尋ねず、PATH と Windows Terminal のプロファイル、スタートメニューのショートカットはそのままにする。

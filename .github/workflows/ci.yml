@@ -31,5 +31,10 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Build the tests
+        run: cargo test --workspace --no-run
+
+      # 러너는 관리자 권한이라 쉘이 root로 시작한다. 테스트는 보통 사용자로 돌린다.
       - name: Test
-        run: cargo test --workspace --no-fail-fast
+        shell: pwsh
+        run: .github/scripts/test-as-user.ps1

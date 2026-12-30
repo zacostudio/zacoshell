@@ -149,6 +149,11 @@ pub fn run(mut session: Session) -> ExitStatus {
 
     greet(&session);
 
+    // `--init-command`: 첫 프롬프트 전에 한 번. 로그인 쉘이 다른 쉘이어도 이 쉘이 먼저 실행하고 넘긴다.
+    if let Some(status) = session.run_init_command() {
+        return session.finish(Some(status));
+    }
+
     // 계정의 로그인 쉘이 다른 쉘이면(`chsh -s /usr/bin/zsh`) 그것을 띄우고, 끝나면 같이 끝난다.
     if let Some(shell) = login_shell(&session) {
         let quoted = shell.replace('\'', "'\\''");

@@ -55,6 +55,8 @@ pub struct StartupFiles {
     pub no_rc: bool,
     /// `--rcfile 파일`: `~/.bashrc` 대신 읽을 파일.
     pub rc_file: Option<String>,
+    /// `--init-command 줄`: 시작 파일을 읽은 뒤, 첫 프롬프트를 보이기 전에 한 번 실행할 명령 줄.
+    pub init_command: Option<String>,
 }
 
 /// 대화형 세션 하나.
@@ -67,6 +69,8 @@ pub struct Session {
     line: usize,
     /// 지금까지 실행한 명령의 수 (`\#`).
     commands: usize,
+    /// 첫 프롬프트 전에 실행할 명령 줄 (`--init-command`).
+    init_command: Option<String>,
 }
 
 impl Session {
@@ -85,6 +89,23 @@ impl Session {
             pending: String::new(),
             line: 1,
             commands: 0,
+            init_command: None,
+        }
+    }
+
+    /// `--init-command`로 받은 줄을 한 번 실행한다. 프롬프트에서 친 것과 똑같이 읽고 실행한다: 도중의
+    /// Ctrl+C는 그 명령만 끊고, Ctrl+Z로 멈출 수 있고, 종료 상태는 `$?`에 남는다. 쉘은 아무것도 덧붙여
+    /// 찍지 않는다. 그 줄이 `exit`를 하면 그 상태를 돌려준다.
+    pub fn run_init_command(&mut self) -> Option<ExitStatus> {
+        let line = self.init_command.take()?;
+        match self.feed(&line) {
+            Fed::Exit(status) => Some(status),
+            // 끝맺지 않은 줄은 구문 오류로 알리고 프롬프트로 간다.
+            Fed::Incomplete => {
+                self.end_of_input();
+                None
+            }
+            Fed::Done => None,
         }
     }
 
@@ -127,6 +148,7 @@ impl Session {
 
     /// 시작 파일을 읽어 실행한다. 파일 안의 `exit`은 쉘을 끝낸다.
     pub fn run_startup_files(&mut self, files: &StartupFiles) -> Option<ExitStatus> {
+        self.init_command.clone_from(&files.init_command);
         let home = self.state.get("HOME").unwrap_or_default().to_string();
         let in_home = |name: &str| format!("{}/{name}", home.trim_end_matches('/'));
         let mut chosen = Vec::new();
@@ -398,6 +420,9 @@ impl Session {
     /// 줄 편집기 없이 세션을 끝까지 돌린다: 프롬프트를 표준 오류에 쓰고 표준 입력에서 줄을 읽는다.
     /// `zacosh -i < 파일`이나 콘솔을 열 수 없는 경우에 쓴다. bash도 그렇게 한다.
     pub fn run_plain(mut self) -> ExitStatus {
+        if let Some(status) = self.run_init_command() {
+            return self.finish(Some(status));
+        }
         loop {
             for line in self.notifications() {
                 print_error(&self.state, line);

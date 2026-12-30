@@ -35,6 +35,8 @@ Options:
   -c         read commands from the command string
   -s         read commands from standard input
   --no-logo  do not show the logo when an interactive shell starts
+  --init-command line
+             run this command line once before the first prompt
   --help     show this help
   --version  show the version";
 
@@ -140,6 +142,17 @@ fn run_shell(
                     return Some(ExitStatus::SHELL_ERROR);
                 };
                 files.rc_file = Some(file.clone());
+            }
+            "--init-command" => {
+                rest = &rest[1..];
+                let Some(line) = rest.first() else {
+                    print_error(
+                        state,
+                        format_args!("zacosh: {first}: option requires an argument"),
+                    );
+                    return Some(ExitStatus::SHELL_ERROR);
+                };
+                files.init_command = Some(line.clone());
             }
             // `-euxo pipefail`처럼 `set`의 옵션을 그대로 받는다. `-c`와 `-s`도 함께 묶을 수 있다.
             option if option.starts_with(['-', '+']) && option.len() > 1 => {
@@ -283,6 +296,19 @@ mod tests {
         fn pipe(&self) -> io::Result<(Descriptor, Descriptor)> {
             Err(io::ErrorKind::Unsupported.into())
         }
+    }
+
+    #[test]
+    fn init_command_runs_once_before_the_first_line() {
+        let (status, stdout, _) = run_with(
+            &["-i", "--norc", "--init-command", "echo 'a  b'; (exit 7)"],
+            "echo st=$?\n",
+            false,
+        );
+        assert_eq!((status, stdout.as_str()), (0, "a  b\nst=7\n"));
+        let (status, _, stderr) = run_with(&["--init-command"], "", false);
+        assert_eq!(status, 2);
+        assert!(stderr.contains("option requires an argument"));
     }
 
     fn run_with(args: &[&str], stdin: &str, terminal: bool) -> (u8, String, String) {

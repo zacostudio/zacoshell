@@ -596,7 +596,12 @@ impl<'e> Executor<'e> {
                 match self.run_list(std::slice::from_ref(item)) {
                     Ok(result) => status = result,
                     Err(Interrupt::AbortLine) => {
-                        status = FAILURE;
+                        // Ctrl+C가 끊은 줄은 bash처럼 130을 남긴다. 확장 오류로 버린 줄은 1이다.
+                        status = if mem::take(&mut self.state.line_interrupted) {
+                            ExitStatus::new(130)
+                        } else {
+                            FAILURE
+                        };
                         self.state.last_status = status;
                         skipping = true;
                     }
@@ -718,6 +723,7 @@ impl<'e> Executor<'e> {
                 None if self.is_interactive_top() => match signal {
                     2 => {
                         self.state.last_status = ExitStatus::new(130);
+                        self.state.line_interrupted = true;
                         return Err(Interrupt::AbortLine);
                     }
                     3 | 15 => {}

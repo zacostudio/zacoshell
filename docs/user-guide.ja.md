@@ -11,7 +11,7 @@ ZacoShell(コマンド名 `zacosh`)は Windows で動く bash 互換シェルで
 - 対話的に使う: ターミナルで `zacosh`。起動時に `~/.bashrc` を読む(`-l` なら `~/.bash_profile`、`~/.bash_login`、`~/.profile` のうち最初にあるもの)。
 - ターミナルで最初に起動した対話シェルは、ロゴと版番号、現在の時刻を表示する。シェルの中から起動したシェル、`-c`、スクリプトの実行では表示しない。消す方法は三つある: `zacosh --no-logo` で起動する(シェルを抱えるターミナルプログラムが自分のロゴをすでに表示するとき)、環境変数 `ZACOSH_LOGO=0` を与える、ホームに空のファイル `.hushlogin` を作る(`touch ~/.hushlogin`)。`NO_COLOR` があれば色なしで表示する。
 - スクリプトの実行: `zacosh script.sh 引数…`、`zacosh -c 'コマンド'`、または標準入力から。
-- オプション: `-c`、`-i`、`-l`/`--login`、`-s`、`--norc`、`--noprofile`、`--rcfile ファイル`、`--version`、そして `set` のオプション(`-e`、`-u`、`-x`、`-o 名前` など)。
+- オプション: `-c`、`-i`、`-l`/`--login`、`-s`、`--norc`、`--noprofile`、`--rcfile ファイル`、`--init-command 行`(起動ファイルを読んだ後、最初のプロンプトの前にそのコマンド行を一度実行してプロンプトに残る。プロンプトで打ったものとして読む)、`--version`、そして `set` のオプション(`-e`、`-u`、`-x`、`-o 名前` など)。
 
 Windows Terminal のプロファイルにコマンドラインとして `C:\…\build\zacosh.exe -l` を入れれば、既定のシェルとして使える。
 

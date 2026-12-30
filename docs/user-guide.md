@@ -11,7 +11,7 @@ ZacoShell (command name `zacosh`) is a bash-compatible shell that runs on Window
 - Interactive use: run `zacosh` in a terminal. At startup it reads `~/.bashrc` (with `-l`, the first one that exists of `~/.bash_profile`, `~/.bash_login` and `~/.profile`).
 - The first interactive shell started in a terminal shows a logo, the version and the current time. A shell started inside the shell, `-c` and scripts do not show it. There are three ways to turn it off: start it as `zacosh --no-logo` (for a terminal program that hosts the shell and already shows its own logo), set the environment variable `ZACOSH_LOGO=0`, or create an empty `.hushlogin` in the home (`touch ~/.hushlogin`). With `NO_COLOR` set it is shown without colour.
 - Running a script: `zacosh script.sh args…`, `zacosh -c 'command'`, or through standard input.
-- Options: `-c`, `-i`, `-l`/`--login`, `-s`, `--norc`, `--noprofile`, `--rcfile file`, `--version`, and the options of `set` (`-e`, `-u`, `-x`, `-o name` and so on).
+- Options: `-c`, `-i`, `-l`/`--login`, `-s`, `--norc`, `--noprofile`, `--rcfile file`, `--init-command line` (after the startup files and before the first prompt, runs that command line once and stays at the prompt; the line is read as if typed at the prompt), `--version`, and the options of `set` (`-e`, `-u`, `-x`, `-o name` and so on).
 
 To use it as your default shell, put `C:\…\build\zacosh.exe -l` as the command line of a Windows Terminal profile.
 

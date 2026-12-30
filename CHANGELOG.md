@@ -2,7 +2,7 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.18 (unreleased)
+## 0.1.18 (2026-12-30)
 
 - In zsh and other Linux programs, Windows programs run by their short name, without typing `.exe` (for example `notepad` or `code`).
 

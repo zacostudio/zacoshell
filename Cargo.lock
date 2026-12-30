@@ -19,14 +19,14 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "zacosh-tools",
 ]
 
 [[package]]
 name = "zacosh"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "zacosh-execution",
  "zacosh-interactive",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "zacosh-execution"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "zacosh-kernel",
  "zacosh-syntax",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "zacosh-interactive"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "zacosh-kernel",
  "zacosh-win32",
@@ -56,11 +56,11 @@ dependencies = [
 
 [[package]]
 name = "zacosh-kernel"
-version = "0.1.17"
+version = "0.1.18"
 
 [[package]]
 name = "zacosh-linux"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "zacosh-kernel",
  "zacosh-win32",
@@ -68,14 +68,14 @@ dependencies = [
 
 [[package]]
 name = "zacosh-setup"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "zacosh-win32",
 ]
 
 [[package]]
 name = "zacosh-spec"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "zacosh",
  "zacosh-kernel",
@@ -83,11 +83,11 @@ dependencies = [
 
 [[package]]
 name = "zacosh-syntax"
-version = "0.1.17"
+version = "0.1.18"
 
 [[package]]
 name = "zacosh-tools"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "zacosh-kernel",
  "zacosh-win32",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "zacosh-win32"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "windows-sys",
 ]

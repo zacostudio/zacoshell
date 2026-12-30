@@ -393,6 +393,8 @@ stat -c '%F %A %U %G' /dev/null; find /dev -maxdepth 1 -type c | sort | tr '\n' 
 [ -c /dev/null ] && [ -L /dev/stdin ] && [ -d /proc/self/fd ] && echo kinds
 echo piped | cat /dev/stdin; echo three | wc -c /proc/self/fd/0; printf 'a\nb\n' | head -n 1 /dev/fd/0
 echo out | tee /dev/stderr 2>&1 | wc -l; ls /proc/self/fd | tr '\n' ' '; echo
+echo redirected > /proc/self/fd/1; echo x > /PROC/made; ln -s x /proc/link; cp /etc/hosts /tmp/../proc/copied; touch /sys/made
+ls /proc/made /proc/link /proc/copied /sys/made 2>&1 | grep -c 'No such file'
 "#;
     let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
         .args(["-c", script])
@@ -407,9 +409,12 @@ echo out | tee /dev/stderr 2>&1 | wc -l; ls /proc/self/fd | tr '\n' ' '; echo
          crw-rw-rw- 1 root root 1, 9 /dev/urandom\ncrw-rw-rw- 1 root root 1, 5 /dev/zero\n\
          character special file crw-rw-rw- root root\n\
          /dev/null /dev/random /dev/tty /dev/urandom /dev/zero \nkinds\n\
-         piped\n6 /proc/self/fd/0\na\n2\n0 1 2 \n"
+         piped\n6 /proc/self/fd/0\na\n2\n0 1 2 \nredirected\n4\n"
     );
-    assert_eq!(text(&output.stderr), "");
+    // 진짜 폴더에는 아무것도 생기지 않는다.
+    for folder in ["proc", "sys"] {
+        assert_eq!(std::fs::read_dir(root.join(folder)).unwrap().count(), 0);
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
 

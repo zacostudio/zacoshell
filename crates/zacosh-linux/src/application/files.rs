@@ -266,10 +266,30 @@ impl Kernel {
         permissions: u64,
     ) -> Outcome {
         let path = self.read_text(path)?;
-        let path = self.resolve(directory, &path)?;
-        // 열어 둔 파일을 가리키는 이름(`/dev/stdin`, `/dev/fd/3`): 그 파일을 하나 더 가리킨다.
+        let mut path = self.resolve(directory, &path)?;
+        // 열어 둔 파일을 가리키는 이름(`/dev/stdin`, `/dev/fd/3`). 경로가 있는 보통 파일과 디렉터리는
+        // Linux처럼 그 경로를 새로 연다(자리와 깃발을 나눠 쓰지 않고, 권한도 다시 본다). 파이프, 터미널,
+        // 소켓처럼 다시 열 수 없는 것은 그 파일을 하나 더 가리킨다.
         if let Some(number) = self.descriptor_named(&path) {
-            return self.duplicate(number, None, flags & 0x8_0000 != 0);
+            let descriptor = self.descriptor(number)?.clone();
+            let again = descriptor.socket.is_none().then(|| {
+                let mut opened = descriptor
+                    .opened
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let plain = !opened.path.is_empty()
+                    && !procfs::covers(&opened.path)
+                    && !opened.file.is_terminal()
+                    && opened
+                        .file
+                        .status()
+                        .is_ok_and(|status| matches!(status.kind, Kind::Regular | Kind::Directory));
+                plain.then(|| opened.path.clone())
+            });
+            match again.flatten() {
+                Some(real) => path = real,
+                None => return self.duplicate(number, None, flags & 0x8_0000 != 0),
+            }
         }
         let path = self.through_made(path)?;
         let options = Open {

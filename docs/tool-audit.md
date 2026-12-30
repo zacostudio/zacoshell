@@ -301,14 +301,32 @@ After Linux programs were given `/proc` and terminal settings and the homes were
 | Names under `/dev` were not turned into Windows names | `/dev/shm/a:b` became an NTFS alternate data stream. Names that are not devices are converted like any other path |
 | Owner of `/proc/self/…` | The user running the program, the same as for the path written with the number |
 
-Left as it is: terminal settings are put back when the program ends (on Linux `stty -echo` stays). A program that is killed cannot put them back. `/proc/<own>/cmdline` has no arguments. An inherited `/proc` file is reopened by path in the child. Signals arrive late while waiting for `VTIME`. With more than 64 processors only one group is counted.
+Left as it is (putting terminal settings back and the `cmdline` without arguments were changed to match Linux in 0.1.12): an inherited `/proc` file is reopened by path in the child. Signals arrive late while waiting for `VTIME`. With more than 64 processors only one group is counted.
 
 Speed (release build, about 190 processes): reading all 768 process files in `/proc` takes 37 ms, a read that takes a new snapshot 11 ms, and an ordinary file read 0.9 ms as before. A snapshot is not taken again for 0.3 seconds.
+
+## 0.1.12: network devices, `/sys`, terminal settings that stay, `/proc` for the shell tools
+
+After window-size notification, settings that stay on the terminal, network devices (netlink, socket ioctls, `/sys/class/net`), `/proc` and `/sys` for the shell tools, `/dev/tty` and `/proc/self/fd` were added, a reviewer other than the author read the changed code. No memory-safety problem was found, and no input with which a Linux program can crash the translation layer (lengths and attributes of netlink requests, device ioctls, reading process command lines and reading the adapter list were checked).
+
+| Found | Fix |
+|---|---|
+| Ways to write into the real `/proc` and `/sys` folders | Copying, making links and changing times or the read-only flag in the shell tools had no check, and other spellings that reach the same folder, such as `/PROC/x`, `/proc\x` and `/tmp/../proc/x`, passed every check. Names are folded before comparing, and every change is refused |
+| `> /proc/self/fd/1` | The shell built a Windows path named `/dev/tty` and tried to open it. It is treated the same as `/dev/fd/N` |
+| The echo of character input went into a file | With standard output redirected to a file, typed characters were mixed into it. The echo goes to the terminal |
+| Opening `/proc/self/fd/N` shared the position and flags | Regular files and directories are opened anew by their path, as on Linux. Only pipes, terminals and sockets get another reference to the same file |
+| Netlink answers piled up without end | Past 1 MiB of answers not yet received, the answer is `ENOBUFS` |
+| Computing the boot time | The subtraction overflowed when the clock was earlier than the time the computer had been up |
+| The settings file was looked up at every read from the terminal | That nothing is recorded is remembered too |
+| Drives and open files were gathered at every look into `/proc` | They are gathered only for a path that shows them |
+
+Left as it is: a program that asks about `/proc` or the network for the first time walks all processes and adapters once (about 12 ms). The per-console terminal settings files are not removed, and when a window number is reused old settings can show if the input mode is the same. The load average file is shared by several processes and the value is an estimate. `/usr/sbin` and `/usr/local/bin` of the root folder come before the Windows folders in `PATH` (`sudo` uses `secure_path` as before). For the shell tools the links in `/proc/self/fd` always point to `/dev/tty`.
+
+Speed (release build, about 200 processes): reading all 792 process files in `/proc` takes 68 ms (0.1.11 took 37 ms for 768; it grew by what gathering command lines and the network costs), a read that takes a new snapshot 12 ms, and an ordinary file read 0.9 ms as before. For the shell tools `cat /proc/meminfo` takes 2 ms and `ls -l /proc` 46 ms.
 
 ## Remaining work
 
 - Using the state table for finding the matched span in `grep -o` and `sed`.
 - Changing `join` to stream.
 - Spilling to temporary files when `sort` exceeds a memory limit.
-- File information for `/dev/zero` and the others (`test -c`, `ls -l`, `stat`).
 - Reducing the per-entry path conversion in `find`.

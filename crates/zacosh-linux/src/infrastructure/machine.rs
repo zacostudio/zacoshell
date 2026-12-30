@@ -57,7 +57,7 @@ fn gather(known: &mut Known) -> Machine {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     // 켜진 때 (1970년부터, 100나노초).
-    let boot = (now.as_nanos() / 100) as u64 - up * 10_000;
+    let boot = ((now.as_nanos() / 100) as u64).saturating_sub(up.saturating_mul(10_000));
     let (model, speed) = system::processor_model();
     static OWN: OnceLock<Option<String>> = OnceLock::new();
     let own = OWN.get_or_init(privilege::user_sid);

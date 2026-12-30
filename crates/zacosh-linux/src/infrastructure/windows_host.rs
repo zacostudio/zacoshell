@@ -469,6 +469,12 @@ fn remembered_terminal() -> Option<[u8; 36]> {
     {
         return Some(settings);
     }
+    // 적어 둔 것이 없다는 것도 기억한다: 읽을 때마다 파일을 찾지 않는다.
+    static MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    if MISSED.load(std::sync::atomic::Ordering::Relaxed) == u64::from(mode) {
+        return None;
+    }
+    MISSED.store(u64::from(mode), std::sync::atomic::Ordering::Relaxed);
     let bytes = std::fs::read(terminal_file()?).ok()?;
     let (saved, settings) = bytes.split_first_chunk::<4>()?;
     let settings = <[u8; 36]>::try_from(settings).ok()?;
@@ -599,7 +605,12 @@ impl File for Standard {
                 && settings[12] & 0x8 != 0
                 && self.is_terminal()
             {
-                let _ = self.show(&chunk);
+                // 메아리는 터미널로 간다. 표준 출력을 파일로 돌려 두었으면 거기에 섞이면 안 된다.
+                if io::stdout().is_terminal() {
+                    let _ = self.show(&chunk);
+                } else if let Ok(console) = zacosh_win32::console::Console::open() {
+                    let _ = console.write(&String::from_utf8_lossy(&chunk));
+                }
             }
             self.held().extend(&chunk);
         }

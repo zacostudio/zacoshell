@@ -236,11 +236,31 @@ pub fn aliased(path: &str) -> std::borrow::Cow<'_, str> {
 const PAGE: u64 = 4096;
 
 /// `path`가 만들어 보여 주는 곳인가.
+///
+/// Windows의 폴더는 대소문자를 가리지 않고 `\`도 구분자로 읽으므로, `/PROC/x`나 `/tmp/../proc/x`처럼 같은
+/// 폴더에 닿는 다른 적기도 여기에 든다. 그런 이름으로는 아무것도 보이지 않고, 진짜 폴더에 쓰지도 못한다.
 pub fn covers(path: &str) -> bool {
-    ["/proc", "/sys"].iter().any(|top| {
-        path.strip_prefix(top)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    })
+    let plain = |path: &str| {
+        ["/proc", "/sys"].iter().any(|top| {
+            path.get(..top.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(top))
+                && matches!(path.as_bytes().get(top.len()), None | Some(b'/'))
+        })
+    };
+    if !path.contains('\\') && !path.contains("/.") && !path.contains("//") {
+        return plain(path);
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    plain(&format!("/{}", parts.join("/")))
 }
 
 fn directory(names: &[(&str, Kind)]) -> Node {
@@ -988,6 +1008,12 @@ mod tests {
             Some(Node::Link("/tmp/x".to_string()))
         );
         assert_eq!(node("/proc/self/fd/7", &view), None);
+        // 같은 폴더에 닿는 다른 적기도 만들어 보여 주는 곳이다. 그 이름으로는 아무것도 없다.
+        for path in ["/PROC/x", "/proc\\x", "/tmp/../Sys", "/a/./../proc//x"] {
+            assert!(covers(path), "{path}");
+        }
+        assert!(!covers("/process") && !covers("/tmp/proc") && !covers("/proc/../tmp"));
+        assert_eq!(node("/PROC/meminfo", &view), None);
         let Some(Node::Directory(names)) = node("/proc", &view) else {
             panic!()
         };

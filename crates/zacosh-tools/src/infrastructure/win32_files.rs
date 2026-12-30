@@ -399,16 +399,25 @@ impl Files for Win32Files {
     }
 
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
+        if zacosh_kernel::domain::procfs::covers(to) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let (from, to) = (&real(from), &real(to));
         fs::copy(from, to)
     }
 
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()> {
+        if zacosh_kernel::domain::procfs::covers(link) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let (original, link) = (&real(original), &real(link));
         fs::hard_link(original, link)
     }
 
     fn symbolic_link(&self, target: &str, link: &str, directory: bool) -> io::Result<()> {
+        if zacosh_kernel::domain::procfs::covers(link) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         // Windows의 링크는 `\`로 적은 Windows 경로만 따라간다. 상대 경로는 그대로 둔다.
         let target = real(target).replace('/', "\\");
         let link = &real(link);
@@ -451,6 +460,9 @@ impl Files for Win32Files {
         accessed: Option<SystemTime>,
         modified: Option<SystemTime>,
     ) -> io::Result<()> {
+        if zacosh_kernel::domain::procfs::covers(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let path = &real(path);
         let mut times = FileTimes::new();
         if let Some(accessed) = accessed {
@@ -468,6 +480,9 @@ impl Files for Win32Files {
     }
 
     fn set_readonly(&self, path: &str, readonly: bool) -> io::Result<()> {
+        if zacosh_kernel::domain::procfs::covers(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let path = &real(path);
         let mut permissions = fs::metadata(path)?.permissions();
         permissions.set_readonly(readonly);

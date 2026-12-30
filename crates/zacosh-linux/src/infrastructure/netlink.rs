@@ -93,10 +93,15 @@ impl Socket for Netlink {
             return Err(Errno::ECONNREFUSED);
         }
         let mut state = self.state();
+        // 답을 받아 가지 않고 묻기만 하면 쌓이지 않게 한다. Linux도 받는 쪽이 차면 이렇게 답한다.
+        let waiting: usize = state.answers.iter().map(Vec::len).sum();
+        if waiting > 1 << 20 {
+            return Err(Errno::ENOBUFS);
+        }
         let port = Self::port(&mut state);
-        let answers = netlink::answer(bytes, port, &mut || {
-            super::machine::machine().interfaces.clone()
-        });
+        // 한 번 보낸 것 안의 물음들은 같은 상태를 본다.
+        let machine = super::machine::machine();
+        let answers = netlink::answer(bytes, port, &mut || machine.interfaces.clone());
         state.answers.extend(answers);
         Ok(bytes.len())
     }

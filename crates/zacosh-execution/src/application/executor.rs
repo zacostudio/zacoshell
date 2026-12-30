@@ -1869,14 +1869,10 @@ impl<'e> Executor<'e> {
     /// `/dev/null`은 `NUL`, `/dev/tty`는 콘솔, `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N`은
     /// 쉘의 해당 fd다.
     fn open(&mut self, target: &str, mode: OpenMode) -> Result<Descriptor, RedirectFailure> {
-        let descriptor = match target {
-            "/dev/stdin" => Some(0),
-            "/dev/stdout" => Some(1),
-            "/dev/stderr" => Some(2),
-            _ => target
-                .strip_prefix("/dev/fd/")
-                .and_then(|number| number.parse::<u32>().ok()),
-        };
+        // `/dev/stdin`과 `/dev/fd/N`은 Linux에서처럼 `/proc/self/fd/N`의 다른 이름이다.
+        let descriptor = zacosh_kernel::domain::procfs::aliased(target)
+            .strip_prefix("/proc/self/fd/")
+            .and_then(|number| number.parse::<u32>().ok());
         if let Some(descriptor) = descriptor {
             return self
                 .state

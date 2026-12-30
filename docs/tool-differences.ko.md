@@ -382,7 +382,7 @@ Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/et
 
 | 무엇 | Linux (RHEL 9) | zacosh | 까닭 |
 |---|---|---|---|
-| `root`가 되는 길 | `sudo`가 setuid 프로그램이다 | `sudo`(또는 `su`, `passwd`)는 암호와 `/etc/sudoers`의 규칙만 따진다. Windows의 승격 확인 창(UAC)은 뜨지 않고, `root`는 zacosh와 Linux 프로그램 안에서만 `root`다. `sudo`로도 Windows의 관리자만 고치는 곳(`C:\Program Files` 등)은 고치지 못한다 | Windows에는 setuid가 없다. 0.1.12까지는 승격한 도우미로 진짜 관리자 권한을 얻었으나, `sudo`마다 Windows의 확인을 거치는 것이 Linux답지 않아 0.1.13에서 뺐다 |
+| `root`가 되는 길 | `sudo`가 setuid 프로그램이다 | `sudo`(또는 `su`, `passwd`)는 암호와 `/etc/sudoers`의 규칙만 따진다. Windows의 승격 확인 창(UAC)은 뜨지 않고, `root`는 zacosh와 Linux 프로그램 안에서만 `root`다. `sudo`로도 Windows의 관리자만 고치는 곳(`C:\Program Files` 등)은 고치지 못한다 | Windows에는 setuid가 없다. 0.1.12까지는 승격한 도우미로 진짜 관리자 권한을 얻었으나, `sudo`마다 Windows의 확인을 거치는 것이 Linux답지 않아 0.1.14에서 뺐다 |
 | 처음 암호 | 설치할 때 정한다 | 암호가 없는 계정(`/etc/shadow`의 `!!`)으로 처음 `sudo`를 쓰면 그 자리에서 새 암호를 두 번 받는다 | 설치 과정에 암호를 묻는 단계가 없다. Windows 계정의 암호는 쓰지 않는다 |
 | 사용자 사이의 경계 | 커널이 계정마다 가른다 | Windows에서는 `root`도, `useradd`로 만든 계정들도, 쉘을 쓰는 사람도 한 사람이다. 서로의 파일은 zacosh와 Linux 프로그램 안에서만 막힌다(탐색기나 Windows 프로그램은 고칠 수 있다) | Windows 계정을 만들지 않고 승격도 하지 않는다 |
 | `sudo -u 다른사람` | 그 사람의 권한으로 내려간다 | 그 사람으로 보이고 zacosh의 검사도 그 사람 기준이다. 프로세스의 Windows 권한은 그대로다 | 위와 같다 |

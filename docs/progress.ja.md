@@ -113,7 +113,7 @@ Red Hat Enterprise Linux 9 と同じに (2026-12-29 に作り直した)。
 - [x] ファイルごとの所有者・グループ・権限 | NTFS 拡張属性(`$LXUID`など)に書く。`chown`・`chgrp`・`chmod`、`umask`、スティッキービット、setgid ディレクトリ。シェル・ツール・Linux プログラムが同じ規則で検査
 - [x] アカウント | `/etc/passwd`・`group`・`shadow`。`useradd`・`usermod`・`userdel`・`groupadd`・`groupmod`・`groupdel`・`gpasswd`・`passwd`・`su`・`getent`・`groups`
 - [x] `sudo` | パスワード(SHA-512、`/etc/shadow`)、`/etc/sudoers`と`sudoers.d`(エイリアス、`NOPASSWD`、`Defaults`)、5分間の記憶、`env_reset`・`secure_path`、`-l` `-k` `-v` `-n` `-S` `-u` `-g` `-i` `-s` `-E`、`visudo`
-- [x] `root` 権限 | 0.1.13 から Windows の昇格確認(UAC)なし。`sudo` はパスワードと `sudoers` だけを確かめ、`root` はシェルと Linux プログラムの中でだけ `root`
+- [x] `root` 権限 | 0.1.14 から Windows の昇格確認(UAC)なし。`sudo` はパスワードと `sudoers` だけを確かめ、`root` はシェルと Linux プログラムの中でだけ `root`
 - [x] 以前ロックしたルートフォルダーを解く | 0.1.12 までに `sudo` がロックしたルートフォルダーは、シェルの起動時に一度昇格して解き、ホームを作る。その後は確認なし
 - [ ] ロック解除を手で試す | 昇格が要る流れなので自動テストがない。ロックされた PC で人が一度試す必要がある
 - [x] `dnf`・`yum` のグループ | `group list`・`info`・`install`・`remove`・`mark`、`groupinstall`などの古い名前、`install @グループ`。インストールと削除は`root`だけ(`rpm`も)

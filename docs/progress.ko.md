@@ -113,7 +113,7 @@ Red Hat Enterprise Linux 9와 같게 (2026-12-29에 다시 만듦).
 - [x] 파일마다 소유자·그룹·권한 | NTFS 확장 속성(`$LXUID` 등)에 적음. `chown`·`chgrp`·`chmod`, `umask`, 끈적 비트, setgid 디렉터리. 쉘·도구·Linux 프로그램이 같은 규칙으로 검사
 - [x] 계정 | `/etc/passwd`·`group`·`shadow`. `useradd`·`usermod`·`userdel`·`groupadd`·`groupmod`·`groupdel`·`gpasswd`·`passwd`·`su`·`getent`·`groups`
 - [x] `sudo` | 암호(SHA-512, `/etc/shadow`), `/etc/sudoers`와 `sudoers.d`(별칭, `NOPASSWD`, `Defaults`), 5분 기억, `env_reset`·`secure_path`, `-l` `-k` `-v` `-n` `-S` `-u` `-g` `-i` `-s` `-E`, `visudo`
-- [x] `root` 권한 | 0.1.13부터 Windows 승격 확인(UAC) 없음. `sudo`는 암호와 `sudoers`만 따지고 `root`는 쉘과 Linux 프로그램 안에서만 `root`
+- [x] `root` 권한 | 0.1.14부터 Windows 승격 확인(UAC) 없음. `sudo`는 암호와 `sudoers`만 따지고 `root`는 쉘과 Linux 프로그램 안에서만 `root`
 - [x] 예전에 잠근 루트 폴더 풀기 | 0.1.12까지 `sudo`가 잠근 루트 폴더는 쉘을 켤 때 한 번 승격해 풀고 홈을 만듦. 그 뒤로는 확인 창 없음
 - [ ] 잠금 풀기 직접 해 보기 | 승격이 필요한 흐름이라 자동 시험이 없음. 잠긴 PC에서 사람이 한 번 해 봐야 함
 - [x] `dnf`·`yum` 그룹 | `group list`·`info`·`install`·`remove`·`mark`, `groupinstall` 등 옛 이름, `install @그룹`. 설치와 삭제는 `root`만(`rpm`도)

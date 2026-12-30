@@ -1559,6 +1559,9 @@ impl Kernel {
                 self.write_bytes(address, &self.process.to_le_bytes())?;
                 Ok(0)
             }
+            // TIOCSCTTY, TIOCSPGRP: 터미널을 쥔 프로세스 그룹은 하나뿐이다. 작업 제어를 하는 쉘(`zsh`)이
+            // 자기를 앞에 세우려고 부른다. 받아들인다.
+            0x540E | 0x5410 => Ok(0),
             // TIOCGWINSZ
             0x5413 => {
                 let (rows, columns) = size.unwrap_or((24, 80));

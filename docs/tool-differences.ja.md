@@ -382,7 +382,7 @@ Red Hat Enterprise Linux 9と同じになるように作った。アカウント
 
 | 対象 | Linux (RHEL 9) | zacosh | 理由 |
 |---|---|---|---|
-| `root` になる道 | `sudo` は setuid プログラムである | `sudo`(または `su`、`passwd`)はパスワードと `/etc/sudoers` の規則だけを確かめる。Windows の昇格確認(UAC)は出ず、`root` は zacosh と Linux プログラムの中でだけ `root` である。`sudo` でも Windows の管理者だけが変えられる場所(`C:\Program Files` など)は変えられない | Windows には setuid がない。0.1.12 までは昇格したヘルパーで本物の管理者権限を得ていたが、`sudo` のたびに Windows の確認を通るのは Linux らしくないので 0.1.13 で外した |
+| `root` になる道 | `sudo` は setuid プログラムである | `sudo`(または `su`、`passwd`)はパスワードと `/etc/sudoers` の規則だけを確かめる。Windows の昇格確認(UAC)は出ず、`root` は zacosh と Linux プログラムの中でだけ `root` である。`sudo` でも Windows の管理者だけが変えられる場所(`C:\Program Files` など)は変えられない | Windows には setuid がない。0.1.12 までは昇格したヘルパーで本物の管理者権限を得ていたが、`sudo` のたびに Windows の確認を通るのは Linux らしくないので 0.1.14 で外した |
 | 最初のパスワード | インストール時に決める | パスワードのないアカウント(`/etc/shadow`の`!!`)で初めて`sudo`を使うと、その場で新しいパスワードを2回入力させる | インストールの過程にパスワードを尋ねる段階がない。Windowsアカウントのパスワードは使わない |
 | ユーザー間の境界 | カーネルがアカウントごとに分ける | Windows から見ると `root` も、`useradd` で作ったアカウントも、シェルを使う人も一人である。互いのファイルは zacosh と Linux プログラムの中でだけ守られる(エクスプローラーや Windows プログラムは変えられる) | Windows アカウントを作らず、昇格もしない |
 | `sudo -u 他の人` | その人の権限に下がる | その人として見え、zacosh の検査もその人が基準である。プロセスの Windows 権限はそのままである | 上と同じ |

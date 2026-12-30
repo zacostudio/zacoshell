@@ -295,6 +295,11 @@ impl ShellState {
             directory: path::resolve("/", directory),
         };
         for (name, value) in environment {
+            // `cmd`의 프롬프트 설정(`PROMPT=$P$G`)은 물려받지 않는다: `zsh`가 같은 이름의 변수를 자기
+            // 프롬프트로 쓴다. `cmd`는 이 변수가 없어도 같은 프롬프트를 쓴다.
+            if name.eq_ignore_ascii_case("PROMPT") && value.eq_ignore_ascii_case("$P$G") {
+                continue;
+            }
             let name = if name.eq_ignore_ascii_case("PATH") {
                 "PATH".to_string()
             } else {

@@ -606,7 +606,7 @@ impl Session<'_> {
     fn one(&mut self, context: &mut ToolContext<'_>, name: &str) -> io::Result<()> {
         let settings = self.settings;
         let shown = if name == "-" { self.label } else { name };
-        let result = if name == "-" {
+        let result = if crate::domain::path::is_standard_input(name) {
             search(
                 settings,
                 shown,

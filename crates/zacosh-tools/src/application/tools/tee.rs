@@ -42,10 +42,15 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         Create::Truncate
     };
     let mut status = ExitStatus::SUCCESS;
-    let mut files: Vec<(&str, Box<dyn Write>)> = Vec::new();
+    // 표준 출력이나 표준 오류를 가리키는 이름(`/dev/stderr`)은 파일로 열지 않고 그 흐름에 쓴다.
+    let mut files: Vec<(&str, Option<Box<dyn Write>>)> = Vec::new();
     for name in &parsed.operands {
+        if standard(name).is_some() {
+            files.push((name, None));
+            continue;
+        }
         match context.files.create(&context.resolve(name), how) {
-            Ok(file) => files.push((name, file)),
+            Ok(file) => files.push((name, Some(file))),
             Err(error) => {
                 context.error(format_args!("{name}: {}", describe(&error)));
                 status = FAILURE;
@@ -68,7 +73,15 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         context.stdout.flush()?;
         let mut kept = Vec::with_capacity(files.len());
         for (name, mut file) in files {
-            match file.write_all(chunk) {
+            let written = match (&mut file, standard(name)) {
+                (Some(file), _) => file.write_all(chunk),
+                (None, Some(2)) => context.stderr.write_all(chunk),
+                (None, _) => context
+                    .stdout
+                    .write_all(chunk)
+                    .and_then(|()| context.stdout.flush()),
+            };
+            match written {
                 Ok(()) => kept.push((name, file)),
                 Err(error) => {
                     context.error(format_args!("{name}: {}", describe(&error)));
@@ -79,4 +92,13 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         files = kept;
     }
     Ok(status)
+}
+
+/// 이름이 표준 출력(1)이나 표준 오류(2)를 가리키면 그 번호.
+fn standard(name: &str) -> Option<u32> {
+    match name {
+        "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1" => Some(1),
+        "/dev/stderr" | "/dev/fd/2" | "/proc/self/fd/2" => Some(2),
+        _ => None,
+    }
 }

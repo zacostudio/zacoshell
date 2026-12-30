@@ -783,6 +783,16 @@ impl Kernel {
         )
     }
 
+    /// 잘리더라도 온전한 길이를 알려 달라고(`MSG_TRUNC`) 했을 때, 다음에 받을 덩어리의 길이.
+    /// netlink에서만 그렇게 한다: 프로그램이 먼저 길이를 재고 그만한 버퍼로 다시 받는다.
+    fn whole_length(socket: &dyn Socket, flags: u64) -> u64 {
+        if flags & 0x20 != 0 && socket.shape().0 == 16 {
+            socket.pending() as u64
+        } else {
+            0
+        }
+    }
+
     /// `recvfrom` (`read`도 이리로 온다).
     pub(crate) fn receive(
         &mut self,
@@ -795,6 +805,7 @@ impl Kernel {
     ) -> Outcome {
         let (socket, waits) = self.socket_of(number)?;
         let domain = socket.shape().0;
+        let whole = Self::whole_length(&*socket, flags);
         self.collect(
             socket,
             waits,
@@ -803,7 +814,7 @@ impl Kernel {
             move |kernel, bytes, from| {
                 kernel.write_bytes(buffer, &bytes)?;
                 kernel.write_address(address, length_at, &from, domain)?;
-                Ok(bytes.len() as u64)
+                Ok((bytes.len() as u64).max(whole))
             },
         )
     }
@@ -834,6 +845,7 @@ impl Kernel {
         let message = self.read_message(at)?;
         let domain = socket.shape().0;
         let room: u64 = message.vectors.iter().map(|(_, length)| *length).sum();
+        let whole = Self::whole_length(&*socket, flags);
         self.collect(
             socket,
             waits,
@@ -841,7 +853,11 @@ impl Kernel {
             flags,
             move |kernel, bytes, from| {
                 kernel.fill_message(at, &message, &bytes, &from, domain)?;
-                Ok(bytes.len() as u64)
+                if whole > bytes.len() as u64 {
+                    // 잘렸다고 알린다 (MSG_TRUNC).
+                    kernel.write_bytes(at + 48, &0x20u32.to_le_bytes())?;
+                }
+                Ok((bytes.len() as u64).max(whole))
             },
         )
     }

@@ -76,6 +76,27 @@ impl Read for Endless {
     }
 }
 
+/// 글자 장치의 이름인가. `/dev/null`은 `NUL`로 바뀌어 온다.
+fn is_character_device(path: &str) -> bool {
+    path == "NUL"
+        || matches!(
+            path,
+            "/dev/null" | "/dev/zero" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/pts/0"
+        )
+}
+
+/// 이 프로세스의 표준 입출력을 가리키는 이름(`/dev/stdin`, `/proc/self/fd/1`)이면 그 번호.
+fn standard_number(path: &str) -> Option<u32> {
+    let path = zacosh_kernel::domain::procfs::aliased(path);
+    let number = path.strip_prefix("/proc/self/fd/")?.parse().ok()?;
+    (number < 3).then_some(number)
+}
+
+/// 도구가 준 경로를 이 파일 시스템이 아는 이름으로: `/dev/stdin` 같은 것은 `/proc/self/fd` 안의 이름이다.
+fn known(path: &str) -> std::borrow::Cow<'_, str> {
+    zacosh_kernel::domain::procfs::aliased(path)
+}
+
 /// 만들어 보여 주는 것(`/proc`, `/sys`)의 정보. 고칠 수 없고, 크기는 0으로 보인다.
 fn made_metadata(kind: Kind) -> Metadata {
     let now = SystemTime::now();
@@ -112,6 +133,7 @@ fn made(path: &str) -> Option<io::Result<Result<Node, String>>> {
 
 impl Files for Win32Files {
     fn metadata(&self, path: &str) -> io::Result<Metadata> {
+        let path = &*known(path);
         let outside;
         let path = match made(path) {
             Some(found) => match found? {
@@ -123,11 +145,18 @@ impl Files for Win32Files {
             },
             None => path,
         };
+        if is_character_device(path) {
+            return Ok(made_metadata(Kind::Character));
+        }
         let path = &real(path);
         fs::metadata(path).map(|metadata| describe(&metadata))
     }
 
     fn link_metadata(&self, path: &str) -> io::Result<Metadata> {
+        let path = &*known(path);
+        if is_character_device(path) {
+            return Ok(made_metadata(Kind::Character));
+        }
         if zacosh_kernel::domain::procfs::covers(path) {
             return zacosh_kernel::domain::procfs::shown_at(path)
                 .map(|node| made_metadata(made_kind(&node)))
@@ -143,6 +172,15 @@ impl Files for Win32Files {
                 random: path != "/dev/zero",
             }));
         }
+        // 표준 입력은 도구가 따로 받는다 (`is_standard_input`). 여기까지 온 것은 읽으려는 것이 아니다.
+        if standard_number(path).is_some() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // 이 프로세스의 터미널.
+        if path == "/dev/tty" || path == "/dev/pts/0" {
+            return Ok(Box::new(File::open("CONIN$")?));
+        }
+        let path = &*known(path);
         let outside;
         let path = match made(path) {
             Some(found) => match found? {
@@ -235,6 +273,16 @@ impl Files for Win32Files {
             // 이 장치에 쓴 것은 버려진다.
             return Ok(Box::new(io::sink()));
         }
+        match standard_number(path) {
+            Some(1) => return Ok(Box::new(io::stdout())),
+            Some(2) => return Ok(Box::new(io::stderr())),
+            Some(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+            None => {}
+        }
+        if path == "/dev/tty" || path == "/dev/pts/0" {
+            return Ok(Box::new(OpenOptions::new().write(true).open("CONOUT$")?));
+        }
+        let path = &*known(path);
         if zacosh_kernel::domain::procfs::covers(path) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -255,6 +303,7 @@ impl Files for Win32Files {
     }
 
     fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>> {
+        let path = &*known(path);
         let outside;
         let path = match made(path) {
             Some(found) => match found? {
@@ -384,6 +433,7 @@ impl Files for Win32Files {
     }
 
     fn read_link(&self, path: &str) -> io::Result<String> {
+        let path = &*known(path);
         if zacosh_kernel::domain::procfs::covers(path) {
             return match zacosh_kernel::domain::procfs::shown_at(path) {
                 Some(Node::Link(target)) => Ok(target),

@@ -807,6 +807,7 @@ fn kind_name(kind: Kind, size: u64) -> &'static str {
     match kind {
         Kind::Directory => "directory",
         Kind::Link => "symbolic link",
+        Kind::Character => "character special file",
         Kind::File if size == 0 => "regular empty file",
         Kind::File => "regular file",
     }

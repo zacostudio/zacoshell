@@ -625,7 +625,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             break;
         }
         let mut file = None;
-        if name != "-" {
+        if !crate::domain::path::is_standard_input(&name) {
             match text::open(context, &name) {
                 Ok(opened) => file = Some(opened),
                 Err(error) => {

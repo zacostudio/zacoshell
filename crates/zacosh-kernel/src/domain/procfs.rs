@@ -53,6 +53,8 @@ pub struct Interface {
     pub speed: u64,
     /// 주소와 앞자리 길이.
     pub addresses: Vec<(IpAddr, u8)>,
+    /// 밖으로 나가는 길목 (기본 게이트웨이).
+    pub gateway: Option<std::net::Ipv4Addr>,
     pub received: Traffic,
     pub sent: Traffic,
 }
@@ -112,6 +114,8 @@ pub struct Own {
     /// 실행 파일과 지금 디렉터리 (`exe`, `cwd` 링크). 모르면 링크가 없다.
     pub executable: Option<String>,
     pub directory: Option<String>,
+    /// 열어 둔 파일들: 번호와 그것이 가리키는 것 (`fd` 안의 링크).
+    pub descriptors: Vec<(u32, String)>,
 }
 
 /// 보여 줄 것을 만드는 데 드는 것들.
@@ -211,6 +215,21 @@ pub fn shown_through(path: &str) -> Option<Result<Node, String>> {
         }
     }
     None
+}
+
+/// `/dev` 안의 이름 가운데 열어 둔 파일을 가리키는 것을 `/proc/self/fd`의 이름으로 바꾼다.
+pub fn aliased(path: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    match path {
+        "/dev/stdin" => Cow::Borrowed("/proc/self/fd/0"),
+        "/dev/stdout" => Cow::Borrowed("/proc/self/fd/1"),
+        "/dev/stderr" => Cow::Borrowed("/proc/self/fd/2"),
+        "/dev/fd" => Cow::Borrowed("/proc/self/fd"),
+        _ => match path.strip_prefix("/dev/fd/") {
+            Some(rest) => Cow::Owned(format!("/proc/self/fd/{rest}")),
+            None => Cow::Borrowed(path),
+        },
+    }
 }
 
 /// 한 쪽의 크기.
@@ -431,6 +450,72 @@ pub fn network_devices(machine: &Machine) -> String {
     text
 }
 
+/// IPv4의 길 하나: (장치, 가는 곳, 앞자리 길이, 거쳐 가는 곳, 보내는 주소).
+pub type Route<'a> = (
+    &'a Interface,
+    std::net::Ipv4Addr,
+    u8,
+    Option<std::net::Ipv4Addr>,
+    Option<std::net::Ipv4Addr>,
+);
+
+/// IPv4의 길들: 장치마다 기본 길(게이트웨이가 있으면)과 그 장치에 바로 이어진 그물로 가는 길.
+pub fn route_list(interfaces: &[Interface]) -> Vec<Route<'_>> {
+    let mut routes = Vec::new();
+    let v4 = |interface: &Interface| {
+        interface
+            .addresses
+            .iter()
+            .find_map(|(ip, prefix)| match ip {
+                IpAddr::V4(ip) => Some((*ip, (*prefix).min(32))),
+                IpAddr::V6(_) => None,
+            })
+    };
+    for interface in interfaces.iter().filter(|interface| !interface.loopback) {
+        if let Some(gateway) = interface.gateway {
+            let source = v4(interface).map(|(ip, _)| ip);
+            routes.push((
+                interface,
+                std::net::Ipv4Addr::UNSPECIFIED,
+                0,
+                Some(gateway),
+                source,
+            ));
+        }
+    }
+    for interface in interfaces.iter().filter(|interface| !interface.loopback) {
+        if let Some((ip, prefix)) = v4(interface) {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            let network = std::net::Ipv4Addr::from(u32::from(ip) & mask);
+            routes.push((interface, network, prefix, None, Some(ip)));
+        }
+    }
+    routes
+}
+
+/// `/proc/net/route`. 주소는 그물 차례(큰 끝)의 바이트를 그대로 16진수로 적은 것이다.
+pub fn routes(machine: &Machine) -> String {
+    let mut text = format!(
+        "{:<127}\n",
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT"
+    );
+    let hex = |ip: std::net::Ipv4Addr| format!("{:08X}", u32::from_le_bytes(ip.octets()));
+    for (interface, destination, prefix, gateway, _) in route_list(&machine.interfaces) {
+        let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+        // 깃발: 쓸 수 있다(1), 거쳐 간다(2).
+        let line = format!(
+            "{}\t{}\t{}\t{:04X}\t0\t0\t0\t{}\t0\t0\t0",
+            interface.name,
+            hex(destination),
+            hex(gateway.unwrap_or(std::net::Ipv4Addr::UNSPECIFIED)),
+            if gateway.is_some() { 3 } else { 1 },
+            hex(std::net::Ipv4Addr::from(mask)),
+        );
+        text += &format!("{line:<127}\n");
+    }
+    text
+}
+
 /// `0-7` 꼴의 CPU 번호 범위.
 fn processor_range(machine: &Machine) -> String {
     match machine.processors.len() {
@@ -465,6 +550,7 @@ fn proc_node(parts: &[&str], view: &View<'_>) -> Option<Node> {
                 ("sys", Kind::Directory),
                 ("uptime", Kind::Regular),
                 ("version", Kind::Regular),
+                ("vmstat", Kind::Regular),
             ]
             .iter()
             .map(|(name, kind)| (name.to_string(), *kind))
@@ -487,8 +573,13 @@ fn proc_node(parts: &[&str], view: &View<'_>) -> Option<Node> {
         ["loadavg"] => loadavg(machine),
         ["filesystems"] => filesystems(view.mounts),
         ["version"] => "Linux version 6.6.0-zacosh (zacosh) #1 SMP zacosh\n".to_string(),
-        ["net"] => return Some(files(&["dev"])),
+        // 쪽을 들이고 낸 횟수는 Windows가 같은 꼴로 세지 않는다.
+        ["vmstat"] => {
+            "pgpgin 0\npgpgout 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\n".to_string()
+        }
+        ["net"] => return Some(files(&["dev", "route"])),
         ["net", "dev"] => network_devices(machine),
+        ["net", "route"] => routes(machine),
         ["sys"] => return Some(directory(&[("kernel", Kind::Directory)])),
         ["sys", "kernel"] => return Some(files(&["hostname", "osrelease", "ostype", "pid_max"])),
         ["sys", "kernel", "hostname"] => format!("{}\n", machine.host),
@@ -519,6 +610,7 @@ fn process_node(id: u32, inside: &[&str], view: &View<'_>) -> Option<Node> {
             let mut names = vec![
                 ("cmdline", Kind::Regular),
                 ("comm", Kind::Regular),
+                ("fd", Kind::Directory),
                 ("mounts", Kind::Regular),
                 ("stat", Kind::Regular),
                 ("statm", Kind::Regular),
@@ -531,6 +623,20 @@ fn process_node(id: u32, inside: &[&str], view: &View<'_>) -> Option<Node> {
                 names.push(("exe", Kind::Link));
             }
             return Some(directory(&names));
+        }
+        // 남의 것은 들여다보지 못한다: 비어 보인다.
+        ["fd"] => {
+            let numbers = view.own.descriptors.iter().filter(|_| own);
+            return Some(Node::Directory(
+                numbers
+                    .map(|(number, _)| (number.to_string(), Kind::Link))
+                    .collect(),
+            ));
+        }
+        ["fd", number] if own => {
+            let number: u32 = number.parse().ok()?;
+            let found = view.own.descriptors.iter().find(|(at, _)| *at == number)?;
+            return Some(Node::Link(found.1.clone()));
         }
         ["exe"] if own => return view.own.executable.clone().map(Node::Link),
         ["cwd"] if own => return view.own.directory.clone().map(Node::Link),
@@ -738,6 +844,7 @@ mod tests {
                     mtu: 1500,
                     speed: 1_000_000_000,
                     addresses: vec![("10.0.0.5".parse().unwrap(), 24)],
+                    gateway: Some("10.0.0.1".parse().unwrap()),
                     received: Traffic {
                         bytes: 1000,
                         packets: 10,
@@ -865,9 +972,22 @@ mod tests {
                 user: 1000,
                 executable: Some("/usr/bin/prog".to_string()),
                 directory: Some("/home/me".to_string()),
+                descriptors: vec![(0, "/dev/pts/0".to_string()), (5, "/tmp/x".to_string())],
             },
         );
         let view = view(&machine, &[], &own);
+        assert_eq!(
+            node("/proc/self/fd", &view),
+            Some(Node::Directory(vec![
+                ("0".to_string(), Kind::Link),
+                ("5".to_string(), Kind::Link)
+            ]))
+        );
+        assert_eq!(
+            node("/proc/4242/fd/5", &view),
+            Some(Node::Link("/tmp/x".to_string()))
+        );
+        assert_eq!(node("/proc/self/fd/7", &view), None);
         let Some(Node::Directory(names)) = node("/proc", &view) else {
             panic!()
         };
@@ -938,5 +1058,14 @@ mod tests {
         );
         assert_eq!(text_of("/sys/devices/system/cpu/online"), "0-1\n");
         assert_eq!(node("/sys/class/net/wlan9", &view), None);
+        let table = text_of("/proc/net/route");
+        let rows: Vec<Vec<&str>> = table
+            .lines()
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        assert_eq!(rows[1][..4], ["eth0", "00000000", "0100000A", "0003"]);
+        assert_eq!(rows[2][..4], ["eth0", "0000000A", "00000000", "0001"]);
+        assert_eq!(rows[2][7], "00FFFFFF");
+        assert!(table.lines().all(|line| line.len() == 127));
     }
 }

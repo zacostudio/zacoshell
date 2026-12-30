@@ -1013,6 +1013,9 @@ impl Printer<'_> {
         if link {
             return "lrwxrwxrwx".to_string();
         }
+        if metadata.kind == Kind::Character {
+            return "crw-rw-rw-".to_string();
+        }
         let kind = if directory { 0o040_000 } else { 0o100_000 };
         // 파일에 적힌 권한이 있으면 그것이다.
         if let Some(facts) = zacosh_kernel::domain::permission::world().facts(&item.path)
@@ -1056,14 +1059,19 @@ impl Printer<'_> {
     }
 
     fn long(&self, context: &mut ToolContext<'_>, items: &[Item]) -> io::Result<()> {
-        let size_text = |metadata: &Metadata| match self.options.human {
+        // 장치는 크기 대신 장치 번호(큰 번호, 작은 번호)를 적는다.
+        let size_text = |item: &Item, metadata: &Metadata| match self.options.human {
+            _ if metadata.kind == Kind::Character => {
+                let (major, minor) = super::unix::device_numbers(&item.path);
+                format!("{major}, {minor}")
+            }
             Some(base) => human(metadata.size, base),
             None => metadata.size.to_string(),
         };
         let size_width = items
             .iter()
-            .filter_map(|item| item.metadata.as_ref())
-            .map(|metadata| size_text(metadata).len())
+            .filter_map(|item| Some((item, item.metadata.as_ref()?)))
+            .map(|(item, metadata)| size_text(item, metadata).len())
             .max()
             .unwrap_or(1);
         let block_width = items
@@ -1077,7 +1085,12 @@ impl Printer<'_> {
         let who: Vec<(String, String)> = items
             .iter()
             .map(|item| {
+                let device = item
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.kind == Kind::Character);
                 let (user, group) = match world.link_facts(&item.path) {
+                    _ if device => (account::ROOT, account::ROOT),
                     Some(facts) => (facts.user, facts.group),
                     None => {
                         let user = account::owner(mounts, &item.path);
@@ -1139,7 +1152,7 @@ impl Printer<'_> {
             if self.options.group {
                 line.push_str(&format!("{:<group_width$} ", who.1));
             }
-            line.push_str(&format!("{:>size_width$} ", size_text(metadata)));
+            line.push_str(&format!("{:>size_width$} ", size_text(item, metadata)));
             line.push_str(&self.date(context, self.options.time(metadata)));
             line.push(' ');
             self.put(&mut line, label);

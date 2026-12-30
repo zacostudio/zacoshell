@@ -380,6 +380,39 @@ cd /usr/bin && echo inst* && ls /usr/bin/inst* /bin/c[a]t*; which installed; ins
 }
 
 /// 쉘과 그 도구도 `/proc`과 `/sys`를 본다: 내용은 Linux 프로그램이 보는 것과 같다.
+/// 장치 파일은 Linux에서 보이는 대로 보인다: 글자 장치이고 `root`의 것이며, 표준 입출력을 가리키는 이름도 있다.
+#[test]
+fn devices_look_like_linux_devices() {
+    let base = home_directory("devices");
+    let root = base.join("root");
+    for name in ["etc", "var", "usr/bin", "dev"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let script = r#"ls -l /dev/null /dev/zero /dev/urandom /dev/tty | sed 's/ [A-Z][a-z][a-z] .* \// \//'
+stat -c '%F %A %U %G' /dev/null; find /dev -maxdepth 1 -type c | sort | tr '\n' ' '; echo
+[ -c /dev/null ] && [ -L /dev/stdin ] && [ -d /proc/self/fd ] && echo kinds
+echo piped | cat /dev/stdin; echo three | wc -c /proc/self/fd/0; printf 'a\nb\n' | head -n 1 /dev/fd/0
+echo out | tee /dev/stderr 2>&1 | wc -l; ls /proc/self/fd | tr '\n' ' '; echo
+"#;
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args(["-c", script])
+        .env("ZACOSH_ROOT", &root)
+        .env_remove("ZACOSH_EUID")
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "crw-rw-rw- 1 root root 1, 3 /dev/null\ncrw-rw-rw- 1 root root 5, 0 /dev/tty\n\
+         crw-rw-rw- 1 root root 1, 9 /dev/urandom\ncrw-rw-rw- 1 root root 1, 5 /dev/zero\n\
+         character special file crw-rw-rw- root root\n\
+         /dev/null /dev/random /dev/tty /dev/urandom /dev/zero \nkinds\n\
+         piped\n6 /proc/self/fd/0\na\n2\n0 1 2 \n"
+    );
+    assert_eq!(text(&output.stderr), "");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn the_shell_and_its_tools_see_proc_and_sys() {
     let base = home_directory("procfs");
@@ -407,7 +440,7 @@ cd /proc && pwd && cmd /c "echo started" && cd /sys/class/net/lo && cat operstat
         .unwrap();
     assert_eq!(
         text(&output.stdout).replace("\r\n", "\n"),
-        "1\nuptime\n5\nkinds\n1\n/proc/meminfo /proc/net/dev\n/proc/net:\ndev\n\n/sys/class:\nnet\n/proc\n/sys\n2\n\
+        "1\nuptime\n5\nkinds\n1\n/proc/meminfo /proc/net/dev /proc/net/route\n/proc/net:\ndev\nroute\n\n/sys/class:\nnet\n/proc\n/sys\n2\n\
          regular empty file 444\ndirectory 555\n65536\nLinux\nInter-\n1\n1\n\
          /proc\nstarted\nunknown\n"
     );
@@ -788,7 +821,7 @@ sudo sh -c 'echo "this is wrong" >> /etc/sudoers.d/bob'; sudo -n true; echo "rc=
          0\n\
          rc=0\n\
          root\n\
-         root /root /bin/bash /usr/bin:/sbin:/bin:/usr/sbin:/usr/bin me /usr/bin/sh -c echo \"$USER $HOME $SHELL $PATH $SUDO_USER $SUDO_COMMAND\"; echo \"[$MINE]\"\n\
+         root /root /bin/bash /usr/bin:/usr/sbin:/sbin:/bin:/usr/sbin:/usr/bin me /usr/bin/sh -c echo \"$USER $HOME $SHELL $PATH $SUDO_USER $SUDO_COMMAND\"; echo \"[$MINE]\"\n\
          []\n\
          [kept]\n\
          rc=1\n\
@@ -836,7 +869,7 @@ sudo sh -c 'echo "this is wrong" >> /etc/sudoers.d/bob'; sudo -n true; echo "rc=
          /home/bob bob\n\
          /home/bob\n\
          -rw-r--r-- bob bob\n\
-         /usr/bin:/usr/local/bin:/usr/bin /home/bob /home/bob bob []\n\
+         /usr/bin:/usr/sbin:/usr/local/bin:/usr/bin /home/bob /home/bob bob []\n\
          rc=1\n\
          bob\n\
          1001\n\

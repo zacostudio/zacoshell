@@ -627,6 +627,7 @@ fn kind_letter(metadata: &Metadata) -> char {
     match metadata.kind {
         Kind::Directory => 'd',
         Kind::Link => 'l',
+        Kind::Character => 'c',
         Kind::File => 'f',
     }
 }
@@ -736,7 +737,7 @@ impl Finder<'_> {
                     .files
                     .read_directory(&context.resolve(entry.path))
                     .is_ok_and(|entries| entries.is_empty()),
-                Kind::Link => false,
+                Kind::Link | Kind::Character => false,
             },
             Expr::Size(compare, count, unit) => {
                 compare.holds(entry.metadata.size.div_ceil(*unit), *count)
@@ -1063,6 +1064,7 @@ impl Finder<'_> {
                     text.push(match entry.metadata.kind {
                         Kind::Directory => 'd',
                         Kind::Link => 'l',
+                        Kind::Character => 'c',
                         Kind::File => '-',
                     });
                     for shift in [6, 3, 0] {

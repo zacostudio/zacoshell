@@ -5,7 +5,7 @@
 
 use std::net::IpAddr;
 
-use zacosh_kernel::domain::procfs::Interface;
+use zacosh_kernel::domain::procfs::{Interface, Route, route_list};
 
 const ERROR: u16 = 2;
 const DONE: u16 = 3;
@@ -13,6 +13,9 @@ const NEW_LINK: u16 = 16;
 const GET_LINK: u16 = 18;
 const NEW_ADDRESS: u16 = 20;
 const GET_ADDRESS: u16 = 22;
+const NEW_ROUTE: u16 = 24;
+const GET_ROUTE: u16 = 26;
+const ENODEV: i32 = 19;
 /// 깃발: 물음, 여러 조각 가운데 하나, 답을 달라, 목록을 달라.
 const REQUEST: u16 = 0x1;
 const MULTI: u16 = 0x2;
@@ -119,6 +122,40 @@ fn address(interface: &Interface, ip: &IpAddr, prefix: u8) -> Vec<u8> {
     body
 }
 
+fn route((interface, destination, prefix, gateway, source): &Route<'_>) -> Vec<u8> {
+    // rtmsg: 계열, 가는 곳과 오는 곳의 앞자리 길이, 서비스 종류, 표(main), 누가 넣었나(커널 2, 시작할 때 3),
+    // 닿는 범위(어디든 0, 이어진 선 253), 종류(보통 1), 깃발.
+    let (origin, scope) = if gateway.is_some() { (3, 0) } else { (2, 253) };
+    let mut body = vec![2, *prefix, 0, 0, 254, origin, scope, 1, 0, 0, 0, 0];
+    attribute(&mut body, 15, &254u32.to_le_bytes());
+    if *prefix != 0 {
+        attribute(&mut body, 1, &destination.octets());
+    }
+    if let Some(gateway) = gateway {
+        attribute(&mut body, 5, &gateway.octets());
+    } else if let Some(source) = source {
+        attribute(&mut body, 7, &source.octets());
+    }
+    attribute(&mut body, 4, &interface.index.to_le_bytes());
+    body
+}
+
+/// 물음에 딸린 값 가운데 `kind`인 것. `skip`바이트 뒤부터 딸린 값들이다.
+fn asked(body: &[u8], skip: usize, kind: u16) -> Option<&[u8]> {
+    let mut rest = body.get(skip..)?;
+    while rest.len() >= 4 {
+        let length = u16::from_le_bytes([rest[0], rest[1]]) as usize;
+        if length < 4 || length > rest.len() {
+            return None;
+        }
+        if u16::from_le_bytes([rest[2], rest[3]]) & 0x3fff == kind {
+            return Some(&rest[4..length]);
+        }
+        rest = &rest[length.next_multiple_of(4).min(rest.len())..];
+    }
+    None
+}
+
 /// 프로그램이 보낸 것(`request`)에 대한 답들. 하나하나가 한 번에 받는 덩어리다.
 /// `interfaces`는 답을 지어야 할 때만 부른다. `port`는 물은 소켓의 번호다.
 pub fn answer(
@@ -166,6 +203,35 @@ pub fn answer(
                             let body = address(&interface, ip, *prefix);
                             answers.push(message(NEW_ADDRESS, MULTI, sequence, port, &body));
                         }
+                    }
+                }
+                answers.push(message(DONE, MULTI, sequence, port, &[0; 4]));
+            }
+            // 장치 하나를 번호나 이름으로 묻는다.
+            GET_LINK => {
+                let index = body.get(4..8).map_or(0, |raw| {
+                    u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+                });
+                let name = asked(body, 16, 3).map(|raw| {
+                    String::from_utf8_lossy(raw)
+                        .trim_end_matches('\0')
+                        .to_string()
+                });
+                let found = interfaces().into_iter().find(|interface| {
+                    (index != 0 && interface.index == index)
+                        || name.as_deref() == Some(interface.name.as_str())
+                });
+                answers.push(match found {
+                    Some(interface) => message(NEW_LINK, 0, sequence, port, &link(&interface)),
+                    None => refuse(ENODEV),
+                });
+            }
+            GET_ROUTE if flags & DUMP == DUMP => {
+                let family = body.first().copied().unwrap_or(0);
+                if family == 0 || family == 2 {
+                    let interfaces = interfaces();
+                    for found in route_list(&interfaces) {
+                        answers.push(message(NEW_ROUTE, MULTI, sequence, port, &route(&found)));
                     }
                 }
                 answers.push(message(DONE, MULTI, sequence, port, &[0; 4]));
@@ -287,8 +353,41 @@ mod tests {
     }
 
     #[test]
+    fn one_device_and_the_routes_can_be_asked() {
+        // 번호로, 그리고 이름으로.
+        let mut body = vec![0u8; 16];
+        body[4..8].copy_from_slice(&7u32.to_le_bytes());
+        let answers = answer(&message(GET_LINK, REQUEST, 5, 0, &body), 9, &mut interfaces);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(parts(&answers[0]).0, NEW_LINK);
+        let mut body = vec![0u8; 16];
+        attribute(&mut body, 3, b"lo\0");
+        let answers = answer(&message(GET_LINK, REQUEST, 5, 0, &body), 9, &mut interfaces);
+        assert_eq!(parts(&answers[0]).3[4..8], 1u32.to_le_bytes());
+        let mut body = vec![0u8; 16];
+        attribute(&mut body, 3, b"none\0");
+        let answers = answer(&message(GET_LINK, REQUEST, 5, 0, &body), 9, &mut interfaces);
+        assert_eq!(parts(&answers[0]).3[..4], (-19i32).to_le_bytes());
+
+        let mut with_gateway = interfaces();
+        with_gateway[1].gateway = Some("10.1.2.1".parse().unwrap());
+        let request = message(GET_ROUTE, REQUEST | DUMP, 5, 0, &[2, 0, 0, 0]);
+        let answers = answer(&request, 9, &mut || with_gateway.clone());
+        assert_eq!(answers.len(), 3);
+        let (kind, _, _, body) = parts(&answers[0]);
+        assert_eq!(kind, NEW_ROUTE);
+        assert_eq!(body[..2], [2, 0]);
+        let values = attributes(body, 12);
+        assert!(values.contains(&(5, vec![10, 1, 2, 1])));
+        assert!(values.contains(&(4, 7u32.to_le_bytes().to_vec())));
+        let (_, _, _, body) = parts(&answers[1]);
+        assert_eq!(body[..2], [2, 24]);
+        assert!(attributes(body, 12).contains(&(1, vec![10, 1, 2, 0])));
+    }
+
+    #[test]
     fn other_requests_are_refused() {
-        let answers = ask(26, REQUEST | DUMP, 0);
+        let answers = ask(30, REQUEST | DUMP, 0);
         assert_eq!(answers.len(), 1);
         let (kind, sequence, _, body) = parts(&answers[0]);
         assert_eq!((kind, sequence), (ERROR, 77));

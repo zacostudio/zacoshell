@@ -88,7 +88,7 @@ fn run_with(
     let mut status = ExitStatus::SUCCESS;
     let mut sources: Vec<Source<'_>> = Vec::new();
     for name in &names {
-        if name == "-" {
+        if crate::domain::path::is_standard_input(name) {
             sources.push(Source::Standard);
             continue;
         }

@@ -212,7 +212,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 total: 0,
             };
             write_part(&mut counted, writer, part)?;
-            if name != "-" {
+            if !crate::domain::path::is_standard_input(name) {
                 positions.push((name.to_string(), counted.total));
             }
             last_shown = Some(name.to_string());

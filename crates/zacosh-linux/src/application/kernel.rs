@@ -607,6 +607,9 @@ impl Kernel {
                 self.file_system(&path, a[1])
             }
             157 => self.process_control(a[0], a[1]),
+            125 => self.capabilities(a[0], a[1]),
+            // capset: 권한을 내려놓는 것은 받아만 둔다.
+            126 => Ok(0),
             // setrlimit, sched_setaffinity: 받아 주기만 한다.
             160 | 203 => Ok(0),
             // mremap: 못 한다고 하면 프로그램이 새로 잡아 옮긴다.
@@ -875,13 +878,56 @@ impl Kernel {
         match option {
             // PR_SET_NAME
             15 => Ok(0),
-            // PR_GET_NAME
+            // PR_GET_NAME: 프로그램의 짧은 이름 (15바이트까지).
             16 => {
-                self.write_bytes(argument, b"zacosh\0")?;
+                let name = self.executable.rsplit('/').next().unwrap_or("");
+                let mut bytes: Vec<u8> = name.bytes().take(15).collect();
+                if bytes.is_empty() {
+                    bytes = b"zacosh".to_vec();
+                }
+                bytes.push(0);
+                self.write_bytes(argument, &bytes)?;
                 Ok(0)
             }
+            // PR_CAPBSET_READ: 그 권한이 있는 것인가. 마흔한 가지가 있다.
+            23 if argument <= 40 => Ok(1),
             _ => Err(Errno::EINVAL),
         }
+    }
+
+    /// `capget`: 이 프로세스가 가진 권한들. `root`는 모두 가졌고 보통 사용자는 하나도 없다.
+    fn capabilities(&mut self, header: u64, data: u64) -> Outcome {
+        const VERSION: u32 = 0x2008_0522;
+        let version = self.read_u32(header)?;
+        if version != VERSION {
+            // 모르는 판이면 쓰는 판을 알려 준다.
+            self.write_bytes(header, &VERSION.to_le_bytes())?;
+            if data != 0 {
+                return Err(Errno::EINVAL);
+            }
+            return Ok(0);
+        }
+        let process = self.read_u32(header + 4)?;
+        if process != 0 && process != self.process {
+            return Err(Errno::ESRCH);
+        }
+        if data == 0 {
+            return Ok(0);
+        }
+        // 서른두 가지씩 두 묶음: 쓰고 있는 것, 가질 수 있는 것, 물려주는 것.
+        let (low, high) = if self.user == account::ROOT {
+            (u32::MAX, 0x1ffu32)
+        } else {
+            (0, 0)
+        };
+        let mut bytes = Vec::new();
+        for half in [low, high] {
+            bytes.extend(half.to_le_bytes());
+            bytes.extend(half.to_le_bytes());
+            bytes.extend(0u32.to_le_bytes());
+        }
+        self.write_bytes(data, &bytes)?;
+        Ok(0)
     }
 
     fn system_name(&mut self, address: u64) -> Outcome {

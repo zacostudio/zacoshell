@@ -145,6 +145,12 @@ impl FileSystem for Win32FileSystem {
                 ..FileInfo::default()
             });
         }
+        // 만들어 보여 주는 링크가 그 밖의 것(진짜 파일이나 장치)을 가리킨다.
+        let outside = match made(path) {
+            Some(Some(Err(target))) => Some(target),
+            _ => None,
+        };
+        let path = outside.as_deref().unwrap_or(path);
         // 링크는 가리키는 대상의 정보를 주되, 링크인지는 따로 알려 준다.
         let mut real = real(path);
         // Linux식으로 확장자 없이 적은 실행 파일(`/usr/bin/ls`)도 있는 것으로 본다.
@@ -155,6 +161,13 @@ impl FileSystem for Win32FileSystem {
             real.push_str(".exe");
         }
         let Ok(metadata) = fs::metadata(&real) else {
+            // 장치(`/dev/tty`)를 가리키는 링크: 파일은 아니지만 있는 것이다.
+            if outside.is_some() {
+                return Some(FileInfo {
+                    is_symlink: true,
+                    ..FileInfo::default()
+                });
+            }
             return virtual_children(path).map(|_| FileInfo {
                 is_directory: true,
                 ..FileInfo::default()
@@ -163,7 +176,8 @@ impl FileSystem for Win32FileSystem {
         let path = real.as_str();
         Some(FileInfo {
             is_directory: metadata.is_dir(),
-            is_symlink: fs::symlink_metadata(path).is_ok_and(|link| link.is_symlink()),
+            is_symlink: outside.is_some()
+                || fs::symlink_metadata(path).is_ok_and(|link| link.is_symlink()),
             size: metadata.len(),
             readonly: metadata.permissions().readonly(),
             modified: metadata.modified().ok(),

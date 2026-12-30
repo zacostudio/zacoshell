@@ -492,37 +492,118 @@ fn pending() -> std::sync::MutexGuard<'static, std::collections::VecDeque<u8>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// 물려받은 표준 입출력.
+/// `/dev/tty`로 읽어 왔지만 프로그램이 아직 가져가지 않은 바이트들. 표준 입력이 터미널이 아닐 때만 쓴다.
+static TERMINAL_PENDING: Mutex<std::collections::VecDeque<u8>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// 이 프로세스의 콘솔 입력 (`CONIN$`). 콘솔이 없으면 `None`이다.
+fn console_input() -> Option<&'static fs::File> {
+    static INPUT: OnceLock<Option<fs::File>> = OnceLock::new();
+    INPUT
+        .get_or_init(|| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("CONIN$")
+                .ok()
+        })
+        .as_ref()
+}
+
+/// 터미널의 `stat`. 터미널에 이어진 것은 모두 같게 답한다: 프로그램이 그것으로 같은 터미널인지 가린다
+/// (`ttyname`).
+fn terminal_status() -> Status {
+    Status {
+        kind: Kind::Character,
+        permissions: 0o620,
+        size: 0,
+        links: 1,
+        inode: 3,
+        device: 5,
+        modified: (0, 0),
+        accessed: (0, 0),
+        changed: (0, 0),
+    }
+}
+
+/// 물려받은 표준 입출력(0, 1, 2)이나 이 프로세스의 터미널 자체(`/dev/tty`, [`CONTROLLING`]).
 struct Standard {
     number: u32,
 }
 
+/// [`Standard`]의 번호 가운데 터미널 자체를 가리키는 것. 표준 입출력이 다른 데로 돌려져 있어도 터미널이다.
+const CONTROLLING: u32 = 3;
+
+impl Standard {
+    /// 표준 입력이 아니라 콘솔에서 따로 읽어야 하는가: `/dev/tty`인데 표준 입력이 터미널이 아니다
+    /// (`ls | less`).
+    fn apart(&self) -> bool {
+        self.number == CONTROLLING && !io::stdin().is_terminal()
+    }
+
+    /// 터미널에 보여 준다.
+    fn show(&self, bytes: &[u8]) -> io::Result<()> {
+        if self.number == CONTROLLING && !io::stdout().is_terminal() {
+            let console = zacosh_win32::console::Console::open()?;
+            return console
+                .write(&String::from_utf8_lossy(bytes))
+                .map_err(io::Error::from);
+        }
+        let mut out = io::stdout().lock();
+        out.write_all(bytes).and_then(|()| out.flush())
+    }
+
+    /// 입력을 한 덩어리 읽어 온다.
+    fn take(&self) -> Result<Vec<u8>, Errno> {
+        if self.apart() {
+            let input = console_input().ok_or(Errno::EIO)?;
+            let mut units = vec![0u16; 2048];
+            let count = zacosh_win32::console::read_line(input.as_handle(), &mut units)
+                .map_err(|_| Errno::EIO)?
+                // Ctrl+C로 깨어났다.
+                .ok_or(Errno::EINTR)?;
+            return Ok(String::from_utf16_lossy(&units[..count]).into_bytes());
+        }
+        // 표준 라이브러리의 버퍼(8KB)만큼 큰 곳에 읽으면 그 버퍼에 남는 것이 없다.
+        let mut chunk = vec![0u8; 8192];
+        let count = io::stdin().lock().read(&mut chunk).map_err(errno)?;
+        chunk.truncate(count);
+        Ok(chunk)
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'static, std::collections::VecDeque<u8>> {
+        if self.apart() {
+            TERMINAL_PENDING
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        } else {
+            pending()
+        }
+    }
+}
+
 impl File for Standard {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Errno> {
-        if self.number != 0 {
+        if self.number != 0 && self.number != CONTROLLING {
             return Err(Errno::EBADF);
         }
         if buffer.is_empty() {
             return Ok(0);
         }
-        if pending().is_empty() {
-            // 표준 라이브러리의 버퍼(8KB)만큼 큰 곳에 읽으면 그 버퍼에 남는 것이 없다.
-            let mut chunk = vec![0u8; 8192];
-            let count = io::stdin().lock().read(&mut chunk).map_err(errno)?;
+        if self.held().is_empty() {
+            let chunk = self.take()?;
             // 글자 단위로 받으면서 메아리를 켜 둔 터미널(`stty raw`): 콘솔이 해 주지 않으므로 직접 보여 준다.
-            if count > 0
+            if !chunk.is_empty()
                 && let Some((_, settings)) = *terminal_memory()
                 && settings[12] & 0x2 == 0
                 && settings[12] & 0x8 != 0
                 && self.is_terminal()
             {
-                let mut out = io::stdout().lock();
-                let _ = out.write_all(&chunk[..count]);
-                let _ = out.flush();
+                let _ = self.show(&chunk);
             }
-            pending().extend(&chunk[..count]);
+            self.held().extend(&chunk);
         }
-        let mut held = pending();
+        let mut held = self.held();
         let count = buffer.len().min(held.len());
         for (slot, byte) in buffer.iter_mut().zip(held.drain(..count)) {
             *slot = byte;
@@ -533,10 +614,7 @@ impl File for Standard {
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
         // 표준 라이브러리가 콘솔에는 유니코드로 바꿔 쓴다. 모아 두지 않고 바로 내보낸다.
         let result = match self.number {
-            1 => {
-                let mut out = io::stdout().lock();
-                out.write_all(bytes).and_then(|()| out.flush())
-            }
+            1 | CONTROLLING => self.show(bytes),
             2 => io::stderr().lock().write_all(bytes),
             _ => return Err(Errno::EBADF),
         };
@@ -556,16 +634,15 @@ impl File for Standard {
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
+        if self.is_terminal() {
+            return Ok(terminal_status());
+        }
         Ok(Status {
-            kind: if self.is_terminal() {
-                Kind::Character
-            } else {
-                Kind::Pipe
-            },
+            kind: Kind::Pipe,
             permissions: 0o620,
             size: 0,
             links: 1,
-            inode: u64::from(self.number) + 3,
+            inode: u64::from(self.number) + 4,
             device: 5,
             modified: (0, 0),
             accessed: (0, 0),
@@ -579,9 +656,15 @@ impl File for Standard {
 
     fn ready(&mut self) -> Ready {
         Ready {
-            read: self.number == 0
-                && (!pending().is_empty()
-                    || standard_handle(0).is_none_or(zacosh_win32::io::readable_now)),
+            read: if self.apart() {
+                !self.held().is_empty()
+                    || console_input()
+                        .is_none_or(|input| zacosh_win32::io::readable_now(input.as_handle()))
+            } else {
+                (self.number == 0 || self.number == CONTROLLING)
+                    && (!pending().is_empty()
+                        || standard_handle(0).is_none_or(zacosh_win32::io::readable_now))
+            },
             write: self.number != 0,
         }
     }
@@ -594,6 +677,7 @@ impl File for Standard {
         match self.number {
             0 => io::stdin().is_terminal(),
             1 => io::stdout().is_terminal(),
+            CONTROLLING => true,
             _ => io::stderr().is_terminal(),
         }
     }
@@ -909,6 +993,16 @@ impl Host for WindowsHost {
         options: Open,
         _permissions: u32,
     ) -> Result<Box<dyn File + Send>, Errno> {
+        // 이 프로세스의 터미널: 표준 입출력을 다른 데로 돌려 두었어도 열린다 (`ls | less`가 키를 여기서 읽는다).
+        if path == "/dev/tty" || path == "/dev/pts/0" {
+            return match console_input() {
+                Some(_) => Ok(Box::new(Standard {
+                    number: CONTROLLING,
+                })),
+                // 터미널 없이 떴다.
+                None => Err(Errno::ENXIO),
+            };
+        }
         let native = windows(path);
         // POSIX 세마포어와 함께 쓰는 메모리의 파일이 놓이는 곳. Linux에는 언제나 있다.
         if options.write && path.starts_with("/dev/shm/") {
@@ -970,6 +1064,9 @@ impl Host for WindowsHost {
     }
 
     fn status(&mut self, path: &str, follow: bool) -> Result<Status, Errno> {
+        if path == "/dev/tty" || path == "/dev/pts/0" {
+            return Ok(terminal_status());
+        }
         let native = windows(path);
         let metadata = if follow {
             fs::metadata(&native)

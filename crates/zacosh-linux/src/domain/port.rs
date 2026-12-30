@@ -372,6 +372,13 @@ pub trait File {
     fn seek(&mut self, offset: i64, whence: Whence) -> Result<u64, Errno>;
     /// 파일 위치를 바꾸지 않고 `offset`에서 읽는다.
     fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, Errno>;
+    /// 그때그때 만들어 보여 주는 파일(`/proc/stat`)을 이미 읽고 나서 처음(`offset`, 없으면 지금 위치)부터
+    /// 다시 읽으려 하면 그 경로. Linux는 그럴 때마다 내용을 새로 만든다.
+    fn stale(&self, _offset: Option<u64>) -> Option<String> {
+        None
+    }
+    /// 새로 만든 내용을 받는다 ([`File::stale`]).
+    fn renew(&mut self, _bytes: Vec<u8>) {}
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<usize, Errno>;
     fn status(&mut self) -> Result<Status, Errno>;
     fn is_terminal(&self) -> bool;

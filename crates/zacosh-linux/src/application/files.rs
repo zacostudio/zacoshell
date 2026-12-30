@@ -192,7 +192,7 @@ impl Kernel {
             return Err(Errno::ENOENT);
         }
         if path.starts_with('/') {
-            return Ok(normalize(path));
+            return Ok(procfs::aliased(normalize(path)));
         }
         let base = if directory == HERE || directory as i32 == -100 {
             self.directory.clone()
@@ -206,12 +206,21 @@ impl Kernel {
             }
             opened.path.clone()
         };
-        Ok(normalize(&format!("{base}/{path}")))
+        Ok(procfs::aliased(normalize(&format!("{base}/{path}"))))
     }
 
     pub(crate) fn status_of(&mut self, path: &str, follow: bool) -> Result<Status, Errno> {
         if Device::at(path, || 0).is_some() {
             return Ok(Device::status());
+        }
+        // 열어 둔 파일을 가리키는 이름: 그 파일 자체를 본다 (파이프처럼 경로가 없는 것도 있다).
+        if follow && let Some(number) = self.descriptor_named(path) {
+            let opened = self.opened(number)?;
+            return opened
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .file
+                .status();
         }
         if procfs::covers(path) {
             return match self.made(path)? {
@@ -258,6 +267,10 @@ impl Kernel {
     ) -> Outcome {
         let path = self.read_text(path)?;
         let path = self.resolve(directory, &path)?;
+        // 열어 둔 파일을 가리키는 이름(`/dev/stdin`, `/dev/fd/3`): 그 파일을 하나 더 가리킨다.
+        if let Some(number) = self.descriptor_named(&path) {
+            return self.duplicate(number, None, flags & 0x8_0000 != 0);
+        }
         let path = self.through_made(path)?;
         let options = Open {
             read: flags & 3 != 1,
@@ -739,6 +752,7 @@ impl Kernel {
                 })
             }));
         }
+        self.renew(&opened, None);
         let mut buffer = vec![0; (length as usize).min(CHUNK)];
         let count = opened
             .lock()
@@ -757,6 +771,7 @@ impl Kernel {
         offset: u64,
     ) -> Outcome {
         let opened = self.opened(number)?;
+        self.renew(&opened, Some(offset));
         let mut buffer = vec![0; (length as usize).min(CHUNK)];
         let count = opened
             .lock()
@@ -1388,7 +1403,31 @@ impl Kernel {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if opened.entries.is_none() {
-                opened.entries = Some(opened.file.entries()?);
+                let mut entries = opened.file.entries()?;
+                // 장치들은 폴더에 파일로 놓여 있지 않다. Linux에서 보이는 이름으로 보탠다.
+                if opened.path == "/dev" {
+                    let devices = [
+                        ("fd", Kind::Link),
+                        ("null", Kind::Character),
+                        ("random", Kind::Character),
+                        ("stderr", Kind::Link),
+                        ("stdin", Kind::Link),
+                        ("stdout", Kind::Link),
+                        ("tty", Kind::Character),
+                        ("urandom", Kind::Character),
+                        ("zero", Kind::Character),
+                    ];
+                    for (index, (name, kind)) in devices.into_iter().enumerate() {
+                        if !entries.iter().any(|entry| entry.name == name) {
+                            entries.push(crate::domain::port::Entry {
+                                name: name.to_string(),
+                                kind,
+                                inode: index as u64 + 16,
+                            });
+                        }
+                    }
+                }
+                opened.entries = Some(entries);
                 opened.entry_at = 0;
             }
             let mut at = opened.entry_at;

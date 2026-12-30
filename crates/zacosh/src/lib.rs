@@ -95,6 +95,7 @@ pub fn run_for_authority(arguments: &[String]) -> Option<u8> {
 }
 
 /// 실행 파일 옆의 `bin` 폴더(도구 이름의 실행 파일들이 있는 곳)를 `PATH`의 맨 앞에 넣는다.
+/// 그 뒤에 루트 폴더의 `/usr/local/bin`과 `/usr/sbin`이 온다.
 ///
 /// 쉘 자신은 도구를 `PATH`와 상관없이 찾는다. 쉘이 띄운 프로그램이 `rm` 같은 도구를 찾을 때를 위한 것이다.
 /// 폴더가 없거나 이미 `PATH`에 있으면 그대로 둔다.
@@ -102,15 +103,41 @@ pub fn add_tools_to_path(environment: &mut Vec<(String, String)>) {
     let Some(bin) = tools_folder() else {
         return;
     };
-    let bin = bin.to_string_lossy().into_owned();
-    let same = |entry: &str| entry.replace('/', "\\").eq_ignore_ascii_case(&bin);
-    match environment
-        .iter_mut()
-        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+    let mut folders = vec![bin.to_string_lossy().into_owned()];
+    // Red Hat처럼 패키지가 관리 도구를 두는 곳(`ip`, `useradd`의 Linux판)도 찾는다. 루트 폴더가 있을 때만이다.
+    let mounts = zacosh_kernel::domain::vpath::mounts();
+    for place in ["/usr/local/bin", "/usr/sbin"] {
+        let folder = mounts.to_windows(place).replace('/', "\\");
+        if folder.as_bytes().get(1) == Some(&b':') && std::path::Path::new(&folder).is_dir() {
+            folders.push(folder);
+        }
+    }
+    let index = match environment
+        .iter()
+        .position(|(name, _)| name.eq_ignore_ascii_case("PATH"))
     {
-        Some((_, path)) if path.split(';').any(same) => {}
-        Some((_, path)) => *path = format!("{bin};{path}"),
-        None => environment.push(("PATH".to_string(), bin)),
+        Some(index) => index,
+        None => {
+            environment.push(("PATH".to_string(), String::new()));
+            environment.len() - 1
+        }
+    };
+    let path = &mut environment[index].1;
+    let missing: Vec<String> = folders
+        .into_iter()
+        .filter(|folder| {
+            !path
+                .split(';')
+                .any(|entry| entry.replace('/', "\\").eq_ignore_ascii_case(folder))
+        })
+        .collect();
+    if !missing.is_empty() {
+        let rest = std::mem::take(path);
+        *path = missing.join(";");
+        if !rest.is_empty() {
+            path.push(';');
+            path.push_str(&rest);
+        }
     }
 }
 

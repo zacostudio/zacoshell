@@ -212,6 +212,7 @@ fn interfaces() -> Vec<Interface> {
                 },
                 speed: adapter.speed,
                 addresses: adapter.addresses,
+                gateway: adapter.gateway,
                 received: traffic(adapter.received),
                 sent: traffic(adapter.sent),
             }
@@ -305,6 +306,10 @@ fn own() -> Own {
         user: account::USER,
         executable: shown(std::env::current_exe()),
         directory: shown(std::env::current_dir()),
+        // 표준 입출력. 어디에 이어져 있는지는 묻지 않는다.
+        descriptors: (0..3)
+            .map(|number| (number, "/dev/tty".to_string()))
+            .collect(),
     }
 }
 

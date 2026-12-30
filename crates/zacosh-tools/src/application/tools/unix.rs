@@ -15,6 +15,20 @@ use crate::domain::port::{Kind, Metadata};
 pub(crate) const REGULAR: u32 = 0o100_000;
 pub(crate) const DIRECTORY: u32 = 0o040_000;
 pub(crate) const LINK: u32 = 0o120_000;
+pub(crate) const CHARACTER: u32 = 0o020_000;
+
+/// 글자 장치의 번호 (큰 번호, 작은 번호). Linux의 것 그대로다.
+pub(crate) fn device_numbers(path: &str) -> (u32, u32) {
+    match path.rsplit('/').next().unwrap_or("") {
+        "zero" => (1, 5),
+        "random" => (1, 8),
+        "urandom" => (1, 9),
+        "tty" => (5, 0),
+        "0" => (136, 0),
+        // `null`. 쉘은 그것을 `NUL`로 바꿔 넘긴다.
+        _ => (1, 3),
+    }
+}
 
 /// 실행 파일로 보는 확장자들 (소문자, 점 포함).
 pub(crate) fn extensions(context: &ToolContext<'_>) -> Vec<String> {
@@ -101,6 +115,14 @@ pub(crate) struct Seen {
 /// 파일을 유닉스의 눈으로 본다. 권한이 파일에 적혀 있으면 그것을, 아니면 Windows의 속성에서 지어낸 값을 쓴다.
 pub(crate) fn seen(path: &str, metadata: &Metadata, name: &str, extensions: &[String]) -> Seen {
     let plain = mode(metadata, name, extensions);
+    // 장치는 `root`의 것이다.
+    if metadata.kind == Kind::Character {
+        return Seen {
+            user: account::ROOT,
+            group: account::ROOT,
+            mode: plain,
+        };
+    }
     let facts = permission::world().link_facts(path);
     let user = facts.map_or_else(|| account::owner(vpath::mounts(), path), |facts| facts.user);
     let group = facts.map_or(
@@ -112,7 +134,7 @@ pub(crate) fn seen(path: &str, metadata: &Metadata, name: &str, extensions: &[St
         |facts| facts.group,
     );
     let mode = match facts {
-        _ if metadata.kind == Kind::Link => plain,
+        _ if matches!(metadata.kind, Kind::Link | Kind::Character) => plain,
         Some(facts) if facts.exact => (plain & 0o170_000) | facts.mode,
         _ => match account::fixed_mode(vpath::mounts(), path) {
             Some(fixed) => (plain & 0o170_000) | fixed,
@@ -126,6 +148,9 @@ pub(crate) fn seen(path: &str, metadata: &Metadata, name: &str, extensions: &[St
 pub(crate) fn mode(metadata: &Metadata, name: &str, extensions: &[String]) -> u32 {
     if metadata.kind == Kind::Link {
         return LINK | 0o777;
+    }
+    if metadata.kind == Kind::Character {
+        return CHARACTER | 0o666;
     }
     let directory = metadata.kind == Kind::Directory;
     let lower = name.to_lowercase();
@@ -148,6 +173,7 @@ pub(crate) fn mode_text(mode: u32) -> String {
     let mut text = String::from(match mode & 0o170_000 {
         DIRECTORY => "d",
         LINK => "l",
+        CHARACTER => "c",
         _ => "-",
     });
     for shift in [6, 3, 0] {

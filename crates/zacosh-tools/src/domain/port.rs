@@ -14,6 +14,8 @@ pub enum Kind {
     Directory,
     /// 심벌릭 링크나 정션 자체. 링크를 따라가지 않고 물었을 때만 나온다.
     Link,
+    /// 글자 장치 (`/dev/null`, `/dev/tty`).
+    Character,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

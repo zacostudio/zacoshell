@@ -123,14 +123,19 @@ fn evaluate_part(
 
 /// 스크립트가 흔히 검사하는 유닉스 장치 경로. Windows에 대응하는 장치가 있다.
 fn is_device(operand: &str) -> bool {
-    matches!(operand, "/dev/null" | "/dev/tty") || operand.eq_ignore_ascii_case("NUL")
+    matches!(
+        operand,
+        "/dev/null" | "/dev/tty" | "/dev/zero" | "/dev/urandom" | "/dev/random"
+    ) || operand.eq_ignore_ascii_case("NUL")
 }
 
 fn info(operand: &str, state: &ShellState, files: &dyn FileSystem) -> Option<FileInfo> {
     if operand.is_empty() {
         return None;
     }
-    files.info(&path::resolve(state.directory(), operand))
+    // `/dev/stdin` 같은 이름은 Linux에서처럼 `/proc/self/fd` 안의 것을 가리킨다.
+    let operand = zacosh_kernel::domain::procfs::aliased(operand);
+    files.info(&path::resolve(state.directory(), &operand))
 }
 
 /// 단항 검사. 모르는 연산자면 `None`.

@@ -24,11 +24,24 @@ fn kind(kind: shared::Kind) -> Kind {
     }
 }
 
+/// 터미널에 이어진 파일이 가리키는 이름. 터미널마다 하나씩인 Linux의 이름(`/dev/pts/0`)을 따른다.
+pub(crate) const TERMINAL: &str = "/dev/pts/0";
+
+/// `/dev` 안의 이름 가운데 열어 둔 파일을 가리키는 것을 `/proc/self/fd`의 이름으로 바꾼다.
+pub(crate) fn aliased(path: String) -> String {
+    match shared::aliased(&path) {
+        std::borrow::Cow::Borrowed(same) if same.len() == path.len() => path,
+        other => other.into_owned(),
+    }
+}
+
 /// 만들어 보여 주는 파일이나 디렉터리를 연 것.
 pub(crate) struct Made {
     path: String,
     bytes: Vec<u8>,
     at: u64,
+    /// 이 내용을 읽어 간 적이 있다. 처음부터 다시 읽으면 새로 만든다.
+    taken: bool,
     /// 디렉터리면 그 항목들.
     entries: Option<Vec<Entry>>,
 }
@@ -69,7 +82,18 @@ impl File for Made {
         }
         let count = self.slice(self.at, buffer);
         self.at += count as u64;
+        self.taken = true;
         Ok(count)
+    }
+
+    fn stale(&self, offset: Option<u64>) -> Option<String> {
+        (self.taken && self.entries.is_none() && offset.unwrap_or(self.at) == 0)
+            .then(|| self.path.clone())
+    }
+
+    fn renew(&mut self, bytes: Vec<u8>) {
+        self.bytes = bytes;
+        self.taken = false;
     }
 
     fn write(&mut self, _bytes: &[u8]) -> Result<usize, Errno> {
@@ -91,6 +115,7 @@ impl File for Made {
         if self.entries.is_some() {
             return Err(Errno::EISDIR);
         }
+        self.taken = true;
         Ok(self.slice(offset, buffer))
     }
 
@@ -159,6 +184,40 @@ impl Kernel {
         machine
     }
 
+    /// 열어 둔 파일마다 그것이 가리키는 것: 파일의 경로, 터미널, 이름 없는 파이프나 소켓.
+    fn descriptor_targets(&self) -> Vec<(u32, String)> {
+        let mut targets = Vec::new();
+        for (number, descriptor) in self.files.iter().enumerate() {
+            let Some(descriptor) = descriptor else {
+                continue;
+            };
+            let target = if descriptor.socket.is_some() {
+                format!("socket:[{number}]")
+            } else {
+                // 다른 스레드가 읽으며 쥐고 있으면 기다리지 않는다.
+                match descriptor.opened.try_lock() {
+                    Ok(opened) if opened.file.is_terminal() => TERMINAL.to_string(),
+                    Ok(opened) if !opened.path.is_empty() => opened.path.clone(),
+                    Ok(_) => format!("pipe:[{number}]"),
+                    Err(_) => format!("anon_inode:[{number}]"),
+                }
+            };
+            targets.push((number as u32, target));
+        }
+        targets
+    }
+
+    /// 경로가 이 프로세스가 열어 둔 파일을 가리키면(`/proc/self/fd/3`) 그 번호.
+    pub(crate) fn descriptor_named(&self, path: &str) -> Option<u64> {
+        let rest = path.strip_prefix("/proc/")?;
+        let (process, rest) = rest.split_once('/')?;
+        if process != "self" && process != "thread-self" && process.parse() != Ok(self.process) {
+            return None;
+        }
+        let number: u64 = rest.strip_prefix("fd/")?.parse().ok()?;
+        self.descriptor(number).is_ok().then_some(number)
+    }
+
     /// 만들어 보여 줄 것을 `work`에게 보여 준다.
     fn viewed<T>(&mut self, work: impl FnOnce(&View<'_>) -> T) -> T {
         let machine = self.machine();
@@ -168,6 +227,7 @@ impl Kernel {
             user: self.user,
             executable: (!self.executable.is_empty()).then(|| self.executable.clone()),
             directory: Some(self.directory.clone()),
+            descriptors: self.descriptor_targets(),
         };
         work(&View {
             machine: &machine,
@@ -186,6 +246,25 @@ impl Kernel {
     pub(crate) fn made(&mut self, path: &str) -> Result<Node, Errno> {
         self.viewed(|view| shared::node(path, view))
             .ok_or(Errno::ENOENT)
+    }
+
+    /// 열어 둔 채 처음부터 다시 읽는 파일이면 내용을 새로 만든다 (`top`이 `/proc/stat`을 그렇게 읽는다).
+    pub(crate) fn renew(
+        &mut self,
+        opened: &std::sync::Mutex<crate::application::kernel::Opened>,
+        offset: Option<u64>,
+    ) {
+        let lock = || {
+            opened
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        let Some(path) = lock().file.stale(offset) else {
+            return;
+        };
+        if let Ok(Node::Text(text)) = self.made(&path) {
+            lock().file.renew(text.into_bytes());
+        }
     }
 
     /// 만들어 보여 주는 파일이나 디렉터리를 연다. 링크는 부르는 쪽이 먼저 따라간다.
@@ -221,6 +300,7 @@ impl Kernel {
             path: path.to_string(),
             bytes,
             at: position,
+            taken: false,
             entries,
         })
     }

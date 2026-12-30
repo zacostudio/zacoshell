@@ -4,8 +4,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
 
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
-    GetIfEntry2, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2,
+    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, GetIfEntry2, IP_ADAPTER_ADDRESSES_LH,
+    MIB_IF_ROW2,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6};
 
@@ -22,6 +23,8 @@ pub struct Adapter {
     pub speed: u64,
     /// 주소와 앞자리 길이.
     pub addresses: Vec<(IpAddr, u8)>,
+    /// 밖으로 나가는 길목 (기본 게이트웨이, IPv4). 없으면 `None`이다.
+    pub gateway: Option<Ipv4Addr>,
     /// 받은 양과 보낸 양: (바이트, 패킷, 오류, 버림).
     pub received: [u64; 4],
     pub sent: [u64; 4],
@@ -30,7 +33,10 @@ pub struct Adapter {
 /// 이 컴퓨터의 네트워크 장치들. 알아내지 못하면 비어 있다.
 pub fn adapters() -> Vec<Adapter> {
     // 주소를 붙일 수 있는 장치만 받는다. 모두 달라고 하면 장치 하나에 얹힌 거름 드라이버들까지 따로 나온다.
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let flags = GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER
+        | GAA_FLAG_INCLUDE_GATEWAYS;
     // 구조체의 정렬(8바이트)에 맞는 버퍼.
     let mut buffer: Vec<u64> = vec![0; 16 * 1024 / 8];
     for _ in 0..4 {
@@ -85,6 +91,27 @@ fn read_adapters(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Adapter> {
             };
             addresses.push((ip, address.OnLinkPrefixLength));
         }
+        let mut gateway = None;
+        let mut next_gateway = adapter.FirstGatewayAddress;
+        // SAFETY: 위와 같다.
+        while let Some(found) = unsafe { next_gateway.as_ref() } {
+            next_gateway = found.Next;
+            let socket = found.Address.lpSockaddr;
+            if gateway.is_some()
+                || socket.is_null()
+                || (found.Address.iSockaddrLength as usize) < size_of::<SOCKADDR_IN>()
+            {
+                continue;
+            }
+            // SAFETY: 널이 아니고 길이를 확인했다. 정렬에 기대지 않고 읽는다.
+            let v4 = unsafe { socket.cast::<SOCKADDR_IN>().read_unaligned() };
+            if v4.sin_family == AF_INET {
+                // SAFETY: 공용체의 모든 꼴이 같은 네 바이트다.
+                gateway = Some(Ipv4Addr::from(
+                    unsafe { v4.sin_addr.S_un.S_addr }.to_ne_bytes(),
+                ));
+            }
+        }
         // SAFETY: 공용체의 두 꼴 모두 정수이고, `IfIndex`는 구조체의 버전과 상관없이 있다.
         let mut index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
         if index == 0 {
@@ -115,6 +142,7 @@ fn read_adapters(first: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<Adapter> {
                 adapter.ReceiveLinkSpeed
             },
             addresses,
+            gateway,
             received: [
                 row.InOctets,
                 row.InUcastPkts.saturating_add(row.InNUcastPkts),

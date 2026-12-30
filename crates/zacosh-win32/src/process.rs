@@ -386,7 +386,10 @@ fn environment_block(environment: &[(String, String)]) -> Result<Vec<u16>, Win32
     entries.sort_by_key(|(name, _)| name.to_uppercase());
     let mut block = Vec::new();
     for (name, value) in entries {
-        if name.contains(['=', '\0']) || value.contains('\0') {
+        // 이름이 `=`로 시작하는 것은 Windows가 쓰는 숨은 변수다 (`=C:`는 그 드라이브의 현재 폴더,
+        // `=ExitCode`는 마지막 종료 코드). cmd.exe에서 띄우면 환경에 들어 있으므로 그대로 넘긴다.
+        let rest = name.strip_prefix('=').unwrap_or(name);
+        if rest.is_empty() || rest.contains(['=', '\0']) || value.contains('\0') {
             return Err(invalid_parameter(()));
         }
         block.extend(name.encode_utf16());
@@ -570,6 +573,18 @@ mod tests {
         assert_eq!(String::from_utf16(&block).unwrap(), "A=1\0b=2\0\0");
         assert_eq!(environment_block(&[]).unwrap(), [0, 0]);
         assert!(environment_block(&[("a=b".to_string(), String::new())]).is_err());
+        // cmd.exe가 넣는 숨은 변수는 이름이 `=`로 시작한다.
+        let block = environment_block(&[
+            ("PATH".to_string(), "x".to_string()),
+            ("=C:".to_string(), "C:\\work".to_string()),
+        ])
+        .unwrap();
+        assert_eq!(
+            String::from_utf16(&block).unwrap(),
+            "=C:=C:\\work\0PATH=x\0\0"
+        );
+        assert!(environment_block(&[("=".to_string(), String::new())]).is_err());
+        assert!(environment_block(&[("=a=b".to_string(), String::new())]).is_err());
     }
 
     /// 이 테스트 실행 파일 자신을 자식으로 띄워 출력과 종료 코드를 받는다.

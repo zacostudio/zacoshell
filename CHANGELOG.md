@@ -2,6 +2,17 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
+## 0.1.20 (unreleased)
+
+- Ctrl+Z stops the command that is running and gives the prompt back. `fg` continues it, `bg` lets it continue in the background, and `jobs` lists what is stopped or running.
+- The same works inside zsh and other Linux shells, and for programs such as `vim` and `less`.
+- `kill -STOP` and `kill -CONT` stop and continue a job or a process.
+- `exit` warns once when there are stopped jobs.
+- `dnf install` without `-y` now shows its "Is this ok [y/N]:" question before you answer, also inside zsh and with `sudo`.
+- Windows programs called by their full path (for example `C:/Windows/System32/cmd.exe /c ...`) get their options right.
+- Scripts that fill big arrays run much faster, and commands you run again start a little quicker.
+- Several safety fixes around stopping and continuing programs.
+
 ## 0.1.19 (2026-12-30)
 
 - In zsh, a file given to a Windows program opens: `notepad ~/.zshrc` now hands the program the real Windows location of the file.

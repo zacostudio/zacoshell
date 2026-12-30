@@ -404,10 +404,23 @@ pub fn kill(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
                 status = FAILURE;
             } else if signal != 9 && context.launcher.signal(job.pid, signal) {
                 // Linux 프로그램이다: 프로그램이 신호를 받는다 (처리기가 있으면 처리기가 돈다).
+                // 멈춘 작업은 bash처럼 다시 돌려서 그 신호를 받게 한다.
+                if job.is_stopped() && matches!(signal, 1 | 15) {
+                    job.set_stopped(false);
+                    for process in job.processes() {
+                        context.launcher.resume(process);
+                    }
+                }
             } else if !sendable {
                 status = unsendable(context);
             } else if signal != 0 {
                 job.control.kill(signal);
+                // 앞쪽에서 멈춘 작업에는 프로세스 묶음이 없다. 프로세스와 그것이 띄운 것들을 직접 끝낸다.
+                if job.control.group().is_none() {
+                    for process in job.processes() {
+                        context.launcher.end(process);
+                    }
+                }
             }
             continue;
         }
@@ -589,7 +602,7 @@ fn stop_or_continue(
                 if signal == CONTINUE {
                     context.launcher.resume(process);
                 } else {
-                    context.launcher.stop_one(process, signal);
+                    let _ = context.launcher.stop_one(process, signal);
                 }
             }
             job.set_stopped(signal != CONTINUE);
@@ -622,8 +635,12 @@ fn stop_or_continue(
             status = FAILURE;
         } else if signal == CONTINUE {
             context.launcher.resume(process_id);
-        } else {
-            context.launcher.stop_one(process_id, signal);
+        } else if !context.launcher.stop_one(process_id, signal) {
+            context.error(
+                "kill",
+                format_args!("({process_id}) - Operation not permitted"),
+            );
+            status = FAILURE;
         }
     }
     status

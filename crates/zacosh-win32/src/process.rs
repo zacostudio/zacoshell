@@ -584,8 +584,9 @@ unsafe extern "system" {
 pub fn suspend(process_id: u32) -> Result<(), Win32Error> {
     let process = open(process_id, PROCESS_SUSPEND_RESUME)?;
     // SAFETY: `process`는 멈출 권한으로 연 유효한 핸들이다.
-    if unsafe { NtSuspendProcess(process.as_raw_handle()) } < 0 {
-        return Err(Win32Error::last());
+    let status = unsafe { NtSuspendProcess(process.as_raw_handle()) };
+    if status < 0 {
+        return Err(Win32Error::from_code(status as u32));
     }
     Ok(())
 }
@@ -594,10 +595,31 @@ pub fn suspend(process_id: u32) -> Result<(), Win32Error> {
 pub fn resume(process_id: u32) -> Result<(), Win32Error> {
     let process = open(process_id, PROCESS_SUSPEND_RESUME)?;
     // SAFETY: `process`는 다시 돌릴 권한으로 연 유효한 핸들이다.
-    if unsafe { NtResumeProcess(process.as_raw_handle()) } < 0 {
-        return Err(Win32Error::last());
+    let status = unsafe { NtResumeProcess(process.as_raw_handle()) };
+    if status < 0 {
+        return Err(Win32Error::from_code(status as u32));
     }
     Ok(())
+}
+
+/// 그 프로세스가 이 프로세스를 띄운 것(부모, 조부모…)인가. 터미널과 그것을 띄운 것들이 그렇다.
+pub fn is_ancestor(process_id: u32) -> bool {
+    let family = family();
+    let mut at = own_id();
+    for _ in 0..32 {
+        let Some((_, parent)) = family.iter().find(|(id, _)| *id == at) else {
+            return false;
+        };
+        // 부모보다 먼저 만들어진 "부모"는 번호를 물려 쓴 다른 프로세스다.
+        if *parent == 0 || created(*parent).zip(created(at)).is_none_or(|(p, c)| p > c) {
+            return false;
+        }
+        if *parent == process_id {
+            return true;
+        }
+        at = *parent;
+    }
+    false
 }
 
 /// 이 프로세스의 ID.
@@ -681,25 +703,23 @@ pub fn tree(process_id: u32) -> Vec<u32> {
 ///
 /// 부모부터 멈추고, 멈추는 사이에 새로 생긴 것이 없을 때까지 다시 훑는다.
 pub fn suspend_tree(process_id: u32) -> usize {
-    let mut stopped: Vec<u32> = Vec::new();
+    let mut seen: Vec<u32> = Vec::new();
+    let mut stopped = 0;
     for _ in 0..8 {
         let fresh: Vec<u32> = tree(process_id)
             .into_iter()
-            .filter(|id| !stopped.contains(id))
+            .filter(|id| !seen.contains(id))
             .collect();
         if fresh.is_empty() {
             break;
         }
         for id in fresh {
-            if suspend(id).is_ok() {
-                stopped.push(id);
-            } else if !stopped.contains(&id) {
-                // 끝났거나 열 수 없는 프로세스: 다시 보지 않는다.
-                stopped.push(id);
-            }
+            // 끝났거나 열 수 없는 프로세스는 세지 않고, 다시 보지도 않는다.
+            stopped += usize::from(suspend(id).is_ok());
+            seen.push(id);
         }
     }
-    stopped.len()
+    stopped
 }
 
 /// [`suspend_tree`]로 멈춘 것들을 다시 돌린다. 자식부터다.

@@ -393,10 +393,12 @@ impl Write for Output<'_> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.buffer.is_empty() && self.failed.is_none() {
-            return Ok(());
+        if !self.buffer.is_empty() || self.failed.is_some() {
+            self.send()?;
         }
-        self.send()
+        // 아래쪽도 비운다. 따로 도는 도구의 표준 출력은 줄 단위로 모으므로, 줄을 끝내지 않은 질문
+        // ("Is this ok [y/N]: ")은 여기서 비우지 않으면 답을 친 뒤에야 보인다.
+        self.inner.flush()
     }
 }
 

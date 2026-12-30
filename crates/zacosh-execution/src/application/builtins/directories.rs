@@ -401,8 +401,16 @@ fn symbolic_mask(text: &str, mask: u32) -> Result<u32, (char, &'static str)> {
     Ok(!allowed & 0o777)
 }
 
-/// `hash`. 명령 위치를 기억해 두지 않으므로 지울 것도 없다. 이름을 주면 찾을 수 있는지만 확인한다.
+/// `hash`. `-r`은 기억해 둔 명령의 자리를 비운다. 이름을 주면 찾을 수 있는지만 확인한다.
 pub fn hash(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
+    if arguments.iter().any(|argument| argument == "-r") {
+        context
+            .state
+            .command_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
     if arguments.is_empty() {
         let _ = writeln!(context.stdout, "hash: hash table empty");
         return Ok(ExitStatus::SUCCESS);

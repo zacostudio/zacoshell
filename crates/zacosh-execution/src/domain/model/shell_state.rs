@@ -154,6 +154,8 @@ pub struct ShellState {
     pub last_background: Option<u32>,
     /// 이 쉘 상태가 백그라운드 작업 안에서 돌고 있으면 그 작업의 손잡이.
     pub job: Option<Arc<JobControl>>,
+    /// 찾아 둔 명령의 자리: 이름마다 (찾을 때의 `PATH`·`PATHEXT`·디렉터리, 파일). 서브쉘도 함께 쓴다.
+    pub command_cache: Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
     /// 터미널의 앞쪽에서 도는 명령의 기록. 대화형 쉘에만 있다: 있으면 Ctrl+Z로 명령을 멈출 수 있다.
     pub foreground: Option<Arc<crate::domain::model::Foreground>>,
     /// 이 쉘 상태가 파이프라인의 단계(스레드)인가.
@@ -278,6 +280,7 @@ impl ShellState {
             jobs: Arc::default(),
             last_background: None,
             job: None,
+            command_cache: Arc::default(),
             foreground: None,
             stage: false,
             exit_warned: false,

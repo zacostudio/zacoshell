@@ -28,6 +28,6 @@ impl Signals for Win32Signals {
     }
 
     fn suspend_key(&self) -> bool {
-        zacosh_win32::console::processes_input() && zacosh_win32::console::take_suspend_key()
+        zacosh_win32::console::take_suspend_key()
     }
 }

@@ -1274,12 +1274,10 @@ impl Kernel {
                 let signal = left.trailing_zeros() + 1;
                 left &= left - 1;
                 let (handler, ..) = self.handler_of(signal);
-                // 기본 동작이 "멈춘다"인 신호도 바로 듣는다. 다시 돌면 여기서 이어 간다.
+                // 기본 동작이 "멈춘다"인 신호는 여기서 듣지 않는다. 스레드를 깨워 하던 일(터미널 읽기 등)을
+                // 그만두게 한 뒤에 그 스레드가 멈춘다. 읽기를 걸어 둔 채로 멈추면 그 읽기가 다음에 친 글쇠를
+                // 가져가 버린다.
                 if (handler == DEFAULT || signal == SIGSTOP) && stops_by_default(signal) {
-                    self.signals.raised &= !bit(signal);
-                    self.signals_of(thread).raised &= !bit(signal);
-                    process &= !bit(signal);
-                    self.stop(signal);
                     continue;
                 }
                 if handler == DEFAULT && !ignored_by_default(signal) {

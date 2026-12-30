@@ -501,7 +501,10 @@ pub trait ProcessLauncher: Sync {
     fn stop(&self, _processes: &[u32]) {}
 
     /// 프로세스 하나(와 그것이 띄운 것들)를 `signal`로 멈춘다 (`kill -STOP`, `kill -TSTP`).
-    fn stop_one(&self, _process_id: u32, _signal: u8) {}
+    /// 멈추면 안 되는 프로세스(이 쉘을 띄운 터미널 등)이면 멈추지 않고 `false`를 돌려준다.
+    fn stop_one(&self, _process_id: u32, _signal: u8) -> bool {
+        false
+    }
 
     /// 멈춘 프로세스와 그것이 띄운 것들을 끝낸다 (쉘이 끝날 때 남은 멈춘 작업).
     fn end(&self, _process_id: u32) {}

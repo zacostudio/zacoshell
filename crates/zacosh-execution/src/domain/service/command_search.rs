@@ -31,9 +31,17 @@ pub fn find_command(
         .map(str::trim)
         .filter(|e| e.starts_with('.') && e.len() > 1)
         .collect();
+    // 이름에 이미 그 확장자가 붙어 있으면(`git.exe`) 더 붙여 보지 않는다.
+    let lower = name.to_ascii_lowercase();
+    let complete = extensions
+        .iter()
+        .any(|extension| lower.ends_with(&extension.to_ascii_lowercase()));
     let probe = |base: String| -> Option<String> {
         if files.is_file(&base) {
             return Some(base);
+        }
+        if complete {
+            return None;
         }
         extensions
             .iter()

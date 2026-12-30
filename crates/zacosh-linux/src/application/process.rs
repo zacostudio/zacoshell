@@ -947,11 +947,17 @@ impl Kernel {
         let wake = Arc::clone(&self.current);
         self.block(Box::new(move || {
             // 자식이 끝나기를 기다리되, 신호가 왔는지 가끔 본다.
+            let mut round = 0u32;
             let reaped = loop {
                 match children.reap(which, false) {
                     Ok(None) if wake.kicked() => break Err(Errno::ERESTARTSYS),
                     Ok(None) => {
-                        if let Some(found) = stopped() {
+                        // 멈춘 자식은 가끔만 본다 (자식마다 파일을 하나씩 열어 본다). 멈춘 자식은 SIGCHLD로도
+                        // 알리므로, 그것을 받는 쉘은 여기까지 기다리지 않는다.
+                        round += 1;
+                        if round % 5 == 0
+                            && let Some(found) = stopped()
+                        {
                             return Box::new(move |kernel: &mut Kernel| report(kernel, found));
                         }
                         children.pause(which, Duration::from_millis(10));
@@ -1006,7 +1012,11 @@ impl Kernel {
         if found {
             return Ok(0);
         }
-        self.send(group, signal)
+        // 아는 자식이 그 그룹의 우두머리일 때만 직접 보낸다. 모르는 번호에는 보내지 않는다.
+        if self.children.has(group) {
+            return self.send(group, signal);
+        }
+        Err(Errno::ESRCH)
     }
 
     /// 다른 프로세스에게 신호를 보낸다. Linux 프로그램이면 그 프로그램이 받고, Windows 프로그램인 자식이면

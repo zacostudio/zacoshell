@@ -443,6 +443,17 @@ impl Expander<'_> {
         let positional = subscript.is_none();
         let value = if preset.is_some() {
             Value::Scalar(preset)
+        } else if let (Some(ParameterOp::Length), false, Some(Subscript::All { at }), Some(count)) = (
+            &parameter.op,
+            keys,
+            &subscript,
+            self.state.element_count(&name),
+        ) {
+            // `${#a[@]}`: 수만 세면 된다. 원소를 모두 복사하지 않는다.
+            Value::List {
+                items: vec![String::new(); count],
+                at: *at,
+            }
         } else if keys {
             let at = matches!(subscript, Some(Subscript::All { at: true }));
             Value::List {

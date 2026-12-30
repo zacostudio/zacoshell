@@ -4,7 +4,7 @@
 
 Updated: 2026-12-30
 
-Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pieces of work to gain more speed (the last line of T9.7 below) and the "Remaining work" in `docs/tool-audit.md`. 64 tools, 474 tests
+Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pieces of work to gain more speed (the last line of T9.7 below) and the "Remaining work" in `docs/tool-audit.md`. 64 tools, 525 tests
 
 ## Shell stages
 
@@ -29,6 +29,8 @@ Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pie
   - [x] Distribution form | Static CRT, long-path manifest
   - [x] User documentation | `docs/user-guide.md`
   - [x] S9 decisions recorded in the plan document, `build/zacosh.exe` updated
+  - [x] Job control | Ctrl+Z to stop, `fg`, `bg`, `jobs`, `kill -STOP`/`-CONT`, `exit` warning. Works inside zsh and for Linux programs (`less` and others). Checked in a real console
+  - [x] Mid-course check (security, performance) | Two independent reviews. Big-array assignment with 20,000 elements: seconds → 0.3 s, command locations remembered. Results under 0.1.20 in `docs/tool-audit.md`
 
 ## Tool set
 

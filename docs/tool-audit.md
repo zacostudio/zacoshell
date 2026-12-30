@@ -344,6 +344,17 @@ The user asked for one more look at permissions before the release. These were f
 - Known and left: Windows programs are outside the rules (they can set `ZACOSH_EUID` or change `/etc` directly). An account that has no password yet can have it set first by any program. If a package's account file already has number 1000, that account becomes the person using the shell. The differences are in `docs/tool-differences.md`.
 - Checks: the nine ways above were tried again with the fixed build and all were refused. The `sudo`, `su` and `passwd` flows were tried in a console with a new root folder. The elevated unlock still has no automatic test.
 
+## 0.1.20: job control (Ctrl+Z, `fg`, `bg`) and a mid-course check
+
+Found by two independent reviews (security, performance) that ran the fixed build themselves after job control went in. Nothing critical or high.
+
+- How it works: Windows has no stop signal, so the process and everything it started are suspended as a whole (`NtSuspendProcess`). What is stopped and which job is in front are small files under `%LOCALAPPDATA%\zacosh\tty\jobs`, read by both the shell and Linux programs.
+- Fixed (security): the foreground record and the stop marker carry the process creation time, so a reused number never touches someone else's process. A process without a marker is not resumed, and an unknown process group gets `ESRCH`. `kill -STOP` cannot stop the shell's ancestors. Writing to a signal mailbox checks that the receiver really is that process (stops someone taking the name first).
+- Fixed (performance): each assignment to a big array copied the whole array, and `${#a[@]}` expanded every element (with 20,000 elements: 4.2 s, 6.3 s and 6.7 s → 0.3 s in total). Command locations are remembered (`hash -r` clears them). A name that already has an extension is not tried with `PATHEXT` again. The console is opened once to look for the stop key. `wait4` looks at stop markers less often.
+- Fixed (bugs): `cmd.exe` called by path read the `/` in its own name as an option. A question from a tool running on its own (`Is this ok [y/N]:` in `dnf`) showed only after the answer was typed. A Linux program stopped while reading the terminal lost the next key.
+- Known and left: stopped processes stay behind if the shell dies. A grandchild whose parent ended first is missed when stopping. `rpm -i` does not check signatures (`dnf` does). SHA-1 signatures and `http://` repositories are accepted. `ZACOSH_SUDO_SESSION` is trusted without a terminal. Looking up a missing command costs 9 ms. Each one is filed as an issue.
+- Checked: in a real console, in both ZacoShell and zsh, `sleep`, a pipeline, a `for` loop, a Linux program and `less` were stopped and handled with `jobs`, `bg`, `fg` and `kill`. Startup 31 ms, starting one program 26 ms (22 ms with Windows alone). 525 tests pass.
+
 ## Remaining work
 
 - Using the state table for finding the matched span in `grep -o` and `sed`.

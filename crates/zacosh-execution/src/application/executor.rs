@@ -2072,7 +2072,12 @@ impl<'e> Executor<'e> {
             }
         };
         for assignment in &command.assignments {
-            let previous = self.state.variable(&assignment.name).cloned();
+            // 되돌릴 일이 있을 때만 원래 값을 적어 둔다. 큰 배열을 할당마다 복사하면 느리다.
+            let previous = if temporary {
+                self.state.variable(&assignment.name).cloned()
+            } else {
+                None
+            };
             let assigned = match self.evaluate_assignment(assignment) {
                 Ok(assigned) => assigned,
                 Err(error) => {
@@ -2088,8 +2093,8 @@ impl<'e> Executor<'e> {
             }
             match self.assign(&assignment.name, assigned, assignment.append) {
                 Ok(()) => {
-                    saved.push((assignment.name.clone(), previous));
                     if temporary {
+                        saved.push((assignment.name.clone(), previous));
                         self.state.export(&assignment.name);
                     }
                 }
@@ -2178,7 +2183,7 @@ impl<'e> Executor<'e> {
             }
             if self.host.tools.has(name) {
                 // 프롬프트에서 직접 친 도구는 프로세스로 띄운다. 그래야 Ctrl+Z로 멈출 수 있다.
-                if self.typed_at_prompt(name)
+                if self.typed_at_prompt(arguments)
                     && let Some(program) = self.host.launcher.tool_program(name)
                 {
                     return self.run_tool_process(program, arguments, line);
@@ -2209,13 +2214,28 @@ impl<'e> Executor<'e> {
 
     /// 프롬프트에 직접 친 도구인가. 함수와 읽어 들인 파일 안의 명령은 아니다: 거기서는 도구를 수없이
     /// 부를 수 있어서 쉘 안에서 돌리는 쪽이 훨씬 빠르다. 루프 안에서는 오래 기다리는 도구만 그렇게 본다.
-    fn typed_at_prompt(&self, name: &str) -> bool {
-        /// 끝나기를 오래 기다리게 되는 도구들.
-        const WAITING: [&str; 7] = ["cat", "less", "more", "sleep", "tail", "timeout", "watch"];
-        self.front().is_some()
-            && self.state.function_depth == 0
-            && self.state.source_depth == 0
-            && (self.state.loop_depth == 0 || WAITING.contains(&name))
+    fn typed_at_prompt(&self, arguments: &[String]) -> bool {
+        if self.front().is_none() || self.state.function_depth > 0 || self.state.source_depth > 0 {
+            return false;
+        }
+        if self.state.loop_depth == 0 {
+            return true;
+        }
+        // 루프 안: 정말로 기다리게 되는 호출만. 파일을 읽고 바로 끝나는 `cat 파일`까지 프로세스로 띄우면
+        // 루프가 수십 배 느려진다.
+        let operands = || {
+            arguments[1..]
+                .iter()
+                .filter(|a| !a.starts_with('-') || *a == "-")
+        };
+        match arguments[0].as_str() {
+            "sleep" | "watch" | "timeout" => true,
+            "cat" | "less" | "more" => operands().all(|operand| operand == "-"),
+            "tail" => arguments[1..]
+                .iter()
+                .any(|a| a == "--follow" || a.starts_with("--follow=") || a == "-F" || a == "-f"),
+            _ => false,
+        }
     }
 
     /// 쉘에 든 도구를 따로 띄운 프로세스에서 돌린다.
@@ -2454,7 +2474,40 @@ impl<'e> Executor<'e> {
         let directory = self.state.directory().to_string();
         let files = self.host.files;
 
-        let Some(file) = find_command(name, &search_path, &pathext, &directory, files) else {
+        // 찾은 자리를 기억해 둔다 (bash의 `hash`). `PATH`나 디렉터리가 바뀌면 다시 찾고, 기억한 파일이
+        // 사라졌어도 다시 찾는다. `hash -r`이 비운다.
+        let cached = !path::has_directory_part(name);
+        let key = format!("{search_path}\0{pathext}\0{directory}");
+        let remembered = cached
+            .then(|| {
+                let table = self
+                    .state
+                    .command_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                table
+                    .get(name.as_str())
+                    .filter(|(at, _)| *at == key)
+                    .map(|(_, file)| file.clone())
+            })
+            .flatten()
+            .filter(|file| files.is_file(file));
+        let found = remembered.or_else(|| {
+            let found = find_command(name, &search_path, &pathext, &directory, files)?;
+            if cached {
+                let mut table = self
+                    .state
+                    .command_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if table.len() >= 512 {
+                    table.clear();
+                }
+                table.insert(name.clone(), (key.clone(), found.clone()));
+            }
+            Some(found)
+        });
+        let Some(file) = found else {
             if path::has_directory_part(name) {
                 if files.is_directory(&path::resolve(&directory, name)) {
                     self.report(line, format_args!("{name}: Is a directory"));
@@ -2510,7 +2563,15 @@ impl<'e> Executor<'e> {
             Launch::Native if path::is_own_program(&file) => {
                 request(file, CommandLine::Arguments(arguments.to_vec()), true)
             }
-            Launch::Native => request(file, CommandLine::Arguments(foreign(arguments)), false),
+            Launch::Native => {
+                let mut full = foreign(arguments);
+                // 경로로 부른 Windows 프로그램에는 제 이름도 Windows 꼴로 준다. `cmd.exe`는 명령줄의 제 이름에
+                // `/`가 있으면 그것을 옵션으로 읽는다.
+                if path::has_directory_part(name) {
+                    full[0] = mounts.to_windows(&file).replace('/', "\\");
+                }
+                request(file, CommandLine::Arguments(full), false)
+            }
             Launch::Batch => {
                 let script = mounts.to_windows(&file);
                 let command_line = match batch_command_line(&script, &foreign(arguments)[1..]) {

@@ -27,6 +27,7 @@ zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르�
 | 장치 파일 | `/dev` 아래의 실제 장치 | `/dev/null`, `/dev/tty`, `/dev/zero`, `/dev/urandom`, `/dev/random`과, 표준 입출력을 가리키는 `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`만 있다. 읽고 쓸 수 있고, `ls -l /dev/null`은 Linux처럼 `crw-rw-rw- 1 root root 1, 3`으로 보인다. 도구에게 `/dev/stdin`은 `-`와 같고, 링크 `/dev/stdin`이 가리키는 곳은 늘 `/dev/tty`로 보인다(파이프여도). `/proc`과 `/sys`도 도구에게 보인다(읽기 전용, [linux-runtime.ko.md](linux-runtime.ko.md)). `/dev` 자체는 루트 폴더의 진짜 폴더여서 `cd /dev`가 되고 거기서 프로그램을 띄울 수 있다 | Windows에 없는 것을 쉘이 흉내 낸다 |
 | 아주 긴 줄 | 메모리가 되는 데까지 | 한 줄이 2GiB를 넘으면 `Cannot allocate memory`로 끝난다 | 도구가 쉘 안에서 돌기 때문에 메모리가 바닥나면 쉘도 끝난다. `docs/tool-audit.md` 참고 |
 | 콘솔에서 입력의 끝 | Ctrl+D | Ctrl+D, 그리고 줄 맨 앞의 Ctrl+Z와 Enter | Windows 방식도 받는다 |
+| 작업 제어 (Ctrl+Z, `fg`, `bg`) | 터미널이 앞쪽 프로세스 그룹에 `SIGTSTP`을 보낸다 | 쉘이 그 명령과 그 명령이 띄운 모든 프로세스의 스레드를 멈추고, `fg`와 `bg`에서 다시 돌린다. Linux 프로그램은 Linux처럼 `SIGTSTP`(과 `SIGCONT`)을 받으므로 `vim`과 `less`는 화면을 먼저 되돌린다. 프롬프트에 친 도구는 멈출 수 있게 따로 프로세스로 돈다. 쉘 코드가 낀 파이프라인은 멈추지 않고, 키보드를 직접 읽는 Windows 프로그램은 Ctrl+Z를 글쇠로 받고, 터미널을 읽는 백그라운드 작업은 멈추지 않으며(`SIGTTIN`), 콘솔의 Linux 프로그램에서 Ctrl+Z는 더는 입력의 끝이 아니다 | Windows에는 멈추는 신호도 프로세스 그룹도 없다 |
 
 ## 도구별 차이
 

@@ -27,6 +27,7 @@ zacoshに含まれるツール(`ls`、`cat`、`sort`など)が、LinuxのGNUツ�
 | デバイスファイル | `/dev`の下の実際のデバイス | `/dev/null`、`/dev/tty`、`/dev/zero`、`/dev/urandom`、`/dev/random`と、標準入出力を指す`/dev/stdin`、`/dev/stdout`、`/dev/stderr`、`/dev/fd/N`だけがある。読み書きができ、`ls -l /dev/null`はLinuxと同じく`crw-rw-rw- 1 root root 1, 3`と表示される。ツールにとって`/dev/stdin`は`-`と同じで、リンク`/dev/stdin`の指す先は常に`/dev/tty`に見える(パイプでも)。`/proc`と`/sys`もツールに見える(読み取り専用、[linux-runtime.ja.md](linux-runtime.ja.md))。`/dev`自体はルートフォルダーの本物のフォルダーなので、`cd /dev`ができ、そこからプログラムを起動できる | Windowsにないものをシェルが模倣する |
 | 非常に長い行 | メモリが許す限り | 1行が2GiBを超えると`Cannot allocate memory`で終了する | ツールがシェルの中で動くため、メモリが尽きるとシェルも終了する。`docs/tool-audit.md`を参照 |
 | コンソールでの入力の終わり | Ctrl+D | Ctrl+D、および行頭のCtrl+ZとEnter | Windowsの方式も受け付ける |
+| ジョブ制御 (Ctrl+Z、`fg`、`bg`) | ターミナルがフォアグラウンドのプロセスグループに `SIGTSTP` を送る | シェルがそのコマンドと、それが起動したすべてのプロセスのスレッドを止め、`fg` と `bg` で再び動かす。Linux プログラムは Linux と同じく `SIGTSTP`(と `SIGCONT`)を受け取るので、`vim` や `less` は先に画面を戻す。プロンプトで打ったツールは、止められるように別のプロセスで動く。シェルのコードを含むパイプラインは止まらず、キーボードを自分で読む Windows プログラムは Ctrl+Z をキーとして受け取り、ターミナルを読むバックグラウンドジョブは止まらない(`SIGTTIN`)。コンソールの Linux プログラムでは Ctrl+Z はもう入力の終わりではない | Windows には停止シグナルもプロセスグループもない |
 
 ## ツールごとの違い
 

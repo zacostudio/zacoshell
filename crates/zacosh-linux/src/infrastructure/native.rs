@@ -274,6 +274,7 @@ pub struct NativeKicker;
 
 impl port::Kicker for NativeKicker {
     fn cancel_io(&self, thread: u32) {
+        super::windows_host::reading_interrupted();
         if let Some(thread) = windows_thread(thread) {
             guest::cancel_io(thread);
         }

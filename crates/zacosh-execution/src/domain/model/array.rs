@@ -132,6 +132,14 @@ impl ShellState {
         }
     }
 
+    /// 배열 변수의 원소 수. 배열이 아니거나 값을 그때그때 만드는 변수면 `None`이다 ([`Self::elements`]로 센다).
+    pub fn element_count(&self, name: &str) -> Option<usize> {
+        if self.referent(name).is_some() || self.dynamic_array(name).is_some() {
+            return None;
+        }
+        self.variable(name)?.array.as_ref().map(ArrayValue::len)
+    }
+
     /// 변수의 원소들: 키와 값. 배열이 아닌 변수는 첨자 0의 원소 하나다.
     pub fn elements(&self, name: &str) -> Vec<(String, String)> {
         if let Some(target) = self.referent(name) {

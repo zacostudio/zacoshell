@@ -40,7 +40,15 @@ fn default_terminal() -> [u8; 36] {
     bytes[8..12].copy_from_slice(&0xbfu32.to_le_bytes());
     bytes[12..16].copy_from_slice(&0x8a3bu32.to_le_bytes());
     // 특수 글자들: Ctrl+C, Ctrl+\, 지우기, Ctrl+U, Ctrl+D, 그리고 한 글자씩 읽기(VMIN).
-    for (index, value) in [(0, 3), (1, 0x1c), (2, 0x7f), (3, 0x15), (4, 4), (6, 1)] {
+    for (index, value) in [
+        (0, 3),
+        (1, 0x1c),
+        (2, 0x7f),
+        (3, 0x15),
+        (4, 4),
+        (6, 1),
+        (10, 0x1a),
+    ] {
         bytes[17 + index] = value;
     }
     bytes

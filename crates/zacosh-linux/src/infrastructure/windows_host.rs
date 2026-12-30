@@ -137,12 +137,12 @@ struct Mailman;
 impl Courier for Mailman {
     fn signal(&self, target: u32, signal: u32) -> bool {
         let letter = exit_status::signal_letter(signal, std::process::id());
-        zacosh_win32::mailbox::post(&exit_status::signal_box(target), &letter).is_ok()
+        zacosh_win32::mailbox::post_to(target, &exit_status::signal_box(target), &letter).is_ok()
     }
 
     fn note(&self, target: u32, word: u32, value: u32) -> bool {
         let letter = exit_status::signal_letter(word, value);
-        zacosh_win32::mailbox::post(&exit_status::signal_box(target), &letter).is_ok()
+        zacosh_win32::mailbox::post_to(target, &exit_status::signal_box(target), &letter).is_ok()
     }
 
     fn stop_self(&self, known_as: u32, signal: u32, parent: u32) {
@@ -182,15 +182,13 @@ fn terminal_stop() -> bool {
         return false;
     };
     let post = |target: u32, letter: [u8; 8]| {
-        zacosh_win32::mailbox::post(&exit_status::signal_box(target), &letter).is_ok()
+        zacosh_win32::mailbox::post_to(target, &exit_status::signal_box(target), &letter).is_ok()
     };
     // 앞쪽을 정한 것이 Linux 쉘이면 그 쉘이 제 작업에 전한다. 아니면(이 쉘의 프롬프트에서 띄운 것이면)
     // 앞쪽의 프로그램이 직접 받는다.
-    if !post(front.shell, exit_status::group_letter(SIGTSTP, front.group))
-        && !post(front.group, exit_status::signal_letter(SIGTSTP, 0))
-    {
-        zacosh_win32::jobstate::stop_tree(front.group, SIGTSTP as u8);
-    }
+    // 둘 다 받지 못하면 그만둔다: 기록에 적힌 번호만 믿고 프로세스를 멈추지는 않는다.
+    let _ = post(front.shell, exit_status::group_letter(SIGTSTP, front.group))
+        || post(front.group, exit_status::signal_letter(SIGTSTP, 0));
     true
 }
 
@@ -600,6 +598,14 @@ fn terminal_status() -> Status {
     }
 }
 
+/// 신호가 와서 입출력을 그만두게 한 횟수. 터미널을 기다리는 쪽이 이것으로 깨어난다.
+static INTERRUPTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 신호가 왔다: 터미널의 입력을 기다리는 읽기가 있으면 그만두게 한다.
+pub(super) fn reading_interrupted() {
+    INTERRUPTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// 물려받은 표준 입출력(0, 1, 2)이나 이 프로세스의 터미널 자체(`/dev/tty`, [`CONTROLLING`]).
 struct Standard {
     number: u32,
@@ -638,6 +644,27 @@ impl Standard {
                 .ok_or(Errno::EINTR)?;
             return Ok(String::from_utf16_lossy(&units[..count]).into_bytes());
         }
+        // 콘솔은 직접 읽는다. 표준 라이브러리는 그만두게 한 읽기를 스스로 다시 해서 신호를 받아도 깨어나지
+        // 않고, Ctrl+Z를 입력의 끝으로 바꿔 버린다. Ctrl+Z에서는 Enter를 기다리지 않고 깨어난다.
+        if io::stdin().is_terminal()
+            && let Some(input) = standard_handle(0)
+        {
+            // 글쇠가 올 때까지는 읽기를 걸어 두지 않고 기다리기만 한다. 걸어 둔 읽기를 신호 때문에 그만두게
+            // 하면 콘솔이 그다음에 친 글쇠 하나를 삼킨다.
+            let before = INTERRUPTIONS.load(std::sync::atomic::Ordering::SeqCst);
+            while !zacosh_win32::io::readable_now(input) {
+                if INTERRUPTIONS.load(std::sync::atomic::Ordering::SeqCst) != before {
+                    return Err(Errno::ERESTARTSYS);
+                }
+                zacosh_win32::console::wait_input(input, 10);
+            }
+            let mut units = vec![0u16; 2048];
+            let count = zacosh_win32::console::read_waking(input, &mut units, 1 << 0x1a)
+                .map_err(|_| Errno::EIO)?
+                // 신호가 깨웠다. 받을 신호가 없으면 다시 읽게 된다.
+                .ok_or(Errno::ERESTARTSYS)?;
+            return Ok(String::from_utf16_lossy(&units[..count]).into_bytes());
+        }
         // 표준 라이브러리의 버퍼(8KB)만큼 큰 곳에 읽으면 그 버퍼에 남는 것이 없다.
         let mut chunk = vec![0u8; 8192];
         let count = io::stdin().lock().read(&mut chunk).map_err(errno)?;
@@ -666,17 +693,20 @@ impl File for Standard {
         }
         if self.held().is_empty() {
             let chunk = loop {
-                let chunk = self.take()?;
-                // 콘솔에서 읽었는데 아무것도 오지 않았다: Ctrl+Z를 눌렀다 (Windows의 콘솔은 그것을 입력의
-                // 끝으로 친다). 유닉스의 터미널처럼 다룬다: 신호를 내는 방식이면 앞쪽의 작업을 멈추고,
-                // 아니면(편집기 등) 그 글쇠를 그대로 준다.
-                if !chunk.is_empty() || self.apart() || !self.is_terminal() {
+                let mut chunk = self.take()?;
+                // 터미널에서 Ctrl+Z가 왔다. 유닉스의 터미널처럼 다룬다: 신호를 내는 방식이면 그 글자는 버리고
+                // 앞쪽의 작업을 멈춘다. 아니면(편집기 등) 그 글쇠를 그대로 준다.
+                if !chunk.contains(&0x1a) || !self.is_terminal() {
                     break chunk;
                 }
                 let signals = (*terminal_memory())
                     .is_none_or(|(_, settings)| settings[12] & 0x1 != 0 && settings[27] != 0);
                 if !(signals && terminal_stop()) {
-                    break vec![0x1a];
+                    break chunk;
+                }
+                chunk.retain(|byte| *byte != 0x1a);
+                if !chunk.is_empty() {
+                    break chunk;
                 }
                 // 멈추라는 신호가 오면 이 읽기는 그만두게 된다. 오지 않으면(무시하는 프로그램) 계속 읽는다.
             };

@@ -86,7 +86,8 @@ impl ProcessLauncher for Win32ProcessLauncher {
 
     fn signal(&self, process_id: u32, signal: u8) -> bool {
         let letter = exit_status::signal_letter(u32::from(signal), std::process::id());
-        zacosh_win32::mailbox::post(&exit_status::signal_box(process_id), &letter).is_ok()
+        zacosh_win32::mailbox::post_to(process_id, &exit_status::signal_box(process_id), &letter)
+            .is_ok()
     }
 
     fn parent_id(&self) -> Option<u32> {
@@ -101,7 +102,13 @@ impl ProcessLauncher for Win32ProcessLauncher {
             && front.shell != zacosh_win32::process::own_id()
         {
             let letter = exit_status::group_letter(u32::from(SIGTSTP), front.group);
-            if zacosh_win32::mailbox::post(&exit_status::signal_box(front.shell), &letter).is_ok() {
+            if zacosh_win32::mailbox::post_to(
+                front.shell,
+                &exit_status::signal_box(front.shell),
+                &letter,
+            )
+            .is_ok()
+            {
                 return;
             }
         }
@@ -120,10 +127,15 @@ impl ProcessLauncher for Win32ProcessLauncher {
         (!tools.is_empty() && mounts.names_tool(name)).then(|| format!("{tools}/{name}.exe"))
     }
 
-    fn stop_one(&self, process_id: u32, signal: u8) {
+    fn stop_one(&self, process_id: u32, signal: u8) -> bool {
+        // 이 쉘을 띄운 것들(터미널 등)을 멈추면 쉘도 쓸 수 없게 된다.
+        if zacosh_win32::process::is_ancestor(process_id) {
+            return false;
+        }
         if !self.signal(process_id, signal) {
             zacosh_win32::jobstate::stop_tree(process_id, signal);
         }
+        true
     }
 
     fn end(&self, process_id: u32) {

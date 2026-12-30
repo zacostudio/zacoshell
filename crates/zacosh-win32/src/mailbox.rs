@@ -103,6 +103,16 @@ impl Mailbox {
 
 /// 그 이름의 우편함에 글 하나를 넣는다. 그런 우편함이 없으면 `NotFound`다.
 pub fn post(name: &str, bytes: &[u8]) -> io::Result<()> {
+    post_checked(name, bytes, None)
+}
+
+/// [`post`]와 같되, 우편함의 주인이 `owner` 프로세스일 때만 넣는다. 파이프의 이름은 컴퓨터의 누구나 먼저
+/// 차지할 수 있다. 엉뚱한 프로세스가 차지한 우편함에 넣으면 편지는 사라지고 보낸 쪽은 전해졌다고 믿게 된다.
+pub fn post_to(owner: u32, name: &str, bytes: &[u8]) -> io::Result<()> {
+    post_checked(name, bytes, Some(owner))
+}
+
+fn post_checked(name: &str, bytes: &[u8], owner: Option<u32>) -> io::Result<()> {
     let path = path(name)?;
     // 한 번에 한 사람만 넣을 수 있다. 앞사람이 끝나기를 잠깐씩 기다린다.
     for _ in 0..20 {
@@ -129,6 +139,19 @@ pub fn post(name: &str, bytes: &[u8]) -> io::Result<()> {
         }
         // SAFETY: 방금 연, 이 값만이 가리키는 핸들이다.
         let pipe = unsafe { OwnedHandle::from_raw_handle(handle) };
+        if let Some(owner) = owner {
+            let mut server = 0u32;
+            // SAFETY: `pipe`는 방금 연 파이프이고 `server`는 쓰기 가능한 지역 변수다.
+            let ok = unsafe {
+                windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId(
+                    pipe.as_raw_handle(),
+                    &raw mut server,
+                )
+            };
+            if ok == 0 || server != owner {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+        }
         let mut written = 0u32;
         // SAFETY: `bytes`는 그 길이만큼 읽을 수 있고 `written`은 호출 동안 살아 있다.
         let ok = unsafe {

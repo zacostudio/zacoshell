@@ -20,10 +20,13 @@ fn stop_file(process_id: u32) -> Option<PathBuf> {
 }
 
 fn write(path: PathBuf, text: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    // 폴더는 처음 한 번만 만든다.
+    if fs::write(&path, text).is_err()
+        && let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_ok()
+    {
+        let _ = fs::write(path, text);
     }
-    let _ = fs::write(path, text);
 }
 
 /// 그 프로세스가 `signal`로 멈췄다고 적는다.
@@ -89,9 +92,23 @@ pub fn stop_self() {
 }
 
 /// [`stop_tree`]나 스스로 멈춘 프로세스를 다시 돌린다.
+///
+/// 멈췄다고 적힌 프로세스만 건드린다: 다른 도구(디버거 등)가 멈춰 둔 것을 풀지 않는다.
 pub fn continue_tree(process_id: u32) {
+    if stopped(process_id).is_none() {
+        return;
+    }
     clear_stopped(process_id);
     process::resume_tree(process_id);
+    // 스스로 멈추는 프로세스는 멈췄다고 적은 뒤에야 멈춘다. 그 사이에 깨우면 깨운 것이 헛일이 되고
+    // 프로세스는 영영 멈춘다. 잠깐 지켜보며 다시 깨운다. 그사이 누가 다시 멈추라고 했으면 그만둔다.
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        if stopped(process_id).is_some() {
+            return;
+        }
+        process::resume_tree(process_id);
+    }
 }
 
 /// 멈춘 프로세스와 그것이 띄운 것들을 모두 끝낸다. 멈춘 채로 남는 것이 없게 한다.
@@ -121,20 +138,29 @@ fn foreground_file() -> Option<PathBuf> {
 
 /// 이 콘솔의 앞쪽을 정한다.
 pub fn set_foreground(foreground: Foreground) {
-    if let Some(path) = foreground_file() {
-        write(path, &format!("{} {}", foreground.group, foreground.shell));
+    // 프로세스 번호는 다시 쓰인다. 쉘이 만들어진 때를 함께 적어, 끝난 쉘의 기록을 다른 프로세스의 것으로
+    // 잘못 보지 않게 한다.
+    if let (Some(path), Some(born)) = (foreground_file(), process::created(foreground.shell)) {
+        write(
+            path,
+            &format!("{} {} {born}", foreground.group, foreground.shell),
+        );
     }
+}
+
+/// 앞쪽 기록의 글을 읽는다. 적힌 쉘이 지금도 그 프로세스일 때만 믿는다.
+fn parse_foreground(text: &str) -> Option<Foreground> {
+    let mut fields = text.split_whitespace();
+    let group: u32 = fields.next()?.parse().ok()?;
+    let shell: u32 = fields.next()?.parse().ok()?;
+    let born: u64 = fields.next()?.parse().ok()?;
+    (process::is_running(shell) && process::created(shell) == Some(born))
+        .then_some(Foreground { group, shell })
 }
 
 /// 이 콘솔의 앞쪽. 정한 쉘이 이미 끝났으면 없다.
 pub fn foreground() -> Option<Foreground> {
-    let text = fs::read_to_string(foreground_file()?).ok()?;
-    let (group, shell) = text.trim().split_once(' ')?;
-    let foreground = Foreground {
-        group: group.parse().ok()?,
-        shell: shell.parse().ok()?,
-    };
-    process::is_running(foreground.shell).then_some(foreground)
+    parse_foreground(&fs::read_to_string(foreground_file()?).ok()?)
 }
 
 /// 주인이 사라진 기록을 치운다: 끝난 프로세스의 멈춤 표시와, 끝난 쉘이 남긴 앞쪽 기록.
@@ -151,10 +177,9 @@ pub fn sweep() {
                 Err(_) => drop(fs::remove_file(entry.path())),
             }
         } else if name.starts_with("fg-") {
-            let alive = fs::read_to_string(entry.path()).ok().and_then(|text| {
-                let shell: u32 = text.trim().split_once(' ')?.1.parse().ok()?;
-                process::is_running(shell).then_some(())
-            });
+            let alive = fs::read_to_string(entry.path())
+                .ok()
+                .and_then(|text| parse_foreground(&text));
             if alive.is_none() {
                 let _ = fs::remove_file(entry.path());
             }

@@ -28,8 +28,8 @@ To use it as your default shell, put `C:\…\build\zacosh.exe -l` as the command
 ### Paths and files
 
 - Paths look like Linux paths. Your home is `/home/user`, the temporary folder is `/tmp`, and drives are `/c` `/d`. They are really Windows folders, and Windows is not changed. The layout is in "Linux-looking paths" below. Windows paths (`C:/Users/me`, or `'C:\Users\me'` inside quotes) are also accepted everywhere.
-- `PATH` is separated by `:` as on Linux (`/usr/bin:/c/Windows/System32`). Windows programs receive it in Windows form, separated by `;`. When looking for a command, the shell tries the extensions in `PATHEXT` (`.exe`, `.cmd` and so on). `which git` and `command -v git` show the result without the added `.exe` (`/c/Program Files/Git/cmd/git`), and the command also runs under that name. File names are case-insensitive.
-- `/dev/null` is opened as `NUL`, `/dev/tty` as the console, and `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N` as the corresponding fd of the shell. `/proc` and other device files do not exist.
+- `PATH` is separated by `:` as on Linux (`/usr/bin:/c/Windows/System32`). Windows programs receive it in Windows form, separated by `;`. When looking for a command, the shell tries the extensions in `PATHEXT` (`.exe`, `.cmd` and so on). `which git` and `command -v git` show the result without the added `.exe` (`/c/Program Files/Git/cmd/git`), and the command also runs under that name. `which` also finds a file without an extension when it is a Linux program (ELF) or starts with `#!`. File names are case-insensitive.
+- `/dev/null` is opened as `NUL`, `/dev/tty` as the console, and `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N` as the corresponding fd of the shell. Other device files do not exist. `/dev` itself is a real folder in the root folder, so `cd /dev` works and programs can be started from there. `/proc` is visible only to Linux programs; the shell and its tools (`ls /proc`, `cat /proc/meminfo`) do not have it.
 - There are no execute permission bits. `[ -x file ]` is true if the file has an executable extension or starts with `#!`. `umask` only remembers its value. `ulimit` is always `unlimited`, and requests to change it are accepted and ignored.
 - CR at the end of a line: CRLF line endings in a script are read as LF. `read` and command substitution also drop the CR at the end of a line. So scripts written in a Windows editor and the output of Windows programs work as they are.
 
@@ -44,15 +44,20 @@ Inside zacosh, paths look like Linux paths, and they are really Windows folders.
 | Path inside zacosh | Real location |
 |---|---|
 | `/c/…`, `/d/…` (`/mnt/c/…` is the same) | Drives `C:\`, `D:\` |
-| `/home/user` (`~`, `$HOME`) | `C:\Users\user` |
+| `/home/user` (`~`, `$HOME`) | `%LOCALAPPDATA%\zacosh\root\home\user` (inside the root folder; `/root` is `root` in the same folder) |
 | `/tmp` | `%TEMP%` |
 | `/bin`, `/usr/bin` | The tool folder of zacosh (`bin` next to `zacosh.exe`) |
 | `/etc`, `/opt`, `/var`, `/usr/local` and every other `/…` | Under `%LOCALAPPDATA%\zacosh\root` (you can change it with `ZACOSH_ROOT`) |
 
-- `pwd`, `$PWD`, the prompt, `realpath` and `which` all show paths in this form. When several names point to the same folder, the most specific one is used: `C:\Users\me\AppData\Local\Temp` is `/tmp`, `C:\Users\me` is `/home/me`, and any other `C:\x` is `/c/x`.
+- `pwd`, `$PWD`, the prompt, `realpath` and `which` all show paths in this form. When several names point to the same folder, the most specific one is used: `C:\Users\me\AppData\Local\Temp` is `/tmp`, `C:\Users\me\AppData\Local\zacosh\root\home\me` is `/home/me`, and any other `C:\x` is `/c/x`. The Windows user folder `C:\Users\me` is shown as `/c/Users/me`.
+- The home is inside the shell's root folder. This keeps the files that the shell and Linux programs create in the home (`.bashrc`, `.bash_history`, `.config` and so on) out of the Windows user folder. The Windows user folder is reached as `/c/Users/user`.
+- Windows programs (`git`, `python`, `cmd` and so on) are told the Windows user folder as `HOME`. So `git` finds its `.gitconfig` as before. This happens only when `HOME` is the shell's own home; if you set it to another value, that value is converted and passed. Linux programs and the shell's tools get `/home/user`.
+- If the `HOME` the shell inherits is not the Windows user folder (a value set by a test or another tool), the shell keeps it. An interactive shell started in the Windows user folder (as Windows Terminal and the Start menu start it) starts in the home.
+- When the home has none of `.bashrc`, `.bash_profile` and `.profile`, the shell puts the files of `/etc/skel` there (both in `/root` and in the user's home). `/etc/skel` also has `.profile`.
+- For an existing installation: the line for ID 1000 in `/etc/passwd` is corrected to `/home/user`. Files already made in the Windows user folder (`.bash_history` and so on) stay where they are and are not moved.
 - Scripts that start with `#!/bin/bash`, `#!/bin/sh` or `#!/usr/bin/env bash` are run by zacosh. `sh -c '…'` and `bash script` are also zacosh (`sh.exe` and `bash.exe` in the tool folder).
 - The tools built into zacosh appear as files in `/usr/bin`: `type ls` gives `ls is /usr/bin/ls`, and `[ -x /usr/bin/env ]` is true.
-- When you run a Windows program (`git`, `python`, `cmd` and so on), these paths in arguments and environment variables are converted to Windows paths before they are passed: `notepad /home/me/a.txt` opens `C:\Users\me\a.txt`. A value is converted only when the whole argument (or the part after `--option=`) starts with a known root such as `/c/…`, `/home/…`, `/tmp/…`, `/usr/bin/…` or `/etc/…`. Windows-style options such as `/c` and `/all`, and values such as `/api/v1`, are left as they are.
+- When you run a Windows program (`git`, `python`, `cmd` and so on), these paths in arguments and environment variables are converted to Windows paths before they are passed: `notepad /home/me/a.txt` opens `C:\Users\me\AppData\Local\zacosh\root\home\me\a.txt`. A value is converted only when the whole argument (or the part after `--option=`) starts with a known root such as `/c/…`, `/home/…`, `/tmp/…`, `/usr/bin/…` or `/etc/…`. Windows-style options such as `/c` and `/all`, and values such as `/api/v1`, are left as they are.
 - To prevent the conversion, put `MSYS_NO_PATHCONV=1` (the same name as in Git Bash) or `ZACOSH_NO_PATHCONV=1` before the command. Even then, `PATH` and `HOME` are passed in Windows form.
 - Paths printed by Windows programs (`C:\…`, `C:/…`) are not converted. You can use them as arguments as they are.
 - A Windows-style option that contains `?` or `*`, such as `/?`, can be expanded to file names as in bash (`/?` becomes `/c /d`). Quote it: `cmd /c dir '/?'`.
@@ -80,7 +85,7 @@ sudo visudo                # edits /etc/sudoers (checks the syntax)
 - The password is not asked again in that terminal for 5 minutes. `sudo -k` makes it forget.
 - To use `sudo` without a password, run `sudo visudo` and enable the `%wheel ALL=(ALL) NOPASSWD: ALL` line (the same as in Red Hat).
 - `PATH` under `sudo` is `/sbin:/bin:/usr/sbin:/usr/bin`. Call Windows programs by their path.
-- In your own home (`/home/name` = your Windows profile), in `/tmp` and on the drives (`/c/…`), you can do everything without `sudo`.
+- In your own home (`/home/name`), in `/tmp` and on the drives (`/c/…`), you can do everything without `sudo`.
 - The remaining differences from Linux are in the "Users and permissions, sudo" section of `docs/tool-differences.md`.
 
 ### Processes
@@ -115,6 +120,7 @@ sudo visudo                # edits /etc/sudoers (checks the syntax)
 - The order of `trap -p` and `kill -l` follows the Linux signal numbers.
 - `coproc`, `enable -f` (loading builtins), `enable -n` (disabling builtins) and the translation of `$"…"` are not available.
 - The locale is always UTF-8. `LANG` and `LC_*` do not change the behavior of the shell. Sorting and case conversion are based on Unicode code points.
+- When `TERM` and `COLORTERM` are not already set, the shell exports `TERM=xterm-256color` and `COLORTERM=truecolor`.
 
 ## Using Linux packages
 
@@ -140,7 +146,7 @@ sudo dnf install @development               # this form is also the same
 - "Development Tools" is about 400 packages (around 1GB) and takes time to install. When it finishes, you can compile right away with the Linux `gcc` and `make`.
 
 - Packages are installed only inside the shell's root folder (the place `/` points to, by default `%LOCALAPPDATA%\zacosh\root`). Nothing else in Windows is touched. If you delete the root folder, everything you installed is gone.
-- Installed programs appear in `/usr/bin` together with the shell tools. `/usr/bin` must be in `PATH` for them to be found by name alone.
+- Installed programs appear in `/usr/bin` together with the shell tools. Wildcards such as `/usr/bin/py*` match them too (the same in `/bin`). `/usr/bin` must be in `PATH` for them to be found by name alone.
 - The repository configuration is `/etc/yum.repos.d/*.repo`. On first use, BaseOS and AppStream of Rocky Linux 9 are added.
 - Threads and child processes inside Linux programs work: Python's `threading`, `subprocess` and `os.fork`, and GNU `make`, work. A Linux program can also start Windows programs and the shell's tools as children. A script that starts with `#!/usr/bin/env python3` is run by the installed Linux Python.
 - Signals in Linux programs work: handlers, timers (`alarm`, `setitimer`), the GNU `timeout` command, and Ctrl+C, which is delivered as `SIGINT` and raises `KeyboardInterrupt` in Python. The exit status of a program killed by a signal is `128 + signal number`, as in bash (143 for `SIGTERM`).
@@ -149,6 +155,8 @@ sudo dnf install @development               # this form is also the same
 - The install scripts of packages are run. So the certificate bundle is created and HTTPS works in Linux programs (checked with Python's `urllib`).
 - `dnf` verifies the signature (GPG) of a downloaded package with the repository's key before installing it.
 - Programs in which processes share memory or lock files, such as Python's `multiprocessing` and sqlite, also work.
+- Linux programs see `/proc` (`/proc/stat`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/<pid>/stat` and so on). It is read-only information built from what Windows reports, and the processes are Windows processes (names like `chrome.exe`). `btop` from EPEL starts and shows CPU, memory and processes. The load average is always `0.00`; there is no `/sys`, so temperatures, per-core frequency, battery and disk I/O are not shown; and network statistics are not available.
+- The terminal settings of a Linux program are applied to the console: line input or character-at-a-time (raw) input, echo, and whether Ctrl+C is a signal or a character. In raw mode keys arrive as escape sequences, as on a Unix terminal, and colors and cursor movement work. When the program exits, the console is put back as it was. A change of the window size is not reported yet (`SIGWINCH`).
 - What does not work yet: install scripts written in Lua. For details, see `docs/linux-runtime.md` and the rpm and dnf sections of `docs/tool-differences.md`.
 
 ## If something goes wrong

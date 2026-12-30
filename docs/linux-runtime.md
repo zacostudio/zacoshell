@@ -181,6 +181,18 @@ Confirmed: level, edge and one-shot of Python's `select.epoll`, `selectors` (the
 
 Not there yet: `timerfd`, `signalfd`, `inotify`, `epoll` inside `epoll`.
 
+### 2.10 Terminal
+
+The terminal settings of a Linux program (`tcsetattr`) are translated to Windows console modes. Before, they were accepted and ignored.
+
+- Line input or character-at-a-time (raw) input, echo, whether Ctrl+C is a signal or a character, and `VMIN` and `VTIME` are applied to the console.
+- In raw mode, keys arrive as escape sequences, as on a Unix terminal.
+- Output escape sequences (colors, cursor movement) are turned on for Linux programs.
+- When the program exits, the console mode is restored.
+- When `TERM` and `COLORTERM` are not already set, the shell exports `TERM=xterm-256color` and `COLORTERM=truecolor`.
+
+Not there yet: notification of a window resize (`SIGWINCH`). The terminal settings are put back when the program ends, so settings changed with a Linux `stty` program do not stay.
+
 ## 3. File system
 
 What a Linux program sees is the same virtual paths as the shell (`/c/Users/…`, `/home/user`, `/tmp`). The virtual root where packages are installed is added to this.
@@ -195,10 +207,21 @@ What a Linux program sees is the same virtual paths as the shell (`/c/Users/…`
 | Names that differ only in case | The Windows "case sensitive" attribute is turned on for directories created while installing packages |
 | Characters Windows does not accept (`:` `?` `*` and so on) | Stored after being replaced with private use area characters |
 | Hard links | NTFS hard links |
-| `/proc/self/…`, `/dev/null` `/dev/zero` `/dev/urandom` `/dev/tty`, `/etc/passwd` | Generated and shown by the translation layer |
+| `/proc`, `/dev/null` `/dev/zero` `/dev/urandom` `/dev/tty`, `/etc/passwd` | Generated and shown by the translation layer. The contents of `/proc` are described below |
 
-- Outside the virtual root (`/c/…`, home), Windows files are shown as they are. Permissions are made up by the same rules `ls` shows now.
+- Outside the virtual root (`/c/…`, `/tmp`), Windows files are shown as they are. Permissions are made up by the same rules `ls` shows now.
 - The range a Linux program can see is the same as the shell's. It is not confined, because what the user wants is "to use Windows like Linux". The signatures of downloaded packages are verified (section 5).
+
+**`/proc`.** Linux programs are shown a read-only `/proc`. It is built from what Windows reports: `/proc/stat`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/loadavg`, `/proc/version`, `/proc/filesystems`, `/proc/mounts`, `/proc/self`, and for every Windows process `/proc/<pid>/{stat,status,statm,comm,cmdline,mounts}` (plus `exe` and `cwd` for the program itself). Before, there was only `/proc/self/exe`. Confirmed with `btop` from EPEL (it starts, shows CPU, memory and processes, and quits with `q`). Differences from Linux:
+
+- The processes are Windows processes (names like `chrome.exe`). `cmdline` is only the path of the executable and never contains the arguments.
+- A process of the same Windows user is shown as the shell user (ID 1000), and anything else as `root`.
+- The load average is always `0.00` (Windows has no such value). Swap is the page file, and `Cached` is the Windows file cache.
+- Values are re-read at most once every 0.3 seconds.
+- `/proc` is visible only to Linux programs. The shell's tools (`ls /proc`, `cat /proc/meminfo`) do not see it.
+- There is no `/sys`. So temperatures, per-core frequency, battery and disk I/O are not shown. Network statistics are not available either (there is no netlink).
+
+`statfs` reports the real size and free space of the disk. A new root folder gets an `/etc/fstab` that lists `/` and the drives (programs such as `btop` read the list of disks from it).
 
 **Users and permissions.** A Linux program runs as the same user as the shell. Normally this is ID 1000, and under `sudo` (or in a shell with administrator rights) it is 0. The shell tells it through the environment variable `ZACOSH_EUID`, and the translator reads it once and keeps it in the kernel state. It carries across `fork` and `execve`, and even if the program removes the variable from its environment, the child is the same user.
 

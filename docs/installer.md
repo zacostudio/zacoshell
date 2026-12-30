@@ -21,7 +21,7 @@ On GitHub, pushing a tag such as `v0.1.9` makes the workflow (`.github/workflows
 Double-click the setup file or run it from a terminal. Administrator rights are not needed.
 
 ```
-ZacoShell 0.1.10 setup
+ZacoShell 0.1.11 setup
 
   Install to:        C:\Users\name\AppData\Local\Programs\zacosh
   Add to user PATH:  yes
@@ -73,6 +73,7 @@ Everything belongs to the current user. Machine-wide settings (`HKEY_LOCAL_MACHI
 | Registry: `Path` in `HKCU\Environment` | The install folder is appended at the end. Left as is if already present. The type of the value (`REG_EXPAND_SZ`) and the other entries are left unchanged | Only the install folder is removed |
 | Registry: `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\zacosh` | Listed in "Installed apps" (name, version, folder, uninstall command) | Deleted |
 | `%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\zacosh\zacosh.json` | Windows Terminal profile fragment. The user's `settings.json` is not touched | Deleted |
+| `%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\zacosh\zacosh.ico` | Icon of the Windows Terminal profile. Written next to the profile fragment | Deleted |
 | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\ZacoShell.lnk` | Shortcut | Deleted |
 
 The `bin` folder is not put in `PATH`, because the `find.exe` and `sort.exe` there would shadow the Windows commands of the same names. When zacosh starts, it puts that folder at the front of `PATH` only for the programs it launches itself.

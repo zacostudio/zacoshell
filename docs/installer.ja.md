@@ -21,7 +21,7 @@ GitHubでは、`v0.1.9`のようなタグをプッシュすると、ワークフ
 インストーラーをダブルクリックするか、ターミナルで実行する。管理者権限は要らない。
 
 ```
-ZacoShell 0.1.10 setup
+ZacoShell 0.1.11 setup
 
   Install to:        C:\Users\名前\AppData\Local\Programs\zacosh
   Add to user PATH:  yes
@@ -73,6 +73,7 @@ zacosh --uninstall
 | レジストリ`HKCU\Environment`の`Path` | 末尾にインストールフォルダーを追加。すでにあればそのまま。値の種類(`REG_EXPAND_SZ`)とほかの項目はそのままにする | インストールフォルダーだけを外す |
 | レジストリ`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\zacosh` | 「インストールされているアプリ」の一覧に載せる (名前、バージョン、フォルダー、アンインストールコマンド) | 消す |
 | `%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\zacosh\zacosh.json` | Windows Terminalのプロファイルのフラグメント。ユーザーの`settings.json`には触れない | 消す |
+| `%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\zacosh\zacosh.ico` | Windows Terminalのプロファイルのアイコン。プロファイルのフラグメントの隣に書く | 消す |
 | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\ZacoShell.lnk` | ショートカット | 消す |
 
 `bin`フォルダーは`PATH`に入れない。そこの`find.exe`、`sort.exe`がWindowsの同じ名前のコマンドを隠してしまうためである。zacoshは起動時に、自分が起動するプログラムに対してだけそのフォルダーを`PATH`の先頭に入れる。

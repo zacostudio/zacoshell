@@ -24,7 +24,7 @@ zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르�
 | 루트 `/`의 내용 | 실제 디렉터리 | 드라이브(`c`, `d`), `home`, `tmp`, `bin`, `usr`, `dev`, `mnt`와 zacosh 루트 폴더의 내용 | 가상 폴더다 |
 | 파일 이름의 대소문자 | 가린다 | 가리지 않는다. 다만 `rpm`과 `dnf`가 쉘의 루트 안에 만든 디렉터리에서는 가린다 | Windows 파일 시스템. 패키지에는 대소문자만 다른 이름이 들어 있다 |
 | 권한, 소유자 | 파일마다 적힌 권한 비트와 소유자 | 소유자는 경로로 정한다(시스템 폴더는 `root`, 홈과 드라이브는 사용자). 권한 비트는 읽기 전용 속성과 실행 파일 여부로 근사 | Windows에 없는 정보. 아래 "사용자와 권한, sudo" 절 |
-| 장치 파일 | `/dev` 아래의 실제 장치 | `/dev/null`, `/dev/tty`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/dev/zero`, `/dev/urandom`, `/dev/random`만 있다. 읽고 쓸 수 있지만 `ls -l /dev/zero`처럼 파일 정보를 묻는 것은 안 된다 | Windows에 없는 것을 쉘이 흉내 낸다 |
+| 장치 파일 | `/dev` 아래의 실제 장치 | `/dev/null`, `/dev/tty`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/dev/zero`, `/dev/urandom`, `/dev/random`만 있다. 읽고 쓸 수 있지만 `ls -l /dev/zero`처럼 파일 정보를 묻는 것은 안 된다. `/dev` 자체는 루트 폴더의 진짜 폴더여서 `cd /dev`가 되고 거기서 프로그램을 띄울 수 있다 | Windows에 없는 것을 쉘이 흉내 낸다 |
 | 아주 긴 줄 | 메모리가 되는 데까지 | 한 줄이 2GiB를 넘으면 `Cannot allocate memory`로 끝난다 | 도구가 쉘 안에서 돌기 때문에 메모리가 바닥나면 쉘도 끝난다. `docs/tool-audit.md` 참고 |
 | 콘솔에서 입력의 끝 | Ctrl+D | Ctrl+D, 그리고 줄 맨 앞의 Ctrl+Z와 Enter | Windows 방식도 받는다 |
 
@@ -110,8 +110,8 @@ zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르�
 | `env` | 명령 찾기 | `PATH`의 실행 파일 | 쉘과 같은 규칙. 도구와 내장 명령도 실행한다 |
 | `env` | `-S`, `--block-signal` 등 | 있음 | 없음 |
 | `which` | 출력 | 찾은 경로 | 같다. 붙여서 찾은 `.exe`는 Git Bash처럼 빼고 보여 준다 (`/usr/bin/ls`, `/c/Windows/system32/cmd`) |
-| `which` | 찾는 확장자 | 없음 | `PATHEXT`의 확장자를 붙여 본다 |
-| `realpath` | 출력 | `/`로 시작하는 경로 | 같다 (가상 경로). 같은 폴더의 이름이 여럿이면 가장 구체적인 것이다: `/c/Users/me`는 `/home/me` |
+| `which` | 찾는 확장자 | 없음 | `PATHEXT`의 확장자를 붙여 본다. 확장자 없는 파일은 Linux 프로그램(ELF)이거나 `#!`로 시작하면 찾는다 |
+| `realpath` | 출력 | `/`로 시작하는 경로 | 같다 (가상 경로). 같은 폴더의 이름이 여럿이면 가장 구체적인 것이다: `/c/Users/me/AppData/Local/Temp`는 `/tmp` |
 | `sleep` | 정밀도 | 나노초 | Windows 타이머 (약 1~15ms) |
 
 ### grep, find, xargs
@@ -198,7 +198,7 @@ Git for Windows의 도구가 Linux와 다르게 동작해서, zacosh가 Git Bash
 |---|---|---|
 | 모르는 긴 옵션 | `unknown option -- bogus` | `unrecognized option '--bogus'` |
 | `ls -l`의 그룹 | 숫자 (`197121`) | 이름 |
-| 홈과 임시 폴더 | `/c/Users/사용자`, `/tmp`(Git 설치 폴더 아래) | `/home/사용자`, `/tmp`(`%TEMP%`) |
+| 홈과 임시 폴더 | `/c/Users/사용자`, `/tmp`(Git 설치 폴더 아래) | `/home/사용자`(쉘의 루트 폴더 안), `/tmp`(`%TEMP%`) |
 | `/usr/bin`, `/bin` | Git 설치 폴더의 도구 | zacosh의 도구 폴더 |
 | `env -i 이름=값 env` | `env`를 찾지 못한다 | 된다 |
 | `ln -s` | 권한이 없으면 파일을 복사해 둔다 | 하드 링크를 먼저 해 보고 안 되면 복사한다. 없는 대상은 실패한다 (2026-12-28에 바꿈: 전에는 실패했는데, 패키지의 설치 스크립트가 `ln -s`에서 멈췄다) |
@@ -341,7 +341,7 @@ Linux의 procps를 닮게 만든 도구다. GNU의 것이 아니고 Windows에�
 
 `rpm`은 GNU 도구가 아니라 RedHat 계열의 패키지 관리자다. 쉘 안에서 Linux 패키지를 쓰려고 직접 구현했다. Linux의 rpm 4.16(RHEL 9)과 다음이 다르다.
 
-- 파일을 쉘의 루트 폴더(`/`가 가리키는 곳, 기본값 `%LOCALAPPDATA%\zacosh\root`) 안에만 쓴다. Windows의 다른 곳은 건드리지 않는다. `/home`, `/tmp`, 드라이브를 가리키는 파일은 건너뛴다.
+- 파일을 쉘의 루트 폴더(`/`가 가리키는 곳, 기본값 `%LOCALAPPDATA%\zacosh\root`) 안에만 쓴다. Windows의 다른 곳은 건드리지 않는다. `/tmp`와 드라이브를 가리키는 파일은 건너뛴다.
 - 쉘에 든 도구와 이름이 같은 프로그램(`/usr/bin/ls`, `/usr/bin/which` 등)은 설치하지 않는다. 그 이름은 쉘의 도구가 맡는다. 패키지가 필요로 하는 `/bin/sh`, `/usr/bin/bash`와 쉘 도구들은 있는 것으로 친다.
 - `/bin`, `/sbin`, `/lib`, `/lib64`는 Linux 배포판처럼 `/usr` 아래를 가리킨다. 링크가 아니라 쉘이 경로를 바꿔 준다.
 - 설치 스크립트(`%pre`, `%post`, `%preun`, `%postun`)는 zacosh가 실행한다. Linux의 rpm과 다른 점: `%post`는 패키지마다 바로가 아니라 모든 패키지를 푼 뒤에 차례로 실행한다. 실패하면 경고만 하고 설치는 그대로 둔다(`%pre`가 실패해도 같다). rpm에 든 Lua로 쓴 스크립트(`-p <lua>`, glibc 등)와 트리거(`%triggerin`, `%posttrans`)는 건너뛴다. 스크립트 하나에 2분의 제한이 있다. `--noscripts`로 끈다.
@@ -389,7 +389,7 @@ Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/et
 | 시스템 폴더 지키기 | 커널 | 도우미가 처음 뜰 때 루트 폴더(`%LOCALAPPDATA%\zacosh\root`)의 주인을 Administrators로 바꾸고, 파일마다 "그 Linux 권한이 `root` 아닌 사람에게 허락한 만큼"을 Windows 접근 권한으로 적는다. 그 뒤로는 탐색기와 Windows 프로그램도 `/etc`, `/usr`를 고치지 못하고 `/etc/shadow`를 읽지 못한다. 처음 한 번은 파일 수만큼 시간이 걸린다(`protecting the system folders (only the first time)...`) | |
 | 도우미가 뜨기 전 | | 루트 폴더가 아직 잠기지 않았다. zacosh와 Linux 프로그램은 규칙대로 막지만 Windows 프로그램은 고칠 수 있다 | 설치가 관리자 권한을 쓰지 않는다 |
 | `ZACOSH_ROOT`로 정한 다른 루트 폴더 | | 잠그지 않고 승격도 하지 않는다. `sudo`는 암호와 규칙을 그대로 따지지만 `root`는 zacosh 안에서만 `root`다 | 시험과 실험용이다. 아무 폴더의 주인을 바꾸지 않는다 |
-| 홈 | `/home/이름` | 쉘을 쓰는 사람의 홈은 Windows 프로필 폴더다(`/home/프로필폴더이름`). `useradd`로 만든 계정의 홈은 루트 폴더 안 `home/이름`이다. `userdel -r`도 Windows 프로필은 지우지 않는다 | Windows 프로그램과 같은 홈을 쓴다 |
+| 홈 | `/home/이름` | 같다. 쉘을 쓰는 사람의 홈도 `useradd`로 만든 계정의 홈처럼 루트 폴더 안 `home/이름`에 있는 보통 폴더다. Windows 사용자 폴더는 `/c/Users/이름`으로 보이고, Windows 프로그램에는 그 폴더를 `HOME`으로 알린다 | 쉘과 Linux 프로그램이 홈에 만드는 파일이 Windows 사용자 폴더에 쌓이지 않는다 |
 | `sudo`가 남기는 환경 | `env_keep`에 든 것만 | 거기에 더해 Windows가 필요로 하는 변수(`SystemRoot`, `TEMP`, `USERPROFILE`, `USERNAME`, `LOCALAPPDATA` 등)와 `ZACOSH_*`를 늘 남긴다 | 없으면 Windows 프로그램과 zacosh가 돌지 못한다 |
 | `sudo`의 `PATH` | `secure_path` | 같다. 그래서 `sudo` 아래에서는 Windows의 `PATH`에 있던 프로그램(`notepad`, `git.exe` 등)을 이름만으로 찾지 못한다. 경로로 부르거나 `sudo env "PATH=$PATH" 명령`, 또는 `/etc/sudoers`의 `secure_path`를 고친다 | Red Hat과 같게 했다 |
 | 소유자를 적는 곳 | 파일 시스템 | NTFS의 확장 속성(`$LXUID`, `$LXGID`, `$LXMOD`; WSL과 같은 이름). NTFS가 아닌 곳(FAT, 네트워크 드라이브)과 속성이 없는 파일은 경로로 정한다: 드라이브와 홈은 사용자의 것, 루트 폴더는 `root`의 것 | |

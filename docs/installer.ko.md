@@ -21,7 +21,7 @@ GitHub에서는 `v0.1.9` 같은 태그를 올리면 워크플로(`.github/workfl
 설치 파일을 두 번 누르거나 터미널에서 실행한다. 관리자 권한은 필요 없다.
 
 ```
-ZacoShell 0.1.10 setup
+ZacoShell 0.1.11 setup
 
   Install to:        C:\Users\이름\AppData\Local\Programs\zacosh
   Add to user PATH:  yes
@@ -73,6 +73,7 @@ zacosh --uninstall
 | 레지스트리 `HKCU\Environment`의 `Path` | 끝에 설치 폴더를 더함. 이미 있으면 그대로. 값의 꼴(`REG_EXPAND_SZ`)과 다른 항목은 그대로 둠 | 설치 폴더만 뺌 |
 | 레지스트리 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\zacosh` | "설치된 앱" 목록에 올림 (이름, 판, 폴더, 제거 명령) | 지움 |
 | `%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\zacosh\zacosh.json` | Windows Terminal 프로필 조각. 사용자의 `settings.json`은 건드리지 않음 | 지움 |
+| `%LOCALAPPDATA%\Microsoft\Windows Terminal\Fragments\zacosh\zacosh.ico` | Windows Terminal 프로필의 아이콘. 프로필 조각 옆에 쓴다 | 지움 |
 | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\ZacoShell.lnk` | 바로 가기 | 지움 |
 
 `bin` 폴더는 `PATH`에 넣지 않는다. 거기의 `find.exe`, `sort.exe`가 Windows의 같은 이름 명령을 가리게 되기 때문이다. zacosh는 시작할 때 자기가 띄우는 프로그램들에게만 그 폴더를 `PATH` 앞에 넣어 준다.

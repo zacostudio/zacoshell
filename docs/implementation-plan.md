@@ -53,7 +53,7 @@ Decided and deferred in S2:
 
 - Paths inside the shell are handled as virtual absolute paths that look like Linux (`/home/me`, `/c/Windows`). `pwd`, `$PWD` and `$HOME` have this form. At first Windows paths (`C:/Users/me`) were used as they are, but this changed on 2026-12-27 (section "Direction: Linux outside, Windows inside"). `\` is the escape character of shell syntax, so a path containing `\` is wrapped in quotes.
 - The environment variable `Path` is imported as the shell variable `PATH`. Windows usually writes `Path`, but scripts use `$PATH`. The format of the value stays as in Windows (separator `;`).
-- If `HOME` is missing, it is made from `USERPROFILE` and exported.
+- If `HOME` is missing or is the Windows user folder, it is set to `/home/user` inside the shell's root folder and exported (changed on 2026-12-30; before that it was made from `USERPROFILE`).
 - Environment variables that cannot be shell variable names (`ProgramFiles(x86)` and so on) are passed to child processes as they are. If several names differ only in case, only one is passed to the child.
 - Command lookup first looks in each folder for a file with the name as given, and if there is none, looks with the extensions of `PATHEXT` appended. The current directory is not searched unless it is in `PATH` (same as bash, different from `cmd.exe`).
 - How to run is decided by the extension and the first line of the file. `.exe` and `.com` are run as processes. A file whose `#!` line points to `sh`, `bash` or `zacosh`, or that has no `#!` line, is treated as a shell script and interpreted without a new process, in a new shell state that inherits only the exported variables. A `#!` line that points to another interpreter is run by finding that name in `PATH`.
@@ -72,7 +72,7 @@ The output of 86 scripts was compared with the installed bash 5.3 and matched. T
 - Pathname expansion is case-insensitive (`*.TXT` matches `a.txt`). The results are also sorted ignoring case. This matches the behavior of the Windows file system.
 - In pathname expansion only `/` is seen as the directory separator. `\` is the escape character, as in bash.
 - A pattern that matches no file stays as written, as with the bash defaults (options such as `nullglob` and `failglob` are S6).
-- `~` is `HOME`. `HOME` is made from `USERPROFILE` if it is not in the environment, and if it is, it is imported with `\` changed to `/`. `~+` is `PWD`, `~-` is `OLDPWD`. `~user` is not expanded and is left as it is.
+- `~` is `HOME`. `HOME` is set to `/home/user` if it is not in the environment or is the Windows user folder (changed on 2026-12-30), and any other value is converted and imported. `~+` is `PWD`, `~-` is `OLDPWD`. `~user` is not expanded and is left as it is.
 - Arithmetic uses 64-bit signed integers and wraps on overflow. Error messages and error tokens are the same as bash 5.3.
 - The flow on expansion errors is the same as bash: `${x:?}` ends the shell with 127, and an arithmetic error or a bad substitution discards the remaining commands on that line and continues from the next line. For this, list items in the AST carry a mark of where the line ends (`ends_line`).
 - In `r` of `${x/p/r}`, an `&` outside quotes is the matched part (the default behavior since bash 5.2). For backslashes in a value that came from a variable, only `\&` is treated specially, so a value such as `C:\dir` is not damaged.
@@ -308,7 +308,7 @@ Settled by the user (2026-12-27):
 | Item | Decision |
 |---|---|
 | Drives | `/c/Users/…` (the Git Bash way). `/mnt/c/…` and `C:/…` are also accepted as input |
-| Home | `/home/user`. In reality it is `C:\Users\user` |
+| Home | `/home/user`. At first it was `C:\Users\user`, but on 2026-12-30 it was moved inside the shell's root folder (`%LOCALAPPDATA%\zacosh\root\home\user`) |
 | Arguments passed to Windows programs | A virtual path is converted to a Windows path when passed. Environment variables such as `PATH` are also passed in Windows form |
 
 What I decided accordingly:
@@ -316,14 +316,14 @@ What I decided accordingly:
 | Virtual path | Real location |
 |---|---|
 | `/c`, `/d`, … and `/mnt/c`, … | Drives `C:\`, `D:\`, … |
-| `/home` | The parent folder of the user profile (`C:\Users`) |
+| `/home` | `home` inside the root folder (changed on 2026-12-30; before that, the parent folder of the user profile, `C:\Users`) |
 | `/tmp` | `%TEMP%` |
 | `/bin`, `/usr/bin` | The tools folder of zacosh (`bin` next to `zacosh.exe`) |
 | `/dev/null` and so on | The corresponding Windows target, as now |
 | Any other `/…` (`/etc`, `/opt`, `/var`, `/usr/local` and so on) | Under `%LOCALAPPDATA%\zacosh\root`. Created on first use |
 
 - All values inside the shell are virtual paths: `PWD`, `HOME`, `PATH` (separator `:`), and the output of `pwd`, `realpath` and `which`. Conversion to Windows paths is done only in the adapters that call Win32.
-- When showing in the reverse direction, the longest match is used: under `%TEMP%` it is `/tmp/…`, under the profile it is `/home/…`, and any other `C:\x` is `/c/x`.
+- When showing in the reverse direction, the longest match is used: under `%TEMP%` it is `/tmp/…`, under `home` in the root folder it is `/home/…`, and any other `C:\x` is `/c/x`.
 - When passing to a Windows program, an argument is converted only when the whole argument (or what follows `--option=`) is an absolute path that starts with a root of the virtual paths (`/c/`, `/home/`, `/tmp/` and so on). Windows-style options such as `/?` and `/all` are not touched. With `MSYS_NO_PATHCONV=1` or `ZACOSH_NO_PATHCONV=1` nothing is converted.
 - Scripts that start with `#!/bin/bash`, `#!/bin/sh` or `#!/usr/bin/env bash` are run by zacosh. Links named `sh` and `bash` are placed in the tools folder.
 
@@ -350,7 +350,7 @@ The user's request: `sudo` must work, and permissions follow Red Hat Linux as it
 - When the helper first starts, it locks the default root folder (owner Administrators, access rights per file). The mark of "locked" is the owner of the root folder. In a locked root folder, administrator rights are required to be `root`.
 - A root folder set with `ZACOSH_ROOT` is not locked and does not elevate (for testing).
 - `sudo` follows `env_reset` and `secure_path`. Only the variables that Windows needs are always kept.
-- The home of the person using the shell is the Windows profile, and the homes of other accounts are inside the root folder.
+- The home of the person using the shell is inside the root folder, like the homes of other accounts (changed on 2026-12-30; before that it was the Windows profile).
 - Installing and removing with `dnf`, `yum` and `rpm` is done only by `root`. Groups are read from the repository's `comps.xml`.
 
 The remaining differences are in the "Users and permissions, sudo" section of `docs/tool-differences.md`, and the audit is in `docs/tool-audit.md`.

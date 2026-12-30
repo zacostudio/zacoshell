@@ -181,6 +181,18 @@ Linux의 소켓 시스템 콜을 WinSock으로 옮긴다(`socket` `bind` `listen
 
 아직 없는 것: `timerfd`, `signalfd`, `inotify`, `epoll` 안의 `epoll`.
 
+### 2.10 터미널
+
+Linux 프로그램의 터미널 설정(`tcsetattr`)을 Windows 콘솔의 방식으로 옮긴다. 전에는 받아만 두고 아무것도 하지 않았다.
+
+- 줄 단위 입력과 글자 단위(raw) 입력, 에코, Ctrl+C를 신호로 받을지 글자로 받을지, `VMIN`·`VTIME`이 콘솔에 적용된다.
+- raw 방식에서 키는 유닉스 터미널처럼 이스케이프 열로 온다.
+- Linux 프로그램에는 출력의 이스케이프 열(색, 커서 이동)을 켠다.
+- 프로그램이 끝나면 콘솔의 방식을 원래대로 돌려놓는다.
+- 쉘은 `TERM`과 `COLORTERM`이 정해져 있지 않으면 `TERM=xterm-256color`, `COLORTERM=truecolor`를 내보낸다.
+
+아직 없는 것: 창 크기가 바뀐 것을 알리기(`SIGWINCH`). 프로그램이 끝나면 터미널 설정을 처음대로 되돌리므로, Linux 프로그램 `stty`로 바꾼 설정은 남지 않는다.
+
 ## 3. 파일 시스템
 
 Linux 프로그램이 보는 것은 쉘과 같은 가상 경로다(`/c/Users/…`, `/home/사용자`, `/tmp`). 여기에 패키지가 깔리는 가상 루트가 더해진다.
@@ -195,10 +207,21 @@ Linux 프로그램이 보는 것은 쉘과 같은 가상 경로다(`/c/Users/…
 | 대소문자만 다른 이름 | 패키지를 설치하며 만드는 디렉터리에 Windows의 "대소문자 구분" 속성을 켠다 |
 | Windows가 못 받는 글자(`:` `?` `*` 등) | 사용자 영역 글자로 바꿔 저장한다 |
 | 하드 링크 | NTFS의 하드 링크 |
-| `/proc/self/…`, `/dev/null` `/dev/zero` `/dev/urandom` `/dev/tty`, `/etc/passwd` | 번역 계층이 만들어 보여 준다 |
+| `/proc`, `/dev/null` `/dev/zero` `/dev/urandom` `/dev/tty`, `/etc/passwd` | 번역 계층이 만들어 보여 준다. `/proc`의 내용은 아래에 있다 |
 
-- 가상 루트 밖(`/c/…`, 홈)에서는 Windows의 파일을 있는 그대로 보여 준다. 권한은 지금 `ls`가 보여 주는 것과 같은 규칙으로 꾸민다.
+- 가상 루트 밖(`/c/…`, `/tmp`)에서는 Windows의 파일을 있는 그대로 보여 준다. 권한은 지금 `ls`가 보여 주는 것과 같은 규칙으로 꾸민다.
 - Linux 프로그램이 볼 수 있는 범위는 쉘과 같다. 가두지 않는다. 사용자가 원하는 것이 "Windows를 Linux처럼 쓰는 것"이기 때문이다. 내려받은 패키지는 서명을 확인한다(5절).
+
+**`/proc`.** Linux 프로그램에게 읽기 전용 `/proc`을 보여 준다. Windows가 알려 주는 값으로 만든다: `/proc/stat`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/loadavg`, `/proc/version`, `/proc/filesystems`, `/proc/mounts`, `/proc/self`, 그리고 Windows 프로세스마다 `/proc/<pid>/{stat,status,statm,comm,cmdline,mounts}`(프로그램 자신에게는 `exe`와 `cwd`도). 전에는 `/proc/self/exe`뿐이었다. EPEL의 `btop`으로 확인했다(떠서 CPU, 메모리, 프로세스를 보여 주고 `q`로 끝난다). Linux와 다른 점:
+
+- 프로세스는 Windows 프로세스다(`chrome.exe` 같은 이름). `cmdline`은 실행 파일의 경로뿐이고 인자는 들어 있지 않다.
+- 같은 Windows 사용자의 프로세스는 쉘의 사용자(번호 1000)로, 그 밖의 것은 `root`로 보인다.
+- 부하 평균은 늘 `0.00`이다(Windows에 없는 값이다). 스왑은 쪽 파일이고 `Cached`는 Windows의 파일 캐시다.
+- 값은 0.3초에 한 번까지만 다시 읽는다.
+- `/proc`은 Linux 프로그램에게만 보인다. 쉘의 도구(`ls /proc`, `cat /proc/meminfo`)에게는 보이지 않는다.
+- `/sys`가 없다. 그래서 온도, 코어별 주파수, 배터리, 디스크 입출력은 나오지 않는다. 네트워크 통계도 없다(netlink가 없다).
+
+`statfs`는 디스크의 진짜 크기와 남은 공간을 알린다. 새로 만든 루트 폴더에는 `/`와 드라이브들을 적은 `/etc/fstab`이 들어간다(`btop` 같은 프로그램이 디스크 목록을 여기서 읽는다).
 
 **사용자와 권한.** Linux 프로그램은 쉘과 같은 사용자로 돈다. 보통은 번호 1000이고 `sudo` 아래(또는 관리자 권한의 쉘)에서는 0이다. 쉘이 환경 변수 `ZACOSH_EUID`로 알리고, 번역기는 그것을 한 번 읽어 커널 상태에 둔다. `fork`와 `execve`를 건너도 이어지며, 프로그램이 환경에서 그 변수를 지워도 자식은 같은 사용자다.
 

@@ -24,7 +24,7 @@ This document collects the places where the tools built into zacosh (`ls`, `cat`
 | Contents of the root `/` | A real directory | The drives (`c`, `d`), `home`, `tmp`, `bin`, `usr`, `dev`, `mnt` and the contents of the zacosh root folder | It is a virtual folder |
 | Case of file names | Distinguished | Not distinguished. However, it is distinguished in directories that `rpm` and `dnf` create inside the shell's root | The Windows file system. Packages contain names that differ only in case |
 | Permissions, owner | Permission bits and owner recorded for each file | The owner is decided by the path (`root` for system folders, the user for the home and the drives). Permission bits are approximated from the read-only attribute and whether the file is executable | Information that Windows does not have. See the section "Users and permissions, sudo" below |
-| Device files | Real devices under `/dev` | Only `/dev/null`, `/dev/tty`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/dev/zero`, `/dev/urandom` and `/dev/random` exist. They can be read and written, but asking for file information, as in `ls -l /dev/zero`, does not work | The shell imitates what Windows does not have |
+| Device files | Real devices under `/dev` | Only `/dev/null`, `/dev/tty`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/dev/zero`, `/dev/urandom` and `/dev/random` exist. They can be read and written, but asking for file information, as in `ls -l /dev/zero`, does not work. `/dev` itself is a real folder in the root folder, so `cd /dev` works and programs can be started from there | The shell imitates what Windows does not have |
 | Very long lines | As far as memory allows | A line longer than 2GiB ends with `Cannot allocate memory` | The tools run inside the shell, so when memory runs out the shell ends too. See `docs/tool-audit.md` |
 | End of input on the console | Ctrl+D | Ctrl+D, and also Ctrl+Z at the start of a line followed by Enter | The Windows way is accepted too |
 
@@ -110,8 +110,8 @@ The column layout when writing to a terminal, the quoting of names (`'sp ace'`, 
 | `env` | Finding the command | Executables in `PATH` | Same rules as the shell. It runs tools and builtins too |
 | `env` | `-S`, `--block-signal` and so on | Present | Absent |
 | `which` | Output | The path found | Same. An `.exe` that was found by appending it is shown without it, as in Git Bash (`/usr/bin/ls`, `/c/Windows/system32/cmd`) |
-| `which` | Extensions searched | None | Tries appending the extensions in `PATHEXT` |
-| `realpath` | Output | A path that starts with `/` | Same (a virtual path). When one folder has several names, it is the most specific one: `/c/Users/me` gives `/home/me` |
+| `which` | Extensions searched | None | Tries appending the extensions in `PATHEXT`. A file without an extension is found when it is a Linux program (ELF) or starts with `#!` |
+| `realpath` | Output | A path that starts with `/` | Same (a virtual path). When one folder has several names, it is the most specific one: `/c/Users/me/AppData/Local/Temp` gives `/tmp` |
 | `sleep` | Precision | Nanoseconds | The Windows timer (about 1 to 15ms) |
 
 ### grep, find, xargs
@@ -198,7 +198,7 @@ These are the places where zacosh looks different from Git Bash because the tool
 |---|---|---|
 | Unknown long option | `unknown option -- bogus` | `unrecognized option '--bogus'` |
 | Group in `ls -l` | A number (`197121`) | A name |
-| Home and temporary folder | `/c/Users/user`, `/tmp` (under the Git installation folder) | `/home/user`, `/tmp` (`%TEMP%`) |
+| Home and temporary folder | `/c/Users/user`, `/tmp` (under the Git installation folder) | `/home/user` (inside the shell's root folder), `/tmp` (`%TEMP%`) |
 | `/usr/bin`, `/bin` | The tools in the Git installation folder | The zacosh tool folder |
 | `env -i name=value env` | Cannot find `env` | Works |
 | `ln -s` | Without the rights, leaves a copy of the file | Tries a hard link first and copies if that fails. A missing target fails (changed on 2026-12-28: it used to fail, and the install scripts of packages stopped at `ln -s`) |
@@ -341,7 +341,7 @@ A tool made to resemble procps on Linux. It is not a GNU tool, and it fills in o
 
 `rpm` is not a GNU tool but the package manager of the RedHat family. It is implemented from scratch so that Linux packages can be used inside the shell. It differs from rpm 4.16 on Linux (RHEL 9) as follows.
 
-- Files are written only inside the shell's root folder (where `/` points, `%LOCALAPPDATA%\zacosh\root` by default). Nothing else in Windows is touched. Files that point into `/home`, `/tmp` or a drive are skipped.
+- Files are written only inside the shell's root folder (where `/` points, `%LOCALAPPDATA%\zacosh\root` by default). Nothing else in Windows is touched. Files that point into `/tmp` or a drive are skipped.
 - Programs with the same name as a tool built into the shell (`/usr/bin/ls`, `/usr/bin/which` and so on) are not installed. Those names are served by the shell's tools. `/bin/sh`, `/usr/bin/bash` and the shell tools that packages require are counted as present.
 - `/bin`, `/sbin`, `/lib` and `/lib64` point under `/usr`, as in Linux distributions. They are not links; the shell rewrites the path.
 - Install scripts (`%pre`, `%post`, `%preun`, `%postun`) are run by zacosh. Differences from rpm on Linux: `%post` is not run right after each package but in order after all packages are unpacked. If one fails, there is only a warning and the installation is left as it is (the same when `%pre` fails). Scripts written in the Lua built into rpm (`-p <lua>`, glibc and so on) and triggers (`%triggerin`, `%posttrans`) are skipped. Each script has a 2-minute limit. `--noscripts` turns them off.
@@ -389,7 +389,7 @@ The remaining differences are as follows.
 | Protecting the system folders | The kernel | When the helper first starts, it changes the owner of the root folder (`%LOCALAPPDATA%\zacosh\root`) to Administrators and writes, for each file, "as much as its Linux permissions allow to someone who is not `root`" as Windows access rights. After that, Explorer and Windows programs cannot modify `/etc` and `/usr` either, and cannot read `/etc/shadow`. The first time only, it takes time in proportion to the number of files (`protecting the system folders (only the first time)...`) | |
 | Before the helper starts | | The root folder is not locked yet. zacosh and Linux programs block according to the rules, but Windows programs can modify it | The installation does not use administrator rights |
 | Another root folder set with `ZACOSH_ROOT` | | It is not locked and there is no elevation. `sudo` checks the password and the rules as usual, but `root` is `root` only inside zacosh | It is for testing and experiments. The owner of an arbitrary folder is not changed |
-| Home | `/home/name` | The home of the person using the shell is the Windows profile folder (`/home/profilefoldername`). The home of an account made with `useradd` is `home/name` inside the root folder. Even `userdel -r` does not remove a Windows profile | The same home as Windows programs is used |
+| Home | `/home/name` | Same. The home of the person using the shell is an ordinary folder at `home/name` inside the root folder, like the home of an account made with `useradd`. The Windows user folder is shown as `/c/Users/name`, and Windows programs are told that folder as `HOME` | Files that the shell and Linux programs create in the home do not pile up in the Windows user folder |
 | Environment that `sudo` keeps | Only what is in `env_keep` | In addition to that, the variables Windows needs (`SystemRoot`, `TEMP`, `USERPROFILE`, `USERNAME`, `LOCALAPPDATA` and so on) and `ZACOSH_*` are always kept | Without them Windows programs and zacosh cannot run |
 | `PATH` of `sudo` | `secure_path` | Same. So under `sudo`, programs that were in the Windows `PATH` (`notepad`, `git.exe` and so on) cannot be found by name alone. Call them by path, or use `sudo env "PATH=$PATH" command`, or edit `secure_path` in `/etc/sudoers` | Made the same as Red Hat |
 | Where the owner is recorded | The file system | NTFS extended attributes (`$LXUID`, `$LXGID`, `$LXMOD`; the same names as WSL). Places that are not NTFS (FAT, network drives) and files without the attributes are decided by the path: the drives and the home belong to the user, the root folder to `root` | |

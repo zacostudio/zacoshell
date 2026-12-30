@@ -24,7 +24,7 @@ zacoshに含まれるツール(`ls`、`cat`、`sort`など)が、LinuxのGNUツ�
 | ルート`/`の内容 | 実際のディレクトリ | ドライブ(`c`、`d`)、`home`、`tmp`、`bin`、`usr`、`dev`、`mnt`とzacoshのルートフォルダーの内容 | 仮想フォルダーである |
 | ファイル名の大文字と小文字 | 区別する | 区別しない。ただし`rpm`と`dnf`がシェルのルートの中に作ったディレクトリでは区別する | Windowsのファイルシステム。パッケージには大文字と小文字だけが異なる名前が入っている |
 | 権限、所有者 | ファイルごとに記録された権限ビットと所有者 | 所有者はパスで決める(システムフォルダーは`root`、ホームとドライブはユーザー)。権限ビットは読み取り専用属性と実行ファイルかどうかで近似 | Windowsにない情報。下の「ユーザーと権限、sudo」の節 |
-| デバイスファイル | `/dev`の下の実際のデバイス | `/dev/null`、`/dev/tty`、`/dev/stdin`、`/dev/stdout`、`/dev/stderr`、`/dev/fd/N`、`/dev/zero`、`/dev/urandom`、`/dev/random`だけがある。読み書きはできるが、`ls -l /dev/zero`のようにファイル情報を問い合わせることはできない | Windowsにないものをシェルが模倣する |
+| デバイスファイル | `/dev`の下の実際のデバイス | `/dev/null`、`/dev/tty`、`/dev/stdin`、`/dev/stdout`、`/dev/stderr`、`/dev/fd/N`、`/dev/zero`、`/dev/urandom`、`/dev/random`だけがある。読み書きはできるが、`ls -l /dev/zero`のようにファイル情報を問い合わせることはできない。`/dev`自体はルートフォルダーの本物のフォルダーなので、`cd /dev`ができ、そこからプログラムを起動できる | Windowsにないものをシェルが模倣する |
 | 非常に長い行 | メモリが許す限り | 1行が2GiBを超えると`Cannot allocate memory`で終了する | ツールがシェルの中で動くため、メモリが尽きるとシェルも終了する。`docs/tool-audit.md`を参照 |
 | コンソールでの入力の終わり | Ctrl+D | Ctrl+D、および行頭のCtrl+ZとEnter | Windowsの方式も受け付ける |
 
@@ -110,8 +110,8 @@ zacoshに含まれるツール(`ls`、`cat`、`sort`など)が、LinuxのGNUツ�
 | `env` | コマンドの検索 | `PATH`の実行ファイル | シェルと同じ規則。ツールと組み込みコマンドも実行する |
 | `env` | `-S`、`--block-signal`など | あり | なし |
 | `which` | 出力 | 見つけたパス | 同じ。付け足して見つけた`.exe`はGit Bashのように取り除いて表示する (`/usr/bin/ls`、`/c/Windows/system32/cmd`) |
-| `which` | 探す拡張子 | なし | `PATHEXT`の拡張子を付けて試す |
-| `realpath` | 出力 | `/`で始まるパス | 同じ (仮想パス)。同じフォルダーの名前が複数あれば最も具体的なものである: `/c/Users/me`は`/home/me` |
+| `which` | 探す拡張子 | なし | `PATHEXT`の拡張子を付けて試す。拡張子のないファイルは、Linuxプログラム(ELF)であるか`#!`で始まれば見つける |
+| `realpath` | 出力 | `/`で始まるパス | 同じ (仮想パス)。同じフォルダーの名前が複数あれば最も具体的なものである: `/c/Users/me/AppData/Local/Temp`は`/tmp` |
 | `sleep` | 精度 | ナノ秒 | Windowsのタイマー (約1~15ms) |
 
 ### grep, find, xargs
@@ -198,7 +198,7 @@ Git for WindowsのツールがLinuxと異なる動作をするため、zacoshが
 |---|---|---|
 | 知らない長いオプション | `unknown option -- bogus` | `unrecognized option '--bogus'` |
 | `ls -l`のグループ | 数字 (`197121`) | 名前 |
-| ホームと一時フォルダー | `/c/Users/ユーザー`、`/tmp`(Gitのインストールフォルダーの下) | `/home/ユーザー`、`/tmp`(`%TEMP%`) |
+| ホームと一時フォルダー | `/c/Users/ユーザー`、`/tmp`(Gitのインストールフォルダーの下) | `/home/ユーザー`(シェルのルートフォルダーの中)、`/tmp`(`%TEMP%`) |
 | `/usr/bin`、`/bin` | Gitのインストールフォルダーのツール | zacoshのツールフォルダー |
 | `env -i 名前=値 env` | `env`を見つけられない | できる |
 | `ln -s` | 権限がなければファイルをコピーしておく | ハードリンクを先に試し、できなければコピーする。存在しないリンク先は失敗する (2026-12-28に変更: 以前は失敗していたが、パッケージのインストールスクリプトが`ln -s`で止まった) |
@@ -341,7 +341,7 @@ Linuxのprocpsに似せて作ったツールである。GNUのものではなく
 
 `rpm`はGNUツールではなく、RedHat系のパッケージマネージャーである。シェルの中でLinuxパッケージを使うために自前で実装した。Linuxのrpm 4.16(RHEL 9)と次の点が異なる。
 
-- ファイルをシェルのルートフォルダー(`/`が指す場所、既定値`%LOCALAPPDATA%\zacosh\root`)の中にだけ書く。Windowsの他の場所には触れない。`/home`、`/tmp`、ドライブを指すファイルはスキップする。
+- ファイルをシェルのルートフォルダー(`/`が指す場所、既定値`%LOCALAPPDATA%\zacosh\root`)の中にだけ書く。Windowsの他の場所には触れない。`/tmp`とドライブを指すファイルはスキップする。
 - シェルに含まれるツールと同じ名前のプログラム(`/usr/bin/ls`、`/usr/bin/which`など)はインストールしない。その名前はシェルのツールが担当する。パッケージが必要とする`/bin/sh`、`/usr/bin/bash`とシェルのツールは、あるものとして扱う。
 - `/bin`、`/sbin`、`/lib`、`/lib64`はLinuxディストリビューションのように`/usr`の下を指す。リンクではなく、シェルがパスを変換する。
 - インストールスクリプト(`%pre`、`%post`、`%preun`、`%postun`)はzacoshが実行する。Linuxのrpmと異なる点: `%post`はパッケージごとにすぐではなく、すべてのパッケージを展開した後に順に実行する。失敗しても警告するだけで、インストールはそのままにする(`%pre`が失敗しても同じ)。rpmに内蔵されたLuaで書かれたスクリプト(`-p <lua>`、glibcなど)とトリガー(`%triggerin`、`%posttrans`)はスキップする。スクリプト1つにつき2分の制限がある。`--noscripts`で無効にする。
@@ -389,7 +389,7 @@ Red Hat Enterprise Linux 9と同じになるように作った。アカウント
 | システムフォルダーの保護 | カーネル | ヘルパーが初めて起動するときに、ルートフォルダー(`%LOCALAPPDATA%\zacosh\root`)の所有者をAdministratorsに変更し、ファイルごとに「そのLinux権限が`root`でない人に許可した分」をWindowsのアクセス権限として書き込む。それ以降はエクスプローラーとWindowsプログラムも`/etc`、`/usr`を変更できず、`/etc/shadow`を読めない。最初の1回はファイル数に応じた時間がかかる(`protecting the system folders (only the first time)...`) | |
 | ヘルパーが起動する前 | | ルートフォルダーがまだロックされていない。zacoshとLinuxプログラムはルールどおりに防ぐが、Windowsプログラムは変更できる | インストールが管理者権限を使わない |
 | `ZACOSH_ROOT`で指定した別のルートフォルダー | | ロックせず、昇格もしない。`sudo`はパスワードとルールをそのまま確認するが、`root`はzacoshの中でだけ`root`である | テストと実験用である。任意のフォルダーの所有者を変更することはない |
-| ホーム | `/home/名前` | シェルを使う人のホームはWindowsのプロファイルフォルダーである(`/home/プロファイルフォルダー名`)。`useradd`で作ったアカウントのホームはルートフォルダーの中の`home/名前`である。`userdel -r`もWindowsのプロファイルは削除しない | Windowsプログラムと同じホームを使う |
+| ホーム | `/home/名前` | 同じ。シェルを使う人のホームも、`useradd`で作ったアカウントのホームと同じく、ルートフォルダーの中の`home/名前`にある普通のフォルダーである。Windowsのユーザーフォルダーは`/c/Users/名前`として見え、Windowsプログラムにはそのフォルダーを`HOME`として知らせる | シェルとLinuxプログラムがホームに作るファイルがWindowsのユーザーフォルダーにたまらない |
 | `sudo`が残す環境 | `env_keep`に含まれるものだけ | それに加えて、Windowsが必要とする変数(`SystemRoot`、`TEMP`、`USERPROFILE`、`USERNAME`、`LOCALAPPDATA`など)と`ZACOSH_*`を常に残す | なければWindowsプログラムとzacoshが動かない |
 | `sudo`の`PATH` | `secure_path` | 同じ。そのため`sudo`の下では、Windowsの`PATH`にあったプログラム(`notepad`、`git.exe`など)を名前だけでは見つけられない。パスで呼ぶか、`sudo env "PATH=$PATH" コマンド`、または`/etc/sudoers`の`secure_path`を修正する | Red Hatと同じにした |
 | 所有者を記録する場所 | ファイルシステム | NTFSの拡張属性(`$LXUID`、`$LXGID`、`$LXMOD`; WSLと同じ名前)。NTFSでない場所(FAT、ネットワークドライブ)と属性のないファイルはパスで決める: ドライブとホームはユーザーのもの、ルートフォルダーは`root`のもの | |

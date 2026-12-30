@@ -28,8 +28,8 @@ Windows Terminal의 프로필에 명령줄로 `C:\…\build\zacosh.exe -l`을 �
 ### 경로와 파일
 
 - 경로는 Linux처럼 보인다. 홈은 `/home/사용자`, 임시 폴더는 `/tmp`, 드라이브는 `/c` `/d`다. 실제로는 Windows의 폴더이고 Windows는 바뀌지 않는다. 아래 "Linux처럼 보이는 경로"에 배치가 있다. Windows 경로(`C:/Users/me`, 따옴표 안의 `'C:\Users\me'`)도 어디서나 받는다.
-- `PATH`는 Linux처럼 `:`로 구분한다(`/usr/bin:/c/Windows/System32`). Windows 프로그램에는 `;`로 구분한 Windows 꼴로 넘어간다. 명령을 찾을 때 `PATHEXT`의 확장자(`.exe`, `.cmd` 등)를 붙여 본다. `which git`과 `command -v git`은 붙인 `.exe`를 빼고 보여 주며(`/c/Program Files/Git/cmd/git`) 그 이름으로도 실행된다. 파일 이름은 대소문자를 가리지 않는다.
-- `/dev/null`은 `NUL`, `/dev/tty`는 콘솔, `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N`은 쉘의 해당 fd로 바꿔 연다. `/proc`과 그 밖의 장치 파일은 없다.
+- `PATH`는 Linux처럼 `:`로 구분한다(`/usr/bin:/c/Windows/System32`). Windows 프로그램에는 `;`로 구분한 Windows 꼴로 넘어간다. 명령을 찾을 때 `PATHEXT`의 확장자(`.exe`, `.cmd` 등)를 붙여 본다. `which git`과 `command -v git`은 붙인 `.exe`를 빼고 보여 주며(`/c/Program Files/Git/cmd/git`) 그 이름으로도 실행된다. 확장자 없는 파일은 Linux 프로그램(ELF)이거나 `#!`로 시작하면 `which`가 찾는다. 파일 이름은 대소문자를 가리지 않는다.
+- `/dev/null`은 `NUL`, `/dev/tty`는 콘솔, `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N`은 쉘의 해당 fd로 바꿔 연다. 그 밖의 장치 파일은 없다. `/dev` 자체는 루트 폴더에 있는 진짜 폴더여서 `cd /dev`가 되고 거기서 프로그램을 띄울 수 있다. `/proc`은 Linux 프로그램에게만 보이고 쉘과 쉘의 도구(`ls /proc`, `cat /proc/meminfo`)에게는 없다.
 - 실행 권한 비트가 없다. `[ -x 파일 ]`은 실행할 수 있는 확장자이거나 `#!`로 시작하는 파일이면 참이다. `umask`는 값을 기억만 한다. `ulimit`은 언제나 `unlimited`이고 바꾸는 요청은 받아만 둔다.
 - 줄 끝의 CR: 스크립트의 CRLF 줄 끝은 LF처럼 읽는다. `read`와 명령 치환도 줄 끝의 CR을 버린다. 그래서 Windows 편집기로 쓴 스크립트와 Windows 프로그램의 출력이 그대로 돈다.
 
@@ -44,15 +44,20 @@ zacosh 안에서 경로는 Linux처럼 보이고, 실제로는 Windows의 폴더
 | zacosh 안의 경로 | 실제 위치 |
 |---|---|
 | `/c/…`, `/d/…` (`/mnt/c/…`도 같다) | 드라이브 `C:\`, `D:\` |
-| `/home/사용자` (`~`, `$HOME`) | `C:\Users\사용자` |
+| `/home/사용자` (`~`, `$HOME`) | `%LOCALAPPDATA%\zacosh\root\home\사용자` (루트 폴더 안. `/root`도 그 안의 `root`다) |
 | `/tmp` | `%TEMP%` |
 | `/bin`, `/usr/bin` | zacosh의 도구 폴더 (`zacosh.exe` 옆의 `bin`) |
 | `/etc`, `/opt`, `/var`, `/usr/local` 등 그 밖의 `/…` | `%LOCALAPPDATA%\zacosh\root` 아래 (`ZACOSH_ROOT`로 바꿀 수 있다) |
 
-- `pwd`, `$PWD`, 프롬프트, `realpath`, `which`가 모두 이 꼴로 보여 준다. 같은 폴더를 가리키는 이름이 여럿이면 가장 구체적인 것을 쓴다: `C:\Users\me\AppData\Local\Temp`는 `/tmp`, `C:\Users\me`는 `/home/me`, 그 밖의 `C:\x`는 `/c/x`다.
+- `pwd`, `$PWD`, 프롬프트, `realpath`, `which`가 모두 이 꼴로 보여 준다. 같은 폴더를 가리키는 이름이 여럿이면 가장 구체적인 것을 쓴다: `C:\Users\me\AppData\Local\Temp`는 `/tmp`, `C:\Users\me\AppData\Local\zacosh\root\home\me`는 `/home/me`, 그 밖의 `C:\x`는 `/c/x`다. Windows 사용자 폴더 `C:\Users\me`는 `/c/Users/me`로 보인다.
+- 홈은 쉘의 루트 폴더 안에 있다. 쉘과 Linux 프로그램이 홈에 만드는 파일(`.bashrc`, `.bash_history`, `.config` 등)이 Windows 사용자 폴더에 쌓이지 않게 하려는 것이다. Windows 사용자 폴더는 `/c/Users/사용자`로 간다.
+- Windows 프로그램(`git`, `python`, `cmd` 등)에는 `HOME`으로 Windows 사용자 폴더를 알린다. 그래서 `git`은 전처럼 자기 `.gitconfig`를 찾는다. `HOME`이 쉘의 홈일 때만 그렇고, 다른 값으로 정했으면 그 값을 바꿔 넘긴다. Linux 프로그램과 쉘의 도구는 `/home/사용자`를 받는다.
+- 쉘이 물려받은 `HOME`이 Windows 사용자 폴더가 아니면(시험이나 다른 도구가 정한 값) 그 값을 그대로 쓴다. 대화형 쉘이 Windows 사용자 폴더에서 시작하면(Windows Terminal과 시작 메뉴가 그렇게 띄운다) 홈에서 시작한다.
+- 홈에 `.bashrc`, `.bash_profile`, `.profile`이 하나도 없으면 쉘이 `/etc/skel`의 파일들을 홈에 넣는다(`/root`와 사용자의 홈 모두). `/etc/skel`에는 `.profile`도 있다.
+- 전부터 설치해 쓰던 경우: `/etc/passwd`에서 번호 1000의 줄이 `/home/사용자`로 고쳐진다. Windows 사용자 폴더에 이미 만들어진 파일(`.bash_history` 등)은 그 자리에 남고 옮겨지지 않는다.
 - `#!/bin/bash`, `#!/bin/sh`, `#!/usr/bin/env bash`로 시작하는 스크립트는 zacosh가 실행한다. `sh -c '…'`, `bash 스크립트`도 zacosh다(도구 폴더의 `sh.exe`, `bash.exe`).
 - zacosh에 든 도구는 `/usr/bin`의 파일로 보인다: `type ls`는 `ls is /usr/bin/ls`, `[ -x /usr/bin/env ]`는 참이다.
-- Windows 프로그램(`git`, `python`, `cmd` 등)을 실행할 때는 인자와 환경 변수에 든 이 경로들이 Windows 경로로 바뀌어 넘어간다: `notepad /home/me/a.txt`는 `C:\Users\me\a.txt`를 연다. 바뀌는 것은 인자 전체(또는 `--옵션=` 뒤)가 `/c/…`, `/home/…`, `/tmp/…`, `/usr/bin/…`, `/etc/…`처럼 알려진 뿌리로 시작할 때뿐이다. `/c`, `/all` 같은 Windows식 옵션과 `/api/v1` 같은 값은 그대로다.
+- Windows 프로그램(`git`, `python`, `cmd` 등)을 실행할 때는 인자와 환경 변수에 든 이 경로들이 Windows 경로로 바뀌어 넘어간다: `notepad /home/me/a.txt`는 `C:\Users\me\AppData\Local\zacosh\root\home\me\a.txt`를 연다. 바뀌는 것은 인자 전체(또는 `--옵션=` 뒤)가 `/c/…`, `/home/…`, `/tmp/…`, `/usr/bin/…`, `/etc/…`처럼 알려진 뿌리로 시작할 때뿐이다. `/c`, `/all` 같은 Windows식 옵션과 `/api/v1` 같은 값은 그대로다.
 - 바뀌지 않게 하려면 명령 앞에 `MSYS_NO_PATHCONV=1`(Git Bash와 같은 이름)이나 `ZACOSH_NO_PATHCONV=1`을 둔다. 이때도 `PATH`와 `HOME`은 Windows 꼴로 넘어간다.
 - Windows 프로그램이 출력한 경로(`C:\…`, `C:/…`)는 바꾸지 않는다. 그대로 인자로 써도 된다.
 - `/?`처럼 `?`나 `*`가 든 Windows식 옵션은 bash에서처럼 파일 이름으로 확장될 수 있다(`/?`는 `/c /d`가 된다). 따옴표로 감싼다: `cmd /c dir '/?'`.
@@ -80,7 +85,7 @@ sudo visudo                # /etc/sudoers를 고친다 (문법을 검사한다)
 - 암호는 5분 동안 그 터미널에서 다시 묻지 않는다. `sudo -k`로 잊게 한다.
 - 암호 없이 쓰려면 `sudo visudo`로 `%wheel ALL=(ALL) NOPASSWD: ALL` 줄을 살린다 (Red Hat과 같다).
 - `sudo` 아래의 `PATH`는 `/sbin:/bin:/usr/sbin:/usr/bin`이다. Windows 프로그램은 경로로 부른다.
-- 자기 홈(`/home/이름` = Windows 프로필), `/tmp`, 드라이브(`/c/…`)에서는 `sudo` 없이 다 한다.
+- 자기 홈(`/home/이름`), `/tmp`, 드라이브(`/c/…`)에서는 `sudo` 없이 다 한다.
 - Linux와 남은 차이는 `docs/tool-differences.md`의 "사용자와 권한, sudo" 절에 있다.
 
 ### 프로세스
@@ -115,6 +120,7 @@ sudo visudo                # /etc/sudoers를 고친다 (문법을 검사한다)
 - `trap -p`와 `kill -l`의 순서는 Linux의 신호 번호를 따른다.
 - `coproc`, `enable -f`(내장 명령 불러오기), `enable -n`(내장 명령 끄기), `$"…"`의 번역은 없다.
 - 로캘은 언제나 UTF-8이다. `LANG`과 `LC_*`는 쉘의 동작을 바꾸지 않는다. 정렬과 대소문자 변환은 유니코드 코드 포인트 기준이다.
+- `TERM`과 `COLORTERM`이 정해져 있지 않으면 쉘이 `TERM=xterm-256color`, `COLORTERM=truecolor`를 내보낸다.
 
 ## Linux 패키지 쓰기
 
@@ -140,7 +146,7 @@ sudo dnf install @development               # 이렇게 써도 같다
 - "Development Tools"는 패키지 약 400개(1GB쯤)이고 설치에 시간이 걸린다. 끝나면 Linux의 `gcc`와 `make`로 바로 컴파일한다.
 
 - 패키지는 쉘의 루트 폴더(`/`가 가리키는 곳, 기본값 `%LOCALAPPDATA%\zacosh\root`) 안에만 설치된다. Windows의 다른 곳은 건드리지 않는다. 루트 폴더를 지우면 설치한 것이 모두 사라진다.
-- 설치한 프로그램은 `/usr/bin`에 쉘 도구와 함께 보인다. `PATH`에 `/usr/bin`이 있어야 이름만으로 찾는다.
+- 설치한 프로그램은 `/usr/bin`에 쉘 도구와 함께 보인다. `/usr/bin/py*` 같은 와일드카드에도 걸린다(`/bin`도 같다). `PATH`에 `/usr/bin`이 있어야 이름만으로 찾는다.
 - 저장소 설정은 `/etc/yum.repos.d/*.repo`다. 처음 쓸 때 Rocky Linux 9의 BaseOS와 AppStream이 들어간다.
 - Linux 프로그램 안의 스레드와 자식 프로세스가 된다: 파이썬의 `threading`·`subprocess`·`os.fork`, GNU `make`가 동작한다. 자식으로 Windows 프로그램과 쉘의 도구를 띄워도 된다. `#!/usr/bin/env python3`로 시작하는 스크립트는 설치한 Linux 파이썬으로 실행된다.
 - Linux 프로그램의 신호가 된다: 처리기, 타이머(`alarm`, `setitimer`), GNU `timeout` 명령, Ctrl+C가 `SIGINT`로 전해져 파이썬의 `KeyboardInterrupt`가 난다. 신호로 죽은 프로그램의 종료 상태는 bash처럼 `128 + 신호 번호`다(`SIGTERM`이면 143).
@@ -149,6 +155,8 @@ sudo dnf install @development               # 이렇게 써도 같다
 - 패키지의 설치 스크립트를 실행한다. 그래서 인증서 묶음이 만들어지고 Linux 프로그램의 HTTPS가 된다(파이썬 `urllib`로 확인).
 - `dnf`는 받은 패키지의 서명(GPG)을 저장소의 키로 확인한 뒤에 설치한다.
 - 파이썬 `multiprocessing`, sqlite처럼 프로세스끼리 메모리를 함께 보거나 파일을 잠그는 프로그램도 된다.
+- Linux 프로그램은 `/proc`을 본다(`/proc/stat`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/<pid>/stat` 등). Windows가 알려 주는 값으로 만든 읽기 전용 정보이고, 프로세스는 Windows 프로세스다(`chrome.exe` 같은 이름). EPEL의 `btop`이 떠서 CPU, 메모리, 프로세스를 보여 준다. 부하 평균은 늘 `0.00`이고, `/sys`가 없어 온도, 코어별 주파수, 배터리, 디스크 입출력은 나오지 않으며, 네트워크 통계도 없다.
+- Linux 프로그램의 터미널 설정이 콘솔에 적용된다: 줄 단위 입력과 글자 단위(raw) 입력, 에코, Ctrl+C를 신호로 받을지 글자로 받을지. raw 방식에서 키는 유닉스 터미널처럼 이스케이프 열로 오고, 색과 커서 이동이 된다. 프로그램이 끝나면 콘솔은 원래대로 돌아간다. 창 크기가 바뀐 것은 아직 알리지 않는다(`SIGWINCH`).
 - 아직 안 되는 것: Lua로 쓴 설치 스크립트. 자세한 것은 `docs/linux-runtime.md`와 `docs/tool-differences.md`의 rpm, dnf 절에 있다.
 
 ## 문제가 생기면

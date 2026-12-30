@@ -28,8 +28,8 @@ Windows Terminal のプロファイルにコマンドラインとして `C:\…\
 ### パスとファイル
 
 - パスは Linux のように見える。ホームは `/home/ユーザー`、一時フォルダは `/tmp`、ドライブは `/c` `/d` である。実際には Windows のフォルダであり、Windows は変わらない。下の「Linux のように見えるパス」に配置がある。Windows のパス(`C:/Users/me`、引用符の中の `'C:\Users\me'`)もどこでも受け付ける。
-- `PATH` は Linux のように `:` で区切る(`/usr/bin:/c/Windows/System32`)。Windows のプログラムには `;` で区切った Windows の形で渡される。コマンドを探すときは `PATHEXT` の拡張子(`.exe`、`.cmd` など)を付けて試す。`which git` と `command -v git` は付けた `.exe` を除いて表示し(`/c/Program Files/Git/cmd/git`)、その名前でも実行できる。ファイル名は大文字と小文字を区別しない。
-- `/dev/null` は `NUL`、`/dev/tty` はコンソール、`/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N` はシェルの該当する fd に置き換えて開く。`/proc` とそのほかのデバイスファイルはない。
+- `PATH` は Linux のように `:` で区切る(`/usr/bin:/c/Windows/System32`)。Windows のプログラムには `;` で区切った Windows の形で渡される。コマンドを探すときは `PATHEXT` の拡張子(`.exe`、`.cmd` など)を付けて試す。`which git` と `command -v git` は付けた `.exe` を除いて表示し(`/c/Program Files/Git/cmd/git`)、その名前でも実行できる。拡張子のないファイルは、Linux プログラム(ELF)であるか `#!` で始まれば `which` が見つける。ファイル名は大文字と小文字を区別しない。
+- `/dev/null` は `NUL`、`/dev/tty` はコンソール、`/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N` はシェルの該当する fd に置き換えて開く。そのほかのデバイスファイルはない。`/dev` 自体はルートフォルダにある本物のフォルダなので、`cd /dev` ができ、そこからプログラムを起動できる。`/proc` は Linux プログラムにだけ見え、シェルとシェルのツール(`ls /proc`、`cat /proc/meminfo`)にはない。
 - 実行権限ビットがない。`[ -x ファイル ]` は、実行できる拡張子であるか `#!` で始まるファイルであれば真である。`umask` は値を覚えるだけである。`ulimit` は常に `unlimited` で、変更の要求は受け取るだけである。
 - 行末の CR: スクリプトの CRLF の行末は LF のように読む。`read` とコマンド置換も行末の CR を捨てる。そのため、Windows のエディタで書いたスクリプトと Windows のプログラムの出力がそのまま動く。
 
@@ -44,15 +44,20 @@ zacosh の中でパスは Linux のように見え、実際には Windows のフ
 | zacosh の中のパス | 実際の場所 |
 |---|---|
 | `/c/…`、`/d/…` (`/mnt/c/…` も同じ) | ドライブ `C:\`、`D:\` |
-| `/home/ユーザー` (`~`、`$HOME`) | `C:\Users\ユーザー` |
+| `/home/ユーザー` (`~`、`$HOME`) | `%LOCALAPPDATA%\zacosh\root\home\ユーザー` (ルートフォルダの中。`/root` もその中の `root` である) |
 | `/tmp` | `%TEMP%` |
 | `/bin`、`/usr/bin` | zacosh のツールフォルダ (`zacosh.exe` の隣の `bin`) |
 | `/etc`、`/opt`、`/var`、`/usr/local` などそのほかの `/…` | `%LOCALAPPDATA%\zacosh\root` の下 (`ZACOSH_ROOT` で変えられる) |
 
-- `pwd`、`$PWD`、プロンプト、`realpath`、`which` がすべてこの形で表示する。同じフォルダを指す名前が複数あれば、最も具体的なものを使う: `C:\Users\me\AppData\Local\Temp` は `/tmp`、`C:\Users\me` は `/home/me`、そのほかの `C:\x` は `/c/x` である。
+- `pwd`、`$PWD`、プロンプト、`realpath`、`which` がすべてこの形で表示する。同じフォルダを指す名前が複数あれば、最も具体的なものを使う: `C:\Users\me\AppData\Local\Temp` は `/tmp`、`C:\Users\me\AppData\Local\zacosh\root\home\me` は `/home/me`、そのほかの `C:\x` は `/c/x` である。Windows のユーザーフォルダ `C:\Users\me` は `/c/Users/me` と表示される。
+- ホームはシェルのルートフォルダの中にある。シェルと Linux プログラムがホームに作るファイル(`.bashrc`、`.bash_history`、`.config` など)が Windows のユーザーフォルダにたまらないようにするためである。Windows のユーザーフォルダには `/c/Users/ユーザー` で行く。
+- Windows のプログラム(`git`、`python`、`cmd` など)には、`HOME` として Windows のユーザーフォルダを知らせる。そのため `git` は以前のように自分の `.gitconfig` を見つける。`HOME` がシェルのホームであるときだけそうなり、ほかの値に設定していれば、その値を変換して渡す。Linux プログラムとシェルのツールは `/home/ユーザー` を受け取る。
+- シェルが引き継いだ `HOME` が Windows のユーザーフォルダでなければ(テストやほかのツールが設定した値)、その値をそのまま使う。対話型のシェルが Windows のユーザーフォルダで起動されると(Windows Terminal とスタートメニューはそのように起動する)、ホームから始まる。
+- ホームに `.bashrc`、`.bash_profile`、`.profile` が 1 つもなければ、シェルが `/etc/skel` のファイルをホームに置く(`/root` とユーザーのホームの両方)。`/etc/skel` には `.profile` もある。
+- 以前からインストールして使っていた場合: `/etc/passwd` の番号 1000 の行が `/home/ユーザー` に直される。Windows のユーザーフォルダにすでに作られたファイル(`.bash_history` など)はその場所に残り、移動されない。
 - `#!/bin/bash`、`#!/bin/sh`、`#!/usr/bin/env bash` で始まるスクリプトは zacosh が実行する。`sh -c '…'`、`bash スクリプト` も zacosh である(ツールフォルダの `sh.exe`、`bash.exe`)。
 - zacosh に入っているツールは `/usr/bin` のファイルとして見える: `type ls` は `ls is /usr/bin/ls`、`[ -x /usr/bin/env ]` は真である。
-- Windows のプログラム(`git`、`python`、`cmd` など)を実行するときは、引数と環境変数に入っているこれらのパスが Windows のパスに変換されて渡される: `notepad /home/me/a.txt` は `C:\Users\me\a.txt` を開く。変換されるのは、引数全体(または `--オプション=` の後ろ)が `/c/…`、`/home/…`、`/tmp/…`、`/usr/bin/…`、`/etc/…` のように既知のルートで始まるときだけである。`/c`、`/all` のような Windows 式のオプションと `/api/v1` のような値はそのままである。
+- Windows のプログラム(`git`、`python`、`cmd` など)を実行するときは、引数と環境変数に入っているこれらのパスが Windows のパスに変換されて渡される: `notepad /home/me/a.txt` は `C:\Users\me\AppData\Local\zacosh\root\home\me\a.txt` を開く。変換されるのは、引数全体(または `--オプション=` の後ろ)が `/c/…`、`/home/…`、`/tmp/…`、`/usr/bin/…`、`/etc/…` のように既知のルートで始まるときだけである。`/c`、`/all` のような Windows 式のオプションと `/api/v1` のような値はそのままである。
 - 変換されないようにするには、コマンドの前に `MSYS_NO_PATHCONV=1`(Git Bash と同じ名前)か `ZACOSH_NO_PATHCONV=1` を置く。このときも `PATH` と `HOME` は Windows の形で渡される。
 - Windows のプログラムが出力したパス(`C:\…`、`C:/…`)は変換しない。そのまま引数として使ってよい。
 - `/?` のように `?` や `*` が入った Windows 式のオプションは、bash と同じようにファイル名に展開されることがある(`/?` は `/c /d` になる)。引用符で囲む: `cmd /c dir '/?'`。
@@ -80,7 +85,7 @@ sudo visudo                # /etc/sudoers を編集する (文法を検査する
 - パスワードは 5 分間、そのターミナルでは再び尋ねない。`sudo -k` で忘れさせる。
 - パスワードなしで使うには、`sudo visudo` で `%wheel ALL=(ALL) NOPASSWD: ALL` の行を有効にする (Red Hat と同じ)。
 - `sudo` の下の `PATH` は `/sbin:/bin:/usr/sbin:/usr/bin` である。Windows のプログラムはパスで呼び出す。
-- 自分のホーム(`/home/名前` = Windows のプロファイル)、`/tmp`、ドライブ(`/c/…`)では `sudo` なしですべてできる。
+- 自分のホーム(`/home/名前`)、`/tmp`、ドライブ(`/c/…`)では `sudo` なしですべてできる。
 - Linux との残りの違いは `docs/tool-differences.md` の「ユーザーと権限、sudo」の節にある。
 
 ### プロセス
@@ -115,6 +120,7 @@ sudo visudo                # /etc/sudoers を編集する (文法を検査する
 - `trap -p` と `kill -l` の順序は Linux のシグナル番号に従う。
 - `coproc`、`enable -f`(組み込みコマンドの読み込み)、`enable -n`(組み込みコマンドの無効化)、`$"…"` の翻訳はない。
 - ロケールは常に UTF-8 である。`LANG` と `LC_*` はシェルの動作を変えない。ソートと大文字小文字の変換は Unicode のコードポイント基準である。
+- `TERM` と `COLORTERM` が設定されていなければ、シェルが `TERM=xterm-256color`、`COLORTERM=truecolor` をエクスポートする。
 
 ## Linux パッケージを使う
 
@@ -140,7 +146,7 @@ sudo dnf install @development               # こう書いても同じ
 - "Development Tools" はパッケージ約 400 個(1GB ほど)で、インストールに時間がかかる。終われば Linux の `gcc` と `make` ですぐにコンパイルできる。
 
 - パッケージはシェルのルートフォルダ(`/` が指す場所、既定値 `%LOCALAPPDATA%\zacosh\root`)の中にだけインストールされる。Windows のほかの場所には触れない。ルートフォルダを削除すると、インストールしたものがすべて消える。
-- インストールしたプログラムは `/usr/bin` にシェルのツールと一緒に見える。`PATH` に `/usr/bin` がなければ名前だけでは見つからない。
+- インストールしたプログラムは `/usr/bin` にシェルのツールと一緒に見える。`/usr/bin/py*` のようなワイルドカードにも一致する(`/bin` も同じ)。`PATH` に `/usr/bin` がなければ名前だけでは見つからない。
 - リポジトリの設定は `/etc/yum.repos.d/*.repo` である。初めて使うときに Rocky Linux 9 の BaseOS と AppStream が入る。
 - Linux プログラムの中のスレッドと子プロセスが使える: Python の `threading`・`subprocess`・`os.fork`、GNU `make` が動作する。子として Windows のプログラムとシェルのツールを起動してもよい。`#!/usr/bin/env python3` で始まるスクリプトは、インストールした Linux の Python で実行される。
 - Linux プログラムのシグナルが使える: ハンドラ、タイマー(`alarm`、`setitimer`)、GNU `timeout` コマンド、Ctrl+C が `SIGINT` として伝わり Python の `KeyboardInterrupt` が発生する。シグナルで死んだプログラムの終了ステータスは bash のように `128 + シグナル番号` である(`SIGTERM` なら 143)。
@@ -149,6 +155,8 @@ sudo dnf install @development               # こう書いても同じ
 - パッケージのインストールスクリプトを実行する。そのため証明書バンドルが作られ、Linux プログラムの HTTPS が使える(Python の `urllib` で確認)。
 - `dnf` は、取得したパッケージの署名(GPG)をリポジトリの鍵で確認した後にインストールする。
 - Python の `multiprocessing`、sqlite のように、プロセス同士でメモリを共有したりファイルをロックしたりするプログラムも動く。
+- Linux プログラムには `/proc` が見える(`/proc/stat`、`/proc/meminfo`、`/proc/cpuinfo`、`/proc/<pid>/stat` など)。Windows が報告する値から作った読み取り専用の情報であり、プロセスは Windows のプロセスである(`chrome.exe` のような名前)。EPEL の `btop` が起動して CPU、メモリ、プロセスを表示する。ロードアベレージは常に `0.00` であり、`/sys` がないので温度、コアごとの周波数、バッテリー、ディスク入出力は表示されず、ネットワークの統計もない。
+- Linux プログラムのターミナル設定がコンソールに反映される: 行単位の入力と文字単位(raw)の入力、エコー、Ctrl+C をシグナルとして受け取るか文字として受け取るか。raw 方式ではキーが UNIX のターミナルのようにエスケープシーケンスで届き、色とカーソル移動が使える。プログラムが終わると、コンソールは元に戻る。ウィンドウサイズの変更はまだ知らせない(`SIGWINCH`)。
 - まだできないこと: Lua で書かれたインストールスクリプト。詳しくは `docs/linux-runtime.md` と `docs/tool-differences.md` の rpm、dnf の節にある。
 
 ## 問題が起きたら

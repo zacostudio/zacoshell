@@ -16,6 +16,16 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// 관리자 권한으로 올라간 프로세스에서는 쉘이 `root`로 시작한다. 보통 사용자에서 출발하는 시험은 그런
+/// 곳(GitHub의 러너 등)에서는 뜻이 없으므로 건너뛰고 그 사실을 알린다.
+fn started_as_root(test: &str) -> bool {
+    let elevated = zacosh_win32::process::is_elevated();
+    if elevated {
+        eprintln!("skipped: {test} needs a process without administrator rights");
+    }
+    elevated
+}
+
 #[test]
 fn version_goes_to_stdout_with_exit_code_zero() {
     let output = zacosh(&["--version"]);
@@ -160,6 +170,9 @@ fn home_directory(name: &str) -> std::path::PathBuf {
 
 #[test]
 fn an_interactive_shell_prompts_expands_aliases_and_survives_errors() {
+    if started_as_root("an_interactive_shell_prompts_expands_aliases_and_survives_errors") {
+        return;
+    }
     let home = home_directory("interactive");
     let input = "PS1='[$?]\\$ '\n\
                  alias hi='echo hello'\n\
@@ -311,6 +324,9 @@ cd 'C:\'; pwd
 /// `sudo` 없이는 고치지 못한다.
 #[test]
 fn a_user_needs_sudo_to_change_the_system() {
+    if started_as_root("a_user_needs_sudo_to_change_the_system") {
+        return;
+    }
     let base = home_directory("sudo");
     let folder = |name: &str| {
         let folder = base.join(name);
@@ -405,6 +421,9 @@ env ZACOSH_EUID=1000 sudo id -u; sudo -s echo in a shell; chmod 644 /etc/group; 
 /// 그룹 권한, 끈적이 비트.
 #[test]
 fn owners_and_modes_are_kept_on_each_file() {
+    if started_as_root("owners_and_modes_are_kept_on_each_file") {
+        return;
+    }
     let base = home_directory("modes");
     let folder = |name: &str| {
         let folder = base.join(name);
@@ -553,6 +572,9 @@ stat -c '%A %U %G %n' /etc/passwd /tmp d; sudo chmod 700 /etc; ls /etc; cat /etc
 /// 것만 하고, 환경을 새로 꾸민다. `useradd`로 만든 사용자는 `su`로 그 사람이 된다.
 #[test]
 fn accounts_passwords_and_sudo_rules_work_as_on_red_hat() {
+    if started_as_root("accounts_passwords_and_sudo_rules_work_as_on_red_hat") {
+        return;
+    }
     let base = home_directory("accounts");
     let folder = |name: &str| {
         let folder = base.join(name);
@@ -771,6 +793,9 @@ getent passwd bob; echo \"rc=$?\"; getent group bob carol ops; echo \"rc=$?\"; l
 /// 입출력을 넘겨받아 암호를 확인하고 명령을 실행한 뒤 종료 상태를 돌려준다. 시험에서는 승격 없이 도우미를 띄운다.
 #[test]
 fn sudo_works_through_the_helper_that_holds_root_rights() {
+    if started_as_root("sudo_works_through_the_helper_that_holds_root_rights") {
+        return;
+    }
     let base = home_directory("helper");
     let folder = |name: &str| {
         let folder = base.join(name);

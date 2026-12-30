@@ -17,6 +17,7 @@ pub mod repo;
 pub mod rpm;
 pub mod sed_script;
 pub mod sudoers;
+pub mod unit;
 pub mod xml;
 pub mod xz;
 pub mod zstd;

@@ -172,7 +172,7 @@ impl Kernel {
             .ok_or(Errno::EBADF)
     }
 
-    fn opened(&self, number: u64) -> Result<Arc<Mutex<Opened>>, Errno> {
+    pub(crate) fn opened(&self, number: u64) -> Result<Arc<Mutex<Opened>>, Errno> {
         Ok(Arc::clone(&self.descriptor(number)?.opened))
     }
 
@@ -432,6 +432,9 @@ impl Kernel {
                 opened.flags = opened.flags & !CHANGEABLE | argument & CHANGEABLE;
                 Ok(0)
             }
+            // F_SETOWN, F_GETOWN: SIGIO를 받을 프로세스. 그 신호는 보내지 않으므로 받아만 둔다.
+            8 => Ok(0),
+            9 => Ok(0),
             // F_GETLK, F_SETLK, F_SETLKW와 열린 파일에 거는 것들(F_OFD_*): 파일의 한 범위를 잠근다.
             5 | 36 => self.test_lock(&descriptor.opened, argument),
             6 | 7 | 37 | 38 => {
@@ -1505,6 +1508,17 @@ impl Kernel {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 opened.flags = opened.flags & !NON_BLOCKING | if on { NON_BLOCKING } else { 0 };
+                return Ok(0);
+            }
+            // FIOASYNC: 읽을 것이 생기면 SIGIO를 보내 달라는 깃발(`O_ASYNC`). 깃발은 기억하지만 신호는 보내지
+            // 않는다. 이것을 켜는 프로그램(nginx)은 신호 없이도 `epoll`로 같은 것을 안다.
+            0x5452 => {
+                const ASYNC: u64 = 0x2000;
+                let on = self.read_u32(address)? != 0;
+                let mut opened = opened
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                opened.flags = opened.flags & !ASYNC | if on { ASYNC } else { 0 };
                 return Ok(0);
             }
             // FIONREAD: 소켓에 와 있는 바이트 수.

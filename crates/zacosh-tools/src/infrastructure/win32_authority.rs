@@ -116,7 +116,7 @@ pub fn protected() -> bool {
 
 /// 루트 폴더가 기본 자리(`%LOCALAPPDATA%\zacosh\root`)인가. 다른 곳을 가리켜 쓰는 루트 폴더(시험, 실험)는
 /// 잠그지 않고 `sudo`도 승격 없이 그 안에서만 `root`가 된다.
-fn default_root(root: &str) -> bool {
+pub(crate) fn default_root(root: &str) -> bool {
     std::env::var_os("LOCALAPPDATA").is_some_and(|local| {
         let default = Path::new(&local).join("zacosh").join("root");
         default

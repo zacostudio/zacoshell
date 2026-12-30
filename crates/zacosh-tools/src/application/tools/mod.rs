@@ -55,6 +55,7 @@ pub(crate) mod split;
 pub(crate) mod stat;
 pub(crate) mod su;
 pub(crate) mod sudo;
+pub(crate) mod systemctl;
 pub(crate) mod tac;
 pub(crate) mod tail;
 pub(crate) mod tee;

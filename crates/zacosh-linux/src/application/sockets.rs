@@ -568,6 +568,19 @@ impl Kernel {
         to: Option<Address>,
         flags: u64,
     ) -> Outcome {
+        self.transmit_then(socket, waits, bytes, to, flags, |_, _| {})
+    }
+
+    /// 보내고, 보낸 바이트 수를 `after`에 알린다 (기다렸다가 보낸 때에도).
+    fn transmit_then(
+        &mut self,
+        socket: Arc<dyn Socket>,
+        waits: bool,
+        bytes: Vec<u8>,
+        to: Option<Address>,
+        flags: u64,
+        after: impl FnOnce(&mut Kernel, u64) + Send + 'static,
+    ) -> Outcome {
         let waits = waits && flags & DONT_WAIT == 0;
         let stream = socket.shape().1 == STREAM;
         let quiet = flags & NO_SIGNAL != 0;
@@ -591,6 +604,9 @@ impl Kernel {
             },
             move |kernel, result| {
                 let sent = progress.load(Ordering::Relaxed) as u64;
+                if sent > 0 {
+                    after(kernel, sent);
+                }
                 match result {
                     Ok(()) => Ok(sent),
                     // 보내다 만 것은 보낸 만큼으로 끝낸다.
@@ -605,6 +621,50 @@ impl Kernel {
                 }
             },
         )
+    }
+
+    /// `sendfile`: 파일의 내용을 프로그램을 거치지 않고 소켓(이나 다른 파일)으로 보낸다.
+    ///
+    /// `offset`이 있으면 거기 적힌 자리에서 읽고 읽은 만큼 그 값을 올린다 (파일의 자리는 그대로). 없으면
+    /// 파일의 지금 자리에서 읽고 그 자리를 옮긴다.
+    pub(crate) fn send_file(&mut self, out: u64, input: u64, offset: u64, count: u64) -> Outcome {
+        let source = self.opened(input)?;
+        fn lock(opened: &Mutex<Opened>) -> std::sync::MutexGuard<'_, Opened> {
+            opened
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+        let at = if offset == 0 {
+            lock(&source).file.seek(0, Whence::Current)?
+        } else {
+            self.read_u64(offset)?
+        };
+        let mut bytes = vec![0; (count as usize).min(CHUNK)];
+        let read = lock(&source).file.read_at(at, &mut bytes)?;
+        bytes.truncate(read);
+        if read == 0 {
+            return Ok(0);
+        }
+        // 실제로 나간 만큼만 자리를 옮긴다.
+        let advance = move |kernel: &mut Kernel, sent: u64| {
+            if offset == 0 {
+                let _ = source
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .file
+                    .seek((at + sent) as i64, Whence::Start);
+            } else {
+                let _ = kernel.write_bytes(offset, &(at + sent).to_le_bytes());
+            }
+        };
+        if self.is_socket(out) {
+            let (socket, waits) = self.socket_of(out)?;
+            return self.transmit_then(socket, waits, bytes, None, 0, advance);
+        }
+        let target = self.opened(out)?;
+        let written = lock(&target).file.write(&bytes)? as u64;
+        advance(self, written);
+        Ok(written)
     }
 
     /// `sendto` (`write`도 이리로 온다).

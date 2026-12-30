@@ -272,6 +272,7 @@ impl ProcessLauncher for Win32ProcessLauncher {
             job: group.map(|group| &group.0),
             new_process_group: group.is_some(),
             inherit: &[],
+            windowless: false,
         })?;
         Ok(Box::new(Win32Process(child)))
     }

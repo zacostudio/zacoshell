@@ -3,11 +3,17 @@
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject,
 };
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use crate::wide::to_wide_null;
 
 use crate::error::Win32Error;
 
@@ -24,6 +30,82 @@ impl JobObject {
         }
         // SAFETY: 호출이 성공했으므로 이 프로세스가 새로 소유한 유효한 핸들이다.
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
+    }
+
+    /// 이름 붙은 묶음을 만든다. 같은 사용자의 다른 프로세스가 그 이름으로 열 수 있다. 그 이름의 묶음이
+    /// 이미 있으면 `None`이다 (다른 프로세스가 쓰고 있다).
+    pub fn named(name: &str) -> Result<Option<Self>, Win32Error> {
+        let wide =
+            to_wide_null(std::ffi::OsStr::new(name)).map_err(|_| Win32Error::from_code(87))?;
+        // SAFETY: `wide`는 NUL로 끝나는 UTF-16 문자열이고, 보안 속성은 기본값(null)이다.
+        let (handle, code) = unsafe {
+            let handle = CreateJobObjectW(ptr::null(), wide.as_ptr());
+            (handle, GetLastError())
+        };
+        if handle.is_null() {
+            return Err(Win32Error::from_code(code));
+        }
+        // SAFETY: 호출이 성공했으므로 이 프로세스가 새로 소유한 유효한 핸들이다.
+        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
+        Ok((code != ERROR_ALREADY_EXISTS).then_some(job))
+    }
+
+    /// 이름 붙은 묶음을 연다 (안을 보고 끝낼 수 있게). 그런 묶음이 없으면 `None`이다.
+    pub fn open(name: &str) -> Option<Self> {
+        const JOB_OBJECT_TERMINATE: u32 = 0x0008;
+        const JOB_OBJECT_QUERY: u32 = 0x0004;
+        let wide = to_wide_null(std::ffi::OsStr::new(name)).ok()?;
+        // SAFETY: `wide`는 NUL로 끝나는 UTF-16 문자열이다.
+        let handle =
+            unsafe { OpenJobObjectW(JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE, 0, wide.as_ptr()) };
+        // SAFETY: null이 아니면 이 프로세스가 새로 소유한 유효한 핸들이다.
+        (!handle.is_null()).then(|| Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
+    }
+
+    /// 이 프로세스를 묶음에 넣는다. 뒤에 만드는 자손도 함께 들어온다.
+    pub fn join_self(&self) -> Result<(), Win32Error> {
+        // SAFETY: `self.0`은 유효한 묶음이고 `GetCurrentProcess`는 항상 유효한 의사 핸들을 돌려준다.
+        if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), GetCurrentProcess()) } == 0 {
+            return Err(Win32Error::last());
+        }
+        Ok(())
+    }
+
+    /// 묶음 안에서 돌고 있는 프로세스들의 번호.
+    pub fn members(&self) -> Vec<u32> {
+        // 머리(개수 둘) 뒤에 번호들이 포인터 크기로 이어진다.
+        let mut capacity = 64usize;
+        loop {
+            let words = 2 + capacity;
+            let mut buffer = vec![0usize; words];
+            // SAFETY: `buffer`는 적은 바이트 수만큼 쓸 수 있고 포인터 정렬을 만족한다.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectBasicProcessIdList,
+                    buffer.as_mut_ptr().cast(),
+                    (words * size_of::<usize>()) as u32,
+                    ptr::null_mut(),
+                )
+            };
+            // SAFETY: 버퍼의 앞은 이 구조체의 머리다 (`u32` 둘). 정렬과 크기가 맞는다.
+            let head = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+            let (assigned, listed) = (
+                head.NumberOfAssignedProcesses as usize,
+                head.NumberOfProcessIdsInList as usize,
+            );
+            if ok == 0 && assigned > capacity && capacity < 1 << 16 {
+                capacity = assigned + 64;
+                continue;
+            }
+            let offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+                / size_of::<usize>();
+            return buffer[offset..]
+                .iter()
+                .take(listed.min(capacity))
+                .map(|id| *id as u32)
+                .collect();
+        }
     }
 
     /// 끈 구실을 하는 묶음: 이 핸들이 닫히면(쥐고 있던 프로세스가 어떻게든 끝나면) 안에 넣은 프로세스도 끝난다.

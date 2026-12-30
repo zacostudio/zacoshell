@@ -259,6 +259,46 @@ pub trait Machine: Sync {
     fn cpu_times(&self) -> (Duration, Duration) {
         (Duration::ZERO, Duration::ZERO)
     }
+
+    // ---- 서비스 (`systemctl`) ----
+
+    /// 서비스 `name`의 묶음에 든 프로세스들. 묶음이 없으면(서비스가 돌고 있지 않으면) `None`이다.
+    ///
+    /// 서비스마다 감독하는 프로세스가 묶음을 만들고 그 안에 들어간다. 그 프로세스가 띄운 것은 부모가 먼저
+    /// 끝나도(데몬) 묶음에 남는다. 묶음은 안에 프로세스가 있는 동안만 있다.
+    fn service_group(&self, _name: &str) -> Option<Vec<u32>> {
+        None
+    }
+    /// 서비스 `name`의 묶음을 만들고 이 프로세스가 들어간다. 이미 있으면(다른 감독이 돌고 있으면) `false`다.
+    fn service_join(&self, _name: &str) -> bool {
+        false
+    }
+    /// 서비스 `name`의 묶음에 든 프로세스를 모두 끝낸다.
+    fn service_end(&self, _name: &str) {}
+    /// 이 쉘의 도구 `tool`을 터미널과 상관없는 프로세스로 띄운다. 창이 없고, 쉘과 터미널이 끝나도 남는다.
+    /// 표준 출력과 오류는 `log`(Linux식 경로)의 끝에 붙는다. 띄운 프로세스의 번호를 돌려준다.
+    fn spawn_detached(
+        &self,
+        _tool: &str,
+        _arguments: &[String],
+        _environment: &[(String, String)],
+        _log: &str,
+    ) -> io::Result<u32> {
+        unavailable()
+    }
+    /// 프로세스에 유닉스 신호를 보낸다. 신호를 받지 못하는 것(Windows 프로그램)이면 `false`다.
+    fn signal(&self, _process_id: u32, _signal: u32) -> bool {
+        false
+    }
+    /// 프로세스를 강제로 끝낸다.
+    fn terminate(&self, _process_id: u32) -> bool {
+        false
+    }
+    /// 로그인할 때 실행할 명령을 정한다 (`None`이면 지운다). 켜 둔 서비스를 그때 띄운다.
+    /// 기본 자리가 아닌 루트 폴더(시험, 실험)에서는 아무것도 하지 않고 `false`를 돌려준다.
+    fn autostart(&self, _command: Option<&[String]>) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 /// 도구를 부른 쪽(쉘, 운영체제)이 명령을 실행해 주는 통로.

@@ -22,8 +22,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
     GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -57,6 +57,8 @@ pub struct SpawnRequest<'a> {
     /// 표준 입출력 말고 자식이 더 물려받을 핸들. 이미 상속할 수 있게 만든 것([`inheritable`])이어야 하고,
     /// 자식 안에서도 같은 값이다.
     pub inherit: &'a [BorrowedHandle<'a>],
+    /// 자식에게 창 없는 콘솔을 따로 준다 (`CREATE_NO_WINDOW`). 터미널과 상관없이 뒤에서 도는 것에 쓴다.
+    pub windowless: bool,
 }
 
 /// 실행 중이거나 끝난 자식 프로세스.
@@ -568,6 +570,9 @@ fn create(request: &SpawnRequest<'_>, console: Option<HANDLE>) -> Result<Child, 
     if request.new_process_group {
         flags |= CREATE_NEW_PROCESS_GROUP;
     }
+    if request.windowless {
+        flags |= CREATE_NO_WINDOW;
+    }
     // Job Object에 넣기 전에 자식이 자손을 만들지 못하게, 멈춘 채로 만들어 넣은 뒤에 깨운다.
     if request.job.is_some() {
         flags |= CREATE_SUSPENDED;
@@ -836,6 +841,7 @@ mod tests {
             job: None,
             new_process_group: false,
             inherit: &[],
+            windowless: false,
         })
         .unwrap();
         drop(writer);
@@ -872,6 +878,7 @@ mod tests {
             job: Some(&job),
             new_process_group: true,
             inherit: &[],
+            windowless: false,
         })
         .unwrap();
         assert_eq!(child.try_wait().unwrap(), None);
@@ -902,6 +909,7 @@ mod tests {
             job: None,
             new_process_group: false,
             inherit: &[],
+            windowless: false,
         })
         .unwrap_err();
         assert_eq!(error.code(), 3); // ERROR_PATH_NOT_FOUND

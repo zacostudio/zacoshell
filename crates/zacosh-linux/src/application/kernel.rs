@@ -690,6 +690,7 @@ impl Kernel {
             }
             284 => self.event_counter(a[0], 0),
             290 => self.event_counter(a[0], a[1]),
+            40 => self.send_file(a[0], a[1], a[2], a[3]),
             41 => self.socket(a[0], a[1], a[2]),
             42 => self.connect(a[0], a[1], a[2]),
             43 => self.accept(a[0], a[1], a[2], 0),
@@ -927,6 +928,10 @@ impl Kernel {
     /// `prctl`: 스레드 이름만 받는다.
     fn process_control(&mut self, option: u64, argument: u64) -> Outcome {
         match option {
+            // PR_GET_DUMPABLE, PR_SET_DUMPABLE: 죽을 때 코어 파일을 남길 것인가. 여기서는 남기지 않지만,
+            // 권한을 내린 뒤에 이것을 켜는 프로그램(nginx)이 있어 받아 둔다.
+            3 => Ok(1),
+            4 if argument <= 1 => Ok(0),
             // PR_SET_NAME
             15 => Ok(0),
             // PR_GET_NAME: 프로그램의 짧은 이름 (15바이트까지).

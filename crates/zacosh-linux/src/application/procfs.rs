@@ -219,15 +219,24 @@ impl Kernel {
     }
 
     /// 만들어 보여 줄 것을 `work`에게 보여 준다.
-    fn viewed<T>(&mut self, work: impl FnOnce(&View<'_>) -> T) -> T {
+    /// 붙어 있는 파일 시스템들과 열어 둔 파일들은 `path`가 그것을 보여 주는 것일 때만 알아 온다.
+    fn viewed<T>(&mut self, path: &str, work: impl FnOnce(&View<'_>) -> T) -> T {
         let machine = self.machine();
-        let mounts = self.host.mounts();
+        let mounts = if path.ends_with("/mounts") {
+            self.host.mounts()
+        } else {
+            Vec::new()
+        };
         let own = Own {
             id: self.process,
             user: self.user,
             executable: (!self.executable.is_empty()).then(|| self.executable.clone()),
             directory: Some(self.directory.clone()),
-            descriptors: self.descriptor_targets(),
+            descriptors: if path.contains("/fd") {
+                self.descriptor_targets()
+            } else {
+                Vec::new()
+            },
         };
         work(&View {
             machine: &machine,
@@ -239,12 +248,12 @@ impl Kernel {
 
     /// `/proc` 안의 것의 주인: 프로세스의 디렉터리는 그 프로세스의 주인, 나머지는 `root`다.
     pub(crate) fn made_owner(&mut self, path: &str) -> u32 {
-        self.viewed(|view| shared::owner(path, view))
+        self.viewed(path, |view| shared::owner(path, view))
     }
 
     /// `path`에 만들어 보여 줄 것. [`covers`]가 참인 경로에만 부른다.
     pub(crate) fn made(&mut self, path: &str) -> Result<Node, Errno> {
-        self.viewed(|view| shared::node(path, view))
+        self.viewed(path, |view| shared::node(path, view))
             .ok_or(Errno::ENOENT)
     }
 

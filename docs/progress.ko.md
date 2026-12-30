@@ -135,6 +135,7 @@ Red Hat Enterprise Linux 9와 같게 (2026-12-29에 다시 만듦).
 - [x] Linux 프로그램의 터미널 | 터미널 설정(`termios`)이 콘솔에 적용됨: 줄 단위/글자 단위 입력, 메아리, `VMIN`/`VTIME`, 글자 단위에서는 키가 이스케이프 순서로 옴. 끝나면 되돌림. `TERM=xterm-256color`, `COLORTERM=truecolor`가 기본값. 창 크기 바뀜 알림(`SIGWINCH`)은 아직 없음
 - [x] 홈을 루트 폴더 안으로 | `/home`과 `/root`가 쉘의 루트 폴더 안에 있어 Windows의 사용자 폴더에 점 파일이 쌓이지 않음. 두 홈에 `.bashrc` `.bash_profile` `.profile`을 넣음. Windows 프로그램에는 여전히 Windows의 사용자 폴더를 `HOME`으로 알림. 대화형 쉘은 홈에서 시작
 - [x] 써 보다 찾은 것 (0.1.11) | `/dev`로 옮겨 가면 프로그램을 띄우지 못하던 것, `/usr/bin`의 와일드카드가 설치한 프로그램을 못 찾던 것, `which`가 Linux 프로그램을 못 찾던 것을 고침. Windows Terminal 프로필에 아이콘
+- [x] 더 Linux답게 (0.1.12) | 창 크기가 바뀌면 `SIGWINCH`. 터미널 설정이 프로그램이 끝나도 남음(`stty -echo`). `/proc`과 `/sys`를 쉘의 도구도 봄(`cat /proc/meminfo`). 네트워크 장치: netlink(`getifaddrs`, `ip addr` `ip link` `ip route`), 소켓 ioctl, `/sys/class/net`, `/proc/net/dev` `/proc/net/route`. 부하 평균 어림, `cmdline`에 인자. `/dev/tty`(`ls | less`), `/proc/self/fd` `/dev/fd` `/dev/stdin`, `ls -l /dev/null`이 글자 장치로 보임. `btop`(네트워크 칸까지), `top`, `free`, `vmstat`, `nano`, `vi`, `less`로 확인
 - [x] 진짜 설정에서 확인 | 이 컴퓨터에 설치해 "설치된 앱" 등록, 시작 메뉴, `PATH`, Windows Terminal 프로필(`wt -p ZacoShell`)을 확인하고 제거. 제거 뒤 `PATH`가 설치 전과 같음
 
 ## 기타

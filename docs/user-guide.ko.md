@@ -29,7 +29,7 @@ Windows Terminal의 프로필에 명령줄로 `C:\…\build\zacosh.exe -l`을 �
 
 - 경로는 Linux처럼 보인다. 홈은 `/home/사용자`, 임시 폴더는 `/tmp`, 드라이브는 `/c` `/d`다. 실제로는 Windows의 폴더이고 Windows는 바뀌지 않는다. 아래 "Linux처럼 보이는 경로"에 배치가 있다. Windows 경로(`C:/Users/me`, 따옴표 안의 `'C:\Users\me'`)도 어디서나 받는다.
 - `PATH`는 Linux처럼 `:`로 구분한다(`/usr/bin:/c/Windows/System32`). Windows 프로그램에는 `;`로 구분한 Windows 꼴로 넘어간다. 명령을 찾을 때 `PATHEXT`의 확장자(`.exe`, `.cmd` 등)를 붙여 본다. `which git`과 `command -v git`은 붙인 `.exe`를 빼고 보여 주며(`/c/Program Files/Git/cmd/git`) 그 이름으로도 실행된다. 확장자 없는 파일은 Linux 프로그램(ELF)이거나 `#!`로 시작하면 `which`가 찾는다. 파일 이름은 대소문자를 가리지 않는다.
-- `/dev/null`은 `NUL`, `/dev/tty`는 콘솔, `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N`은 쉘의 해당 fd로 바꿔 연다. 그 밖의 장치 파일은 없다. `/dev` 자체는 루트 폴더에 있는 진짜 폴더여서 `cd /dev`가 되고 거기서 프로그램을 띄울 수 있다. `/proc`은 Linux 프로그램에게만 보이고 쉘과 쉘의 도구(`ls /proc`, `cat /proc/meminfo`)에게는 없다.
+- `/dev/null`은 `NUL`, `/dev/tty`는 콘솔, `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N`은 쉘의 해당 fd로 바꿔 연다. 그 밖의 장치 파일은 없다. `/dev` 자체는 루트 폴더에 있는 진짜 폴더여서 `cd /dev`가 되고 거기서 프로그램을 띄울 수 있다. `/proc`과 `/sys`는 쉘과 쉘의 도구에게도 보인다(`cat /proc/meminfo`, `ls /proc`, `cat /proc/loadavg`). Windows가 알려 주는 값으로 만든 읽기 전용 정보다.
 - 실행 권한 비트가 없다. `[ -x 파일 ]`은 실행할 수 있는 확장자이거나 `#!`로 시작하는 파일이면 참이다. `umask`는 값을 기억만 한다. `ulimit`은 언제나 `unlimited`이고 바꾸는 요청은 받아만 둔다.
 - 줄 끝의 CR: 스크립트의 CRLF 줄 끝은 LF처럼 읽는다. `read`와 명령 치환도 줄 끝의 CR을 버린다. 그래서 Windows 편집기로 쓴 스크립트와 Windows 프로그램의 출력이 그대로 돈다.
 
@@ -146,7 +146,7 @@ sudo dnf install @development               # 이렇게 써도 같다
 - "Development Tools"는 패키지 약 400개(1GB쯤)이고 설치에 시간이 걸린다. 끝나면 Linux의 `gcc`와 `make`로 바로 컴파일한다.
 
 - 패키지는 쉘의 루트 폴더(`/`가 가리키는 곳, 기본값 `%LOCALAPPDATA%\zacosh\root`) 안에만 설치된다. Windows의 다른 곳은 건드리지 않는다. 루트 폴더를 지우면 설치한 것이 모두 사라진다.
-- 설치한 프로그램은 `/usr/bin`에 쉘 도구와 함께 보인다. `/usr/bin/py*` 같은 와일드카드에도 걸린다(`/bin`도 같다). `PATH`에 `/usr/bin`이 있어야 이름만으로 찾는다.
+- 설치한 프로그램은 `/usr/bin`에 쉘 도구와 함께 보인다. `/usr/bin/py*` 같은 와일드카드에도 걸린다(`/bin`도 같다). `PATH`에 `/usr/bin`이 있어야 이름만으로 찾는다. 관리 도구가 놓이는 `/usr/sbin`(`ip` 등)과 `/usr/local/bin`도 폴더가 있으면 쉘이 뜰 때 `PATH`에 넣는다.
 - 저장소 설정은 `/etc/yum.repos.d/*.repo`다. 처음 쓸 때 Rocky Linux 9의 BaseOS와 AppStream이 들어간다.
 - Linux 프로그램 안의 스레드와 자식 프로세스가 된다: 파이썬의 `threading`·`subprocess`·`os.fork`, GNU `make`가 동작한다. 자식으로 Windows 프로그램과 쉘의 도구를 띄워도 된다. `#!/usr/bin/env python3`로 시작하는 스크립트는 설치한 Linux 파이썬으로 실행된다.
 - Linux 프로그램의 신호가 된다: 처리기, 타이머(`alarm`, `setitimer`), GNU `timeout` 명령, Ctrl+C가 `SIGINT`로 전해져 파이썬의 `KeyboardInterrupt`가 난다. 신호로 죽은 프로그램의 종료 상태는 bash처럼 `128 + 신호 번호`다(`SIGTERM`이면 143).
@@ -155,8 +155,8 @@ sudo dnf install @development               # 이렇게 써도 같다
 - 패키지의 설치 스크립트를 실행한다. 그래서 인증서 묶음이 만들어지고 Linux 프로그램의 HTTPS가 된다(파이썬 `urllib`로 확인).
 - `dnf`는 받은 패키지의 서명(GPG)을 저장소의 키로 확인한 뒤에 설치한다.
 - 파이썬 `multiprocessing`, sqlite처럼 프로세스끼리 메모리를 함께 보거나 파일을 잠그는 프로그램도 된다.
-- Linux 프로그램은 `/proc`을 본다(`/proc/stat`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/<pid>/stat` 등). Windows가 알려 주는 값으로 만든 읽기 전용 정보이고, 프로세스는 Windows 프로세스다(`chrome.exe` 같은 이름). EPEL의 `btop`이 떠서 CPU, 메모리, 프로세스를 보여 준다. 부하 평균은 늘 `0.00`이고, `/sys`가 없어 온도, 코어별 주파수, 배터리, 디스크 입출력은 나오지 않으며, 네트워크 통계도 없다.
-- Linux 프로그램의 터미널 설정이 콘솔에 적용된다: 줄 단위 입력과 글자 단위(raw) 입력, 에코, Ctrl+C를 신호로 받을지 글자로 받을지. raw 방식에서 키는 유닉스 터미널처럼 이스케이프 열로 오고, 색과 커서 이동이 된다. 프로그램이 끝나면 콘솔은 원래대로 돌아간다. 창 크기가 바뀐 것은 아직 알리지 않는다(`SIGWINCH`).
+- Linux 프로그램은 `/proc`과 `/sys`를 본다(`/proc/stat`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/net/dev`, `/proc/<pid>/stat`, `/sys/class/net` 등). Windows가 알려 주는 값으로 만든 읽기 전용 정보이고, 프로세스는 Windows 프로세스다(`chrome.exe` 같은 이름). EPEL의 `btop`이 CPU, 메모리, 디스크, 네트워크, 프로세스를 보여 주고, `top` `free` `uptime` `vmstat` `ip addr` `ip route`가 된다. 부하 평균은 CPU 사용률로 어림한 값이고, 온도, 코어별 주파수, 배터리, 디스크 입출력은 나오지 않는다.
+- Linux 프로그램의 터미널 설정이 콘솔에 적용된다: 줄 단위 입력과 글자 단위(raw) 입력, 에코, Ctrl+C를 신호로 받을지 글자로 받을지. raw 방식에서 키는 유닉스 터미널처럼 이스케이프 열로 오고, 색과 커서 이동이 된다. 설정은 Linux에서처럼 프로그램이 끝나도 남는다(`stty -echo`는 `stty echo`를 할 때까지다). 창 크기가 바뀌면 프로그램에 알린다(`SIGWINCH`). `nano`, `vi`, `less`(파이프로 받은 것도)가 된다.
 - 아직 안 되는 것: Lua로 쓴 설치 스크립트. 자세한 것은 `docs/linux-runtime.md`와 `docs/tool-differences.md`의 rpm, dnf 절에 있다.
 
 ## 문제가 생기면

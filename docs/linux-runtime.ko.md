@@ -168,7 +168,7 @@ Linux의 소켓 시스템 콜을 WinSock으로 옮긴다(`socket` `bind` `listen
 
 확인한 것: 파이썬의 TCP 주고받기(3MB, 스레드 둘), UDP, IPv6, 유닉스 소켓, `socketpair`, `select`·`poll`, 거절된 연결, 신호로 깨어나는 `accept`, `fork`한 자식의 `accept`, `execve`를 건너는 소켓, `http.server`와 `urllib`, 바깥 사이트의 DNS 풀이와 HTTP 내려받기.
 
-아직 없는 것: 경로 없는(이름만 있는) 유닉스 소켓과 유닉스 데이터그램 소켓(`/dev/log`), 파일 번호 딸려 보내기(`SCM_RIGHTS`), 날것의 소켓과 ping, netlink(인터페이스 목록), `MSG_WAITALL`, 107바이트를 넘는 Windows 경로의 유닉스 소켓. HTTPS는 인증서 묶음을 만드는 패키지 설치 스크립트가 필요하다(T9.7).
+아직 없는 것: 경로 없는(이름만 있는) 유닉스 소켓, 파일 번호 딸려 보내기(`SCM_RIGHTS`), 날것의 소켓과 ping, `MSG_WAITALL`, 107바이트를 넘는 Windows 경로의 유닉스 소켓. HTTPS는 인증서 묶음을 만드는 패키지 설치 스크립트가 필요하다(T9.7). netlink는 길(`NETLINK_ROUTE`)의 읽기만 된다: 장치 목록과 장치 하나(`RTM_GETLINK`), 주소 목록(`RTM_GETADDR`), IPv4 길 목록(`RTM_GETROUTE`). 그래서 `getifaddrs`, `if_nametoindex`, `ip addr`, `ip link`, `ip route`가 된다. 장치나 길을 고치는 것, 바뀐 것을 알려 주는 구독은 없다. 소켓에 묻는 `SIOCGIFCONF`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFHWADDR`, `SIOCGIFMTU`, `SIOCGIFINDEX`, `SIOCGIFNAME`도 된다. 유닉스 데이터그램 소켓은 만들어지기만 하고 아무 데도 닿지 않는다(`/dev/log`로 보낸 것은 버려진다).
 
 ### 2.9 `epoll`과 `eventfd`
 
@@ -191,7 +191,7 @@ Linux 프로그램의 터미널 설정(`tcsetattr`)을 Windows 콘솔의 방식�
 - 프로그램이 끝나면 콘솔의 방식을 원래대로 돌려놓는다.
 - 쉘은 `TERM`과 `COLORTERM`이 정해져 있지 않으면 `TERM=xterm-256color`, `COLORTERM=truecolor`를 내보낸다.
 
-아직 없는 것: 창 크기가 바뀐 것을 알리기(`SIGWINCH`). 프로그램이 끝나면 터미널 설정을 처음대로 되돌리므로, Linux 프로그램 `stty`로 바꾼 설정은 남지 않는다.
+창 크기가 바뀌면 `SIGWINCH`가 온다(0.2초마다 콘솔의 크기를 본다). 터미널 설정은 Linux에서처럼 프로그램이 끝나도 터미널에 남는다: `stty -echo` 뒤에는 `stty echo`를 할 때까지 친 글자가 보이지 않고, `stty -a`는 바꾼 값을 그대로 보여 준다. 설정은 콘솔 창마다 `%LOCALAPPDATA%\zacosh\tty`에 적어 둔다. `/dev/tty`는 표준 입출력을 다른 데로 돌려 두어도 터미널을 연다(`ls | less`가 키를 거기서 읽는다). 터미널에 이어진 파일의 이름은 `/dev/pts/0`이다(`tty`, `ttyname`). 아직 없는 것: 가상 터미널 쌍(`/dev/ptmx`), 작업 제어 신호(`SIGTSTP`, `SIGTTIN`).
 
 ## 3. 파일 시스템
 
@@ -207,19 +207,19 @@ Linux 프로그램이 보는 것은 쉘과 같은 가상 경로다(`/c/Users/…
 | 대소문자만 다른 이름 | 패키지를 설치하며 만드는 디렉터리에 Windows의 "대소문자 구분" 속성을 켠다 |
 | Windows가 못 받는 글자(`:` `?` `*` 등) | 사용자 영역 글자로 바꿔 저장한다 |
 | 하드 링크 | NTFS의 하드 링크 |
-| `/proc`, `/dev/null` `/dev/zero` `/dev/urandom` `/dev/tty`, `/etc/passwd` | 번역 계층이 만들어 보여 준다. `/proc`의 내용은 아래에 있다 |
+| `/proc`, `/sys`, `/dev/null` `/dev/zero` `/dev/urandom` `/dev/tty` `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd`, `/etc/passwd` | 번역 계층이 만들어 보여 준다. `/proc`과 `/sys`의 내용은 아래에 있다 |
 
 - 가상 루트 밖(`/c/…`, `/tmp`)에서는 Windows의 파일을 있는 그대로 보여 준다. 권한은 지금 `ls`가 보여 주는 것과 같은 규칙으로 꾸민다.
 - Linux 프로그램이 볼 수 있는 범위는 쉘과 같다. 가두지 않는다. 사용자가 원하는 것이 "Windows를 Linux처럼 쓰는 것"이기 때문이다. 내려받은 패키지는 서명을 확인한다(5절).
 
-**`/proc`.** Linux 프로그램에게 읽기 전용 `/proc`을 보여 준다. Windows가 알려 주는 값으로 만든다: `/proc/stat`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/loadavg`, `/proc/version`, `/proc/filesystems`, `/proc/mounts`, `/proc/self`, 그리고 Windows 프로세스마다 `/proc/<pid>/{stat,status,statm,comm,cmdline,mounts}`(프로그램 자신에게는 `exe`와 `cwd`도). 전에는 `/proc/self/exe`뿐이었다. EPEL의 `btop`으로 확인했다(떠서 CPU, 메모리, 프로세스를 보여 주고 `q`로 끝난다). Linux와 다른 점:
+**`/proc`과 `/sys`.** 읽기 전용 `/proc`과 `/sys`를 Windows가 알려 주는 값으로 만들어 보여 준다. Linux 프로그램과 쉘의 도구가 같은 것을 본다(`cat /proc/meminfo`, `ls /proc`). `/proc/stat`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/loadavg`, `/proc/version`, `/proc/vmstat`, `/proc/filesystems`, `/proc/mounts`, `/proc/net/dev`, `/proc/net/route`, `/proc/sys/kernel/*`, `/proc/self`, 그리고 Windows 프로세스마다 `/proc/<pid>/{stat,status,statm,comm,cmdline,mounts,fd}`(프로그램 자신에게는 `exe`, `cwd`, 그리고 `fd` 안에 열어 둔 파일들도). `/sys`에는 `/sys/class/net/<장치>/{address,mtu,operstate,speed,statistics/…}`와 `/sys/devices/system/cpu/{online,possible,present}`가 있다. EPEL의 `btop`(CPU, 메모리, 디스크, 네트워크, 프로세스), procps의 `top` `free` `uptime` `vmstat`, iproute의 `ip`로 확인했다. Linux와 다른 점:
 
-- 프로세스는 Windows 프로세스다(`chrome.exe` 같은 이름). `cmdline`은 실행 파일의 경로뿐이고 인자는 들어 있지 않다.
+- 프로세스는 Windows 프로세스다(`chrome.exe` 같은 이름). `cmdline`에는 Windows 명령줄을 나눈 인자가 들어 있다. 읽을 수 없는 프로세스(보호된 시스템 프로세스)는 이름뿐이다.
 - 같은 Windows 사용자의 프로세스는 쉘의 사용자(번호 1000)로, 그 밖의 것은 `root`로 보인다.
-- 부하 평균은 늘 `0.00`이다(Windows에 없는 값이다). 스왑은 쪽 파일이고 `Cached`는 Windows의 파일 캐시다.
+- 부하 평균은 Windows에 없는 값이라 어림한다: CPU가 바쁜 비율에 코어 수를 곱한 값을 1분, 5분, 15분에 걸쳐 고르게 한 것이다. 기다리는 프로세스 수가 아니므로 코어 수를 넘지 않는다. 스왑은 쪽 파일이고 `Cached`는 Windows의 파일 캐시다.
 - 값은 0.3초에 한 번까지만 다시 읽는다.
-- `/proc`은 Linux 프로그램에게만 보인다. 쉘의 도구(`ls /proc`, `cat /proc/meminfo`)에게는 보이지 않는다.
-- `/sys`가 없다. 그래서 온도, 코어별 주파수, 배터리, 디스크 입출력은 나오지 않는다. 네트워크 통계도 없다(netlink가 없다).
+- 네트워크 장치는 Linux식 이름으로 보인다: 루프백은 `lo`, 유선은 `eth0`부터, 무선은 `wlan0`부터. 끊긴 장치와 주소가 없는 장치는 빼고, 번호는 Windows의 인터페이스 번호다. `/proc/vmstat`의 쪽 들고 나기는 늘 0이다.
+- `/sys`에는 위의 것만 있다. 그래서 온도, 코어별 주파수, 배터리, 디스크 입출력은 나오지 않는다. 남의 프로세스의 `fd`는 비어 보이고, 쉘의 도구에게 `/proc/self/fd`는 표준 입출력 셋뿐이다.
 
 `statfs`는 디스크의 진짜 크기와 남은 공간을 알린다. 새로 만든 루트 폴더에는 `/`와 드라이브들을 적은 `/etc/fstab`이 들어간다(`btop` 같은 프로그램이 디스크 목록을 여기서 읽는다).
 

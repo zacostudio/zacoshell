@@ -135,6 +135,7 @@ Red Hat Enterprise Linux 9 と同じに (2026-12-29 に作り直した)。
 - [x] Linuxプログラムの端末 | 端末設定(`termios`)がコンソールに反映される: 行単位/文字単位の入力、エコー、`VMIN`/`VTIME`、文字単位ではキーがエスケープシーケンスで届く。終了時に元に戻す。`TERM=xterm-256color`と`COLORTERM=truecolor`が既定値。ウィンドウサイズ変更の通知(`SIGWINCH`)はまだない
 - [x] ホームをルートフォルダーの中へ | `/home`と`/root`がシェルのルートフォルダーの中にあり、Windowsのユーザーフォルダーにドットファイルがたまらない。両方のホームに`.bashrc` `.bash_profile` `.profile`を置く。Windowsプログラムには引き続きWindowsのユーザーフォルダーを`HOME`として知らせる。対話シェルはホームで始まる
 - [x] 使ってみて見つけたもの (0.1.11) | `/dev`に移動するとプログラムを起動できなかった問題、`/usr/bin`のワイルドカードがインストールしたプログラムを見つけられなかった問題、`which`がLinuxプログラムを見つけられなかった問題を修正。Windows Terminalのプロファイルにアイコン
+- [x] より Linux らしく (0.1.12) | ウィンドウサイズが変わると `SIGWINCH`。端末設定はプログラムが終わっても残る(`stty -echo`)。`/proc` と `/sys` をシェルのツールも見る(`cat /proc/meminfo`)。ネットワークデバイス: netlink(`getifaddrs`、`ip addr` `ip link` `ip route`)、ソケットの ioctl、`/sys/class/net`、`/proc/net/dev` `/proc/net/route`。ロードアベレージの見積もり、`cmdline` に引数。`/dev/tty`(`ls | less`)、`/proc/self/fd` `/dev/fd` `/dev/stdin`、`ls -l /dev/null` が文字デバイスとして見える。`btop`(ネットワーク欄まで)、`top`、`free`、`vmstat`、`nano`、`vi`、`less` で確認
 - [x] 実際の設定で確認 | このコンピューターにインストールして「インストールされているアプリ」への登録、スタートメニュー、`PATH`、Windows Terminal のプロファイル(`wt -p ZacoShell`)を確認し、アンインストール。アンインストール後の`PATH`がインストール前と同じ
 
 ## その他

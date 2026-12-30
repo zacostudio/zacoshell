@@ -168,7 +168,7 @@ Linux のソケットのシステムコールを WinSock に置き換える(`soc
 
 確認したもの: Python の TCP 送受信(3MB、スレッド 2 つ)、UDP、IPv6、UNIX ソケット、`socketpair`、`select`・`poll`、拒否された接続、シグナルで目を覚ます `accept`、`fork` した子の `accept`、`execve` を越えるソケット、`http.server` と `urllib`、外部サイトの DNS 解決と HTTP ダウンロード。
 
-まだないもの: パスのない(名前だけがある)UNIX ソケットと UNIX データグラムソケット(`/dev/log`)、ファイル記述子を添えて送ること(`SCM_RIGHTS`)、raw ソケットと ping、netlink(インターフェースの一覧)、`MSG_WAITALL`、107 バイトを超える Windows パスの UNIX ソケット。HTTPS は、証明書バンドルを作るパッケージのインストールスクリプトが必要だ(T9.7)。
+まだないもの: パスのない(名前だけがある)UNIX ソケット、ファイル記述子を添えて送ること(`SCM_RIGHTS`)、raw ソケットと ping、`MSG_WAITALL`、107 バイトを超える Windows パスの UNIX ソケット。HTTPS は、証明書バンドルを作るパッケージのインストールスクリプトが必要だ(T9.7)。netlink は経路ファミリー(`NETLINK_ROUTE`)の読み取りだけに答える: デバイスの一覧と 1 つのデバイス(`RTM_GETLINK`)、アドレスの一覧(`RTM_GETADDR`)、IPv4 の経路の一覧(`RTM_GETROUTE`)。そのため `getifaddrs`、`if_nametoindex`、`ip addr`、`ip link`、`ip route` が動く。デバイスや経路の変更と、変化の通知の購読はない。ソケットへの問い合わせ `SIOCGIFCONF`、`SIOCGIFFLAGS`、`SIOCGIFADDR`、`SIOCGIFNETMASK`、`SIOCGIFHWADDR`、`SIOCGIFMTU`、`SIOCGIFINDEX`、`SIOCGIFNAME` も動く。UNIX データグラムソケットは作れるだけで、どこにも届かない(`/dev/log` に送ったものは捨てられる)。
 
 ### 2.9 `epoll` と `eventfd`
 
@@ -191,7 +191,7 @@ Linux プログラムのターミナル設定(`tcsetattr`)を Windows コンソ�
 - プログラムが終わると、コンソールのモードを元に戻す。
 - シェルは、`TERM` と `COLORTERM` が設定されていなければ `TERM=xterm-256color`、`COLORTERM=truecolor` をエクスポートする。
 
-まだないもの: ウィンドウサイズの変更の通知(`SIGWINCH`)。 プログラムが終わると端末設定を最初の状態に戻すので、Linuxプログラムの`stty`で変えた設定は残らない。
+ウィンドウサイズが変わると `SIGWINCH` が届く(0.2 秒ごとにコンソールのサイズを見る)。端末設定は Linux と同じく、プログラムが終わっても端末に残る: `stty -echo` の後は `stty echo` をするまで打った文字が表示されず、`stty -a` は変えた値をそのまま表示する。設定はコンソールウィンドウごとに `%LOCALAPPDATA%\zacosh\tty` に書いておく。`/dev/tty` は標準入出力をほかへ向けていても端末を開く(`ls | less` はキーをそこから読む)。端末につながったファイルの名前は `/dev/pts/0` だ(`tty`、`ttyname`)。まだないもの: 疑似端末の対(`/dev/ptmx`)、ジョブ制御のシグナル(`SIGTSTP`、`SIGTTIN`)。
 
 ## 3. ファイルシステム
 
@@ -207,19 +207,19 @@ Linux プログラムが見るのは、シェルと同じ仮想パスだ(`/c/Use
 | 大文字と小文字だけが違う名前 | パッケージをインストールするときに作るディレクトリに、Windows の「大文字と小文字の区別」属性を有効にする |
 | Windows が受け付けない文字(`:` `?` `*` など) | 私用領域の文字に変えて保存する |
 | ハードリンク | NTFS のハードリンク |
-| `/proc`、`/dev/null` `/dev/zero` `/dev/urandom` `/dev/tty`、`/etc/passwd` | 変換層が作って見せる。`/proc` の内容は下にある |
+| `/proc`、`/sys`、`/dev/null` `/dev/zero` `/dev/urandom` `/dev/tty` `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd`、`/etc/passwd` | 変換層が作って見せる。`/proc` と `/sys` の内容は下にある |
 
 - 仮想ルートの外(`/c/…`、`/tmp`)では、Windows のファイルをあるがままに見せる。権限は、今 `ls` が見せているのと同じ規則で取り繕う。
 - Linux プログラムが見られる範囲はシェルと同じだ。閉じ込めない。ユーザーが望んでいるのが「Windows を Linux のように使うこと」だからだ。ダウンロードしたパッケージは署名を確認する(5 節)。
 
-**`/proc`。** Linux プログラムに読み取り専用の `/proc` を見せる。Windows が報告する値から作る: `/proc/stat`、`/proc/meminfo`、`/proc/cpuinfo`、`/proc/uptime`、`/proc/loadavg`、`/proc/version`、`/proc/filesystems`、`/proc/mounts`、`/proc/self`、そして Windows のプロセスごとに `/proc/<pid>/{stat,status,statm,comm,cmdline,mounts}`(プログラム自身には `exe` と `cwd` も)。以前は `/proc/self/exe` だけだった。EPEL の `btop` で確認した(起動して CPU、メモリ、プロセスを表示し、`q` で終わる)。Linux と違う点:
+**`/proc` と `/sys`。** 読み取り専用の `/proc` と `/sys` を、Windows が報告する値から作って見せる。Linux プログラムとシェルのツールが同じものを見る(`cat /proc/meminfo`、`ls /proc`)。`/proc/stat`、`/proc/meminfo`、`/proc/cpuinfo`、`/proc/uptime`、`/proc/loadavg`、`/proc/version`、`/proc/vmstat`、`/proc/filesystems`、`/proc/mounts`、`/proc/net/dev`、`/proc/net/route`、`/proc/sys/kernel/*`、`/proc/self`、そして Windows のプロセスごとに `/proc/<pid>/{stat,status,statm,comm,cmdline,mounts,fd}`(プログラム自身には `exe`、`cwd`、そして `fd` の中に開いているファイルも)。`/sys` には `/sys/class/net/<デバイス>/{address,mtu,operstate,speed,statistics/…}` と `/sys/devices/system/cpu/{online,possible,present}` がある。EPEL の `btop`(CPU、メモリ、ディスク、ネットワーク、プロセス)、procps の `top` `free` `uptime` `vmstat`、iproute の `ip` で確認した。Linux と違う点:
 
-- プロセスは Windows のプロセスだ(`chrome.exe` のような名前)。`cmdline` は実行ファイルのパスだけで、引数は入っていない。
+- プロセスは Windows のプロセスだ(`chrome.exe` のような名前)。`cmdline` には Windows のコマンドラインを分けた引数が入っている。読めないプロセス(保護されたシステムプロセス)は名前だけだ。
 - 同じ Windows ユーザーのプロセスはシェルのユーザー(番号 1000)として、それ以外は `root` として見える。
-- ロードアベレージは常に `0.00` だ(Windows にない値だ)。スワップはページファイルで、`Cached` は Windows のファイルキャッシュだ。
+- ロードアベレージは Windows にない値なので見積もる: CPU が忙しい割合にコア数を掛けた値を、1 分、5 分、15 分にわたってならしたものだ。待っているプロセスの数ではないので、コア数を超えない。スワップはページファイルで、`Cached` は Windows のファイルキャッシュだ。
 - 値を読み直すのは 0.3 秒に 1 回までだ。
-- `/proc` は Linux プログラムにだけ見える。シェルのツール(`ls /proc`、`cat /proc/meminfo`)には見えない。
-- `/sys` がない。そのため温度、コアごとの周波数、バッテリー、ディスク入出力は表示されない。ネットワークの統計もない(netlink がない)。
+- ネットワークデバイスは Linux 式の名前で見える: ループバックは `lo`、有線は `eth0` から、無線は `wlan0` から。切れているデバイスとアドレスのないデバイスは除き、番号は Windows のインターフェース番号だ。`/proc/vmstat` のページの出入りは常に 0 だ。
+- `/sys` には上のものだけがある。そのため温度、コアごとの周波数、バッテリー、ディスク入出力は表示されない。ほかのプロセスの `fd` は空に見え、シェルのツールには `/proc/self/fd` は標準入出力の 3 つだけだ。
 
 `statfs` はディスクの実際の大きさと空き容量を知らせる。新しく作ったルートフォルダーには、`/` とドライブを並べた `/etc/fstab` が入る(`btop` のようなプログラムがディスクの一覧をここから読む)。
 

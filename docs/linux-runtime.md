@@ -168,7 +168,7 @@ The Linux socket system calls are translated to WinSock (`socket` `bind` `listen
 
 Confirmed: TCP exchange in Python (3MB, two threads), UDP, IPv6, Unix sockets, `socketpair`, `select` and `poll`, a refused connection, `accept` woken by a signal, `accept` in a `fork`ed child, a socket carried across `execve`, `http.server` and `urllib`, DNS resolution of an outside site and an HTTP download.
 
-Not there yet: pathless (name-only) Unix sockets and Unix datagram sockets (`/dev/log`), sending file descriptors along (`SCM_RIGHTS`), raw sockets and ping, netlink (interface list), `MSG_WAITALL`, Unix sockets at a Windows path longer than 107 bytes. HTTPS needs the package install script that builds the certificate bundle (T9.7).
+Not there yet: pathless (name-only) Unix sockets, sending file descriptors along (`SCM_RIGHTS`), raw sockets and ping, `MSG_WAITALL`, Unix sockets at a Windows path longer than 107 bytes. HTTPS needs the package install script that builds the certificate bundle (T9.7). Netlink answers only read requests on the routing family (`NETLINK_ROUTE`): the list of devices and a single device (`RTM_GETLINK`), the list of addresses (`RTM_GETADDR`) and the list of IPv4 routes (`RTM_GETROUTE`). So `getifaddrs`, `if_nametoindex`, `ip addr`, `ip link` and `ip route` work. Changing a device or a route, and subscribing to changes, are not there. The socket requests `SIOCGIFCONF`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFHWADDR`, `SIOCGIFMTU`, `SIOCGIFINDEX` and `SIOCGIFNAME` work too. A Unix datagram socket can be created but reaches nothing (what is sent to `/dev/log` is dropped).
 
 ### 2.9 `epoll` and `eventfd`
 
@@ -191,7 +191,7 @@ The terminal settings of a Linux program (`tcsetattr`) are translated to Windows
 - When the program exits, the console mode is restored.
 - When `TERM` and `COLORTERM` are not already set, the shell exports `TERM=xterm-256color` and `COLORTERM=truecolor`.
 
-Not there yet: notification of a window resize (`SIGWINCH`). The terminal settings are put back when the program ends, so settings changed with a Linux `stty` program do not stay.
+When the window changes size, `SIGWINCH` arrives (the size of the console is looked at every 0.2 seconds). Terminal settings stay on the terminal after the program ends, as on Linux: after `stty -echo` typed characters are not shown until `stty echo`, and `stty -a` shows the changed values. The settings are kept per console window under `%LOCALAPPDATA%\zacosh\tty`. `/dev/tty` opens the terminal even when the standard streams are redirected (`ls | less` reads its keys there). A file connected to the terminal is named `/dev/pts/0` (`tty`, `ttyname`). Not there yet: pseudo-terminal pairs (`/dev/ptmx`) and the job control signals (`SIGTSTP`, `SIGTTIN`).
 
 ## 3. File system
 
@@ -207,19 +207,19 @@ What a Linux program sees is the same virtual paths as the shell (`/c/Users/…`
 | Names that differ only in case | The Windows "case sensitive" attribute is turned on for directories created while installing packages |
 | Characters Windows does not accept (`:` `?` `*` and so on) | Stored after being replaced with private use area characters |
 | Hard links | NTFS hard links |
-| `/proc`, `/dev/null` `/dev/zero` `/dev/urandom` `/dev/tty`, `/etc/passwd` | Generated and shown by the translation layer. The contents of `/proc` are described below |
+| `/proc`, `/sys`, `/dev/null` `/dev/zero` `/dev/urandom` `/dev/tty` `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd`, `/etc/passwd` | Generated and shown by the translation layer. The contents of `/proc` and `/sys` are described below |
 
 - Outside the virtual root (`/c/…`, `/tmp`), Windows files are shown as they are. Permissions are made up by the same rules `ls` shows now.
 - The range a Linux program can see is the same as the shell's. It is not confined, because what the user wants is "to use Windows like Linux". The signatures of downloaded packages are verified (section 5).
 
-**`/proc`.** Linux programs are shown a read-only `/proc`. It is built from what Windows reports: `/proc/stat`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/loadavg`, `/proc/version`, `/proc/filesystems`, `/proc/mounts`, `/proc/self`, and for every Windows process `/proc/<pid>/{stat,status,statm,comm,cmdline,mounts}` (plus `exe` and `cwd` for the program itself). Before, there was only `/proc/self/exe`. Confirmed with `btop` from EPEL (it starts, shows CPU, memory and processes, and quits with `q`). Differences from Linux:
+**`/proc` and `/sys`.** A read-only `/proc` and `/sys` are built from what Windows reports. Linux programs and the shell's tools see the same thing (`cat /proc/meminfo`, `ls /proc`). `/proc/stat`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/loadavg`, `/proc/version`, `/proc/vmstat`, `/proc/filesystems`, `/proc/mounts`, `/proc/net/dev`, `/proc/net/route`, `/proc/sys/kernel/*`, `/proc/self`, and for every Windows process `/proc/<pid>/{stat,status,statm,comm,cmdline,mounts,fd}` (plus `exe`, `cwd` and the open files in `fd` for the program itself). `/sys` has `/sys/class/net/<device>/{address,mtu,operstate,speed,statistics/…}` and `/sys/devices/system/cpu/{online,possible,present}`. Confirmed with `btop` from EPEL (CPU, memory, disks, network, processes), `top` `free` `uptime` `vmstat` from procps and `ip` from iproute. Differences from Linux:
 
-- The processes are Windows processes (names like `chrome.exe`). `cmdline` is only the path of the executable and never contains the arguments.
+- The processes are Windows processes (names like `chrome.exe`). `cmdline` holds the arguments split from the Windows command line. A process that cannot be read (a protected system process) has only its name.
 - A process of the same Windows user is shown as the shell user (ID 1000), and anything else as `root`.
-- The load average is always `0.00` (Windows has no such value). Swap is the page file, and `Cached` is the Windows file cache.
+- The load average is an estimate, because Windows has no such value: the busy share of the CPU times the number of cores, smoothed over 1, 5 and 15 minutes. It is not the number of waiting processes, so it never exceeds the number of cores. Swap is the page file, and `Cached` is the Windows file cache.
 - Values are re-read at most once every 0.3 seconds.
-- `/proc` is visible only to Linux programs. The shell's tools (`ls /proc`, `cat /proc/meminfo`) do not see it.
-- There is no `/sys`. So temperatures, per-core frequency, battery and disk I/O are not shown. Network statistics are not available either (there is no netlink).
+- Network devices have Linux names: the loopback is `lo`, wired ones start at `eth0` and wireless ones at `wlan0`. Devices that are down and devices without an address are left out, and the index is the Windows interface index. Paging counts in `/proc/vmstat` are always 0.
+- `/sys` has only what is listed above. So temperatures, per-core frequency, battery and disk I/O are not shown. The `fd` of another process looks empty, and for the shell's tools `/proc/self/fd` is just the three standard streams.
 
 `statfs` reports the real size and free space of the disk. A new root folder gets an `/etc/fstab` that lists `/` and the drives (programs such as `btop` read the list of disks from it).
 

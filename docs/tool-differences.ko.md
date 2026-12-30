@@ -24,7 +24,7 @@ zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르�
 | 루트 `/`의 내용 | 실제 디렉터리 | 드라이브(`c`, `d`), `home`, `tmp`, `bin`, `usr`, `dev`, `mnt`와 zacosh 루트 폴더의 내용 | 가상 폴더다 |
 | 파일 이름의 대소문자 | 가린다 | 가리지 않는다. 다만 `rpm`과 `dnf`가 쉘의 루트 안에 만든 디렉터리에서는 가린다 | Windows 파일 시스템. 패키지에는 대소문자만 다른 이름이 들어 있다 |
 | 권한, 소유자 | 파일마다 적힌 권한 비트와 소유자 | 소유자는 경로로 정한다(시스템 폴더는 `root`, 홈과 드라이브는 사용자). 권한 비트는 읽기 전용 속성과 실행 파일 여부로 근사 | Windows에 없는 정보. 아래 "사용자와 권한, sudo" 절 |
-| 장치 파일 | `/dev` 아래의 실제 장치 | `/dev/null`, `/dev/tty`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/dev/zero`, `/dev/urandom`, `/dev/random`만 있다. 읽고 쓸 수 있지만 `ls -l /dev/zero`처럼 파일 정보를 묻는 것은 안 된다. `/dev` 자체는 루트 폴더의 진짜 폴더여서 `cd /dev`가 되고 거기서 프로그램을 띄울 수 있다 | Windows에 없는 것을 쉘이 흉내 낸다 |
+| 장치 파일 | `/dev` 아래의 실제 장치 | `/dev/null`, `/dev/tty`, `/dev/zero`, `/dev/urandom`, `/dev/random`과, 표준 입출력을 가리키는 `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`만 있다. 읽고 쓸 수 있고, `ls -l /dev/null`은 Linux처럼 `crw-rw-rw- 1 root root 1, 3`으로 보인다. 도구에게 `/dev/stdin`은 `-`와 같고, 링크 `/dev/stdin`이 가리키는 곳은 늘 `/dev/tty`로 보인다(파이프여도). `/proc`과 `/sys`도 도구에게 보인다(읽기 전용, [linux-runtime.ko.md](linux-runtime.ko.md)). `/dev` 자체는 루트 폴더의 진짜 폴더여서 `cd /dev`가 되고 거기서 프로그램을 띄울 수 있다 | Windows에 없는 것을 쉘이 흉내 낸다 |
 | 아주 긴 줄 | 메모리가 되는 데까지 | 한 줄이 2GiB를 넘으면 `Cannot allocate memory`로 끝난다 | 도구가 쉘 안에서 돌기 때문에 메모리가 바닥나면 쉘도 끝난다. `docs/tool-audit.md` 참고 |
 | 콘솔에서 입력의 끝 | Ctrl+D | Ctrl+D, 그리고 줄 맨 앞의 Ctrl+Z와 Enter | Windows 방식도 받는다 |
 

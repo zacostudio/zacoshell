@@ -29,7 +29,7 @@ Windows Terminal のプロファイルにコマンドラインとして `C:\…\
 
 - パスは Linux のように見える。ホームは `/home/ユーザー`、一時フォルダは `/tmp`、ドライブは `/c` `/d` である。実際には Windows のフォルダであり、Windows は変わらない。下の「Linux のように見えるパス」に配置がある。Windows のパス(`C:/Users/me`、引用符の中の `'C:\Users\me'`)もどこでも受け付ける。
 - `PATH` は Linux のように `:` で区切る(`/usr/bin:/c/Windows/System32`)。Windows のプログラムには `;` で区切った Windows の形で渡される。コマンドを探すときは `PATHEXT` の拡張子(`.exe`、`.cmd` など)を付けて試す。`which git` と `command -v git` は付けた `.exe` を除いて表示し(`/c/Program Files/Git/cmd/git`)、その名前でも実行できる。拡張子のないファイルは、Linux プログラム(ELF)であるか `#!` で始まれば `which` が見つける。ファイル名は大文字と小文字を区別しない。
-- `/dev/null` は `NUL`、`/dev/tty` はコンソール、`/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N` はシェルの該当する fd に置き換えて開く。そのほかのデバイスファイルはない。`/dev` 自体はルートフォルダにある本物のフォルダなので、`cd /dev` ができ、そこからプログラムを起動できる。`/proc` は Linux プログラムにだけ見え、シェルとシェルのツール(`ls /proc`、`cat /proc/meminfo`)にはない。
+- `/dev/null` は `NUL`、`/dev/tty` はコンソール、`/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N` はシェルの該当する fd に置き換えて開く。そのほかのデバイスファイルはない。`/dev` 自体はルートフォルダにある本物のフォルダなので、`cd /dev` ができ、そこからプログラムを起動できる。`/proc` と `/sys` はシェルとシェルのツールにも見える(`cat /proc/meminfo`、`ls /proc`、`cat /proc/loadavg`)。Windows が報告する値から作った読み取り専用の情報である。
 - 実行権限ビットがない。`[ -x ファイル ]` は、実行できる拡張子であるか `#!` で始まるファイルであれば真である。`umask` は値を覚えるだけである。`ulimit` は常に `unlimited` で、変更の要求は受け取るだけである。
 - 行末の CR: スクリプトの CRLF の行末は LF のように読む。`read` とコマンド置換も行末の CR を捨てる。そのため、Windows のエディタで書いたスクリプトと Windows のプログラムの出力がそのまま動く。
 
@@ -146,7 +146,7 @@ sudo dnf install @development               # こう書いても同じ
 - "Development Tools" はパッケージ約 400 個(1GB ほど)で、インストールに時間がかかる。終われば Linux の `gcc` と `make` ですぐにコンパイルできる。
 
 - パッケージはシェルのルートフォルダ(`/` が指す場所、既定値 `%LOCALAPPDATA%\zacosh\root`)の中にだけインストールされる。Windows のほかの場所には触れない。ルートフォルダを削除すると、インストールしたものがすべて消える。
-- インストールしたプログラムは `/usr/bin` にシェルのツールと一緒に見える。`/usr/bin/py*` のようなワイルドカードにも一致する(`/bin` も同じ)。`PATH` に `/usr/bin` がなければ名前だけでは見つからない。
+- インストールしたプログラムは `/usr/bin` にシェルのツールと一緒に見える。`/usr/bin/py*` のようなワイルドカードにも一致する(`/bin` も同じ)。`PATH` に `/usr/bin` がなければ名前だけでは見つからない。管理ツールが置かれる `/usr/sbin`(`ip` など)と `/usr/local/bin` も、フォルダーがあればシェルの起動時に `PATH` に入れる。
 - リポジトリの設定は `/etc/yum.repos.d/*.repo` である。初めて使うときに Rocky Linux 9 の BaseOS と AppStream が入る。
 - Linux プログラムの中のスレッドと子プロセスが使える: Python の `threading`・`subprocess`・`os.fork`、GNU `make` が動作する。子として Windows のプログラムとシェルのツールを起動してもよい。`#!/usr/bin/env python3` で始まるスクリプトは、インストールした Linux の Python で実行される。
 - Linux プログラムのシグナルが使える: ハンドラ、タイマー(`alarm`、`setitimer`)、GNU `timeout` コマンド、Ctrl+C が `SIGINT` として伝わり Python の `KeyboardInterrupt` が発生する。シグナルで死んだプログラムの終了ステータスは bash のように `128 + シグナル番号` である(`SIGTERM` なら 143)。
@@ -155,8 +155,8 @@ sudo dnf install @development               # こう書いても同じ
 - パッケージのインストールスクリプトを実行する。そのため証明書バンドルが作られ、Linux プログラムの HTTPS が使える(Python の `urllib` で確認)。
 - `dnf` は、取得したパッケージの署名(GPG)をリポジトリの鍵で確認した後にインストールする。
 - Python の `multiprocessing`、sqlite のように、プロセス同士でメモリを共有したりファイルをロックしたりするプログラムも動く。
-- Linux プログラムには `/proc` が見える(`/proc/stat`、`/proc/meminfo`、`/proc/cpuinfo`、`/proc/<pid>/stat` など)。Windows が報告する値から作った読み取り専用の情報であり、プロセスは Windows のプロセスである(`chrome.exe` のような名前)。EPEL の `btop` が起動して CPU、メモリ、プロセスを表示する。ロードアベレージは常に `0.00` であり、`/sys` がないので温度、コアごとの周波数、バッテリー、ディスク入出力は表示されず、ネットワークの統計もない。
-- Linux プログラムのターミナル設定がコンソールに反映される: 行単位の入力と文字単位(raw)の入力、エコー、Ctrl+C をシグナルとして受け取るか文字として受け取るか。raw 方式ではキーが UNIX のターミナルのようにエスケープシーケンスで届き、色とカーソル移動が使える。プログラムが終わると、コンソールは元に戻る。ウィンドウサイズの変更はまだ知らせない(`SIGWINCH`)。
+- Linux プログラムには `/proc` と `/sys` が見える(`/proc/stat`、`/proc/meminfo`、`/proc/cpuinfo`、`/proc/net/dev`、`/proc/<pid>/stat`、`/sys/class/net` など)。Windows が報告する値から作った読み取り専用の情報であり、プロセスは Windows のプロセスである(`chrome.exe` のような名前)。EPEL の `btop` が CPU、メモリ、ディスク、ネットワーク、プロセスを表示し、`top` `free` `uptime` `vmstat` `ip addr` `ip route` が動く。ロードアベレージは CPU 使用率から見積もった値であり、温度、コアごとの周波数、バッテリー、ディスク入出力は表示されない。
+- Linux プログラムのターミナル設定がコンソールに反映される: 行単位の入力と文字単位(raw)の入力、エコー、Ctrl+C をシグナルとして受け取るか文字として受け取るか。raw 方式ではキーが UNIX のターミナルのようにエスケープシーケンスで届き、色とカーソル移動が使える。設定は Linux と同じく、プログラムが終わっても残る(`stty -echo` は `stty echo` をするまで続く)。ウィンドウサイズが変わるとプログラムに知らせる(`SIGWINCH`)。`nano`、`vi`、`less`(パイプで受けたものも)が動く。
 - まだできないこと: Lua で書かれたインストールスクリプト。詳しくは `docs/linux-runtime.md` と `docs/tool-differences.md` の rpm、dnf の節にある。
 
 ## 問題が起きたら

@@ -1421,6 +1421,28 @@ impl Host for WindowsHost {
             }
         };
         line.extend(request.arguments.iter().cloned());
+        // 이 쉘의 것이 아닌 Windows 프로그램은 가상 경로를 모른다. 쉘이 하듯 인자와 환경 변수에 든 가상 경로를
+        // Windows 경로로 바꿔 넘긴다 (`zvim ~/.zshrc`가 `C:\…\.zshrc`를 받는다).
+        let mounts = vpath::mounts();
+        let foreign = match request.program {
+            Program::Translator => false,
+            Program::Windows(_) => {
+                let native = application.to_string_lossy().replace('\\', "/");
+                let in_tools = native.rsplit_once('/').is_some_and(|(folder, _)| {
+                    !mounts.tools.is_empty()
+                        && folder.eq_ignore_ascii_case(mounts.tools.trim_end_matches('/'))
+                });
+                !in_tools && application != own
+            }
+        };
+        let asked = |name: &str| match request.environment {
+            Some(environment) => environment.iter().any(|(variable, _)| variable == name),
+            None => std::env::var_os(name).is_some(),
+        };
+        let convert = foreign && !asked("MSYS_NO_PATHCONV") && !asked("ZACOSH_NO_PATHCONV");
+        if convert {
+            line = mounts.arguments_to_windows(&line);
+        }
         let command_line = zacosh_win32::command_line::build_command_line(&line);
         let mut environment: Vec<(String, String)> = match request.environment {
             Some(environment) => environment
@@ -1442,6 +1464,9 @@ impl Host for WindowsHost {
         };
         // Linux 프로그램이 부른 Windows 프로그램(zacosh의 도구)에게 누가 불렀는지 알려 준다. `uname`이 이것을
         // 보고 Linux라고 답한다.
+        if foreign {
+            environment = mounts.environment_to_windows(&environment, convert);
+        }
         if matches!(request.program, Program::Windows(_)) {
             environment.retain(|(name, _)| name != "ZACOSH_CALLER");
             environment.push(("ZACOSH_CALLER".to_string(), "linux".to_string()));
@@ -1619,11 +1644,14 @@ impl Host for WindowsHost {
             return Err(Errno::EACCES);
         }
         let mut bytes = Vec::new();
-        fs::File::open(&native)
-            .map_err(errno)?
-            .take(length as u64)
-            .read_to_end(&mut bytes)
-            .map_err(errno)?;
-        Ok(bytes)
+        let read = fs::File::open(&native)
+            .and_then(|file| file.take(length as u64).read_to_end(&mut bytes));
+        match read {
+            Ok(_) => Ok(bytes),
+            // 앱 실행 별칭(`WindowsApps`의 `python3.exe`, `winget.exe` 등)은 읽을 수 없는 파일이지만 Windows가
+            // 실행해 준다. Windows 프로그램이라고 답한다.
+            Err(_) if native.to_ascii_lowercase().ends_with(".exe") => Ok(b"MZ".to_vec()),
+            Err(error) => Err(errno(error)),
+        }
     }
 }

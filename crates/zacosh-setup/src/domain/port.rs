@@ -46,6 +46,8 @@ pub trait System {
     fn announce_environment(&mut self);
 
     fn say(&mut self, text: &str);
+    /// 화면이 로고를 그릴 수 있는 터미널이면 색을 쓸지(`Some(true)`) 말지를 답한다. 터미널이 아니면 `None`이다.
+    fn screen(&mut self) -> Option<bool>;
     /// 한 줄을 받는다. 입력이 끝났으면 `None`이다.
     fn ask(&mut self, prompt: &str) -> Option<String>;
     /// 콘솔 창을 이 프로그램 혼자 쓰고 있다 (탐색기에서 두 번 눌러 띄웠다).

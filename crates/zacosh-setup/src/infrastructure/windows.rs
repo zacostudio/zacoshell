@@ -112,6 +112,17 @@ impl System for Windows {
         let _ = out.flush();
     }
 
+    fn screen(&mut self) -> Option<bool> {
+        use std::io::IsTerminal;
+        if !io::stdout().is_terminal() {
+            return None;
+        }
+        // 색은 터미널이 가상 터미널 순서를 풀어 줄 때만 쓴다 (예전 콘솔 창은 켜 주어야 한다).
+        let ready = zacosh_win32::console::Console::open()
+            .is_ok_and(|console| console.enable_virtual_terminal().is_ok());
+        Some(ready && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()))
+    }
+
     fn ask(&mut self, prompt: &str) -> Option<String> {
         {
             let mut out = io::stdout().lock();

@@ -36,6 +36,9 @@ pub(crate) fn uninstall(
         )));
     }
 
+    if system.screen().is_some() {
+        super::install::heading(system, env!("CARGO_PKG_VERSION"), "uninstall");
+    }
     system.say(&format!("This removes zacosh from {}", folder.display()));
     if !options.assume_yes {
         match system.ask("Type y to remove it: ") {

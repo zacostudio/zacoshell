@@ -38,7 +38,7 @@ pub(crate) fn install(
     let link = places.shortcut.clone().filter(|_| options.shortcut);
 
     let yes_no = |on: bool| if on { "yes" } else { "no" };
-    system.say(&format!("ZacoShell {version} setup\n"));
+    heading(system, version, "setup");
     system.say(&format!("  Install to:        {}", folder.display()));
     system.say(&format!("  Add to user PATH:  {}", yes_no(options.path)));
     system.say(&format!(
@@ -133,6 +133,14 @@ pub(crate) fn install(
     Ok(true)
 }
 
+/// 화면 맨 위: 터미널이면 로고와 판 번호, 아니면 한 줄.
+pub(crate) fn heading(system: &mut dyn System, version: &str, note: &str) {
+    match system.screen() {
+        Some(colour) => system.say(&crate::domain::logo::banner(version, note, colour)),
+        None => system.say(&format!("ZacoShell {version} {note}\n")),
+    }
+}
+
 /// 실행 파일과 도구 이름들을 설치 폴더에 놓는다.
 fn copy_files(
     system: &mut dyn System,
@@ -180,7 +188,7 @@ fn update(
         Some(Setting::Text(before)) => before,
         _ => "an earlier version".to_string(),
     };
-    system.say(&format!("ZacoShell {version} setup\n"));
+    heading(system, version, "setup");
     system.say(&format!("  Installed:         {before}"));
     system.say(&format!("  Updating in:       {}", folder.display()));
     system.say("  PATH, Windows Terminal and Start menu are left as they are.\n");

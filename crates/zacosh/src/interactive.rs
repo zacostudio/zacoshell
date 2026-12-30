@@ -229,17 +229,6 @@ pub fn run(mut session: Session) -> ExitStatus {
     }
 }
 
-/// 쉘이 처음 뜰 때 보여 주는 로고: 큰 글자로 쓴 `ZACO`.
-const LOGO: [&str; 6] = [
-    "███████╗ █████╗  ██████╗ ██████╗ ",
-    "╚══███╔╝██╔══██╗██╔════╝██╔═══██╗",
-    "  ███╔╝ ███████║██║     ██║   ██║",
-    " ███╔╝  ██╔══██║██║     ██║   ██║",
-    "███████╗██║  ██║╚██████╗╚██████╔╝",
-    "╚══════╝╚═╝  ╚═╝ ╚═════╝ ╚═════╝ ",
-];
-
-/// 로고와 판 번호를 보여 준다. 터미널에서 사람이 처음 띄운 쉘일 때만이다: 쉘 안에서 다시 띄운 쉘
 /// 맨 바깥 쉘이 대신 띄울 로그인 쉘. `/etc/passwd`에 적힌 것이 bash나 sh가 아니고 실제로 있을 때만이다.
 /// `ZACOSH_LOGIN_SHELL=0`이면 띄우지 않는다 (그 쉘이 망가졌을 때 빠져나오는 길).
 fn login_shell(session: &Session) -> Option<String> {
@@ -267,6 +256,7 @@ fn login_shell(session: &Session) -> Option<String> {
     Some(shell)
 }
 
+/// 로고와 판 번호를 보여 준다. 터미널에서 사람이 처음 띄운 쉘일 때만이다: 쉘 안에서 다시 띄운 쉘
 /// (`SHLVL`이 1보다 크다)과 `--no-logo`, `ZACOSH_LOGO=0`, 홈에 `.hushlogin`을 둔 사람(Linux에서 로그인 인사를 끄는 방법)에게는 보여 주지
 /// 않는다.
 fn greet(session: &Session) {
@@ -287,11 +277,6 @@ fn greet(session: &Session) {
         return;
     }
     let colour = std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
-    let (green, dim, plain) = if colour {
-        ("\x1b[38;5;42m", "\x1b[2m", "\x1b[0m")
-    } else {
-        ("", "", "")
-    };
     // 지금의 현지 시각.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -302,14 +287,7 @@ fn greet(session: &Session) {
     };
     let when =
         zacosh_kernel::domain::calendar::DateTime::new(now, zone).format("%Y-%m-%d %H:%M:%S");
-    let mut text = String::from("\n");
-    for line in LOGO {
-        text.push_str(&format!("{green}{line}{plain}\n"));
-    }
-    text.push_str(&format!(
-        "{dim}Shell v{} · {when}{plain}\n\n",
-        env!("CARGO_PKG_VERSION")
-    ));
-    print!("{text}");
+    let text = zacosh_setup::domain::logo::banner(env!("CARGO_PKG_VERSION"), &when, colour);
+    println!("{text}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 }

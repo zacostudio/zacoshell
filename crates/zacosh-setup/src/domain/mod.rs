@@ -1,3 +1,4 @@
+pub mod logo;
 pub mod options;
 pub mod port;
 pub mod search_path;

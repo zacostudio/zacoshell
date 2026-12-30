@@ -130,6 +130,11 @@ impl FileSystem for Win32FileSystem {
         Ok(entries)
     }
 
+    fn modified(&self, path: &str) -> Option<std::time::SystemTime> {
+        // 진짜 폴더는 한 번만 묻는다. 만들어 보여 주는 것(`/proc` 등)은 고친 시각이 없다.
+        fs::metadata(real(path)).ok()?.modified().ok()
+    }
+
     fn info(&self, path: &str) -> Option<FileInfo> {
         if let Some(found) = made(path)
             && !matches!(found, Some(Err(_)))

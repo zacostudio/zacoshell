@@ -11,6 +11,9 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - `dnf install` without `-y` now shows its "Is this ok [y/N]:" question before you answer, also inside zsh and with `sudo`.
 - Windows programs called by their full path (for example `C:/Windows/System32/cmd.exe /c ...`) get their options right.
 - Scripts that fill big arrays run much faster, and commands you run again start a little quicker.
+- `exit` closes the shell at once even when something is still running in the background (it used to wait for it to finish).
+- A mistyped command name is reported faster.
+- zsh no longer prints a `nice(5) failed` warning when you start something with `&`.
 - Several safety fixes around stopping and continuing programs.
 
 ## 0.1.19 (2026-12-30)

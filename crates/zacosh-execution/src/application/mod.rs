@@ -39,5 +39,28 @@ pub fn finish_background(state: &mut ShellState) {
         }
     }
 }
+/// 대화형 쉘이 끝날 때: 쉘 안에서 도는 백그라운드 작업을 기다리지 않고 끝낸다.
+///
+/// 유닉스에서 터미널을 닫으면 그 터미널의 작업들이 `SIGHUP`을 받고 끝난다. 여기서는 `exit`가 곧 창을
+/// 닫는 것이다. `sleep 300 &`을 해 둔 채 `exit`를 치면 5분을 기다리던 것을 고친다. 하던 출력을 마칠
+/// 틈만 잠깐 준다.
+pub fn hang_up_background(state: &mut ShellState) {
+    state.descriptors = Default::default();
+    let running = state
+        .jobs
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .in_process();
+    for job in &running {
+        job.control.kill(1);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    for job in running {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if job.wait_for(left).is_none() {
+            return;
+        }
+    }
+}
 pub use run_source::{run_command_string, run_script_file, run_standard_input};
 pub use session::{Completion, Fed, Session, StartupFiles};

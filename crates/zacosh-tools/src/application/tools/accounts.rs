@@ -245,7 +245,16 @@ fn session(context: &ToolContext<'_>) -> String {
         .terminal
         .session()
         // 터미널이 없으면 부른 쉘의 프로세스다. 도우미에게 넘겨진 일이면 넘긴 쪽이 적어 준 것을 쓴다.
-        .or_else(|| context.variable(SESSION).map(str::to_string))
+        // 그 값은 이 프로세스를 띄운 프로세스를 가리켜야 한다. 환경 변수는 아무나 정할 수 있어서, 그대로
+        // 믿으면 다른 쉘에서 암호를 친 기억을 빌려 쓸 수 있다.
+        .or_else(|| {
+            let named = context.variable(SESSION)?;
+            let process = named.strip_prefix("process")?.parse().ok()?;
+            context
+                .machine
+                .started_by(process)
+                .then(|| named.to_string())
+        })
         .unwrap_or_else(|| format!("process{}", context.machine.own_process()))
 }
 

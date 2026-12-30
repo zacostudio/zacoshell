@@ -2478,23 +2478,43 @@ impl<'e> Executor<'e> {
         // 사라졌어도 다시 찾는다. `hash -r`이 비운다.
         let cached = !path::has_directory_part(name);
         let key = format!("{search_path}\0{pathext}\0{directory}");
-        let remembered = cached
+        let entry = cached
             .then(|| {
                 let table = self
                     .state
                     .command_cache
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                table
-                    .get(name.as_str())
-                    .filter(|(at, _)| *at == key)
-                    .map(|(_, file)| file.clone())
+                table.get(name.as_str()).cloned()
             })
-            .flatten()
+            .flatten();
+        // 없다고 기억한 이름은 `PATH`의 폴더들이 그때 그대로일 때만 믿는다. 폴더에 파일이 생기거나 없어지면
+        // 폴더의 고친 시각이 바뀐다. 폴더마다 한 번만 묻는 것이라 이름과 확장자를 하나씩 찾는 것보다 싸다.
+        let missing = |stamps: &str| format!("{key}\0{stamps}");
+        let mut stamps = None;
+        let known_missing = entry.as_ref().is_some_and(|(at, file)| {
+            file.is_empty()
+                && *at == missing(stamps.insert(folder_stamps(&search_path, &directory, files)))
+        });
+        let remembered = entry
+            .filter(|(at, file)| *at == key && !file.is_empty())
+            .map(|(_, file)| file)
             .filter(|file| files.is_file(file));
         let found = remembered.or_else(|| {
-            let found = find_command(name, &search_path, &pathext, &directory, files)?;
+            if known_missing {
+                return None;
+            }
+            let found = find_command(name, &search_path, &pathext, &directory, files);
             if cached {
+                let remember = match &found {
+                    Some(found) => (key.clone(), found.clone()),
+                    None => {
+                        let stamps = stamps
+                            .take()
+                            .unwrap_or_else(|| folder_stamps(&search_path, &directory, files));
+                        (missing(&stamps), String::new())
+                    }
+                };
                 let mut table = self
                     .state
                     .command_cache
@@ -2503,9 +2523,9 @@ impl<'e> Executor<'e> {
                 if table.len() >= 512 {
                     table.clear();
                 }
-                table.insert(name.clone(), (key.clone(), found.clone()));
+                table.insert(name.clone(), remember);
             }
-            Some(found)
+            found
         });
         let Some(file) = found else {
             if path::has_directory_part(name) {
@@ -2836,4 +2856,26 @@ fn time_report(format: &str, real: Duration, user: Duration, system: Duration) -
         }
     }
     text
+}
+
+/// `PATH`에 든 폴더들의 고친 시각을 이어 붙인 것. 폴더 안에 파일이 생기거나 없어졌는지를 싸게 알아본다.
+fn folder_stamps(
+    search_path: &str,
+    directory: &str,
+    files: &dyn crate::domain::port::FileSystem,
+) -> String {
+    use std::fmt::Write as _;
+    let mut stamps = String::new();
+    for entry in zacosh_kernel::domain::vpath::split_list(search_path) {
+        let entry = entry.trim().trim_matches('"');
+        if entry.is_empty() {
+            continue;
+        }
+        let modified = files
+            .modified(&path::resolve(directory, entry))
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_nanos());
+        let _ = write!(stamps, "{modified:x},");
+    }
+    stamps
 }

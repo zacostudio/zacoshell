@@ -579,6 +579,10 @@ pub struct FileInfo {
 pub trait FileSystem: Sync {
     fn is_file(&self, path: &str) -> bool;
     fn is_directory(&self, path: &str) -> bool;
+    /// 고친 시각만 묻는다. [`FileSystem::info`]보다 싸야 한다: 명령을 찾을 때 `PATH`의 폴더마다 부른다.
+    fn modified(&self, path: &str) -> Option<std::time::SystemTime> {
+        self.info(path).and_then(|info| info.modified)
+    }
     /// 파일 전체를 읽는다.
     fn read(&self, path: &str) -> io::Result<Vec<u8>>;
     /// 파일의 앞부분을 최대 `limit`바이트 읽는다. `#!` 줄을 볼 때 쓴다.

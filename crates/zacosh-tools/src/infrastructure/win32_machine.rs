@@ -29,6 +29,15 @@ impl Machine for Win32Machine {
         std::process::id()
     }
 
+    fn started_by(&self, process_id: u32) -> bool {
+        // 관리자 권한의 작업자가 넘긴 일은 작업자가 그 값을 직접 정했다.
+        process_id == std::process::id()
+            || zacosh_win32::process::is_ancestor(process_id)
+            || super::win32_authority::is_elevated()
+            // 시험에서는 승격하지 않은 작업자가 같은 일을 한다.
+            || super::win32_authority::testing()
+    }
+
     fn authority(&self) -> Option<String> {
         if !super::win32_authority::needed() {
             return None;

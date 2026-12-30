@@ -231,6 +231,11 @@ pub trait Machine: Sync {
     fn own_process(&self) -> u32 {
         0
     }
+    /// `process_id`가 이 프로세스를 띄운 쪽(조상)이거나 이 프로세스인가. `sudo`가 터미널 없이 암호를
+    /// 기억하는 단위를 환경 변수로 받을 때, 남의 단위를 대는 것을 걸러 낸다.
+    fn started_by(&self, _process_id: u32) -> bool {
+        true
+    }
     /// `sudo`, `su`, `passwd`가 `root`의 권한을 주는 도우미에게 일을 넘겨야 하면, 그때 실행할 이 프로그램의
     /// 경로. `None`이면 스스로 한다 (이미 `root`의 권한으로 돌고 있거나, 잠그지 않는 루트 폴더다).
     fn authority(&self) -> Option<String> {

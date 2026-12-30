@@ -654,6 +654,10 @@ impl Kernel {
                 self.file_system(&path, a[1])
             }
             157 => self.process_control(a[0], a[1]),
+            // getpriority: 커널은 20에서 nice 값을 뺀 것을 준다. 우선순위는 언제나 보통(0)이다.
+            140 => Ok(20),
+            // setpriority(`nice`): 받아만 둔다. zsh는 백그라운드 작업마다 부르고, 실패하면 경고를 찍는다.
+            141 => Ok(0),
             125 => self.capabilities(a[0], a[1]),
             // capset: 권한을 내려놓는 것은 받아만 둔다.
             126 => Ok(0),

@@ -11,7 +11,7 @@ use zacosh_syntax::application::parse_lines_from;
 use crate::application::builtins;
 use crate::application::context::{Host, Interrupt, print_error};
 use crate::application::executor::Executor;
-use crate::application::finish_background;
+use crate::application::hang_up_background;
 use crate::application::run_source::{self, Frame};
 use crate::domain::model::{CallFrame, ShellState};
 use crate::domain::port::write_all;
@@ -288,7 +288,7 @@ impl Session {
                 self.host.launcher.end(process);
             }
         }
-        finish_background(&mut self.state);
+        hang_up_background(&mut self.state);
         status
     }
 

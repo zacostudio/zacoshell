@@ -379,6 +379,49 @@ cd /usr/bin && echo inst* && ls /usr/bin/inst* /bin/c[a]t*; which installed; ins
     std::fs::remove_dir_all(&base).unwrap();
 }
 
+/// 쉘과 그 도구도 `/proc`과 `/sys`를 본다: 내용은 Linux 프로그램이 보는 것과 같다.
+#[test]
+fn the_shell_and_its_tools_see_proc_and_sys() {
+    let base = home_directory("procfs");
+    let root = base.join("root");
+    for name in ["etc", "var", "usr/bin"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let script = r#"grep -c '^MemTotal: *[1-9][0-9]* kB$' /proc/meminfo
+read total rest < /proc/uptime; case $total in *.*) echo uptime;; esac
+set -- $(cat /proc/loadavg); echo "$#"
+[ -f /proc/stat ] && [ -d /proc/self ] && [ -L /proc/self ] && [ ! -e /proc/none ] && echo kinds
+ls -l /proc/self | grep -c -e '-> /proc/[1-9][0-9]*$'
+echo /proc/memi* /proc/net/*; ls /proc/net /sys/class; ls -d /proc /sys; ls / | grep -c -x -e proc -e sys
+stat -c '%F %a' /proc/cpuinfo /sys/class/net/lo; cat /sys/class/net/lo/mtu /proc/sys/kernel/ostype
+head -n 1 /proc/net/dev | cut -c1-6; grep -c '^ *lo:' /proc/net/dev; grep -c "^$$ " /proc/$$/stat
+echo x > /proc/meminfo; mkdir /proc/made; rm /proc/meminfo; cat /proc/none /proc/self
+cd /proc && pwd && cmd /c "echo started" && cd /sys/class/net/lo && cat operstate
+"#;
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args(["-c", script])
+        .env("ZACOSH_ROOT", &root)
+        .env_remove("ZACOSH_EUID")
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "1\nuptime\n5\nkinds\n1\n/proc/meminfo /proc/net/dev\n/proc/net:\ndev\n\n/sys/class:\nnet\n/proc\n/sys\n2\n\
+         regular empty file 444\ndirectory 555\n65536\nLinux\nInter-\n1\n1\n\
+         /proc\nstarted\nunknown\n"
+    );
+    assert_eq!(
+        text(&output.stderr),
+        "zacosh: line 9: /proc/meminfo: Permission denied\n\
+         mkdir: cannot create directory '/proc/made': Permission denied\n\
+         rm: cannot remove '/proc/meminfo': Permission denied\n\
+         cat: /proc/none: No such file or directory\n\
+         cat: /proc/self: Is a directory\n"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
 /// 계정 파일에 적힌 이름이 경로를 벗어나게 생겼으면 그 이름으로 홈을 만들지 않는다.
 #[test]
 fn a_name_that_leaves_the_root_makes_no_home() {

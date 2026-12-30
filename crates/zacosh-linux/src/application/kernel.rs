@@ -103,8 +103,6 @@ pub struct Kernel {
     pub(crate) directory: String,
     /// 실행 파일의 경로 (`/proc/self/exe`).
     pub(crate) executable: String,
-    /// 프로그램이 정한 터미널 설정 (커널의 `termios` 36바이트 그대로).
-    pub(crate) terminal: [u8; 36],
     /// 방금 알아본 컴퓨터의 상태와 그때 (`/proc`).
     pub(crate) machine: Option<(u64, Arc<crate::domain::port::Machine>)>,
     /// `brk`로 늘리는 힙: 시작과 지금의 끝.
@@ -215,7 +213,6 @@ impl Kernel {
             directory,
             executable: String::new(),
             machine: None,
-            terminal: super::files::default_terminal(),
             heap: (0, 0),
             map_ceiling,
             process,
@@ -833,7 +830,16 @@ impl Kernel {
     fn file_system(&mut self, path: &str, address: u64) -> Outcome {
         let mut bytes = [0u8; 120];
         let (kind, total, free, available) = if super::procfs::covers(path) {
-            (0x9fa0, 0, 0, 0)
+            (
+                if path.starts_with("/sys") {
+                    0x6265_6572
+                } else {
+                    0x9fa0
+                },
+                0,
+                0,
+                0,
+            )
         } else {
             let space = path
                 .starts_with('/')

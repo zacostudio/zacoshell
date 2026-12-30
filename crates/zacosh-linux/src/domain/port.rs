@@ -241,6 +241,11 @@ pub enum Address {
     },
     /// 유닉스 소켓의 경로 (Linux식 절대 경로).
     Path(String),
+    /// netlink 소켓의 번호와 듣는 묶음. 커널은 0번이다.
+    Netlink {
+        port: u32,
+        groups: u32,
+    },
 }
 
 /// [`Socket::poll`]과 [`Waiter::wait`]가 쓰는 일의 표시. Linux의 `poll` 번호와 같다.
@@ -346,53 +351,11 @@ pub enum Outside {
     Quit,
     /// 터미널이 닫혔다.
     HangUp,
+    /// 터미널 창의 크기가 바뀌었다.
+    Resize,
 }
 
-/// 돌고 있는 프로세스 하나 (`/proc/<번호>`). 시간은 100분의 1초, 크기는 바이트다.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Running {
-    pub id: u32,
-    pub parent: u32,
-    /// 실행 파일의 이름.
-    pub name: String,
-    /// 실행 파일의 경로 (Linux식). 모르면 이름이다.
-    pub command: String,
-    pub threads: u32,
-    /// 누구의 것인가 (Linux의 사용자 번호).
-    pub user: u32,
-    /// 컴퓨터가 켜지고 얼마 뒤에 시작했는가.
-    pub started: u64,
-    pub user_time: u64,
-    pub kernel_time: u64,
-    pub resident: u64,
-    pub size: u64,
-}
-
-/// 컴퓨터가 지금 어떻게 쓰이고 있는가 (`/proc`에 보여 줄 것). 크기는 바이트다.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Machine {
-    pub memory_total: u64,
-    pub memory_available: u64,
-    pub memory_cached: u64,
-    pub swap_total: u64,
-    pub swap_free: u64,
-    /// 켜진 뒤로 흐른 시간 (100분의 1초).
-    pub up: u64,
-    /// CPU마다 쓴 시간: (사용자, 커널, 쉼). 100분의 1초다.
-    pub processors: Vec<(u64, u64, u64)>,
-    /// CPU의 이름과 빠르기(MHz).
-    pub model: String,
-    pub speed: u32,
-    pub processes: Vec<Running>,
-}
-
-/// 붙어 있는 파일 시스템 하나 (`/proc/mounts`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mount {
-    pub device: String,
-    pub point: String,
-    pub kind: String,
-}
+pub use zacosh_kernel::domain::procfs::{Machine, Mount, Running};
 
 /// 디렉터리의 한 항목.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,6 +401,13 @@ pub trait File {
     }
     /// 터미널이 입력을 받는 방식을 바꾼다. 터미널이 아니면 아무 일도 하지 않는다.
     fn set_terminal_style(&mut self, _line: bool, _echo: bool, _signals: bool) {}
+    /// 이 터미널에 마지막으로 정해 둔 설정(`termios` 36바이트). 어느 프로그램이 정했든 터미널에 남는다.
+    /// 그 뒤에 누가 터미널을 다르게 바꿔 놓았으면 `None`이다.
+    fn terminal_settings(&self) -> Option<Vec<u8>> {
+        None
+    }
+    /// 지금의 터미널 상태에 딸린 설정으로 적어 둔다. [`File::set_terminal_style`] 뒤에 부른다.
+    fn remember_terminal_settings(&mut self, _settings: &[u8]) {}
     /// 디렉터리면 그 안의 항목들 (`.`과 `..` 포함).
     fn entries(&mut self) -> Result<Vec<Entry>, Errno>;
     fn truncate(&mut self, length: u64) -> Result<(), Errno>;

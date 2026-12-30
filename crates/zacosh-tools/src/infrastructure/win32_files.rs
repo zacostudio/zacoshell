@@ -6,6 +6,7 @@ use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsHandle;
 use std::path::Path;
 use std::time::SystemTime;
+use zacosh_kernel::domain::procfs::Node;
 use zacosh_kernel::domain::vpath;
 
 use crate::domain::port::{Create, Entry, Files, Kind, Metadata, Space};
@@ -75,13 +76,63 @@ impl Read for Endless {
     }
 }
 
+/// 만들어 보여 주는 것(`/proc`, `/sys`)의 정보. 고칠 수 없고, 크기는 0으로 보인다.
+fn made_metadata(kind: Kind) -> Metadata {
+    let now = SystemTime::now();
+    Metadata {
+        kind,
+        size: 0,
+        modified: now,
+        accessed: now,
+        created: now,
+        readonly: true,
+        directory_link: false,
+    }
+}
+
+fn made_kind(node: &Node) -> Kind {
+    match node {
+        Node::Directory(_) => Kind::Directory,
+        Node::Text(_) => Kind::File,
+        Node::Link(_) => Kind::Link,
+    }
+}
+
+/// `path`가 `/proc`이나 `/sys` 안이면 거기서 보이는 것(링크는 따라가서). 그 밖이면 `None`이다.
+/// 링크가 진짜 파일을 가리키면 그 경로가 `Err`로 온다.
+fn made(path: &str) -> Option<io::Result<Result<Node, String>>> {
+    if !zacosh_kernel::domain::procfs::covers(path) {
+        return None;
+    }
+    Some(
+        zacosh_kernel::domain::procfs::shown_through(path)
+            .ok_or_else(|| io::ErrorKind::NotFound.into()),
+    )
+}
+
 impl Files for Win32Files {
     fn metadata(&self, path: &str) -> io::Result<Metadata> {
+        let outside;
+        let path = match made(path) {
+            Some(found) => match found? {
+                Ok(node) => return Ok(made_metadata(made_kind(&node))),
+                Err(target) => {
+                    outside = target;
+                    outside.as_str()
+                }
+            },
+            None => path,
+        };
         let path = &real(path);
         fs::metadata(path).map(|metadata| describe(&metadata))
     }
 
     fn link_metadata(&self, path: &str) -> io::Result<Metadata> {
+        if zacosh_kernel::domain::procfs::covers(path) {
+            return zacosh_kernel::domain::procfs::shown_at(path)
+                .map(|node| made_metadata(made_kind(&node)))
+                .ok_or_else(|| io::ErrorKind::NotFound.into());
+        }
         let path = &real(path);
         fs::symlink_metadata(path).map(|metadata| describe(&metadata))
     }
@@ -92,6 +143,18 @@ impl Files for Win32Files {
                 random: path != "/dev/zero",
             }));
         }
+        let outside;
+        let path = match made(path) {
+            Some(found) => match found? {
+                Ok(Node::Text(text)) => return Ok(Box::new(io::Cursor::new(text.into_bytes()))),
+                Ok(_) => return Err(io::ErrorKind::IsADirectory.into()),
+                Err(target) => {
+                    outside = target;
+                    outside.as_str()
+                }
+            },
+            None => path,
+        };
         let path = &real(path);
         match File::open(path) {
             Ok(file) => Ok(Box::new(file)),
@@ -156,6 +219,11 @@ impl Files for Win32Files {
     }
 
     fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read>> {
+        if zacosh_kernel::domain::procfs::covers(path) {
+            let mut file = self.open(path)?;
+            io::copy(&mut file.as_mut().take(offset), &mut io::sink())?;
+            return Ok(file);
+        }
         let path = &real(path);
         let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(offset))?;
@@ -166,6 +234,9 @@ impl Files for Win32Files {
         if crate::domain::path::is_endless_device(path) {
             // 이 장치에 쓴 것은 버려진다.
             return Ok(Box::new(io::sink()));
+        }
+        if zacosh_kernel::domain::procfs::covers(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         let path = &real(path);
         let mut options = OpenOptions::new();
@@ -184,6 +255,20 @@ impl Files for Win32Files {
     }
 
     fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>> {
+        let outside;
+        let path = match made(path) {
+            Some(found) => match found? {
+                Ok(Node::Directory(names)) => {
+                    return Ok(names.into_iter().map(|(name, _)| Entry { name }).collect());
+                }
+                Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
+                Err(target) => {
+                    outside = target;
+                    outside.as_str()
+                }
+            },
+            None => path,
+        };
         let shown = path;
         let path = &real(path);
         let mut entries = Vec::new();
@@ -223,6 +308,9 @@ impl Files for Win32Files {
     }
 
     fn create_directory(&self, path: &str) -> io::Result<()> {
+        if zacosh_kernel::domain::procfs::covers(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let path = &real(path);
         fs::create_dir(path)
     }
@@ -237,16 +325,26 @@ impl Files for Win32Files {
     }
 
     fn remove_file(&self, path: &str) -> io::Result<()> {
+        if zacosh_kernel::domain::procfs::covers(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let path = &real(path);
         fs::remove_file(path)
     }
 
     fn remove_directory(&self, path: &str) -> io::Result<()> {
+        if zacosh_kernel::domain::procfs::covers(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let path = &real(path);
         fs::remove_dir(path)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        if zacosh_kernel::domain::procfs::covers(from) || zacosh_kernel::domain::procfs::covers(to)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let (from, to) = (&real(from), &real(to));
         fs::rename(from, to)
     }
@@ -286,6 +384,13 @@ impl Files for Win32Files {
     }
 
     fn read_link(&self, path: &str) -> io::Result<String> {
+        if zacosh_kernel::domain::procfs::covers(path) {
+            return match zacosh_kernel::domain::procfs::shown_at(path) {
+                Some(Node::Link(target)) => Ok(target),
+                Some(_) => Err(io::ErrorKind::InvalidInput.into()),
+                None => Err(io::ErrorKind::NotFound.into()),
+            };
+        }
         let path = &real(path);
         fs::read_link(path).map(|target| plain(&target))
     }

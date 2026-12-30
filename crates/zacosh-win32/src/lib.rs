@@ -13,6 +13,7 @@ pub mod http;
 pub mod io;
 pub mod job;
 pub mod mailbox;
+pub mod network;
 pub mod privilege;
 pub mod process;
 pub mod random;

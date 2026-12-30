@@ -17,6 +17,7 @@ impl Errno {
     pub const ECHILD: Self = Self(10);
     pub const EAGAIN: Self = Self(11);
     pub const ENOMEM: Self = Self(12);
+    pub const ENODEV: Self = Self(19);
     pub const EACCES: Self = Self(13);
     pub const EFAULT: Self = Self(14);
     pub const EBUSY: Self = Self(16);

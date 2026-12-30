@@ -8,6 +8,7 @@ pub mod calendar;
 pub mod io_text;
 pub mod pattern;
 pub mod permission;
+pub mod procfs;
 pub mod regex;
 pub mod vpath;
 pub mod width;

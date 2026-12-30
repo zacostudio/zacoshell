@@ -234,7 +234,16 @@ impl Kernel {
                     scope,
                 })
             }
-            2 | 10 => Err(Errno::EINVAL),
+            16 if bytes.len() >= 12 => {
+                let word = |at: usize| {
+                    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+                };
+                Ok(Address::Netlink {
+                    port: word(4),
+                    groups: word(8),
+                })
+            }
+            2 | 10 | 16 => Err(Errno::EINVAL),
             _ => Err(Errno::EAFNOSUPPORT),
         }
     }
@@ -265,6 +274,12 @@ impl Kernel {
                 bytes[24..28].copy_from_slice(&scope.to_le_bytes());
                 bytes
             }
+            Address::Netlink { port, groups } => {
+                let mut bytes = vec![16, 0, 0, 0];
+                bytes.extend(port.to_le_bytes());
+                bytes.extend(groups.to_le_bytes());
+                bytes
+            }
             Address::Path(path) => {
                 let mut bytes = vec![1, 0];
                 bytes.extend(path.bytes().take(107));
@@ -289,6 +304,106 @@ impl Kernel {
         let bytes = Self::address_bytes(from, domain);
         self.write_bytes(address, &bytes[..bytes.len().min(room)])?;
         self.write_bytes(length_at, &(bytes.len() as u32).to_le_bytes())
+    }
+
+    // ---- 네트워크 장치 ----
+
+    /// 소켓의 `ioctl`로 네트워크 장치를 묻는다 (`SIOCGIFCONF`, `SIOCGIFFLAGS` 등). 답은 `ifreq`에 적는다:
+    /// 이름 16바이트 뒤에 값이 온다.
+    pub(crate) fn interface_control(&mut self, request: u64, address: u64) -> Outcome {
+        let machine = self.machine();
+        let v4 = |interface: &zacosh_kernel::domain::procfs::Interface| {
+            interface
+                .addresses
+                .iter()
+                .find_map(|(ip, prefix)| match ip {
+                    std::net::IpAddr::V4(ip) => Some((u32::from(*ip), *prefix)),
+                    std::net::IpAddr::V6(_) => None,
+                })
+        };
+        let socket_address = |ip: u32| {
+            let mut bytes = vec![2, 0, 0, 0];
+            bytes.extend(ip.to_be_bytes());
+            bytes.resize(16, 0);
+            bytes
+        };
+        let named = |name: &str| {
+            let mut bytes = name.as_bytes().to_vec();
+            bytes.resize(16, 0);
+            bytes
+        };
+        // SIOCGIFCONF: 주소가 있는 장치들의 목록. `ifconf`는 버퍼의 길이와 주소다.
+        if request == 0x8912 {
+            let room = self.read_u32(address)? as usize;
+            let buffer = self.read_u64(address + 8)?;
+            let mut list = Vec::new();
+            for interface in &machine.interfaces {
+                if let Some((ip, _)) = v4(interface) {
+                    list.extend(named(&interface.name));
+                    list.extend(socket_address(ip));
+                    list.resize(list.len().next_multiple_of(40), 0);
+                }
+            }
+            // 버퍼가 없으면 드는 길이만 알려 준다.
+            if buffer != 0 {
+                list.truncate(room / 40 * 40);
+                self.write_bytes(buffer, &list)?;
+            }
+            self.write_bytes(address, &(list.len() as u32).to_le_bytes())?;
+            return Ok(0);
+        }
+        let request_bytes = self.read_bytes(address, 40)?;
+        // SIOCGIFNAME: 번호로 이름을 찾는다.
+        if request == 0x8910 {
+            let index = u32::from_le_bytes([
+                request_bytes[16],
+                request_bytes[17],
+                request_bytes[18],
+                request_bytes[19],
+            ]);
+            let interface = machine
+                .interfaces
+                .iter()
+                .find(|interface| interface.index == index)
+                .ok_or(Errno::ENODEV)?;
+            self.write_bytes(address, &named(&interface.name))?;
+            return Ok(0);
+        }
+        let end = request_bytes[..16]
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(16);
+        let name = std::str::from_utf8(&request_bytes[..end]).map_err(|_| Errno::ENODEV)?;
+        let interface = machine
+            .interfaces
+            .iter()
+            .find(|interface| interface.name == name)
+            .ok_or(Errno::ENODEV)?;
+        let value = match request {
+            // 깃발, 주소, 방송 주소, 그물 가림, MTU, 하드웨어 주소, 번호.
+            0x8913 => (interface.flags() as u16).to_le_bytes().to_vec(),
+            0x8915 | 0x8919 | 0x891b => {
+                let (ip, prefix) = v4(interface).ok_or(Errno::EADDRNOTAVAIL)?;
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(prefix.min(32)))
+                    .unwrap_or(0);
+                socket_address(match request {
+                    0x8915 => ip,
+                    0x8919 => ip | !mask,
+                    _ => mask,
+                })
+            }
+            0x8921 => interface.mtu.to_le_bytes().to_vec(),
+            0x8927 => {
+                let mut bytes = interface.kind().to_le_bytes().to_vec();
+                bytes.extend(interface.hardware);
+                bytes
+            }
+            0x8933 => interface.index.to_le_bytes().to_vec(),
+            _ => return Err(Errno::EINVAL),
+        };
+        self.write_bytes(address + 16, &value)?;
+        Ok(0)
     }
 
     // ---- 만들기와 잇기 ----

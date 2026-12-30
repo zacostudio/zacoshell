@@ -33,7 +33,7 @@ const ICANON: u32 = 0x2;
 const ECHO: u32 = 0x8;
 
 /// 보통의 터미널 설정 (`stty sane`): 줄 단위 입력과 메아리가 켜져 있다.
-pub(crate) fn default_terminal() -> [u8; 36] {
+fn default_terminal() -> [u8; 36] {
     let mut bytes = [0u8; 36];
     bytes[0..4].copy_from_slice(&0x6d02u32.to_le_bytes());
     bytes[4..8].copy_from_slice(&0x5u32.to_le_bytes());
@@ -42,6 +42,25 @@ pub(crate) fn default_terminal() -> [u8; 36] {
     // 특수 글자들: Ctrl+C, Ctrl+\, 지우기, Ctrl+U, Ctrl+D, 그리고 한 글자씩 읽기(VMIN).
     for (index, value) in [(0, 3), (1, 0x1c), (2, 0x7f), (3, 0x15), (4, 4), (6, 1)] {
         bytes[17 + index] = value;
+    }
+    bytes
+}
+
+/// 터미널의 지금 설정. 정해 둔 것이 터미널에 남아 있으면 그것이고, 없으면 보통의 설정에 터미널이 입력을
+/// 받는 방식(다른 프로그램이 바꿔 두었을 수 있다)을 입힌 것이다.
+fn terminal_of(file: &dyn File) -> [u8; 36] {
+    if let Some(settings) = file.terminal_settings()
+        && let Ok(settings) = <[u8; 36]>::try_from(settings.as_slice())
+    {
+        return settings;
+    }
+    let mut bytes = default_terminal();
+    if let Some((line, echo, signals)) = file.terminal_style() {
+        let mut local = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        for (bit, on) in [(ISIG, signals), (ICANON, line), (ECHO, echo && line)] {
+            local = local & !bit | if on { bit } else { 0 };
+        }
+        bytes[12..16].copy_from_slice(&local.to_le_bytes());
     }
     bytes
 }
@@ -661,16 +680,13 @@ impl Kernel {
             }
             // 줄 단위가 아닌 터미널에서 "한 글자도 기다리지 않는다"(VMIN 0)고 해 두었으면, 온 것이 없을 때
             // VTIME(10분의 1초)만큼만 기다리고 0을 돌려준다.
-            let local = u32::from_le_bytes([
-                self.terminal[12],
-                self.terminal[13],
-                self.terminal[14],
-                self.terminal[15],
-            ]);
-            let limit = (local & ICANON == 0 && self.terminal[17 + 6] == 0)
-                .then(|| std::time::Duration::from_millis(u64::from(self.terminal[17 + 5]) * 100));
             let limit = match opened.try_lock() {
                 Ok(mut file) if file.file.is_terminal() => {
+                    let settings = terminal_of(&*file.file);
+                    let limit = (u32::from(settings[12]) & ICANON == 0 && settings[17 + 6] == 0)
+                        .then(|| {
+                            std::time::Duration::from_millis(u64::from(settings[17 + 5]) * 100)
+                        });
                     if limit == Some(std::time::Duration::ZERO) && !file.file.ready().read {
                         return Ok(0);
                     }
@@ -1426,6 +1442,10 @@ impl Kernel {
             }
             // FIONREAD: 소켓에 와 있는 바이트 수.
             0x541B if self.is_socket(number) => return self.socket_pending(number, address),
+            // SIOCGIF…: 네트워크 장치를 묻는다. 어느 소켓으로든 묻는다.
+            0x8910..=0x8933 if self.is_socket(number) => {
+                return self.interface_control(request, address);
+            }
             // FIOCLEX, FIONCLEX: `close_on_exec`을 켜고 끈다.
             0x5451 | 0x5450 => {
                 if let Some(slot) = self.files[number as usize].as_mut() {
@@ -1441,11 +1461,6 @@ impl Kernel {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (opened.file.is_terminal(), opened.file.terminal_size())
         };
-        let style = opened
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .file
-            .terminal_style();
         if !terminal {
             return Err(Errno::ENOTTY);
         }
@@ -1453,15 +1468,12 @@ impl Kernel {
             // TCGETS: 프로그램이 정해 둔 설정. 입력을 받는 방식은 터미널의 지금 상태를 따른다
             // (다른 프로그램이 바꿔 두었을 수 있다).
             0x5401 => {
-                let mut bytes = self.terminal;
-                if let Some((line, echo, signals)) = style {
-                    let mut local =
-                        u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-                    for (bit, on) in [(ISIG, signals), (ICANON, line), (ECHO, echo && line)] {
-                        local = local & !bit | if on { bit } else { 0 };
-                    }
-                    bytes[12..16].copy_from_slice(&local.to_le_bytes());
-                }
+                let bytes = terminal_of(
+                    &*opened
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .file,
+                );
                 self.write_bytes(address, &bytes)?;
                 Ok(0)
             }
@@ -1471,13 +1483,16 @@ impl Kernel {
                     .read_bytes(address, 36)?
                     .try_into()
                     .map_err(|_| Errno::EFAULT)?;
-                self.terminal = bytes;
                 let local = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-                opened
+                let mut opened = opened
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .file
-                    .set_terminal_style(local & ICANON != 0, local & ECHO != 0, local & ISIG != 0);
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                opened.file.set_terminal_style(
+                    local & ICANON != 0,
+                    local & ECHO != 0,
+                    local & ISIG != 0,
+                );
+                opened.file.remember_terminal_settings(&bytes);
                 Ok(0)
             }
             // TIOCGPGRP

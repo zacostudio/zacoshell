@@ -3,5 +3,6 @@
 pub mod elf;
 pub mod errno;
 pub mod layout;
+pub mod netlink;
 pub mod port;
 pub mod x86;

@@ -143,6 +143,8 @@ fn tools_folder() -> Option<std::path::PathBuf> {
 ///
 /// Windows는 건드리지 않는다. 루트 폴더와 그 아래의 빈 폴더 몇 개만 처음에 만든다.
 pub fn install_mounts() {
+    // 쉘과 도구가 `/proc`과 `/sys`를 볼 때 상태를 알아 오는 길.
+    zacosh_linux::infrastructure::machine::install();
     use std::path::{Path, PathBuf};
     use zacosh_kernel::domain::vpath::{self, Mounts};
 
@@ -200,7 +202,9 @@ pub fn install_mounts() {
                     "etc",
                     "mnt",
                     "opt",
+                    "proc",
                     "root",
+                    "sys",
                     "usr/bin",
                     "usr/lib",
                     "usr/lib64",
@@ -211,8 +215,9 @@ pub fn install_mounts() {
                     let _ = std::fs::create_dir_all(root.join(name));
                 }
             }
-            // `root`의 홈과 `/var/tmp`. 전에 만든 루트 폴더에는 없을 수 있다.
-            for name in ["dev", "root", "var/tmp"] {
+            // `root`의 홈과 `/var/tmp`. 전에 만든 루트 폴더에는 없을 수 있다. `/proc`과 `/sys`는 내용을 만들어
+            // 보여 주는 곳이지만, 거기로 옮겨 가서도 Windows 프로그램을 띄울 수 있게 빈 폴더를 둔다.
+            for name in ["dev", "proc", "root", "sys", "var/tmp"] {
                 if root.join("var").is_dir() && !root.join(name).is_dir() {
                     let _ = std::fs::create_dir_all(root.join(name));
                 }

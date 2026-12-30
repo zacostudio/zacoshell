@@ -16,7 +16,7 @@ use super::links;
 use crate::domain::errno::Errno;
 use crate::domain::port::{
     Children, Courier, Ends, Entry, File, Host, Kind, Machine, Mount, Open, Outside, Passed,
-    Program, Ready, Running, Socket, Spawn, Status, Waiter, Whence,
+    Program, Ready, Socket, Spawn, Status, Waiter, Whence,
 };
 
 #[derive(Default)]
@@ -24,8 +24,6 @@ pub struct WindowsHost {
     children: Arc<WindowsChildren>,
     /// 자식을 이 프로세스에 묶어 둔 끈들. 이 프로세스가 끝날 때 함께 닫힌다.
     ties: Vec<zacosh_win32::job::JobObject>,
-    /// 프로세스(번호와 시작한 때)마다 알아 둔 주인과 실행 파일의 경로. 한 번만 열어 본다.
-    known: std::collections::HashMap<(u32, u64), (u32, Option<String>)>,
 }
 
 /// 이 프로세스가 만든 자식들.
@@ -442,6 +440,45 @@ impl File for Directory {
     }
 }
 
+/// 터미널에 정해 둔 설정과 그때의 콘솔 입력 모드. Linux에서는 이것이 터미널에 남아 다음 프로그램이 본다.
+/// Windows의 콘솔은 입력 모드만 기억하므로 나머지는 콘솔마다 파일 하나에 적어 둔다.
+static TERMINAL: Mutex<Option<(u32, [u8; 36])>> = Mutex::new(None);
+
+fn terminal_memory() -> std::sync::MutexGuard<'static, Option<(u32, [u8; 36])>> {
+    TERMINAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 이 콘솔의 설정을 적어 두는 파일.
+fn terminal_file() -> Option<PathBuf> {
+    let console = zacosh_win32::console::identity()?;
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join(format!("zacosh\\tty\\{console:x}")))
+}
+
+/// 적어 둔 설정. 그 뒤에 콘솔의 입력 모드가 달라졌으면(다른 프로그램이 바꿨거나 다른 콘솔이면) 없다.
+fn remembered_terminal() -> Option<[u8; 36]> {
+    let mode = zacosh_win32::console::Console::open()
+        .ok()?
+        .input_mode()
+        .ok()?;
+    let mut memory = terminal_memory();
+    if let Some((known, settings)) = *memory
+        && known == mode
+    {
+        return Some(settings);
+    }
+    let bytes = std::fs::read(terminal_file()?).ok()?;
+    let (saved, settings) = bytes.split_first_chunk::<4>()?;
+    let settings = <[u8; 36]>::try_from(settings).ok()?;
+    if u32::from_le_bytes(*saved) != mode {
+        return None;
+    }
+    *memory = Some((mode, settings));
+    Some(settings)
+}
+
 /// 표준 입력에서 읽어 왔지만 프로그램이 아직 가져가지 않은 바이트들.
 ///
 /// 한 번에 넉넉히 읽어 여기 둔다. 프로그램이 한 바이트씩 읽어도(`ESC [ A`의 `ESC`만) 나머지가 와 있다는
@@ -453,18 +490,6 @@ fn pending() -> std::sync::MutexGuard<'static, std::collections::VecDeque<u8>> {
     PENDING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// 이 프로그램이 터미널의 입력 방식을 바꾸기 전의 모드.
-static INPUT_MODE: OnceLock<u32> = OnceLock::new();
-
-/// 터미널의 입력 방식을 바꿨으면 되돌린다. 프로그램이 끝날 때 부른다.
-fn restore_terminal() {
-    if let Some(saved) = INPUT_MODE.get()
-        && let Ok(console) = zacosh_win32::console::Console::open()
-    {
-        let _ = console.set_input_mode(*saved);
-    }
 }
 
 /// 물려받은 표준 입출력.
@@ -484,6 +509,17 @@ impl File for Standard {
             // 표준 라이브러리의 버퍼(8KB)만큼 큰 곳에 읽으면 그 버퍼에 남는 것이 없다.
             let mut chunk = vec![0u8; 8192];
             let count = io::stdin().lock().read(&mut chunk).map_err(errno)?;
+            // 글자 단위로 받으면서 메아리를 켜 둔 터미널(`stty raw`): 콘솔이 해 주지 않으므로 직접 보여 준다.
+            if count > 0
+                && let Some((_, settings)) = *terminal_memory()
+                && settings[12] & 0x2 == 0
+                && settings[12] & 0x8 != 0
+                && self.is_terminal()
+            {
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(&chunk[..count]);
+                let _ = out.flush();
+            }
             pending().extend(&chunk[..count]);
         }
         let mut held = pending();
@@ -578,6 +614,34 @@ impl File for Standard {
             .ok()
     }
 
+    fn terminal_settings(&self) -> Option<Vec<u8>> {
+        if !self.is_terminal() {
+            return None;
+        }
+        remembered_terminal().map(|settings| settings.to_vec())
+    }
+
+    fn remember_terminal_settings(&mut self, settings: &[u8]) {
+        let Ok(settings) = <[u8; 36]>::try_from(settings) else {
+            return;
+        };
+        let Some(mode) = zacosh_win32::console::Console::open()
+            .ok()
+            .and_then(|console| console.input_mode().ok())
+        else {
+            return;
+        };
+        *terminal_memory() = Some((mode, settings));
+        if let Some(path) = terminal_file() {
+            if let Some(folder) = path.parent() {
+                let _ = std::fs::create_dir_all(folder);
+            }
+            let mut bytes = mode.to_le_bytes().to_vec();
+            bytes.extend(settings);
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+
     fn set_terminal_style(&mut self, line: bool, echo: bool, signals: bool) {
         if !self.is_terminal() {
             return;
@@ -587,10 +651,8 @@ impl File for Standard {
         };
         // Linux 프로그램은 터미널이 가상 터미널 순서를 해석한다고 여긴다.
         let _ = console.enable_virtual_terminal();
-        if let Ok(saved) = console.set_input_style(line, echo, signals) {
-            // 처음 바꿀 때의 모드를 적어 두었다가 끝날 때 되돌린다.
-            INPUT_MODE.get_or_init(|| saved);
-        }
+        // Linux에서처럼 바꾼 설정은 프로그램이 끝나도 남는다 (`stty -echo`). 되돌리는 것은 프로그램의 몫이다.
+        let _ = console.set_input_style(line, echo, signals);
     }
 
     fn entries(&mut self) -> Result<Vec<Entry>, Errno> {
@@ -1155,7 +1217,6 @@ impl Host for WindowsHost {
 
     fn exit(&mut self, status: i32) -> ! {
         let _ = io::stdout().flush();
-        restore_terminal();
         std::process::exit(status)
     }
 
@@ -1357,6 +1418,26 @@ impl Host for WindowsHost {
                 });
             }));
         }
+        // 터미널 창의 크기. Windows는 이것을 신호로 알려 주지 않으므로 가끔 들여다본다.
+        if let Ok(console) = zacosh_win32::console::Console::open()
+            && let Ok(mut size) = console.size()
+        {
+            let inbox = Arc::clone(&inbox);
+            let _ = std::thread::Builder::new()
+                .stack_size(64 << 10)
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(Duration::from_millis(200));
+                        let Ok(now) = console.size() else {
+                            return;
+                        };
+                        if now != size {
+                            size = now;
+                            inbox(Outside::Resize);
+                        }
+                    }
+                });
+        }
         // 다른 프로세스가 보내는 신호.
         let Ok(mailbox) =
             zacosh_win32::mailbox::Mailbox::create(&exit_status::signal_box(std::process::id()))
@@ -1387,103 +1468,11 @@ impl Host for WindowsHost {
     }
 
     fn machine(&mut self) -> Machine {
-        use zacosh_win32::system;
-        let memory = system::memory_use();
-        let up = system::up_time();
-        let (seconds, nanos) = self.real_time();
-        // 켜진 때 (1970년부터, 100나노초).
-        let boot =
-            (seconds as u64 * 10_000_000 + u64::from(nanos) / 100).saturating_sub(up * 10_000);
-        let (model, speed) = system::processor_model();
-        static OWN: OnceLock<Option<String>> = OnceLock::new();
-        let own = OWN.get_or_init(zacosh_win32::privilege::user_sid);
-        let all = system::process_use();
-        let alive: std::collections::HashSet<(u32, u64)> = all
-            .iter()
-            .map(|process| (process.id, process.started))
-            .collect();
-        self.known.retain(|key, _| alive.contains(key));
-        let processes = all
-            .into_iter()
-            // 0번은 쉬는 시간을 세는 자리일 뿐 프로세스가 아니다.
-            .filter(|process| process.id != 0)
-            .map(|process| {
-                let (user, path) = self
-                    .known
-                    .entry((process.id, process.started))
-                    .or_insert_with(|| {
-                        let sid = zacosh_win32::privilege::process_user_sid(process.id);
-                        let user = if sid.is_some() && sid == *own {
-                            zacosh_kernel::domain::account::USER
-                        } else {
-                            zacosh_kernel::domain::account::ROOT
-                        };
-                        let path = system::process_detail(process.id)
-                            .and_then(|detail| detail.path)
-                            .map(|path| vpath::mounts().to_virtual(&path));
-                        (user, path)
-                    })
-                    .clone();
-                Running {
-                    id: process.id,
-                    parent: process.parent,
-                    command: path.unwrap_or_else(|| process.name.clone()),
-                    name: process.name,
-                    threads: process.threads,
-                    user,
-                    started: process.started.saturating_sub(boot) / 100_000,
-                    user_time: process.user / 100_000,
-                    kernel_time: process.kernel / 100_000,
-                    resident: process.resident,
-                    size: process.virtual_size,
-                }
-            })
-            .collect();
-        Machine {
-            memory_total: memory.total,
-            memory_available: memory.available,
-            memory_cached: memory.cached.min(memory.available),
-            swap_total: memory.swap_total,
-            swap_free: memory.swap_total.saturating_sub(memory.swap_used),
-            up: up / 10,
-            processors: system::processor_times()
-                .into_iter()
-                .map(|times| {
-                    (
-                        times.user / 100_000,
-                        times.kernel / 100_000,
-                        times.idle / 100_000,
-                    )
-                })
-                .collect(),
-            model,
-            speed,
-            processes,
-        }
+        (*super::machine::machine()).clone()
     }
 
     fn mounts(&mut self) -> Vec<Mount> {
-        let device = |path: &str| {
-            let real = windows(path);
-            match real.as_bytes() {
-                [letter, b':', ..] => format!("{}:", (*letter as char).to_ascii_uppercase()),
-                _ => "none".to_string(),
-            }
-        };
-        let mut mounts = vec![Mount {
-            device: device("/"),
-            point: "/".to_string(),
-            kind: "ntfs".to_string(),
-        }];
-        for drive in zacosh_win32::io::logical_drives() {
-            let point = vpath::mounts().to_virtual(&format!("{drive}:/"));
-            mounts.push(Mount {
-                device: format!("{drive}:"),
-                point: point.trim_end_matches('/').to_string(),
-                kind: "ntfs".to_string(),
-            });
-        }
-        mounts
+        super::machine::mounts()
     }
 
     fn space(&mut self, path: &str) -> Option<(u64, u64, u64)> {

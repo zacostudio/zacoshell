@@ -33,6 +33,13 @@ pub const UTF8: u32 = 65001;
 /// 콘솔의 입력과 출력 코드 페이지. 콘솔이 없으면 `None`이다.
 /// 이 프로세스가 콘솔 창을 혼자 쓰고 있는가. 탐색기에서 두 번 눌러 띄운 프로그램이 그렇다: 끝나면 창도
 /// 닫히므로, 보여 줄 것이 있으면 닫히기 전에 멈춰야 한다. 콘솔이 없으면 `false`다.
+/// 이 프로세스가 붙어 있는 콘솔을 가리키는 번호. 콘솔이 없으면 `None`이다.
+pub fn identity() -> Option<usize> {
+    // SAFETY: 인자가 없는 호출이다.
+    let window = unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() };
+    (!window.is_null()).then_some(window as usize)
+}
+
 pub fn alone() -> bool {
     let mut list = [0u32; 4];
     // SAFETY: `list`는 적은 개수만큼 쓸 수 있는 지역 버퍼다.
@@ -272,7 +279,11 @@ impl Console {
             output: Self::mode(self.output.as_raw_handle())?,
         };
         let input = (saved.input
-            & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
+            // 글자 단위로 받던 Linux 프로그램이 남긴 설정(키를 이스케이프 순서로 받기)도 끈다.
+            & !(ENABLE_LINE_INPUT
+                | ENABLE_ECHO_INPUT
+                | ENABLE_PROCESSED_INPUT
+                | ENABLE_VIRTUAL_TERMINAL_INPUT))
             | ENABLE_WINDOW_INPUT;
         Self::set_mode(self.input.as_raw_handle(), input)?;
         let output = saved.output
@@ -287,6 +298,11 @@ impl Console {
     pub fn restore(&self, saved: SavedModes) -> Result<(), Win32Error> {
         Self::set_mode(self.input.as_raw_handle(), saved.input)?;
         Self::set_mode(self.output.as_raw_handle(), saved.output)
+    }
+
+    /// 입력 모드의 날것 그대로의 값. 누가 모드를 바꿨는지 알아보는 데 쓴다.
+    pub fn input_mode(&self) -> Result<u32, Win32Error> {
+        Self::mode(self.input.as_raw_handle())
     }
 
     /// 입력을 받는 방식: (줄 단위로 받는가, 친 것을 메아리로 보여 주는가, Ctrl+C를 신호로 받는가).
@@ -327,10 +343,6 @@ impl Console {
         }
         Self::set_mode(self.input.as_raw_handle(), mode)?;
         Ok(saved)
-    }
-
-    pub fn set_input_mode(&self, mode: u32) -> Result<(), Win32Error> {
-        Self::set_mode(self.input.as_raw_handle(), mode)
     }
 
     /// 출력이 가상 터미널 순서를 해석하게만 한다 (명령의 색 출력 등). 입력 모드는 건드리지 않는다.

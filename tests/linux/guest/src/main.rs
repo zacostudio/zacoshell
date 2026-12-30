@@ -618,6 +618,61 @@ fn machine() {
     println!("space: {found} {} {}", space[2] > 0, space[3] <= space[2]);
     let mut settings = [0u8; 64];
     println!("not a terminal: {}", unsafe { tcgetattr(0, settings.as_mut_ptr()) });
+    network();
+    let load = read("/proc/loadavg");
+    let loads: Vec<f64> = load.split(' ').take(3).filter_map(|word| word.parse().ok()).collect();
+    println!("load: {} {}", loads.len(), loads.iter().all(|load| (0.0..=counted as f64).contains(load)));
+    let line = read("/proc/self/cmdline");
+    println!("cmdline: {:?}", line.split('\0').skip(1).collect::<Vec<_>>());
+    println!("sys: {} {}", read("/sys/devices/system/cpu/online").trim() == format!("0-{}", counted - 1) || counted == 1, read("/proc/sys/kernel/ostype").trim());
+}
+
+/// 네트워크 장치를 세 길로 본다: `getifaddrs`(netlink), `/sys/class/net`, `/proc/net/dev`.
+fn network() {
+    #[repr(C)]
+    struct Found {
+        next: *mut Found,
+        name: *const std::ffi::c_char,
+        flags: u32,
+        address: *const u16,
+        mask: *const u16,
+        other: *const u16,
+        data: *const u8,
+    }
+    unsafe extern "C" {
+        fn getifaddrs(list: *mut *mut Found) -> i32;
+        fn freeifaddrs(list: *mut Found);
+        fn if_nametoindex(name: *const u8) -> u32;
+    }
+    let mut list = std::ptr::null_mut();
+    let result = unsafe { getifaddrs(&mut list) };
+    let (mut names, mut loopback, mut families) = (Vec::new(), false, std::collections::BTreeSet::new());
+    let mut next = list;
+    while let Some(found) = unsafe { next.as_ref() } {
+        let name = unsafe { std::ffi::CStr::from_ptr(found.name) }.to_string_lossy().into_owned();
+        if let Some(family) = unsafe { found.address.as_ref() } {
+            families.insert(*family);
+            // 127.0.0.1은 `lo`에 붙어 있다.
+            let bytes = unsafe { std::slice::from_raw_parts(found.address.cast::<u8>(), 8) };
+            if *family == 2 && bytes[4..8] == [127, 0, 0, 1] {
+                loopback = name == "lo" && found.flags & 0x9 == 0x9;
+            }
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+        next = found.next;
+    }
+    unsafe { freeifaddrs(list) };
+    println!("getifaddrs: {result} lo first: {} loopback address: {loopback} packet and inet: {}", names.first().is_some_and(|name| name == "lo"), families.contains(&17) && families.contains(&2));
+    let mut listed: Vec<String> = std::fs::read_dir("/sys/class/net").unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    listed.sort();
+    names.sort();
+    println!("sysfs lists the same: {}", listed == names);
+    let number = |path: &str| std::fs::read_to_string(path).ok().and_then(|text| text.trim().parse::<u64>().ok());
+    println!("lo: mtu {:?} rx {} index {}", number("/sys/class/net/lo/mtu"), number("/sys/class/net/lo/statistics/rx_bytes").is_some(), unsafe { if_nametoindex("lo\0".as_ptr()) } == number("/sys/class/net/lo/ifindex").unwrap_or(0) as u32);
+    let table = std::fs::read_to_string("/proc/net/dev").unwrap();
+    println!("net/dev: {}", table.lines().skip(2).all(|line| line.split_whitespace().count() == 17) && table.lines().count() == names.len() + 2);
 }
 
 fn main() {

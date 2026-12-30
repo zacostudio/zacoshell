@@ -631,13 +631,20 @@ fn dnf_installs_from_a_repository_with_dependencies() {
     let needed = small_package("needed-thing");
     // dnf가 크기를 적는 방식.
     let size = |bytes: usize| {
-        let kilo = bytes as f64 / 1024.0;
-        if bytes < 1024 {
+        let (mut value, mut unit) = (bytes as f64, "");
+        for next in ["k", "M", "G"] {
+            if value < 1024.0 {
+                break;
+            }
+            value /= 1024.0;
+            unit = next;
+        }
+        if unit.is_empty() {
             format!("{bytes}  ")
-        } else if kilo < 10.0 {
-            format!("{kilo:.1} k")
+        } else if value < 10.0 {
+            format!("{value:.1} {unit}")
         } else {
-            format!("{kilo:.0} k")
+            format!("{value:.0} {unit}")
         }
     };
     let (hello_size, needed_size) = (size(hello.len()), size(needed.len()));
@@ -984,7 +991,7 @@ fn linux_programs_read_the_machine_from_proc() {
     let output = run(
         zacosh()
             .arg(folder.join("prog"))
-            .arg("machine")
+            .args(["machine", "one", "two words"])
             .env_remove("ZACOSH_EUID")
             .current_dir(&folder),
         "",
@@ -1012,6 +1019,13 @@ fn linux_programs_read_the_machine_from_proc() {
          own binary: true\n\
          kind: true true\n\
          space: 0 true true\n\
-         not a terminal: -1\n"
+         not a terminal: -1\n\
+         getifaddrs: 0 lo first: true loopback address: true packet and inet: true\n\
+         sysfs lists the same: true\n\
+         lo: mtu Some(65536) rx true index true\n\
+         net/dev: true\n\
+         load: 3 true\n\
+         cmdline: [\"machine\", \"one\", \"two words\", \"\"]\n\
+         sys: true Linux\n"
     );
 }

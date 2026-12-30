@@ -259,6 +259,26 @@ impl Streams for Win32Streams {
         if matches!(path, "/dev/zero" | "/dev/urandom" | "/dev/random") {
             return endless(path != "/dev/zero");
         }
+        // 만들어 보여 주는 파일(`/proc/meminfo`). 읽기만 한다.
+        let outside;
+        let path = if zacosh_kernel::domain::procfs::covers(path) {
+            match zacosh_kernel::domain::procfs::shown_through(path) {
+                None => return Err(io::ErrorKind::NotFound.into()),
+                Some(Err(target)) => {
+                    outside = target;
+                    outside.as_str()
+                }
+                Some(Ok(_)) if mode != OpenMode::Read => {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Some(Ok(zacosh_kernel::domain::procfs::Node::Text(text))) => {
+                    return made(text.into_bytes());
+                }
+                Some(Ok(_)) => return Err(io::ErrorKind::IsADirectory.into()),
+            }
+        } else {
+            path
+        };
         let mut options = OpenOptions::new();
         match mode {
             OpenMode::Read => options.read(true),
@@ -280,6 +300,17 @@ impl Streams for Win32Streams {
 ///
 /// Windows에는 이런 장치가 없다. 파이프를 만들고 스레드가 채운다. 읽는 쪽이 모두 닫히면 쓰기가
 /// 실패하고 스레드가 끝난다.
+/// 내용이 정해진 파일을 읽는 쪽. 파이프로 흘려보낸다.
+fn made(bytes: Vec<u8>) -> io::Result<Descriptor> {
+    let (reader, writer) = Win32Stream::pipe()?;
+    std::thread::Builder::new()
+        .name("made".to_string())
+        .spawn(move || {
+            let _ = crate::domain::port::write_all(&*writer, &bytes);
+        })?;
+    Ok(reader)
+}
+
 fn endless(random: bool) -> io::Result<Descriptor> {
     let (reader, writer) = Win32Stream::pipe()?;
     std::thread::Builder::new()

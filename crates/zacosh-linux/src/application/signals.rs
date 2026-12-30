@@ -24,6 +24,7 @@ pub(crate) const SIGSEGV: u32 = 11;
 pub(crate) const SIGPIPE: u32 = 13;
 pub(crate) const SIGALRM: u32 = 14;
 pub(crate) const SIGCHLD: u32 = 17;
+pub(crate) const SIGWINCH: u32 = 28;
 const SIGSTOP: u32 = 19;
 
 /// `sigaction`의 표시들.
@@ -1262,6 +1263,7 @@ impl Kernel {
             Outside::Interrupt => self.raise(SIGINT, Info::sent_by(0), None),
             Outside::Quit => self.raise(SIGQUIT, Info::sent_by(0), None),
             Outside::HangUp => self.raise(SIGHUP, Info::sent_by(0), None),
+            Outside::Resize => self.raise(SIGWINCH, Info::sent_by(0), None),
         }
     }
 

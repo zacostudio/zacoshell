@@ -186,6 +186,48 @@ unsafe extern "system" {
         length: u32,
         returned: *mut u32,
     ) -> i32;
+    fn NtQueryInformationProcess(
+        process: *mut core::ffi::c_void,
+        class: u32,
+        buffer: *mut core::ffi::c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
+/// 그 프로세스를 띄운 명령줄. 열 수 없는 프로세스(남의 것, 시스템의 것)면 `None`이다.
+pub fn process_command_line(process_id: u32) -> Option<String> {
+    // SAFETY: 인자는 값뿐이고 실패하면 널을 돌려준다.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: 호출이 성공했으므로 이 프로세스가 새로 소유한 유효한 핸들이다.
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // 명령줄은 32767자까지다. 앞에 UNICODE_STRING(16바이트)이 온다.
+    let mut buffer = vec![0u64; (16 + 2 * 32768) / 8 + 1];
+    let mut returned = 0u32;
+    // ProcessCommandLineInformation
+    // SAFETY: `process`는 유효하고 `buffer`는 넘긴 바이트 수만큼 쓸 수 있으며 `returned`는 지역 변수다.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.as_raw_handle(),
+            60,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * 8) as u32,
+            &mut returned,
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    // UNICODE_STRING: 길이(바이트), 최대 길이, 그리고 글자들을 가리키는 포인터. 글자들은 같은 버퍼 안에 있다.
+    let length = field(&buffer, 0, 2) as usize;
+    let start = (field(&buffer, 8, 8) as usize).wrapping_sub(buffer.as_ptr() as usize);
+    let units: Vec<u16> = (0..length / 2)
+        .map(|index| field(&buffer, start.saturating_add(index * 2), 2) as u16)
+        .collect();
+    Some(String::from_utf16_lossy(&units))
 }
 
 /// 메모리가 지금 어떻게 쓰이고 있는가 (바이트).

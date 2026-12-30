@@ -101,6 +101,12 @@ pub(crate) struct WinSocket {
 
 /// 새 소켓. 인자는 Linux의 번호다.
 pub(crate) fn create(domain: u32, kind: u32, protocol: u32) -> Result<Arc<dyn Socket>, Errno> {
+    if domain == super::netlink::DOMAIN {
+        return Ok(Arc::new(super::netlink::Netlink::create(kind, protocol)?));
+    }
+    if domain == UNIX && kind == DATAGRAM && protocol == 0 {
+        return Ok(Arc::new(super::netlink::Hollow));
+    }
     let family = match domain {
         UNIX => 1,
         INET => 2,
@@ -201,6 +207,7 @@ pub(crate) fn release(handle: u64) {
 /// 주소를 Windows의 `sockaddr`로 적는다.
 fn windows(address: &Address) -> Result<Vec<u8>, Errno> {
     Ok(match address {
+        Address::Netlink { .. } => return Err(Errno::EAFNOSUPPORT),
         Address::None => vec![0; 16],
         Address::V4 { ip, port } => {
             let mut bytes = vec![0; 16];
@@ -854,6 +861,9 @@ mod tests {
         socket.set_option(SOL_SOCKET, 20, &limit).unwrap();
         assert_eq!(socket.limit(false), Some(Duration::from_millis(2500)));
         assert_eq!(socket.option(SOL_SOCKET, 20).unwrap(), limit);
-        assert_eq!(create(16, 3, 0).err(), Some(Errno::EAFNOSUPPORT));
+        assert_eq!(create(17, 3, 0).err(), Some(Errno::EAFNOSUPPORT));
+        // netlink로는 길(`NETLINK_ROUTE`)만 묻는다.
+        assert!(create(16, 3, 0).is_ok());
+        assert_eq!(create(16, 3, 9).err(), Some(Errno::EPROTONOSUPPORT));
     }
 }

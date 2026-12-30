@@ -362,6 +362,8 @@ impl Mounts {
                 let mut names: Vec<String> = letters().collect();
                 names.push("dev".to_string());
                 names.push("mnt".to_string());
+                names.push("proc".to_string());
+                names.push("sys".to_string());
                 if !self.home.is_empty() {
                     names.push("home".to_string());
                 }

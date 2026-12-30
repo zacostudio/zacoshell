@@ -2,7 +2,7 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.20 (unreleased)
+## 0.1.20 (2026-12-30)
 
 - Ctrl+Z stops the command that is running and gives the prompt back. `fg` continues it, `bg` lets it continue in the background, and `jobs` lists what is stopped or running.
 - The same works inside zsh and other Linux shells, and for programs such as `vim` and `less`.

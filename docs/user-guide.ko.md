@@ -136,6 +136,7 @@ dnf search 낱말             # 찾기
 dnf list installed          # 설치된 것
 sudo dnf remove jq          # 지우기
 sudo rpm -i 파일.rpm        # 받아 둔 패키지 파일 설치
+sudo dnf install ./파일.rpm # 받아 둔 파일을 설치하고, 필요한 것은 저장소에서 받음
 rpm -ql python3             # 패키지에 든 파일
 
 dnf group list                              # 묶음(그룹) 목록

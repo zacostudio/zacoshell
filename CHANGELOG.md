@@ -5,6 +5,7 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 ## 0.1.21 (unreleased)
 
 - New start option `--init-command 'line'`: the shell reads your startup files, runs that command line once, and then stays at the prompt. Programs that open a ZacoShell tab to run something can use it.
+- `dnf install ./package.rpm` installs a package file you downloaded, from any folder including Windows ones, and fetches what it needs from the repositories.
 - Known limit, now written down: a Windows program that reads the keyboard itself (`cmd`, `powershell`, editors built for Windows) takes Ctrl+Z and is not stopped. `kill -STOP` from another window still works.
 - After Ctrl+C on a line with several commands, `$?` is 130 as in bash (it was 1).
 

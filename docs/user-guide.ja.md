@@ -136,6 +136,7 @@ dnf search 単語             # 検索
 dnf list installed          # インストール済みのもの
 sudo dnf remove jq          # 削除
 sudo rpm -i ファイル.rpm    # ダウンロードしておいたパッケージファイルのインストール
+sudo dnf install ./ファイル.rpm # 手元のファイルを入れ、必要なものはリポジトリから取る
 rpm -ql python3             # パッケージに入っているファイル
 
 dnf group list                              # グループの一覧

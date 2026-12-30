@@ -877,6 +877,9 @@ fn gather(
     Ok((found, packages, installed))
 }
 
+/// 명령줄에 직접 준 패키지 파일들이 속한 저장소의 이름 (dnf와 같다).
+const COMMAND_LINE: &str = "@commandline";
+
 /// "예"라고 답했는가.
 fn agreed(context: &mut ToolContext<'_>, parsed: &Parsed) -> io::Result<bool> {
     if parsed.has("assumeyes") {
@@ -912,7 +915,86 @@ fn transaction(
         );
         return Ok(FAILURE);
     }
-    let (mut repositories, packages, installed) = gather(context, parsed)?;
+    let (mut repositories, mut packages, installed) = gather(context, parsed)?;
+    // 패키지 파일을 직접 준 것(`dnf install ./파일.rpm`): 그 파일을 `@commandline`이라는 저장소의 패키지로
+    // 넣는다. 그 패키지가 필요로 하는 것은 다른 저장소에서 찾는다.
+    let mut names = names.to_vec();
+    if !upgrade {
+        for name in &mut names {
+            if !name.ends_with(".rpm") {
+                continue;
+            }
+            let path = context.resolve(name);
+            let read = context.files.open(&path).and_then(|mut file| {
+                let package = crate::domain::rpm::Package::read(&mut *file)?;
+                Ok((
+                    package,
+                    context.files.metadata(&path).map_or(0, |found| found.size),
+                ))
+            });
+            let (package, size) = match read {
+                Ok(read) => read,
+                Err(error) => {
+                    fail(
+                        context,
+                        format_args!("Can not load RPM file: {name}: {}", describe(&error)),
+                    );
+                    return Ok(FAILURE);
+                }
+            };
+            let number = match repositories
+                .iter()
+                .position(|found| found.id == COMMAND_LINE)
+            {
+                Some(number) => number,
+                None => {
+                    repositories.push(Repository {
+                        id: COMMAND_LINE.to_string(),
+                        name: COMMAND_LINE.to_string(),
+                        base: String::new(),
+                        mirrors: String::new(),
+                        enabled: true,
+                        // dnf의 기본값(`localpkg_gpgcheck=0`)처럼 직접 준 파일의 서명은 묻지 않는다.
+                        check_signatures: false,
+                        keys: Vec::new(),
+                    });
+                    repositories.len() - 1
+                }
+            };
+            let evr = Evr::new(
+                package.epoch.unwrap_or(0),
+                &package.version,
+                &package.release,
+            );
+            // 이 파일만 가리키는 이름. 저장소에 같은 이름의 패키지가 있어도 이 파일을 고르게 한다.
+            let marker = format!("{COMMAND_LINE}:{path}");
+            let mut provides = vec![
+                Capability::exactly(&package.name, evr.clone()),
+                Capability::named(&marker),
+            ];
+            provides.extend(package.provides.iter().map(|name| Capability::named(name)));
+            packages.push(Available {
+                name: package.name.clone(),
+                evr,
+                architecture: package.architecture.clone(),
+                location: path,
+                checksum: String::new(),
+                size,
+                installed_size: package.size,
+                summary: package.summary.clone(),
+                provides,
+                requires: package
+                    .requires
+                    .iter()
+                    .map(|name| Capability::named(name))
+                    .collect(),
+                files: package.files.iter().map(|file| file.path.clone()).collect(),
+                repository: number,
+            });
+            *name = marker;
+        }
+    }
+    let names = &names[..];
     let universe = Universe::new(&packages);
     let system = System {
         installed: &installed,
@@ -946,7 +1028,10 @@ fn transaction(
     } else {
         for name in names {
             // `@그룹`과 `@^환경 그룹`은 그 그룹의 패키지들이다.
-            if let Some(spec) = name.strip_prefix('@') {
+            if let Some(spec) = name
+                .strip_prefix('@')
+                .filter(|_| !name.starts_with(COMMAND_LINE))
+            {
                 let known = match &known_groups {
                     Some(known) => known,
                     None => known_groups.insert(load_groups(context, &mut repositories, parsed)?),
@@ -992,7 +1077,9 @@ fn transaction(
                 }
                 continue;
             }
-            if is_pattern(name) {
+            if name.starts_with(COMMAND_LINE) {
+                wanted.push(name.clone());
+            } else if is_pattern(name) {
                 let before = wanted.len();
                 for available in &packages {
                     if wildcard(name, &available.name) && !wanted.contains(&available.name) {
@@ -1062,6 +1149,9 @@ fn transaction(
     // 내려받기.
     for (index, _) in &plan.install {
         let repository = &mut repositories[packages[*index].repository];
+        if repository.id == COMMAND_LINE {
+            continue;
+        }
         if let Err(error) = settle(context, repository, parsed) {
             fail(
                 context,
@@ -1080,6 +1170,11 @@ fn transaction(
         context.check()?;
         let package = &packages[*index];
         let repository = &repositories[package.repository];
+        // 직접 준 파일은 받을 것이 없다. 그 자리의 파일을 그대로 쓴다.
+        if repository.id == COMMAND_LINE {
+            paths.push(package.location.clone());
+            continue;
+        }
         let file = package
             .location
             .rsplit('/')
@@ -1147,9 +1242,16 @@ fn transaction(
         fail(context, format_args!("Transaction failed"));
         return Ok(status);
     }
-    // 설치하고 나면 받아 둔 패키지 파일은 지운다.
+    // 설치하고 나면 받아 둔 패키지 파일은 지운다. 직접 준 파일은 그대로 둔다.
+    let given: Vec<&str> = packages
+        .iter()
+        .filter(|package| repositories[package.repository].id == COMMAND_LINE)
+        .map(|package| package.location.as_str())
+        .collect();
     for path in &paths {
-        let _ = context.files.remove_file(path);
+        if !given.contains(&path.as_str()) {
+            let _ = context.files.remove_file(path);
+        }
     }
     mark_groups(context, &chosen)?;
     for (title, upgraded) in [("Upgraded:", true), ("Installed:", false)] {

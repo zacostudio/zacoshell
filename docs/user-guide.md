@@ -136,6 +136,7 @@ dnf search word             # search
 dnf list installed          # what is installed
 sudo dnf remove jq          # remove
 sudo rpm -i file.rpm        # install a package file you already have
+sudo dnf install ./file.rpm # install a file you have; what it needs comes from the repositories
 rpm -ql python3             # the files in a package
 
 dnf group list                              # list of groups

@@ -139,10 +139,16 @@ fn it_installs_runs_and_removes_itself() {
     );
     assert_eq!(text(&output.stdout), "y\n");
 
-    // 다시 설치해도 `Path`에 두 번 들어가지 않는다.
-    let output = rehearsal.run(&setup, &["-y"]);
-    assert_eq!(output.status.code(), Some(0));
-    assert!(text(&output.stdout).contains("already on the user's PATH"));
+    // 이미 설치되어 있으면 업데이트만 한다: 파일만 바꾸고 `Path`와 바로 가기는 건드리지 않는다.
+    fs::remove_file(&shortcut).unwrap();
+    let output = rehearsal.run(&setup, &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout));
+    let said = text(&output.stdout);
+    assert!(said.contains("Updating in:"), "{said}");
+    assert!(said.contains("ZacoShell is updated to"), "{said}");
+    assert!(!said.contains("PATH."), "{said}");
+    assert!(!shortcut.exists());
+    assert!(shell.is_file());
 
     // 설치된 것이 아닌 복사본은 제거를 하지 않는다.
     let output = rehearsal.run(

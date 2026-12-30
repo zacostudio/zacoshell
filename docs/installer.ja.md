@@ -21,7 +21,7 @@ GitHubでは、`v0.1.9`のようなタグをプッシュすると、ワークフ
 インストーラーをダブルクリックするか、ターミナルで実行する。管理者権限は要らない。
 
 ```
-ZacoShell 0.1.15 setup
+ZacoShell 0.1.16 setup
 
   Install to:        C:\Users\名前\AppData\Local\Programs\zacosh
   Add to user PATH:  yes
@@ -30,6 +30,8 @@ ZacoShell 0.1.15 setup
 
 Press Enter to install, or type n to cancel:
 ```
+
+すでにインストールされていれば、尋ねずに更新だけを行う: インストール先のファイルを新しい版に置き換え、記録してある版番号を直す。`PATH`、Windows Terminal のプロファイル、スタートメニューのショートカットは最初のインストールで決めたままにする。ルートフォルダー(`%LOCALAPPDATA%\zacosh`)のアカウント、パスワード、インストールしたパッケージもそのままである。別のフォルダーに新しくインストールするには `--dir フォルダー` を与える。
 
 Enterを押すとインストールする。終わったら新しいターミナルで`zacosh`と打つか、Windows Terminalのプロファイル一覧またはスタートメニューからZacoShellを選ぶ。
 

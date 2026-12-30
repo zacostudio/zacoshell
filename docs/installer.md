@@ -21,7 +21,7 @@ On GitHub, pushing a tag such as `v0.1.9` makes the workflow (`.github/workflows
 Double-click the setup file or run it from a terminal. Administrator rights are not needed.
 
 ```
-ZacoShell 0.1.15 setup
+ZacoShell 0.1.16 setup
 
   Install to:        C:\Users\name\AppData\Local\Programs\zacosh
   Add to user PATH:  yes
@@ -30,6 +30,8 @@ ZacoShell 0.1.15 setup
 
 Press Enter to install, or type n to cancel:
 ```
+
+If it is already installed, it only updates, without asking: the files in the installed folder are replaced with the new version and the recorded version number is changed. `PATH`, the Windows Terminal profile and the Start menu shortcut stay as chosen at the first installation. The accounts, passwords and installed packages in the root folder (`%LOCALAPPDATA%\zacosh`) stay as well. To install afresh into another folder, give `--dir FOLDER`.
 
 Press Enter to install. When it finishes, type `zacosh` in a new terminal, or choose ZacoShell from the Windows Terminal profile list or the Start menu.
 

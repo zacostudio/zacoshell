@@ -28,6 +28,13 @@ pub(crate) fn read(files: &dyn Files, path: &str) -> Option<String> {
 }
 
 pub(crate) fn write(files: &dyn Files, path: &str, text: &str) -> io::Result<()> {
+    // 있는데 읽지 못한 파일을 고쳐 쓰면 있던 내용(다른 계정의 암호 등)이 사라진다. 그런 파일은 건드리지 않는다.
+    if files.metadata(path).is_ok() && read(files, path).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{path} exists but cannot be read; left alone"),
+        ));
+    }
     let mut file = files.create(path, Create::Truncate)?;
     file.write_all(text.as_bytes())?;
     file.flush()

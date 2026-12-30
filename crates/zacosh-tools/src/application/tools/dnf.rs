@@ -120,6 +120,36 @@ baseurl=https://dl.rockylinux.org/pub/rocky/$releasever/AppStream/$basearch/os/
 enabled=1
 gpgcheck=1
 gpgkey=https://dl.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-$releasever
+";
+
+/// EPEL의 기본 설정. Rocky의 것과 다른 파일에 둔다: 패키지 `rocky-repos`가 `rocky.repo`를 자기 것으로
+/// 바꿔 놓아도 남는다. 패키지 `epel-release`를 깔면 그 패키지의 `epel.repo`가 이 파일을 대신한다.
+const EPEL_CONFIGURATION: &str = "\
+# zacosh가 만든 기본 저장소 설정이다. 고쳐 써도 된다. 끄려면 enabled=0으로 바꾼다.
+[epel]
+name=Extra Packages for Enterprise Linux $releasever - $basearch
+baseurl=https://dl.fedoraproject.org/pub/epel/$releasever/Everything/$basearch/
+enabled=1
+gpgcheck=1
+gpgkey=https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-$releasever
+";
+
+/// 0.1.15까지의 기본 설정: EPEL이 `rocky.repo` 안에 함께 있었다.
+const JOINED_CONFIGURATION: &str = "\
+# zacosh가 만든 기본 저장소 설정이다. 고쳐 써도 된다.
+[baseos]
+name=Rocky Linux $releasever - BaseOS
+baseurl=https://dl.rockylinux.org/pub/rocky/$releasever/BaseOS/$basearch/os/
+enabled=1
+gpgcheck=1
+gpgkey=https://dl.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-$releasever
+
+[appstream]
+name=Rocky Linux $releasever - AppStream
+baseurl=https://dl.rockylinux.org/pub/rocky/$releasever/AppStream/$basearch/os/
+enabled=1
+gpgcheck=1
+gpgkey=https://dl.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-$releasever
 
 [epel]
 name=Extra Packages for Enterprise Linux $releasever - $basearch
@@ -387,6 +417,28 @@ fn repositories(context: &mut ToolContext<'_>, parsed: &Parsed) -> io::Result<Ve
             &format!("{CONFIGURATION}/rocky.repo"),
             DEFAULT_CONFIGURATION.as_bytes(),
         )?;
+        names = listed(files);
+    }
+    // EPEL은 따로 둔다. 한 번만 놓는다: 놓았다는 표시가 있으면 사람이 지운 것이므로 다시 만들지 않는다.
+    let marker = format!("{CONFIGURATION}/.zacosh-epel");
+    // Rocky의 저장소를 쓰는 설정(쉘의 기본 설정이나 패키지 `rocky-repos`)일 때만이다.
+    if rpm::inside_root(CONFIGURATION)
+        && names.iter().any(|name| name == "rocky.repo")
+        && files.metadata(&marker).is_err()
+    {
+        // 예전 기본 설정을 고치지 않고 쓰는 중이면 그 안에 EPEL이 이미 있다. 둘로 나눈다.
+        let joined = format!("{CONFIGURATION}/rocky.repo");
+        if read_text(files, &joined).is_ok_and(|text| text == JOINED_CONFIGURATION) {
+            write_file(files, &joined, DEFAULT_CONFIGURATION.as_bytes())?;
+        }
+        if !names.iter().any(|name| name == "epel.repo") {
+            write_file(
+                files,
+                &format!("{CONFIGURATION}/epel.repo"),
+                EPEL_CONFIGURATION.as_bytes(),
+            )?;
+        }
+        write_file(files, &marker, b"")?;
         names = listed(files);
     }
     let release = parsed.value("releasever").unwrap_or("9");

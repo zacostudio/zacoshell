@@ -306,7 +306,13 @@ pub fn install_mounts() {
                 // 패키지(`setup`)가 이 파일들을 깔았더라도 지금 사용자의 줄은 없다. 없으면 덧붙인다.
                 let ensure = |file: &str, first: &str, own: String| {
                     let path = root.join(file);
-                    let existing = std::fs::read_to_string(&path).ok();
+                    // 있는데 읽지 못한 파일(잠겼거나 다른 프로그램이 쓰는 중)은 건드리지 않는다: 빈 파일로
+                    // 여기고 고쳐 쓰면 있던 계정이 사라진다.
+                    let existing = match std::fs::read_to_string(&path) {
+                        Ok(text) => Some(text),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => return,
+                    };
                     let known = existing.as_deref().is_some_and(|text| {
                         text.lines()
                             .any(|line| line.split(':').nth(2) == Some("1000"))
@@ -384,7 +390,14 @@ pub fn install_mounts() {
                 }
                 // 암호(`/etc/shadow`): 처음에는 아무도 암호가 없다 (`!!`). `passwd`나 첫 `sudo`가 정한다.
                 let shadow = root.join("etc/shadow");
-                let existing = std::fs::read_to_string(&shadow).unwrap_or_default();
+                // 읽지 못한 암호 파일은 건드리지 않는다 (아래에서 아무것도 덧붙이지 않는다).
+                let (existing, readable) = match std::fs::read_to_string(&shadow) {
+                    Ok(text) => (text, true),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        (String::new(), true)
+                    }
+                    Err(_) => (String::new(), false),
+                };
                 let has = |wanted: &str| {
                     existing
                         .lines()
@@ -410,7 +423,7 @@ pub fn install_mounts() {
                         added.push_str(&format!("{wanted}:!!:{day}:0:99999:7:::\n"));
                     }
                 }
-                if !added.is_empty() {
+                if !added.is_empty() && readable {
                     let mut text = existing;
                     if !text.is_empty() && !text.ends_with('\n') {
                         text.push('\n');

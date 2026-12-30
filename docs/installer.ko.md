@@ -21,7 +21,7 @@ GitHub에서는 `v0.1.9` 같은 태그를 올리면 워크플로(`.github/workfl
 설치 파일을 두 번 누르거나 터미널에서 실행한다. 관리자 권한은 필요 없다.
 
 ```
-ZacoShell 0.1.15 setup
+ZacoShell 0.1.16 setup
 
   Install to:        C:\Users\이름\AppData\Local\Programs\zacosh
   Add to user PATH:  yes
@@ -30,6 +30,8 @@ ZacoShell 0.1.15 setup
 
 Press Enter to install, or type n to cancel:
 ```
+
+이미 설치되어 있으면 묻지 않고 업데이트만 한다: 설치된 폴더의 파일을 새 판으로 바꾸고 적어 둔 판 번호를 고친다. `PATH`, Windows Terminal 프로필, 시작 메뉴 바로 가기는 처음 설치할 때 정한 대로 둔다. 루트 폴더(`%LOCALAPPDATA%\zacosh`)의 계정, 암호, 설치한 패키지도 그대로다. 다른 폴더에 새로 설치하려면 `--dir 폴더`를 준다.
 
 Enter를 누르면 설치한다. 끝나면 새 터미널에서 `zacosh`라고 치거나, Windows Terminal의 프로필 목록 또는 시작 메뉴에서 ZacoShell을 고른다.
 

@@ -11,6 +11,8 @@ const HELP_INSTALL: &str = "\
 Usage: zacosh-setup [OPTION]...
   or:  zacosh --install [OPTION]...
 Install zacosh for the current user. Administrator rights are not needed.
+When it is already installed, only its files are updated (unless --dir is
+given): PATH, the Windows Terminal profile and the shortcut are left alone.
 
       --dir FOLDER     install into FOLDER
                          (default: %LOCALAPPDATA%\\Programs\\zacosh)

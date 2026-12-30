@@ -1,0 +1,11 @@
+[alias]
+# 릴리스 빌드 후 최종 산출물을 ./build/ 에 모은다.
+dist = "run --quiet --package xtask -- dist"
+# 위의 일을 하고 설치 파일(build/zacosh-판-setup.exe)도 만든다.
+installer = "run --quiet --package xtask -- installer"
+
+# C 런타임을 정적으로 링크해 zacosh.exe 하나만으로 실행되게 한다.
+[target.x86_64-pc-windows-msvc]
+# 실행 파일이 기대는 DLL은 Windows의 시스템 폴더에서만 찾는다 (/DEPENDENTLOADFLAG의 0x800은
+# LOAD_LIBRARY_SEARCH_SYSTEM32). 실행 파일 옆에 누가 놓아 둔 같은 이름의 DLL을 올리지 않는다.
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"]

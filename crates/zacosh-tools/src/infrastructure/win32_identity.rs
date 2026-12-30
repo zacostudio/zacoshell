@@ -1,0 +1,237 @@
+//! 사용자와 권한을 실제 파일에 잇는다: 파일의 확장 속성에 적힌 소유자와 권한, `/etc/passwd`와 `/etc/group`의 계정.
+
+use std::fs::OpenOptions;
+use std::io;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsHandle;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use zacosh_kernel::domain::account::{self, Accounts};
+use zacosh_kernel::domain::permission::{self, Attributes, Lookup, Stored};
+use zacosh_kernel::domain::vpath;
+use zacosh_win32::attributes;
+
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const READONLY: u32 = 0x1;
+const DIRECTORY: u32 = 0x10;
+
+/// 긴 경로도 열리게 `\\?\` 꼴로 적는다.
+fn long(path: &str) -> PathBuf {
+    let path = path.replace('/', "\\");
+    if path.starts_with(r"\\?\") {
+        PathBuf::from(path)
+    } else if let Some(rest) = path.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{rest}"))
+    } else if path.as_bytes().get(1) == Some(&b':') {
+        PathBuf::from(format!(r"\\?\{path}"))
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+fn open(path: &str, follow: bool, access: u32) -> io::Result<std::fs::File> {
+    let flags = if follow {
+        BACKUP_SEMANTICS
+    } else {
+        BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    };
+    OpenOptions::new()
+        .access_mode(access)
+        .share_mode(7)
+        .custom_flags(flags)
+        .open(long(path))
+}
+
+struct Ntfs;
+
+/// 소유자와 권한이 적히지 않았다고 알고 있는 파일들. 파일마다 그것을 알려고 한 번씩 여는 일을 줄인다.
+///
+/// 어떤 파일을 물으면 그 디렉터리의 목록을 한 번 읽어, 확장 속성이 없는 파일들을 잠깐 기억한다. 파일 하나를
+/// 여는 값으로 그 디렉터리의 파일 전부를 알게 된다(`ls -l`, `find`, `grep -r`). Windows에서 만든 파일은 거의 다
+/// 그렇다. 권한이 적힌 파일(쉘 안에서 만든 것, 패키지가 깐 것)은 기억하지 않고 늘 열어 본다.
+#[derive(Default)]
+struct Unmarked {
+    /// 파일의 경로 → 본 때(켜진 뒤의 밀리초)와 파일 속성.
+    files: std::collections::HashMap<String, (u64, u32)>,
+    /// 목록을 읽은 디렉터리 → 읽은 때.
+    surveyed: std::collections::HashMap<String, u64>,
+}
+
+/// 기억하는 시간. 이 동안은 다른 프로그램이 그 파일에 권한을 적어도 모른다.
+const UNMARKED_FOR: u64 = 300;
+/// 이보다 항목이 많은 디렉터리는 목록을 읽지 않는다.
+const SURVEY_LIMIT: usize = 20_000;
+
+fn unmarked() -> std::sync::MutexGuard<'static, Unmarked> {
+    static UNMARKED: std::sync::OnceLock<Mutex<Unmarked>> = std::sync::OnceLock::new();
+    UNMARKED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 경로를 한 가지 꼴로 (`/`로 가르고 `\\?\` 머리 없이) 디렉터리와 이름으로 가른다.
+fn split(path: &str) -> Option<(String, String)> {
+    let path = path.replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    let path = path.trim_end_matches('/');
+    let (directory, name) = path.rsplit_once('/')?;
+    (!name.is_empty() && !directory.is_empty()).then(|| (directory.to_string(), name.to_string()))
+}
+
+/// 그 파일에 적힌 것이 없다고 알고 있으면 그 파일 속성을 준다.
+fn known_unmarked(path: &str) -> Option<u32> {
+    let (directory, name) = split(path)?;
+    let key = format!("{directory}/{name}");
+    let now = zacosh_win32::time::uptime();
+    let mut known = unmarked();
+    let fresh = |at: &u64| now.saturating_sub(*at) < UNMARKED_FOR;
+    if let Some((at, attributes)) = known.files.get(&key)
+        && fresh(at)
+    {
+        return Some(*attributes);
+    }
+    // 방금 목록을 읽은 디렉터리면 이 파일은 적힌 것이 있다(또는 새로 생겼다). 열어 봐야 한다.
+    if known.surveyed.get(&directory).is_some_and(fresh) {
+        return None;
+    }
+    if known.files.len() > 100_000 || known.surveyed.len() > 4096 {
+        known.files.clear();
+        known.surveyed.clear();
+    }
+    known.surveyed.insert(directory.clone(), now);
+    // 디렉터리의 목록을 읽을 권한(`FILE_LIST_DIRECTORY`)으로 연다.
+    let folder = OpenOptions::new()
+        .access_mode(0x1)
+        .share_mode(7)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(long(&directory))
+        .ok()?;
+    let entries = attributes::without_attributes(folder.as_handle(), SURVEY_LIMIT)?;
+    let mut answer = None;
+    for (entry, attributes) in entries {
+        if entry == name {
+            answer = Some(attributes);
+        }
+        known
+            .files
+            .insert(format!("{directory}/{entry}"), (now, attributes));
+    }
+    answer
+}
+
+/// 그 파일에 대해 기억한 것을 버린다. 권한을 적었을 때 부른다.
+fn forget_unmarked(path: &str) {
+    if let Some((directory, name)) = split(path) {
+        unmarked().files.remove(&format!("{directory}/{name}"));
+    }
+}
+
+impl Attributes for Ntfs {
+    fn read(&self, path: &str, follow: bool) -> Lookup {
+        if let Some(found) = known_unmarked(path) {
+            return Lookup::Found {
+                directory: found & DIRECTORY != 0,
+                readonly: found & READONLY != 0,
+                stored: Stored::default(),
+            };
+        }
+        let Ok(file) = open(path, follow, attributes::READ_ACCESS) else {
+            // 확장 속성은 못 읽어도 파일은 있을 수 있다 (남의 폴더 등).
+            let found = if follow {
+                std::fs::metadata(long(path))
+            } else {
+                std::fs::symlink_metadata(long(path))
+            };
+            return match found {
+                Ok(metadata) => Lookup::Found {
+                    directory: metadata.is_dir(),
+                    readonly: metadata.file_attributes() & READONLY != 0,
+                    stored: Stored::default(),
+                },
+                Err(_) => Lookup::Missing,
+            };
+        };
+        let Ok(metadata) = file.metadata() else {
+            return Lookup::Missing;
+        };
+        let (user, group, mode) = attributes::read(file.as_handle()).unwrap_or_default();
+        Lookup::Found {
+            directory: metadata.file_attributes() & DIRECTORY != 0,
+            readonly: metadata.file_attributes() & READONLY != 0,
+            stored: Stored { user, group, mode },
+        }
+    }
+
+    fn write(&self, path: &str, follow: bool, user: u32, group: u32, mode: u32) -> io::Result<()> {
+        let file = open(path, follow, attributes::WRITE_ACCESS)?;
+        attributes::write(file.as_handle(), user, group, mode)?;
+        drop(file);
+        forget_unmarked(path);
+        // `root`의 권한으로 도는 중이면 Windows의 접근 권한도 같은 뜻으로 맞춘다.
+        super::win32_authority::follow(path, user, group, mode);
+        Ok(())
+    }
+}
+
+type Stamp = (Option<SystemTime>, Option<SystemTime>);
+
+struct Book {
+    changes: u64,
+    checked: u64,
+    stamp: Stamp,
+    accounts: Arc<Accounts>,
+}
+
+/// 계정 파일이 바뀌었는지 다시 보기까지의 시간.
+const RECHECK: u64 = 200;
+
+fn load() -> Arc<Accounts> {
+    static BOOK: Mutex<Option<Book>> = Mutex::new(None);
+    let mounts = vpath::mounts();
+    let files = [
+        long(&mounts.to_windows("/etc/passwd")),
+        long(&mounts.to_windows("/etc/group")),
+    ];
+    let mut book = BOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let changes = account::changes();
+    if book.as_ref().is_some_and(|book| book.changes != changes) {
+        *book = None;
+    }
+    if let Some(book) = book.as_ref()
+        && zacosh_win32::time::uptime().saturating_sub(book.checked) < RECHECK
+    {
+        return book.accounts.clone();
+    }
+    let modified = |path: &PathBuf| {
+        std::fs::metadata(path)
+            .and_then(|found| found.modified())
+            .ok()
+    };
+    let stamp = (modified(&files[0]), modified(&files[1]));
+    if let Some(book) = book.as_mut()
+        && book.stamp == stamp
+    {
+        book.checked = zacosh_win32::time::uptime();
+        return book.accounts.clone();
+    }
+    let read = |path: &PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let accounts =
+        Arc::new(Accounts::parse(&read(&files[0]), &read(&files[1])).with_defaults(mounts));
+    *book = Some(Book {
+        changes,
+        checked: zacosh_win32::time::uptime(),
+        stamp,
+        accounts: accounts.clone(),
+    });
+    accounts
+}
+
+/// 이 프로세스가 실제 파일을 보고 사용자와 권한을 정하게 한다.
+pub fn install() {
+    permission::install(Box::new(Ntfs));
+    account::install_accounts(Box::new(load));
+}

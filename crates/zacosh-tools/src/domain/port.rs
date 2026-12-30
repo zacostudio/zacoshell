@@ -1,0 +1,372 @@
+//! 도구가 바깥 세계와 닿는 포트: 파일 시스템, 시계, 터미널.
+//!
+//! 경로는 모두 절대 경로다. 도구가 받은 이름을 `ToolContext::resolve`로 바꿔서 넘긴다.
+
+use std::io::{self, Read, Write};
+use std::time::{Duration, SystemTime};
+
+use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::calendar::Zone;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Directory,
+    /// 심벌릭 링크나 정션 자체. 링크를 따라가지 않고 물었을 때만 나온다.
+    Link,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Metadata {
+    pub kind: Kind,
+    pub size: u64,
+    pub modified: SystemTime,
+    pub accessed: SystemTime,
+    pub created: SystemTime,
+    /// Windows의 읽기 전용 속성. 유닉스의 쓰기 권한 없음에 해당한다.
+    pub readonly: bool,
+    /// `Kind::Link`일 때: 디렉터리를 가리키는 링크(디렉터리 심벌릭 링크, 정션)인가.
+    pub directory_link: bool,
+}
+
+impl Metadata {
+    pub fn is_directory(&self) -> bool {
+        self.kind == Kind::Directory
+    }
+
+    pub fn is_link(&self) -> bool {
+        self.kind == Kind::Link
+    }
+}
+
+/// 파일 시스템의 크기 (바이트).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    pub total: u64,
+    /// 비어 있는 것.
+    pub free: u64,
+    /// 그 가운데 이 사용자가 쓸 수 있는 것.
+    pub available: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+}
+
+/// 파일을 쓰려고 여는 방식.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Create {
+    /// 있으면 비우고 없으면 만든다.
+    Truncate,
+    /// 있으면 끝에 잇고 없으면 만든다.
+    Append,
+    /// 없을 때만 만든다.
+    New,
+}
+
+pub trait Files: Sync {
+    /// 링크를 따라가서 본 정보.
+    fn metadata(&self, path: &str) -> io::Result<Metadata>;
+    /// 링크를 따라가지 않고 본 정보.
+    fn link_metadata(&self, path: &str) -> io::Result<Metadata>;
+    fn open(&self, path: &str) -> io::Result<Box<dyn Read>>;
+    /// 파일이 디스크에서 차지하는 바이트 수. 압축되었거나 드문드문한 파일은 크기보다 작다.
+    fn allocated(&self, path: &str) -> io::Result<u64> {
+        self.link_metadata(path).map(|metadata| metadata.size)
+    }
+    /// 그 경로가 있는 파일 시스템의 크기.
+    fn space(&self, _path: &str) -> io::Result<Space> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// 파일 시스템(드라이브)들의 뿌리 경로.
+    fn volumes(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// 처음 `offset` 바이트를 건너뛰고 읽게 연다 (`tail -f`).
+    fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read>> {
+        let mut file = self.open(path)?;
+        io::copy(&mut file.as_mut().take(offset), &mut io::sink())?;
+        Ok(file)
+    }
+    fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write>>;
+    /// 디렉터리에 든 것들. `.`과 `..`은 없다. 순서는 정해져 있지 않다.
+    fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>>;
+    fn create_directory(&self, path: &str) -> io::Result<()>;
+    /// 디렉터리 안에서 이름의 대소문자를 가리게 한다 (Linux의 디렉터리처럼). 그 뒤에 그 안에 만드는
+    /// 디렉터리도 그렇게 된다. 할 수 없는 곳에서는 오류다.
+    fn distinguish_case(&self, _path: &str) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// 파일이나 파일을 가리키는 링크를 지운다.
+    fn remove_file(&self, path: &str) -> io::Result<()>;
+    /// 빈 디렉터리나 디렉터리를 가리키는 링크를 지운다.
+    fn remove_directory(&self, path: &str) -> io::Result<()>;
+    /// 이름을 바꾼다. `to`에 파일이 있으면 덮어쓴다.
+    fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+    /// 파일의 내용과 속성, 수정 시각을 복사한다. 복사한 바이트 수를 돌려준다.
+    fn copy_file(&self, from: &str, to: &str) -> io::Result<u64>;
+    fn hard_link(&self, original: &str, link: &str) -> io::Result<()>;
+    /// `target`은 적힌 그대로 링크에 들어간다. `directory`는 디렉터리를 가리키는 링크로 만들라는 뜻이다.
+    fn symbolic_link(&self, target: &str, link: &str, directory: bool) -> io::Result<()>;
+    fn read_link(&self, path: &str) -> io::Result<String>;
+    /// 접근 시각과 수정 시각을 바꾼다. `None`인 쪽은 그대로 둔다.
+    fn set_times(
+        &self,
+        path: &str,
+        accessed: Option<SystemTime>,
+        modified: Option<SystemTime>,
+    ) -> io::Result<()>;
+    fn set_readonly(&self, path: &str, readonly: bool) -> io::Result<()>;
+    /// 링크를 모두 따라간 절대 경로. `/`로 적는다.
+    fn canonical(&self, path: &str) -> io::Result<String>;
+    /// 두 경로가 같은 파일을 가리키는가. 알 수 없으면 `false`다.
+    fn same_file(&self, first: &str, second: &str) -> bool;
+}
+
+pub trait Clock: Sync {
+    fn now(&self) -> SystemTime;
+    /// 유닉스 시간 `epoch_seconds`에서의 현지 시간대.
+    fn zone_at(&self, epoch_seconds: i64) -> Zone;
+    fn sleep(&self, duration: Duration);
+}
+
+pub trait Terminal: Sync {
+    /// 콘솔 창의 칸 수. 콘솔이 없으면 `None`이다.
+    fn width(&self) -> Option<usize>;
+    /// 터미널에 `prompt`를 쓰고 메아리 없이 한 줄을 읽는다 (암호). 터미널이 없으면 오류고,
+    /// 읽다가 그만두면(Ctrl+C, Ctrl+D) `None`이다.
+    fn read_secret(&self, _prompt: &str) -> io::Result<Option<String>> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// 이 터미널을 다른 터미널과 가르는 이름. 터미널이 없으면 `None`이다.
+    fn session(&self) -> Option<String> {
+        None
+    }
+}
+
+/// 내려받는 것: 길이(서버가 알려 주었으면)와 본문.
+pub struct Download {
+    pub length: Option<u64>,
+    pub body: Box<dyn Read>,
+}
+
+pub trait Network: Sync {
+    /// `url`(http나 https)을 받아 온다. 서버가 없다고 하면(404) `NotFound` 오류다.
+    fn get(&self, url: &str) -> io::Result<Download>;
+}
+
+/// 도구가 실행해 달라고 하는 다른 명령 (`env 명령`, `xargs 명령`).
+pub struct CommandRequest<'a> {
+    /// 명령 이름과 인자.
+    pub arguments: &'a [String],
+    pub environment: &'a [(String, String)],
+    /// 현재 디렉터리의 절대 경로.
+    pub directory: &'a str,
+    /// 표준 입력으로 아무것도 주지 않는다.
+    pub null_input: bool,
+    /// 첫 인자가 쉘 명령줄이다 (`awk`의 `system()`과 파이프). 이 쉘이 직접 읽어 실행한다.
+    pub shell: bool,
+    /// 명령의 표준 입력으로 줄 바이트.
+    pub input: Option<&'a [u8]>,
+    /// 있으면 명령의 표준 출력을 여기에 모은다.
+    pub capture: Option<&'a mut Vec<u8>>,
+    /// 있으면 시간 제한을 둔다.
+    pub limit: Option<Limit<'a>>,
+}
+
+/// 명령에 주는 시간 제한 (`timeout`).
+#[derive(Clone, Copy)]
+pub struct Limit<'a> {
+    /// 이만큼 지나면 `signal`을 보낸다.
+    pub after: Duration,
+    pub signal: u8,
+    /// 그러고도 이만큼 더 지나면 강제로 끝낸다.
+    pub kill_after: Option<Duration>,
+    /// 시간이 다 되어 신호를 보냈으면 참으로 바뀐다.
+    pub expired: &'a std::sync::atomic::AtomicBool,
+    /// 강제로 끝내는 신호까지 보냈으면 참으로 바뀐다.
+    pub killed: &'a std::sync::atomic::AtomicBool,
+}
+
+/// 돌고 있는 프로세스 하나 (`ps`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessRow {
+    pub id: u32,
+    pub parent: u32,
+    /// 실행 파일의 이름.
+    pub name: String,
+    /// 실행 파일의 전체 경로. 열 수 없는 프로세스는 없다.
+    pub path: Option<String>,
+    /// 시작한 때 (유닉스 시간).
+    pub started: Option<i64>,
+    /// 쓴 CPU 시간.
+    pub cpu: Option<Duration>,
+    /// 메모리에 올라 있는 크기와 잡아 둔 크기 (바이트).
+    pub resident: u64,
+    pub committed: u64,
+    /// 이 도구와 같은 터미널에 붙어 있는가.
+    pub same_terminal: bool,
+}
+
+/// 이 컴퓨터와 돌고 있는 프로세스들에 대해 묻는 통로.
+pub trait Machine: Sync {
+    fn host_name(&self) -> String {
+        "localhost".to_string()
+    }
+    /// 쓸 수 있는 프로세서의 수.
+    fn processors(&self) -> usize {
+        1
+    }
+    /// 운영체제의 판: (큰 번호, 작은 번호, 빌드 번호).
+    fn os_version(&self) -> (u32, u32, u32) {
+        (10, 0, 0)
+    }
+    /// 설치된 메모리 (바이트).
+    fn total_memory(&self) -> u64 {
+        0
+    }
+    fn own_process(&self) -> u32 {
+        0
+    }
+    /// `sudo`, `su`, `passwd`가 `root`의 권한을 주는 도우미에게 일을 넘겨야 하면, 그때 실행할 이 프로그램의
+    /// 경로. `None`이면 스스로 한다 (이미 `root`의 권한으로 돌고 있거나, 잠그지 않는 루트 폴더다).
+    fn authority(&self) -> Option<String> {
+        None
+    }
+    /// 아직 암호가 없는 계정의 첫 암호를 지금 받아도 되는가. 진짜 `root` 권한을 쥔 도우미 아래에서는
+    /// 승격 확인을 거친 바로 그 부탁만 된다.
+    fn first_password_allowed(&self) -> bool {
+        true
+    }
+    /// 첫 암호를 받을 수 없어 거절했을 때 부른다: 도우미를 끝내 다음 부탁이 승격 확인을 다시 거치게 한다.
+    fn restart_authority(&self) {}
+    /// 맞힐 수 없는 무작위 바이트로 채운다. 그럴 수 없으면 `false`다.
+    fn random(&self, _buffer: &mut [u8]) -> bool {
+        false
+    }
+    fn processes(&self) -> Vec<ProcessRow> {
+        Vec::new()
+    }
+    /// 이 프로세스와 끝난 자식들이 쓴 CPU 시간: (사용자, 시스템).
+    fn cpu_times(&self) -> (Duration, Duration) {
+        (Duration::ZERO, Duration::ZERO)
+    }
+}
+
+/// 도구를 부른 쪽(쉘, 운영체제)이 명령을 실행해 주는 통로.
+pub trait Commands {
+    /// 명령을 실행하고 끝나기를 기다린다. 도구의 표준 입출력을 물려준다. 그런 명령이 없으면 `None`이다.
+    fn run(&self, request: CommandRequest<'_>) -> Option<ExitStatus>;
+}
+
+/// 도구가 쓰는 포트 묶음.
+#[derive(Clone, Copy)]
+pub struct System<'a> {
+    pub files: &'a dyn Files,
+    pub clock: &'a dyn Clock,
+    pub terminal: &'a dyn Terminal,
+    pub network: &'a dyn Network,
+    pub machine: &'a dyn Machine,
+}
+
+/// 아무것도 할 수 없는 포트. 파일을 건드리지 않는 도구의 단위 테스트가 쓴다.
+pub struct Unavailable;
+
+fn unavailable<T>() -> io::Result<T> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+impl Files for Unavailable {
+    fn metadata(&self, _: &str) -> io::Result<Metadata> {
+        unavailable()
+    }
+    fn link_metadata(&self, _: &str) -> io::Result<Metadata> {
+        unavailable()
+    }
+    fn open(&self, _: &str) -> io::Result<Box<dyn Read>> {
+        unavailable()
+    }
+    fn create(&self, _: &str, _: Create) -> io::Result<Box<dyn Write>> {
+        unavailable()
+    }
+    fn read_directory(&self, _: &str) -> io::Result<Vec<Entry>> {
+        unavailable()
+    }
+    fn create_directory(&self, _: &str) -> io::Result<()> {
+        unavailable()
+    }
+    fn remove_file(&self, _: &str) -> io::Result<()> {
+        unavailable()
+    }
+    fn remove_directory(&self, _: &str) -> io::Result<()> {
+        unavailable()
+    }
+    fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+        unavailable()
+    }
+    fn copy_file(&self, _: &str, _: &str) -> io::Result<u64> {
+        unavailable()
+    }
+    fn hard_link(&self, _: &str, _: &str) -> io::Result<()> {
+        unavailable()
+    }
+    fn symbolic_link(&self, _: &str, _: &str, _: bool) -> io::Result<()> {
+        unavailable()
+    }
+    fn read_link(&self, _: &str) -> io::Result<String> {
+        unavailable()
+    }
+    fn set_times(&self, _: &str, _: Option<SystemTime>, _: Option<SystemTime>) -> io::Result<()> {
+        unavailable()
+    }
+    fn set_readonly(&self, _: &str, _: bool) -> io::Result<()> {
+        unavailable()
+    }
+    fn canonical(&self, _: &str) -> io::Result<String> {
+        unavailable()
+    }
+    fn same_file(&self, _: &str, _: &str) -> bool {
+        false
+    }
+}
+
+impl Clock for Unavailable {
+    fn now(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH
+    }
+    fn zone_at(&self, _: i64) -> Zone {
+        Zone::default()
+    }
+    fn sleep(&self, _: Duration) {}
+}
+
+impl Machine for Unavailable {}
+
+impl Commands for Unavailable {
+    fn run(&self, _: CommandRequest<'_>) -> Option<ExitStatus> {
+        None
+    }
+}
+
+impl Network for Unavailable {
+    fn get(&self, _: &str) -> io::Result<Download> {
+        unavailable()
+    }
+}
+
+impl Terminal for Unavailable {
+    fn width(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl System<'static> {
+    pub const UNAVAILABLE: Self = Self {
+        files: &Unavailable,
+        clock: &Unavailable,
+        terminal: &Unavailable,
+        network: &Unavailable,
+        machine: &Unavailable,
+    };
+}

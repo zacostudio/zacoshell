@@ -1,0 +1,892 @@
+//! 빌드된 `zacosh.exe`를 실제로 실행해 보는 테스트.
+//!
+//! 쉘 동작 대부분은 `tests/` 묶음이 같은 프로세스 안에서 검증한다.
+//! 여기서는 실행 파일이어야만 확인되는 것(프로세스 종료 코드, 스레드 스택 크기)만 본다.
+
+use std::process::{Command, Output};
+
+fn zacosh(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args(args)
+        .output()
+        .expect("zacosh.exe를 실행할 수 있어야 한다")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn version_goes_to_stdout_with_exit_code_zero() {
+    let output = zacosh(&["--version"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        text(&output.stdout),
+        format!("ZacoShell, version {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(text(&output.stderr), "");
+}
+
+#[test]
+fn a_syntax_error_goes_to_stderr_with_exit_code_two() {
+    let output = zacosh(&["-c", "echo a )"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(text(&output.stdout), "");
+    assert_eq!(
+        text(&output.stderr),
+        "zacosh: -c: line 1: syntax error near unexpected token `)'\nzacosh: -c: line 1: `echo a )'\n"
+    );
+}
+
+/// 허용 한도까지 중첩된 스크립트도 스택 고갈 없이 처리해야 한다.
+#[test]
+fn nesting_up_to_the_limit_does_not_overflow_the_stack() {
+    let scripts = [
+        format!("{}:{}", "( ".repeat(99), " )".repeat(99)),
+        format!("{}:{}", "if ".repeat(99), "; then :; fi".repeat(99)),
+        format!("echo {}x{}", "${a:-".repeat(99), "}".repeat(99)),
+        format!("echo {}x{}", "$(echo ".repeat(49), ")".repeat(49)),
+    ];
+    for script in &scripts {
+        let output = zacosh(&["-c", script]);
+        // 스택이 고갈되면 Windows 예외 코드로 죽는다. 쉘이 스스로 끝냈다면 0부터 255 사이다.
+        let stderr = text(&output.stderr);
+        assert!(!stderr.contains("overflow"), "script: {script}\n{stderr}");
+        assert!(
+            matches!(output.status.code(), Some(0..=255)),
+            "script: {script}\nstatus: {:?}\n{stderr}",
+            output.status
+        );
+        assert!(
+            !stderr.contains("syntax error"),
+            "script: {script}\n{stderr}"
+        );
+    }
+
+    let too_deep = format!("{}:{}", "( ".repeat(500), " )".repeat(500));
+    let output = zacosh(&["-c", &too_deep]);
+    assert_eq!(
+        text(&output.stderr),
+        "zacosh: -c: line 1: syntax error: commands are nested too deeply\n"
+    );
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn commands_are_read_from_a_script_file_and_from_standard_input() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let directory = std::env::temp_dir().join(format!("zacosh-exe-test-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let script = directory.join("script with space.sh");
+    std::fs::write(&script, "echo \"file: $1\"\r\nexit 6\r\n").unwrap();
+
+    let output = zacosh(&[script.to_str().unwrap(), "a b"]);
+    assert_eq!(text(&output.stdout), "file: a b\n");
+    assert_eq!(output.status.code(), Some(6));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args(["-s", "x"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("echo \"stdin: $1\"\nexit 4\n".as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(text(&output.stdout), "stdin: x\n");
+    assert_eq!(output.status.code(), Some(4));
+
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// 실제 실행 파일에서는 자식이 쉘의 표준 출력을 물려받아 직접 쓴다. 순서가 뒤섞이면 안 된다.
+#[test]
+fn child_output_is_interleaved_in_order_with_builtin_output() {
+    let this_test_binary = std::env::current_exe().unwrap();
+    let script = format!(
+        "echo before; '{}' --list --format terse --exact no_such_test_name; echo \"after $?\"",
+        this_test_binary.to_str().unwrap().replace('\\', "/")
+    );
+    let output = zacosh(&["-c", &script]);
+    let stdout = text(&output.stdout);
+    assert!(stdout.starts_with("before\n"), "{stdout:?}");
+    assert!(stdout.ends_with("after 0\n"), "{stdout:?}");
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// 대화형 쉘에 표준 입력으로 줄을 넣어 본다. 줄 편집기는 콘솔에서만 켜지므로 여기서는 쓰이지 않는다.
+fn interactive(arguments: &[&str], home: &std::path::Path, input: &str) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args(arguments)
+        .env("HOME", home)
+        .env_remove("PS1")
+        .env_remove("PROMPT_COMMAND")
+        .current_dir(home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("zacosh.exe를 실행할 수 있어야 한다");
+    child
+        .stdin
+        .take()
+        .expect("표준 입력이 파이프여야 한다")
+        .write_all(input.as_bytes())
+        .expect("입력을 쓸 수 있어야 한다");
+    child
+        .wait_with_output()
+        .expect("끝나기를 기다릴 수 있어야 한다")
+}
+
+/// 암호를 묻지 않는 `sudo` 규칙. 권한을 보는 시험들이 암호 없이 `root`가 되게 한다.
+const FREE_SUDO: &str = "Defaults always_set_home\nDefaults env_reset\n\
+Defaults secure_path = /sbin:/bin:/usr/sbin:/usr/bin\nroot ALL=(ALL) ALL\n%wheel ALL=(ALL) NOPASSWD: ALL\n";
+
+fn home_directory(name: &str) -> std::path::PathBuf {
+    let directory =
+        std::env::temp_dir().join(format!("zacosh-exe-test-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("임시 디렉터리를 만들 수 있어야 한다");
+    directory
+}
+
+#[test]
+fn an_interactive_shell_prompts_expands_aliases_and_survives_errors() {
+    let home = home_directory("interactive");
+    let input = "PS1='[$?]\\$ '\n\
+                 alias hi='echo hello'\n\
+                 hi there\n\
+                 echo ${nope:?gone}\n\
+                 echo a )\n\
+                 if true; then\n\
+                 echo \"flags has i: ${-//[^i]/}\"\n\
+                 fi\n\
+                 exit 7\n";
+    let output = interactive(&["--norc", "-i"], &home, input);
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(text(&output.stdout), "hello there\nflags has i: i\n");
+    let version = env!("CARGO_PKG_VERSION");
+    let version = version.rsplit_once('.').map_or(version, |(short, _)| short);
+    assert_eq!(
+        text(&output.stderr),
+        format!(
+            "zacosh-{version}$ [0]$ [0]$ [0]$ zacosh: nope: gone\n\
+             [1]$ zacosh: syntax error near unexpected token `)'\n\
+             [2]$ > > [0]$ exit\n"
+        )
+    );
+}
+
+#[test]
+fn an_interactive_shell_reads_its_startup_file() {
+    let home = home_directory("startup");
+    std::fs::write(home.join(".bashrc"), "greeting=from-bashrc\nPS1='rc> '\n")
+        .expect("시작 파일을 쓸 수 있어야 한다");
+    std::fs::write(
+        home.join("other.rc"),
+        "greeting=from-other\nPS1='other> '\n",
+    )
+    .expect("시작 파일을 쓸 수 있어야 한다");
+    std::fs::write(
+        home.join(".bash_profile"),
+        "greeting=from-profile\nPS1='login> '\n",
+    )
+    .expect("시작 파일을 쓸 수 있어야 한다");
+
+    let output = interactive(&["-i"], &home, "echo $greeting\n");
+    assert_eq!(text(&output.stdout), "from-bashrc\n");
+    assert_eq!(text(&output.stderr), "rc> rc> exit\n");
+
+    let output = interactive(&["--rcfile", "other.rc", "-i"], &home, "echo $greeting\n");
+    assert_eq!(text(&output.stdout), "from-other\n");
+    assert_eq!(text(&output.stderr), "other> other> exit\n");
+
+    let output = interactive(&["-l", "-i"], &home, "echo $greeting\n");
+    assert_eq!(text(&output.stdout), "from-profile\n");
+    assert_eq!(text(&output.stderr), "login> login> exit\n");
+
+    // 대화형이 아니면 시작 파일을 읽지 않는다.
+    let output = interactive(&[], &home, "echo \"[$greeting]\"\n");
+    assert_eq!(text(&output.stdout), "[]\n");
+    assert_eq!(text(&output.stderr), "");
+}
+
+/// 실행 파일을 도구 이름으로 복사해 두면 그 도구로 동작한다 (`build/bin/`의 파일들).
+#[test]
+fn the_executable_acts_as_a_tool_when_named_after_one() {
+    let directory = home_directory("multicall");
+    let tool = directory.join("basename.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), &tool).unwrap();
+    let output = Command::new(&tool)
+        .args(["C:/한글 폴더/file.txt", ".txt"])
+        .output()
+        .unwrap();
+    assert_eq!(text(&output.stdout), "file\n");
+    assert_eq!(output.status.code(), Some(0));
+
+    let output = Command::new(&tool).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).starts_with("basename: missing operand\n"));
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// 쉘 안의 경로는 Linux처럼 보이고, 실제로는 Windows의 폴더다.
+/// 프로필, 임시 폴더, 루트 폴더를 빈 폴더로 돌려 놓고 본다. Windows 자체는 건드리지 않는다.
+#[test]
+fn linux_looking_paths_map_onto_windows_folders() {
+    let base = home_directory("vpath");
+    let folder = |name: &str| {
+        let folder = base.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    let (app, profile, temp, root) = (
+        folder("app"),
+        folder("Users/me"),
+        folder("t"),
+        folder("root"),
+    );
+    let shell = app.join("zacosh.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), &shell).unwrap();
+    let bin = folder("app/bin");
+    for name in ["sh.exe", "cat.exe"] {
+        std::fs::copy(&shell, bin.join(name)).unwrap();
+    }
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::write(root.join("etc/sudoers"), FREE_SUDO).unwrap();
+    let script = r#"echo "$HOME"; cd; pwd
+cd /tmp; pwd; echo data > /tmp/f.txt; cat /tmp/f.txt
+sudo sh -c 'echo conf > /etc/zacosh.conf'; cat /tmp/../etc/./zacosh.conf
+cd /; pwd; for d in bin home tmp usr usr/bin etc mnt dev; do [ -d /$d ] || echo "missing $d"; done
+command -v sh; command -v cat; type -t cat; [ -x /usr/bin/cat ] && which cat
+sh -c 'echo "in sh: $HOME"; cd /tmp; pwd'
+cmd /c echo /home/me/x /tmp/f.txt --out=/etc/o /all
+MSYS_NO_PATHCONV=1 cmd /c echo /tmp/f.txt
+echo "${PATH%%:*}"
+cd /usr/bin/..; pwd; cd /home/me/..; pwd
+cd 'C:\'; pwd
+"#;
+    let output = Command::new(&shell)
+        .args(["-c", script])
+        .env("USERPROFILE", &profile)
+        .env("TEMP", &temp)
+        .env("ZACOSH_ROOT", &root)
+        .env_remove("HOME")
+        .env_remove("TMP")
+        .env_remove("MSYS_NO_PATHCONV")
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    let windows = |path: &std::path::Path| path.to_string_lossy().replace('/', "\\");
+    let expected = format!(
+        "/home/me\n/home/me\n/tmp\ndata\nconf\n/\n/usr/bin/sh\n/usr/bin/cat\nfile\n/usr/bin/cat\n\
+         in sh: /home/me\n/tmp\n{}\\x {}\\f.txt --out={}\\etc\\o /all\n/tmp/f.txt\n\
+         /usr/bin\n/usr\n/home\n/c\n",
+        windows(&profile),
+        windows(&temp),
+        windows(&root),
+    );
+    assert_eq!(text(&output.stderr), "");
+    assert_eq!(text(&output.stdout).replace("\r\n", "\n"), expected);
+    assert_eq!(
+        std::fs::read_to_string(temp.join("f.txt")).unwrap(),
+        "data\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("etc/zacosh.conf")).unwrap(),
+        "conf\n"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// 권한은 Red Hat 계열 Linux를 따른다: 쉘을 쓰는 사람은 보통 사용자이고, 시스템 폴더는 `root`의 것이라
+/// `sudo` 없이는 고치지 못한다.
+#[test]
+fn a_user_needs_sudo_to_change_the_system() {
+    let base = home_directory("sudo");
+    let folder = |name: &str| {
+        let folder = base.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    let (app, profile, temp, root) = (
+        folder("app"),
+        folder("Users/me dir"),
+        folder("t"),
+        folder("root"),
+    );
+    let shell = app.join("zacosh.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), &shell).unwrap();
+    let bin = folder("app/bin");
+    for name in ["sh.exe", "bash.exe", "id.exe"] {
+        std::fs::copy(&shell, bin.join(name)).unwrap();
+    }
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::write(root.join("etc/sudoers"), FREE_SUDO).unwrap();
+    let script = r#"id; whoami; echo "$UID $EUID"
+echo x > /etc/f; echo "rc=$?"; mkdir /opt/d; echo "rc=$?"; touch /usr/local/f; echo "rc=$?"; cp /tmp/none /etc/; : > ~/mine && rm ~/mine && echo home ok
+: > /tmp/t && cp /tmp/t /etc/t; echo "rc=$?"; mv /tmp/t /usr/t; echo "rc=$?"; ln -s /tmp/t /etc/l; echo "rc=$?"; rm /tmp/t
+sudo id; sudo whoami; sudo sh -c 'echo "$UID $EUID $HOME $USER $LOGNAME $SUDO_USER $SUDO_UID"; echo conf > /etc/f; mkdir /opt/d'
+cat /etc/f; ls -ld / /etc /etc/f /opt/d /tmp /root /home "/home/me dir" | awk '{print $1, $3, $4, $NF}'
+stat -c '%U:%G %u %a %n' /etc/f /tmp ~; rm /etc/f; echo "rc=$?"; rmdir /opt/d; echo "rc=$?"; echo more >> /etc/f; echo "rc=$?"
+[ -w /etc/f ] || echo "not writable"; [ -r /etc/f ] && echo readable; [ -O /etc/f ] || echo "not mine"; [ -O ~ ] && echo mine
+sudo sh -c '[ -w /etc/f ] && echo "writable as root"; rm /etc/f; rmdir /opt/d; echo "rc=$?"'
+cd /root; echo "rc=$?"; ls /root; echo "rc=$?"; cat /root/x; sudo sh -c 'cd /root && pwd'; sudo -i pwd; sudo -i sh -c 'echo $HOME'
+sudo -u me id -u; sudo -u root -g root id -un; sudo -n -u root -g wheel id -un; sudo -u '#0' id -u; sudo VAR=value sh -c 'echo $VAR'; sudo -E sh -c 'echo $HOME'
+sudo -n true; echo "rc=$?"; sudo -v; echo "rc=$?"; sudo -k; sudo false; echo "rc=$?"; sudo -l | tail -1; sudo -- sh -c 'exit 7'; echo "rc=$?"
+sudo env -i id -u; sudo sudo -u me sudo id -u; sudo sh -c 'sudo -u me sh -c "id -u; echo x > /etc/g"'; echo "rc=$?"
+sudo no-such-command; echo "rc=$?"; sudo -u nobody true; echo "rc=$?"; sudo; echo "rc=$?"; id root; id -Gn; sudo id -Gn
+env ZACOSH_EUID=1000 sudo id -u; sudo -s echo in a shell; chmod 644 /etc/group; echo "rc=$?"; sudo chmod 644 /etc/group; sudo /usr/bin/id -u
+"#;
+    let output = Command::new(&shell)
+        .args(["-c", script])
+        .env("USERPROFILE", &profile)
+        .env("USERNAME", "me")
+        .env("TEMP", &temp)
+        .env("ZACOSH_ROOT", &root)
+        .env_remove("HOME")
+        .env_remove("TMP")
+        .env_remove("ZACOSH_EUID")
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "uid=1000(me) gid=1000(me) groups=1000(me),10(wheel)\nme\n1000 1000\n\
+         rc=1\nrc=1\nrc=1\nhome ok\nrc=1\nrc=1\nrc=1\n\
+         uid=0(root) gid=0(root) groups=0(root)\nroot\n0 0 /root root root me 1000\nconf\n\
+         dr-xr-xr-x root root /\ndrwxr-xr-x root root /etc\n-rw-r--r-- root root /etc/f\n\
+         drwxr-xr-x root root /home\ndrwx------ me me dir\ndrwxr-xr-x root root /opt/d\n\
+         dr-xr-x--- root root /root\ndrwxrwxrwt root root /tmp\n\
+         root:root 0 644 /etc/f\nroot:root 0 1777 /tmp\nme:me 1000 700 /home/me dir\n\
+         rc=1\nrc=1\nrc=1\nnot writable\nreadable\nnot mine\nmine\nwritable as root\nrc=0\n\
+         rc=1\nrc=2\n/root\n/root\n/root\n1000\nroot\n0\nvalue\n/root\n\
+         rc=0\nrc=0\nrc=1\n    (ALL) NOPASSWD: ALL\nrc=7\n0\n0\n1000\nrc=1\nrc=1\nrc=1\nrc=1\n\
+         uid=0(root) gid=0(root) groups=0(root)\nme wheel\nroot\n0\nin a shell\nrc=1\n0\n"
+    );
+    assert_eq!(
+        text(&output.stderr).replace("\r\n", "\n"),
+        "zacosh: line 2: /etc/f: Permission denied\n\
+         mkdir: cannot create directory '/opt/d': Permission denied\n\
+         touch: cannot touch '/usr/local/f': Permission denied\n\
+         cp: cannot stat '/tmp/none': No such file or directory\n\
+         cp: cannot create regular file '/etc/t': Permission denied\n\
+         mv: cannot move '/tmp/t' to '/usr/t': Permission denied\n\
+         ln: failed to create symbolic link '/etc/l': Permission denied\n\
+         rm: cannot remove '/etc/f': Permission denied\n\
+         rmdir: failed to remove '/opt/d': Permission denied\n\
+         zacosh: line 6: /etc/f: Permission denied\n\
+         zacosh: line 9: cd: /root: Permission denied\n\
+         ls: cannot open directory '/root': Permission denied\n\
+         cat: /root/x: Permission denied\n\
+         sudo: a password is required\n\
+         zacosh: line 1: /etc/g: Permission denied\n\
+         sudo: no-such-command: command not found\n\
+         sudo: unknown user nobody\n\
+         sudo: error initializing audit plugin sudoers_audit\n\
+         usage: sudo -h | -K | -k | -V\n\
+         usage: sudo -v [-knS] [-g group] [-u user]\n\
+         usage: sudo -l [-knS] [-g group] [-U user] [-u user] [command]\n\
+         usage: sudo [-bEHknPS] [-D directory] [-g group] [-p prompt] [-u user] [VAR=value] [-i|-s] [<command>]\n\
+         chmod: changing permissions of '/etc/group': Operation not permitted\n"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// 주인, 그룹, 권한은 파일마다 적혀 있고 Linux의 규칙대로 지켜진다: `chown`, `chmod`, `umask`, 실행 비트,
+/// 그룹 권한, 끈적이 비트.
+#[test]
+fn owners_and_modes_are_kept_on_each_file() {
+    let base = home_directory("modes");
+    let folder = |name: &str| {
+        let folder = base.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    let (app, profile, temp, root) = (
+        folder("app"),
+        folder("Users/me"),
+        folder("t"),
+        folder("root"),
+    );
+    let shell = app.join("zacosh.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), &shell).unwrap();
+    let bin = folder("app/bin");
+    for name in ["sh.exe", "bash.exe"] {
+        std::fs::copy(&shell, bin.join(name)).unwrap();
+    }
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::write(root.join("etc/sudoers"), FREE_SUDO).unwrap();
+    std::fs::write(
+        root.join("etc/passwd"),
+        "root:x:0:0:root:/root:/bin/bash\nme:x:1000:1000::/home/me:/bin/bash\nbob:x:1001:1001::/home/bob:/bin/bash\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("etc/group"),
+        "root:x:0:\nwheel:x:10:me\nme:x:1000:\nbob:x:1001:\ndevs:x:2000:me,bob\n",
+    )
+    .unwrap();
+    let script = r#"cd; show() { ls -ld "$@" | awk '{print $1, $3, $4, $NF}'; }
+echo hi > a.txt; mkdir d; show a.txt d; stat -c '%U:%G %u:%g %a' a.txt
+chmod 600 a.txt; chmod 2775 d; chgrp devs d; touch d/in; mkdir d/sub; show a.txt d d/in d/sub
+sudo chown root:devs a.txt; sudo chmod 640 a.txt; show a.txt; cat a.txt; echo more >> a.txt; echo "rc=$?"
+sudo chmod 660 a.txt; echo more >> a.txt && echo "group may write"; [ -O a.txt ] || echo "not mine"; [ -G d ] || echo "another group"
+chown me a.txt; echo "rc=$?"; chown root d; echo "rc=$?"; chgrp wheel d; show d; chgrp root d; echo "rc=$?"; chown nobody d; chgrp nogroup d
+umask; umask 077; echo s > secret; mkdir private; show secret private; umask 022
+printf '#!/bin/sh\necho ran\n' > run.sh; ./run.sh; echo "rc=$?"; [ -x run.sh ] || echo "not executable"; chmod u+x run.sh; ./run.sh; show run.sh
+sudo sh -c 'echo r > rootmade; umask 027; echo r > r2; mkdir -m 1777 shared'; show rootmade r2 shared; cat r2; echo x >> rootmade; rm -f rootmade && echo "removed from my own directory"
+touch shared/mine; sudo touch shared/roots; rm shared/roots; echo "rc=$?"; rm shared/mine && echo "my own is removable"
+chmod 755 ~; sudo -u bob sh -c 'id; cat ~me/a.txt; echo b >> ~me/a.txt && echo "bob is in devs"; cat ~me/secret; touch ~me/x; rm ~me/shared/mine2 2>&1; touch /tmp/bobs; ls -ln /tmp/bobs | cut -d" " -f1,3,4'
+rm /tmp/bobs; echo "rc=$?"; chmod 000 secret; cat secret; sudo cat secret; chmod -v 640 secret; chown -v :devs secret; sudo chown -Rv bob: private | sed 's/^/> /'
+cp a.txt copy.txt; cp -p a.txt kept.txt; sudo cp -p a.txt rootkept.txt; show copy.txt kept.txt rootkept.txt; mkdir -m 700 d7; mktemp -p . tXXX > name; show d7 "$(cat name)" | cut -d' ' -f1-3
+find . -maxdepth 1 -user root | sort; find . -maxdepth 1 -group devs -printf '%u %g %m %p\n' | sort; find . -maxdepth 1 -perm -2000; find . -nouser
+stat -c '%A %U %G %n' /etc/passwd /tmp d; sudo chmod 700 /etc; ls /etc; cat /etc/passwd; sudo chmod 755 /etc; ls /etc | tr '\n' ' '; echo
+"#;
+    let output = Command::new(&shell)
+        .args(["-c", script])
+        .env("USERPROFILE", &profile)
+        .env("USERNAME", "me")
+        .env("TEMP", &temp)
+        .env("ZACOSH_ROOT", &root)
+        .env_remove("HOME")
+        .env_remove("TMP")
+        .env_remove("ZACOSH_EUID")
+        .env_remove("ZACOSH_UMASK")
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "-rw-r--r-- me me a.txt\n\
+         drwxr-xr-x me me d\n\
+         me:me 1000:1000 644\n\
+         -rw------- me me a.txt\n\
+         drwxrwsr-x me devs d\n\
+         -rw-r--r-- me devs d/in\n\
+         drwxr-sr-x me devs d/sub\n\
+         -rw-r----- root devs a.txt\n\
+         hi\n\
+         rc=1\n\
+         group may write\n\
+         not mine\n\
+         another group\n\
+         rc=1\n\
+         rc=1\n\
+         drwxrwsr-x me wheel d\n\
+         rc=1\n\
+         0022\n\
+         drwx------ me me private\n\
+         -rw------- me me secret\n\
+         rc=126\n\
+         not executable\n\
+         ran\n\
+         -rwxr--r-- me me run.sh\n\
+         -rw-r----- root root r2\n\
+         -rw-r--r-- root root rootmade\n\
+         drwxrwxrwt root root shared\n\
+         removed from my own directory\n\
+         rc=1\n\
+         my own is removable\n\
+         uid=1001(bob) gid=1001(bob) groups=1001(bob),2000(devs)\n\
+         hi\n\
+         more\n\
+         bob is in devs\n\
+         rm: cannot remove '/home/me/shared/mine2': No such file or directory\n\
+         -rw-r--r-- 1001 1001\n\
+         rc=1\n\
+         s\n\
+         mode of 'secret' changed from 0000 (---------) to 0640 (rw-r-----)\n\
+         changed group of 'secret' from me to devs\n\
+           > changed ownership of 'private' from me:me to bob:bob\n\
+         -rw-r----- me me copy.txt\n\
+         -rw-rw---- me devs kept.txt\n\
+         -rw-rw---- root devs rootkept.txt\n\
+         -rw------- me me\n\
+         drwx------ me me\n\
+         ./a.txt\n\
+         ./r2\n\
+         ./rootkept.txt\n\
+         ./shared\n\
+         me devs 640 ./secret\n\
+         me devs 660 ./kept.txt\n\
+         root devs 660 ./a.txt\n\
+         root devs 660 ./rootkept.txt\n\
+         ./d\n\
+         -rw-r--r-- root root /etc/passwd\n\
+         drwxrwxrwt root root /tmp\n\
+         drwxrwsr-x me wheel d\n\
+         group passwd shadow skel sudoers sudoers.d \n"
+    );
+    assert_eq!(
+        text(&output.stderr).replace("\r\n", "\n"),
+        "zacosh: line 4: a.txt: Permission denied\n\
+         chown: changing ownership of 'a.txt': Operation not permitted\n\
+         chown: changing ownership of 'd': Operation not permitted\n\
+         chgrp: changing group of 'd': Operation not permitted\n\
+         chown: invalid user: 'nobody'\n\
+         chgrp: invalid group: 'nogroup'\n\
+         zacosh: line 8: ./run.sh: Permission denied\n\
+         cat: r2: Permission denied\n\
+         zacosh: line 9: rootmade: Permission denied\n\
+         rm: cannot remove 'shared/roots': Operation not permitted\n\
+         cat: /home/me/secret: Permission denied\n\
+         touch: cannot touch '/home/me/x': Permission denied\n\
+         rm: cannot remove '/tmp/bobs': Operation not permitted\n\
+         cat: secret: Permission denied\n\
+         find: './private': Permission denied\n\
+         ls: cannot open directory '/etc': Permission denied\n\
+         cat: /etc/passwd: Permission denied\n"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// 계정과 암호, `sudo`의 규칙은 Red Hat에서와 같다: `/etc/shadow`의 암호를 묻고, `/etc/sudoers`가 허락한
+/// 것만 하고, 환경을 새로 꾸민다. `useradd`로 만든 사용자는 `su`로 그 사람이 된다.
+#[test]
+fn accounts_passwords_and_sudo_rules_work_as_on_red_hat() {
+    let base = home_directory("accounts");
+    let folder = |name: &str| {
+        let folder = base.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    let (app, profile, temp, root) = (
+        folder("app"),
+        folder("Users/me"),
+        folder("t"),
+        folder("root"),
+    );
+    let shell = app.join("zacosh.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), &shell).unwrap();
+    let bin = folder("app/bin");
+    for name in ["sh.exe", "bash.exe"] {
+        std::fs::copy(&shell, bin.join(name)).unwrap();
+    }
+    // 암호는 표준 입력으로 준다 (`sudo -S`). 터미널이 없는 시험에서 `sudo`가 터미널을 기다리지 않게 한다.
+    let script = r#"cd; p='Secret-pass1'
+sudo -n id -u; echo "rc=$?"; ls -l /etc/shadow /etc/sudoers | awk '{print $1, $3, $4, $NF}'; cat /etc/shadow; echo "rc=$?"
+printf '%s\n' short "$p" other "$p" "$p" | sudo -S id -u; echo "rc=$?"
+sudo -n id -un; sudo -n sh -c 'echo "$USER $HOME $SHELL $PATH $SUDO_USER $SUDO_COMMAND"; echo "[$MINE]"'; MINE=kept sudo -n -E sh -c 'echo "[$MINE]"'
+sudo -k; sudo -n true; echo "rc=$?"; echo wrong | sudo -S true; echo "rc=$?"; echo "$p" | sudo -S -p 'pw> ' true; echo "rc=$?"
+sudo -n grep -c '^me:\$6\$' /etc/shadow; sudo -l | sed 's/ on .*:/ on HOST:/' | cut -c1-60; sudo -l id; sudo -V | cut -d' ' -f1-2
+sudo useradd bob; sudo useradd -G wheel -c 'Carol C' -s /bin/sh carol; sudo useradd -r -M svc; sudo groupadd devs; sudo groupadd -g 2000 ops
+getent passwd bob carol svc | cut -d: -f1,3-; getent group bob devs ops wheel; id bob; groups carol; ls /home/bob; sudo ls -la /home/bob | awk '{print $1, $3, $4, $NF}'
+useradd x; echo "rc=$?"; sudo useradd bob; echo "rc=$?"; sudo useradd 'b d'; echo "rc=$?"; sudo useradd -g nope z; echo "rc=$?"; groupadd y; echo "rc=$?"
+sudo usermod -aG devs,ops bob; sudo gpasswd -a carol devs; id -Gn bob; getent group devs; sudo gpasswd -d carol devs; sudo usermod -G ops bob; id -Gn bob
+sudo passwd -S bob | cut -d' ' -f1,2,8-; printf 'Bobs-secret9\nBobs-secret9\n' | sudo passwd bob; sudo passwd -S bob | cut -d' ' -f1,2,8-
+su bob -c 'id -un; echo $HOME' </dev/null; echo "rc=$?"; echo Bobs-secret9 | su bob -c 'id -un; echo "$HOME $USER"; cd; pwd; echo mine > f; ls -l f | cut -d" " -f1,3,4'
+echo Bobs-secret9 | su - bob -c 'echo "$PATH $HOME $PWD $LOGNAME [$MINE]"; sudo -n true; echo "rc=$?"; cat /etc/shadow; touch /etc/x; ls ~me'
+echo "$p" | sudo -S -u bob id -un; sudo -n su bob -c 'id -u'; sudo -n su - -c 'id -un; pwd'; su nobody; echo "rc=$?"; passwd bob; echo "rc=$?"
+sudo passwd -l bob; echo Bobs-secret9 | su bob -c id; sudo passwd -u bob; echo Bobs-secret9 | su bob -c 'id -u'
+printf '%s\nNew-secret22\nNew-secret22\n' "$p" | passwd; echo "rc=$?"; echo "$p" | sudo -k -S true; echo "rc=$?"; echo New-secret22 | sudo -S id -u
+sudo sh -c 'echo "bob ALL=(root) NOPASSWD: /usr/bin/id, !/usr/bin/id -u" > /etc/sudoers.d/bob; echo "carol ALL=(ALL) ALL" > /etc/sudoers.d/skipped.bak'
+sudo su bob -c 'sudo -n id -un; sudo -n id -u; sudo -n ls /; sudo -l | tail -1'; sudo visudo -c; visudo -c; echo "rc=$?"
+sudo sh -c 'echo "this is wrong" >> /etc/sudoers.d/bob'; sudo -n true; echo "rc=$?"
+"#;
+    let run = |script: &str, as_root: bool| {
+        let mut command = Command::new(&shell);
+        if as_root {
+            command.env("ZACOSH_EUID", "0");
+        } else {
+            command.env_remove("ZACOSH_EUID");
+        }
+        let output = command
+            .args(["-c", script])
+            .env("USERPROFILE", &profile)
+            .env("USERNAME", "me")
+            .env("HOSTNAME", "host")
+            .env("TEMP", &temp)
+            .env("ZACOSH_ROOT", &root)
+            .env_remove("HOME")
+            .env_remove("TMP")
+            .env_remove("ZACOSH_UMASK")
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        (
+            text(&output.stdout).replace("\r\n", "\n"),
+            text(&output.stderr).replace("\r\n", "\n"),
+        )
+    };
+    let (out, errors) = run(script, false);
+    assert_eq!(
+        out,
+        "rc=1\n\
+         ---------- root root /etc/shadow\n\
+         -r--r----- root root /etc/sudoers\n\
+         rc=1\n\
+         0\n\
+         rc=0\n\
+         root\n\
+         root /root /bin/bash /usr/bin:/sbin:/bin:/usr/sbin:/usr/bin me /usr/bin/sh -c echo \"$USER $HOME $SHELL $PATH $SUDO_USER $SUDO_COMMAND\"; echo \"[$MINE]\"\n\
+         []\n\
+         [kept]\n\
+         rc=1\n\
+         rc=1\n\
+         rc=0\n\
+         1\n\
+         Matching Defaults entries for me on HOST:\n\
+         \x20   !visiblepw, always_set_home, match_group_by_gid, always_\n\
+         \n\
+         User me may run the following commands on HOST:\n\
+         \x20   (ALL) ALL\n\
+         /usr/bin/id\n\
+         Sudo version\n\
+         bob:1001:1001::/home/bob:/bin/bash\n\
+         carol:1002:1002:Carol C:/home/carol:/bin/sh\n\
+         svc:999:999::/home/svc:/bin/bash\n\
+         bob:x:1001:\n\
+         devs:x:1003:\n\
+         ops:x:2000:\n\
+         wheel:x:10:me,carol\n\
+         uid=1001(bob) gid=1001(bob) groups=1001(bob)\n\
+         carol : carol wheel\n\
+         total   7\n\
+         drwx------ bob bob .\n\
+         drwxr-xr-x root root ..\n\
+         -rw-r--r-- bob bob .bash_logout\n\
+         -rw-r--r-- bob bob .bash_profile\n\
+         -rw-r--r-- bob bob .bashrc\n\
+         rc=1\n\
+         rc=9\n\
+         rc=3\n\
+         rc=6\n\
+         rc=10\n\
+         Adding user carol to group devs\n\
+         bob devs ops\n\
+         devs:x:1003:bob,carol\n\
+         Removing user carol from group devs\n\
+         bob ops\n\
+         bob LK (Password locked.)\n\
+         Changing password for user bob.\n\
+         passwd: all authentication tokens updated successfully.\n\
+         bob PS (Password set, SHA512 crypt.)\n\
+         rc=1\n\
+         bob\n\
+         /home/bob bob\n\
+         /home/bob\n\
+         -rw-r--r-- bob bob\n\
+         /usr/bin:/usr/local/bin:/usr/bin /home/bob /home/bob bob []\n\
+         rc=1\n\
+         bob\n\
+         1001\n\
+         root\n\
+         /root\n\
+         rc=1\n\
+         rc=253\n\
+         Locking password for user bob.\n\
+         passwd: Success\n\
+         Unlocking password for user bob.\n\
+         passwd: Success\n\
+         1001\n\
+         Changing password for user me.\n\
+         passwd: all authentication tokens updated successfully.\n\
+         rc=0\n\
+         rc=1\n\
+         0\n\
+         root\n\
+         \x20   (root) NOPASSWD: /usr/bin/id, !/usr/bin/id -u\n\
+         /etc/sudoers: parsed OK\n\
+         /etc/sudoers.d/bob: parsed OK\n\
+         rc=1\n\
+         rc=1\n"
+    );
+    assert_eq!(
+        errors,
+        "sudo: a password is required\n\
+         cat: /etc/shadow: Permission denied\n\
+         \n\
+         We trust you have received the usual lecture from the local System\n\
+         Administrator. It usually boils down to these three things:\n\
+         \n\
+         \x20   #1) Respect the privacy of others.\n\
+         \x20   #2) Think before you type.\n\
+         \x20   #3) With great power comes great responsibility.\n\
+         \n\
+         sudo: no password has been set for me yet; choose one now\n\
+         New password: BAD PASSWORD: The password is shorter than 8 characters\n\
+         New password: Retype new password: Sorry, passwords do not match.\n\
+         New password: Retype new password: sudo: a password is required\n\
+         [sudo] password for me: Sorry, try again.\n\
+         [sudo] password for me: sudo: 1 incorrect password attempt\n\
+         pw> ls: cannot open directory '/home/bob': Permission denied\n\
+         useradd: Permission denied.\n\
+         useradd: cannot lock /etc/passwd; try again later.\n\
+         useradd: user 'bob' already exists\n\
+         useradd: invalid user name 'b d': use --badname to ignore\n\
+         useradd: group 'nope' does not exist\n\
+         groupadd: Permission denied.\n\
+         groupadd: cannot lock /etc/group; try again later.\n\
+         New password: BAD PASSWORD: The password contains the user name in some form\n\
+         Retype new password: Password: su: Authentication failure\n\
+         Password: Password: sudo: a password is required\n\
+         cat: /etc/shadow: Permission denied\n\
+         touch: cannot touch '/etc/x': Permission denied\n\
+         ls: cannot open directory '/home/me': Permission denied\n\
+         su: user nobody does not exist or the user entry does not contain all the required fields\n\
+         passwd: Only root can specify a user name.\n\
+         Password: su: Authentication failure\n\
+         Password: Current password: New password: Retype new password: [sudo] password for me: Sorry, try again.\n\
+         [sudo] password for me: sudo: 1 incorrect password attempt\n\
+         sudo: a password is required\n\
+         sudo: a password is required\n\
+         visudo: /etc/sudoers: Permission denied\n\
+         >>> /etc/sudoers.d/bob: syntax error near line 2 <<<\n\
+         sudo: parse error in /etc/sudoers.d/bob near line 2\n\
+         sudo: no valid sudoers sources found, quitting\n\
+         sudo: error initializing audit plugin sudoers_audit\n"
+    );
+    // 규칙 파일이 틀렸으면 `sudo`는 아무것도 하지 않는다. 고치려면 `root`가 되어야 하는데, 시험에서는 환경으로 된다.
+    let (out, errors) = run(
+        "rm /etc/sudoers.d/bob; userdel -r bob; userdel carol; groupdel ops; groupdel devs
+getent passwd bob; echo \"rc=$?\"; getent group bob carol ops; echo \"rc=$?\"; ls /home; cut -d: -f1 /etc/shadow | tr '\\n' ' '; echo; userdel me; echo \"rc=$?\"",
+        true,
+    );
+    assert_eq!(
+        out,
+        "rc=2\n\
+         rc=2\n\
+         carol\n\
+         me\n\
+         root me svc \n\
+         rc=8\n"
+    );
+    assert!(
+        errors.starts_with("userdel: user me is currently used by process "),
+        "{errors}"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// `sudo`, `su`, `passwd`는 `root`의 권한을 주는 도우미에게 일을 넘긴다. 도우미가 띄운 작업자는 부른 쪽의 표준
+/// 입출력을 넘겨받아 암호를 확인하고 명령을 실행한 뒤 종료 상태를 돌려준다. 시험에서는 승격 없이 도우미를 띄운다.
+#[test]
+fn sudo_works_through_the_helper_that_holds_root_rights() {
+    let base = home_directory("helper");
+    let folder = |name: &str| {
+        let folder = base.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    let (app, profile, temp, root) = (
+        folder("app"),
+        folder("Users/me"),
+        folder("t"),
+        folder("root"),
+    );
+    let shell = app.join("zacosh.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), &shell).unwrap();
+    let bin = folder("app/bin");
+    for name in ["sh.exe", "bash.exe"] {
+        std::fs::copy(&shell, bin.join(name)).unwrap();
+    }
+    let prepare = |command: &mut Command| {
+        command
+            .env("ZACOSH_SUDO_HELPER", "test")
+            .env("USERPROFILE", &profile)
+            .env("USERNAME", "me")
+            .env("HOSTNAME", "host")
+            .env("TEMP", &temp)
+            .env("ZACOSH_ROOT", &root)
+            .env_remove("HOME")
+            .env_remove("TMP")
+            .env_remove("ZACOSH_EUID")
+            .env_remove("ZACOSH_UMASK")
+            .current_dir(&base);
+    };
+    let mut helper = Command::new(&shell);
+    prepare(&mut helper);
+    let mut helper = helper
+        .arg("--sudo-helper")
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let script = r#"cd; p='Secret-pass1'
+sudo -n id -u; echo "rc=$?"; printf '%s\n%s\n' "$p" "$p" | sudo -S id; echo "rc=$?"
+sudo -n sh -c 'id -un; echo "$HOME $SUDO_USER [$ZACOSH_SUDO_SESSION]"; sudo -u me id -un; exit 7'; echo "rc=$?"
+echo data | sudo -n tee /etc/made > /dev/null; ls -l /etc/made | cut -d' ' -f1,3,4; echo more >> /etc/made; echo "rc=$?"
+sudo -n cat /etc/shadow | cut -d: -f1 | tr '\n' ' '; echo; sudo -n cat < /etc/made; sudo -n sh -c 'cat > /etc/in; cat /etc/in' <<< 'from a here string'
+sudo -k; sudo -n true; echo "rc=$?"; echo wrong | sudo -S true; echo "rc=$?"
+printf '%s\nNew-secret22\nNew-secret22\n' "$p" | passwd; echo "rc=$?"; echo New-secret22 | sudo -S id -un
+sudo -n useradd bob; printf 'Bobs-word-99\nBobs-word-99\n' | sudo -n passwd bob | tail -1; echo Bobs-word-99 | su bob -c 'id -un; sudo -n true'; echo "rc=$?"
+echo nope | su bob -c id; echo "rc=$?"; sudo -n pwd; cd /tmp; sudo -n pwd; sudo -n no-such; echo "rc=$?"
+"#;
+    let mut command = Command::new(&shell);
+    prepare(&mut command);
+    // 도우미가 파이프를 열 때까지 기다린다.
+    let mut ready = false;
+    for _ in 0..200 {
+        let mut probe = Command::new(&shell);
+        prepare(&mut probe);
+        let output = probe.args(["-c", "sudo -n -V"]).output().unwrap();
+        if output.status.success() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let output = command.args(["-c", script]).output();
+    let _ = helper.kill();
+    let _ = helper.wait();
+    assert!(ready, "the helper did not start");
+    let output = output.unwrap();
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "rc=1\n\
+         uid=0(root) gid=0(root) groups=0(root)\n\
+         rc=0\n\
+         root\n\
+         /root me []\n\
+         me\n\
+         rc=7\n\
+         -rw-r--r-- root root\n\
+         rc=1\n\
+         root me \n\
+         data\n\
+         from a here string\n\
+         rc=1\n\
+         rc=1\n\
+         Changing password for user me.\n\
+         passwd: all authentication tokens updated successfully.\n\
+         rc=0\n\
+         root\n\
+         passwd: all authentication tokens updated successfully.\n\
+         bob\n\
+         rc=1\n\
+         rc=1\n\
+         /home/me\n\
+         /tmp\n\
+         rc=1\n"
+    );
+    assert_eq!(
+        text(&output.stderr).replace("\r\n", "\n"),
+        "sudo: a password is required\n\
+         \n\
+         We trust you have received the usual lecture from the local System\n\
+         Administrator. It usually boils down to these three things:\n\
+         \n\
+         \x20   #1) Respect the privacy of others.\n\
+         \x20   #2) Think before you type.\n\
+         \x20   #3) With great power comes great responsibility.\n\
+         \n\
+         sudo: no password has been set for me yet; choose one now\n\
+         New password: Retype new password: zacosh: line 4: /etc/made: Permission denied\n\
+         sudo: a password is required\n\
+         [sudo] password for me: Sorry, try again.\n\
+         [sudo] password for me: sudo: 1 incorrect password attempt\n\
+         Current password: New password: Retype new password: [sudo] password for me: New password: BAD PASSWORD: The password contains the user name in some form\n\
+         Retype new password: Password: sudo: a password is required\n\
+         Password: su: Authentication failure\n\
+         sudo: no-such: command not found\n"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
+}

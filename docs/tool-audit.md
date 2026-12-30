@@ -1,0 +1,296 @@
+# Performance and security review of the ZacoShell tools (T8)
+
+**English** | [한국어](tool-audit.ko.md) | [日本語](tool-audit.ja.md)
+
+Updated: 2026-12-27
+
+This is the result of reviewing the 64 tools in zacosh and the shell builtins according to the "T8 review items" of the plan document. The problems found were fixed, and for those not fixed the reason is given.
+
+## Summary
+
+- The times of 58 commands on large input were compared with the GNU tools. 42 are equal to or faster than GNU. Before the review, five were more than 2 times slower than GNU (the slowest was `split` at 8.8 times); after the fixes, 4 remain (`grep -o` 8.6 times, `seq` 2.6 times, `rev` and `find` 2.4 times). All four finish within 0.5 seconds.
+- 218 odd inputs were fed in (broken UTF-8, NUL, overflowing numbers, negative and zero widths, worst cases of regular expressions, format strings). 4 panics and 2 memory blowups were found and all fixed.
+- 1 case where time grows exponentially when working out groups in a regular expression (ReDoS) was found and fixed. It applied to `sed`, `awk`, `expr` and `[[ =~ ]]` alike.
+- Among 20 closed-pipe cases (`yes | tool | head`), 2 that did not end (`od`, `xargs`) were found and fixed.
+- No tool followed links or junctions and touched what lies outside. 1 case where `sed -i` left a temporary file behind on failure was fixed.
+- There was no place where arguments are interpreted again.
+- Two missing features that the review brought to light were added: `/dev/zero`, `/dev/urandom` and `/dev/random`, and the default search path for a command called without PATH (`env -i sh`).
+
+## How the review was done
+
+- The reference is the GNU tools of Git for Windows (coreutils 8.32, grep 3.0, sed 4.9, gawk 5.4.1, diffutils 3.12, findutils 4.11.0). On the same computer the same command was run twice each with `bash -c` and `zacosh -c`, and the faster time was recorded. The times include the time for the shell to start.
+- Input: 400,000 lines, 26MB of text (`big.txt`), a copy that differs in only a few lines (`big2.txt`), 400,000 lines of numbers, 200,000 lines of sorted keys, 40MB of random data (`bin.dat`), a single 30MB line with only one newline (`longline.txt`), 40 directories holding 2,000 files.
+- The odd-input and security tests were run only inside a newly created empty folder. The "outside" of the link tests is also a folder created next to it.
+- After the fixes the full tests (450) were run again.
+
+## Performance
+
+### Times compared with GNU
+
+"Ratio" is the zacosh time divided by the GNU time. Below 1, zacosh is faster.
+
+| Tool | Command | GNU (s) | zacosh (s) | Ratio |
+|---|---|---|---|---|
+| `cat` | `cat big.txt` | 0.06 | 0.04 | 0.6 |
+| `wc` | `wc big.txt` | 0.25 | 0.06 | 0.2 |
+| `head` | `head -n 300000 big.txt` | 0.11 | 0.03 | 0.3 |
+| `tail` | `tail -n 300000 big.txt` | 0.15 | 0.08 | 0.5 |
+| `tac` | `tac big.txt` | 0.08 | 0.08 | 1.0 |
+| `nl` | `nl big.txt` | 0.34 | 0.12 | 0.3 |
+| `cut` | `cut -d" " -f2,4 big.txt` | 0.32 | 0.12 | 0.4 |
+| `tr` | `tr a-z A-Z < big.txt` | 0.14 | 0.04 | 0.3 |
+| `sort` | `sort big.txt` | 0.15 | 0.07 | 0.4 |
+| `sort` | `sort -n nums.txt` | 0.13 | 0.17 | 1.4 |
+| `sort` | `sort -k2,2 -k3,3n big.txt` | 0.24 | 0.43 | 1.7 |
+| `uniq` | `sort nums.txt \| uniq -c` | 0.18 | 0.18 | 1.0 |
+| `grep` | `grep -c error big.txt` | 0.05 | 0.05 | 1.0 |
+| `grep` | `grep -E "(alpha\|beta):.*9$" big.txt` | 0.10 | 0.08 | 0.8 |
+| `grep` | `grep -i -w GAMMA big.txt` | 0.05 | 0.08 | 1.6 |
+| `sed` | `sed "s/lorem/LOREM/g" big.txt` | 0.28 | 0.11 | 0.4 |
+| `sed` | `sed -n "/error/{s/ /_/g;p}" big.txt` | 0.25 | 0.09 | 0.4 |
+| `awk` | `awk "{ s += \$3 } END { print s }" big.txt` | 0.14 | 0.17 | 1.3 |
+| `awk` | `awk -F"[ :]" "{ c[\$2]++ } END { for (k in c) print k, c[k] }" big.txt` | 0.66 | 0.36 | 0.5 |
+| `paste` | `paste big.txt nums.txt` | 0.43 | 0.08 | 0.2 |
+| `join` | `join keys.txt keys.txt` | 0.12 | 0.14 | 1.2 |
+| `comm` | `comm keys.txt keys.txt` | 0.11 | 0.05 | 0.5 |
+| `fold` | `fold -w 40 big.txt` | 0.35 | 0.41 | 1.2 |
+| `expand` | `expand big.txt` | 0.36 | 0.17 | 0.5 |
+| `rev` | `rev big.txt` | 0.04 | 0.10 | 2.4 |
+| `split` | `split -l 50000 big.txt sp_ && rm -f sp_*` | 0.12 | 0.06 | 0.5 |
+| `seq` | `seq 1 2000000` | 0.06 | 0.16 | 2.6 |
+| `md5sum` | `md5sum bin.dat` | 0.10 | 0.09 | 0.9 |
+| `sha1sum` | `sha1sum bin.dat` | 0.10 | 0.13 | 1.3 |
+| `sha256sum` | `sha256sum bin.dat` | 0.15 | 0.15 | 1.0 |
+| `base64` | `base64 bin.dat` | 0.10 | 0.07 | 0.7 |
+| `od` | `od -A x -t x1z bin.dat` | 5.57 | 5.39 | 1.0 |
+| `cmp` | `cmp bin.dat bin.dat` | 0.07 | 0.02 | 0.3 |
+| `diff` | `diff big.txt big2.txt` | 0.21 | 0.31 | 1.5 |
+| `diff` | `diff -u big.txt big2.txt` | 0.19 | 0.31 | 1.6 |
+| `find` | `find tree -name "f1*.txt"` | 0.07 | 0.18 | 2.4 |
+| `ls` | `ls -lR tree` | 0.52 | 0.55 | 1.1 |
+| `du` | `du -s tree` | 0.44 | 0.46 | 1.1 |
+| `cp` | `cp -r tree tree2 && rm -rf tree2` | 3.80 | 3.70 | 1.0 |
+| `stat` | `stat tree/d1/*` | 0.06 | 0.04 | 0.6 |
+| `xargs` | `seq 1 20000 \| xargs echo` | 0.33 | 0.03 | 0.1 |
+| `wc` | `wc -L longline.txt` | 0.32 | 0.31 | 1.0 |
+| `grep` | `grep -c xxxxy longline.txt` | 0.10 | 0.13 | 1.3 |
+| `cut` | `cut -c1-10 longline.txt` | 0.35 | 0.32 | 0.9 |
+| `yes` | `yes \| head -n 2000000` | 0.13 | 0.03 | 0.2 |
+| `tee` | `tee copy.out < big.txt && rm -f copy.out` | 0.31 | 0.04 | 0.1 |
+| `expr` | `expr 123456789 \* 987654321` | 0.05 | 0.02 | 0.4 |
+| `date` | `date +%s` | 0.06 | 0.02 | 0.4 |
+| `head` | `head -n 300000 big.txt \| wc -l` | 0.16 | 0.06 | 0.4 |
+| `od` | `od -c big.txt` | 4.14 | 2.94 | 0.7 |
+| `od` | `head -c 30000000 /dev/zero \| od -c` | 0.15 | 0.05 | 0.3 |
+| `head` | `head -c 50000000 /dev/urandom \| wc -c` | 0.31 | 0.19 | 0.6 |
+| `sed` | `sed -E "s/^([0-9]+) ([a-z]+) (.*)$/\2 \1 \3/" big.txt` | 1.33 | 0.89 | 0.7 |
+| `sed` | `sed -E "s/(.*) (.*) (.*)/\3\|\2\|\1/" big.txt` | 2.15 | 1.55 | 0.7 |
+| `sed` | `sed "s/\(lorem\).*\(amet\)/\2 \1/" big.txt` | 0.73 | 0.62 | 0.8 |
+| `sed` | `sed -E "s/[0-9]+/N/g" big.txt` | 0.44 | 0.36 | 0.8 |
+| `awk` | `awk "{ if (match(\$0, /([a-z]+):([a-z]+)/, m)) print m[2], m[1] }" big.txt` | 1.99 | 0.82 | 0.4 |
+| `grep` | `grep -oE "[a-z]+:[a-z]+ [0-9.]+" big.txt` | 0.05 | 0.42 | 8.6 |
+
+### What was fixed
+
+| Tool | Problem | Cause | After the fix |
+|---|---|---|---|
+| `split` | 8.8 times GNU | It wrote to the piece file directly for every line | It writes in batches of 64KB. 0.3 times |
+| `tr` | 2.1 times | It looked up a hash table for every byte | When there is no deleting or squeezing, it translates with a 256-entry table. 0.3 times |
+| `sort -k` | 3.0 times | It cut out the keys again at every comparison | It cuts them out only once per line and keeps them. 1.7 times |
+| `rev` | 6.0 times | It built a new list of characters for every line | For ASCII lines it reverses the bytes. 2.4 times (0.1 seconds) |
+| `head -n` | It collected lines before writing | It used the shared line reader | It only counts newlines in each chunk read and passes the data through |
+| `od` | It read the whole input | The simple structure it was first built with | It writes as each line fills. Memory does not depend on the input size |
+
+### What was left
+
+| Tool | State | Reason |
+|---|---|---|
+| `sort -k`, `sort -n` | 1.3–1.7 times GNU | GNU sorts with several threads. zacosh uses one thread. 0.4 seconds for 400,000 lines |
+| `diff` | 1.6–1.8 times | The algorithm is the same. The difference is in line hashing and output. 0.3 seconds for 400,000 lines |
+| `find` | 2.6 times (0.18 seconds for 2,000 files) | It converts every entry to a virtual path |
+| `rev` | 2.4 times (0.1 seconds for 400,000 lines) | The check for reversing by character (UTF-8) remains |
+| `seq` | 2.6 times (0.16 seconds for 2,000,000 numbers) | Writes are batched, but 128-bit arithmetic is used to turn numbers into text |
+| `grep -o` | 8.6 times (0.4 seconds for 400,000 lines) | When finding the matched span it cannot use the state table and follows the branches. `grep` and `grep -c`, which only look at whether there is a match, are the same as GNU |
+| `awk` | 0.6–1.3 times | Similar to gawk |
+
+### Memory
+
+Tools that stream their input use only a fixed buffer (64KB) regardless of the input size: `cat` `head` `tail` (for a file) `wc` `cut` `tr` `grep` `sed` `awk` `nl` `paste` `fold` `expand` `uniq` `comm` `tee` `base64` `od` `cmp` `split` `rev` `xargs` `yes` `seq` `md5sum` `sha1sum` `sha256sum`.
+
+Tools that read the whole input, and why:
+
+| Tool | Amount read | Reason |
+|---|---|---|
+| `sort` | All input | Sorting needs all of it. GNU spills to temporary files, but zacosh works only in memory |
+| `tac` | All input | It writes from the end |
+| `diff` | Both files | GNU is the same |
+| `join` | Both files | GNU streams. zacosh reads them whole. `join` on large files uses that much memory |
+| `tail` (for a pipe), `head -n -N`, `head -c -N` | The last N lines or N bytes | There is no way to know in advance where the end is |
+| `rpm`, `dnf` | One package, the repository metadata | They check after decompressing |
+
+### Time on bad input
+
+- Finding a match in a regular expression: patterns on which backtracking explodes (`(a*)*b`, `(a|aa)+$`, `*` wrapped ten deep) were given to `grep`, `sed`, `awk`, `expr`, `find -regex` and `[[ =~ ]]`. All finished at once. A match is found not by backtracking but by following several branches at the same time, so the time does not exceed the product of the input length and the pattern size.
+- Working out groups in a regular expression: fixed. After a match was found, where the groups (`\1`, `BASH_REMATCH`, the array of awk `match`) lie was worked out by backtracking. Given `^((a+)+)c|^(a*)b$` with thirty-four `a`s and a `b`, it took more than 20 seconds to give up the first branch, and the time doubled with each added character. Now backtracking has a step limit (64 times the matched length), and when that is exceeded it switches to a method that visits each (instruction, position) only once. The same input finishes in 0.2 seconds. That the two methods give the same groups was confirmed with combinations of 15 patterns and 17 texts.
+- Backreferences (`\1` used inside the pattern) still backtrack. Matching a regular expression with backreferences is an inherently hard problem, and GNU is the same.
+- Repetition counts `a{1,999999999}`, `a{99999}{99999}`: repetition beyond the limit is refused with an error.
+- Shell patterns: `*a*a*a…c` (twenty stars), nested `+(+(+(a)))`: finished at once.
+- A single 30MB line without a newline: `wc -L`, `grep` and `cut` finished in the same time as GNU.
+- Input that never has a newline (`/dev/zero`): line-based tools end with `Cannot allocate memory` when one line exceeds 2GiB. `head -n`, `cat`, `tr`, `od`, `base64` and `head -c` do not collect lines, so they stream without end.
+- Deep directories (paths over 260 characters, four levels and 480 characters): `mkdir -p`, `find`, `du`, `cp -r`, `cd`, `sed -i` and `mv` worked.
+- Deeply nested scripts (parentheses 3,000 deep, `if` 3,000 deep, command substitution 2,000 deep) and an endlessly recursive function: they end with an error and the shell did not die.
+
+### Does it end when the pipe closes
+
+`tool | head -n 3` was run in 20 ways to see whether it ends within 1.5 seconds.
+
+| Result | Tool |
+|---|---|
+| Ends at once | `yes` `seq` `cat` `cat -n` `sed` `awk` `tr` `cut` `grep` `nl` `paste` `fold` `base64` `tee` `find` `rev` `expand` |
+| Fixed | `od`: it wrote only after reading all the input, so it hung on endless input. Changed to stream |
+| Fixed | `xargs`: even when the command it started ended because of the closed pipe (exit status 141), it kept running more. Like GNU, it reports `terminated by signal 13` and ends with 125 |
+| Does not end, the same as GNU | `yes | sort`, `yes | uniq -c`, `yes | wc -l`, `yes | od` (it collapses identical lines into `*`, so there is nothing more to write). These are tools that write only when the input ends |
+
+## Security
+
+### Paths
+
+| Test | Result |
+|---|---|
+| `rm -rf`, `rm -r link/`, `mv`, `cp -r`, `chmod -R`, `du -a`, `find`, `ls -R` on a directory containing junctions and symbolic links | Links are not followed. Only the link was removed, moved or copied, and the files in the outside folder that the link points to kept their contents and attributes |
+| In `diff -r`, a link points to a directory above | Fixed. It could descend without end. It remembers the real paths of the directories it has passed through and reports `recursive directory loop` |
+| Reserved names `aux` `con` `prn` `nul.txt` | Created and read as ordinary files of that name. They do not go to the device (opened with a `\\?\` path). Only `NUL` and `/dev/null` are devices |
+| Alternate data streams `file:stream`, `file::$DATA` | Not reachable. `:` is stored converted into a character of the file name, so `plain.txt:hidden` is a separate file |
+| A name ending in a dot or a space, `trail. ` | Created with exactly that name. Windows never cuts off the end and opens a different file |
+| Paths over 260 characters | They work |
+| Paths with several `..` (`realpath ../../…`) | They stop at the root |
+| `rpm`, `dnf` | They write and delete only inside the shell root folder. Before placing or deleting a file they check that the real Windows path is under the root folder (`inside_root`). Links are created only when they point inside the root |
+
+### Users and permissions (`sudo`)
+
+New tools: `chown` `chgrp` `passwd` `su` `useradd` `usermod` `userdel` `groupadd` `groupmod` `groupdel` `gpasswd` `getent` `groups` `visudo`, and the rewritten `sudo`. On 2026-12-29 a review that re-reads the code was done along two lines (one done directly, and an independent review that was made to read only the code without knowing the implementation). What is to be protected: **a program that has no administrator privilege and does not know the zacosh password cannot gain administrator privilege or read `/etc/shadow` unless the user accepts the Windows elevation prompt for it.**
+
+Structure: relay (ordinary privilege) → helper (administrator privilege, one elevation prompt per logon) → worker (`sudo` itself with administrator privilege).
+
+#### Found and fixed
+
+| Problem | How it is broken | The fix |
+|---|---|---|
+| Posing as `root` with `ZACOSH_EUID=00` | The worker discarded that variable only when its value was `0`, but `00` and `+0` are also read as 0. This skips the password and `sudoers` | That variable, when sent by a caller with ordinary privilege, is discarded whatever its value |
+| The helper trusts the caller's paths | With `--root` it is pointed at a folder the caller has set up (its own `sudoers`) | The helper is told only whose it is (the SID), and finds that person's profile in the computer's settings (`ProfileList` in `HKLM`). The root folder is always in the default location. The SID is put into a security descriptor only after its form has been checked. The test mode is not accepted under administrator privilege |
+| Swapping the worker's executable | The install folder can be modified by the user. If the running `zacosh.exe` is renamed and another file is put in its place, it is run with administrator privilege at the next request | The helper holds its own executable (opened without delete or rename sharing) and starts the worker from that file. A shell and tools running with administrator privilege run their own executable instead of `ls.exe` or `sh.exe` in the tools folder |
+| DLL planting | A DLL of the same name placed next to the executable is loaded into the administrator-privilege process | It is linked so that the DLLs it depends on are looked for only in the system folder (`/DEPENDENTLOADFLAG:0x800`). Confirmed in the header of the built file |
+| Swapping the locked root folder | The parent of the root folder belongs to the user, so `root` can be moved away whole and a new `root` (with the attacker's own `sudoers`) put there | Which folder was locked (volume and file number) is recorded in `HKLM\SOFTWARE\zacosh\Roots`, and if it is a different folder the helper does not start. While it runs, it holds the root folder so that it cannot be moved |
+| Locking order and failures | When locking from the bottom up, an already locked file can be deleted and recreated in a directory that is still writable. Failures were discarded | It locks from the top down (directories first). It turns on privileges (`SeRestore`, `SeTakeOwnership`) so that even files blocked by access rights can be opened. If even one cannot be locked, it stops and does not record that the folder is locked |
+| The first password of an account without a password | Whoever asked first set it | In a locked root folder, only the very `sudo` that went through the elevation prompt sets it. Other requests are refused and the helper is ended (the next `sudo` starts again from the elevation prompt). An account created with `useradd` stays locked, as on RHEL, until `root` sets a password with `passwd` |
+| Forging the unit by which the password is remembered | The unit the caller stated in a variable was trusted | Only what the worker sees for itself (the process of the shell where `sudo` was typed, the attached console) is used |
+| `sudo name=value command` | `ZACOSH_EUID=0` or `PATH=…` is put in on the command line | `ZACOSH_*`, `PATH` and `PATHEXT` are refused unless the caller is `root` |
+| Pipe | The write right given to the user included "create a new server end". A fake that takes the name first can ask for the password | Only read and write are given. The relay sends a request only when the owner of the pipe is Administrators |
+| Wrong password | It can be tried without pause | A wrong one causes a 2-second pause |
+| `*` in `sudoers` | In the path of the command it matched across `/` (`/usr/bin/*` with `/usr/bin/../sbin/x`) | In paths it does not cross `/`. In arguments it is as before |
+| The copy made by `visudo` | `/etc/sudoers.tmp` was `644` | `440`. The same for files in `sudoers.d` |
+
+The password (SHA-512 crypt, matches the test vectors of the specification, compared hash to hash), buffer sizes and handle ownership, not following links, the checks on things only `root` may do (`visudo`, `useradd` and others), and `NOPASSWD`, negation and last-rule-wins came out correct in the review.
+
+#### Remaining limits
+
+- **The flow that goes through elevation has to be tried by a person.** Automatic tests go only as far as a test mode that starts the helper without elevation. Turning on privileges, locking the folders, recording the locked folder and holding the executable are code that runs only under administrator privilege, so the tests do not reach them.
+- **What was there before locking is trusted.** Installation does not use administrator privilege, so until the first elevation the root folder belongs to the user. If someone changed `sudoers` or a file in `/usr/bin` before that, it is locked as it is.
+- **The install folder is not locked.** A shell running with ordinary privilege can be swapped, and then the password typed into `sudo` can be intercepted. It is the same thing as planting a fake `sudo` in `.bashrc` on Linux. The side running with administrator privilege uses only its own executable.
+- **Accounts other than `root` are one person on Windows.** Any program can pretend to be another account, and a process started with `sudo -u someone-else` keeps administrator privilege as it is. A rule in `sudoers` that narrows "as whom" is not a boundary that keeps `root` out.
+- A program that can attach to the same terminal can ride on the password during the 5 minutes it is remembered (the same as per-terminal remembering on Linux).
+- Things in `sudoers` that are only read and not obeyed: host lists, `Defaults:user` and `Defaults@host`, `#include` (a single file), `targetpw`. Deny rules (`!command`) are case-sensitive.
+- The helper does not limit the number of workers or the waiting time. The same user can only slow themselves down.
+
+#### Performance
+
+To see whether writing permissions for each file slowed down work that touches files, it was compared, with the same commands, against the version from before the permission work (release build, a source tree of 476 files in 55 directories).
+
+| Command | Before | At first | After the fix |
+|---|---|---|---|
+| `ls -lR` | 200ms | 420ms | 220ms |
+| `find -type f` | 140ms | 190ms | 145ms |
+| `grep -r` | 190ms | 280ms | 205ms |
+| `du -s` | 190ms | 300ms | 205ms |
+| `cat` of one file, 500 times | 180ms | 340ms | 190ms |
+| `[ -r file ]`, 2000 times | 620ms | 1140ms | 660ms |
+| `>` to an existing file, 2000 times | 1150ms | 2280ms | 1700ms |
+| `touch` of 1000 new files, with `ls -l` and `rm -r` | 1320ms | 2880ms | 2190ms |
+| `cp` 300 times, with `rm` | 690ms | 1100ms | 850ms |
+
+- First reason for the slowdown: when checking a path, the clock was read for every ancestor directory, and there are computers where reading the clock costs 8µs (virtual machines). It is now read only once per check, and things remembered for a short while are timed with a cheap clock (`GetTickCount64`).
+- Second reason: each file was opened once to see whether permissions had been written. Reading the directory listing once tells which files have no extended attributes, so such files (nearly all files created on Windows) are not opened. This is remembered for 0.3 seconds.
+- What remains: when a file is newly created, it is opened one more time to write the owner and permissions. This costs 0.3–0.8ms more per file.
+- When `sudo` goes through the helper, two more processes (relay, worker) are started. The elevation prompt is once per logon.
+
+### Temporary files
+
+| Tool | Result |
+|---|---|
+| `sed -i` | The temporary file is created in the same folder under a hard-to-predict name, and only if it does not exist (`Create::New`). Fixed: the temporary file was left behind when it could not be moved into place, as with a read-only file, and when the script failed partway. Now it is deleted and the original is left as it is (exit status 4) |
+| `sort -o samefile` | It writes after reading all the input. There is no temporary file |
+| `split` | If a piece name already exists it is overwritten. The same as GNU |
+| `mktemp` | Created only if it does not exist (`Create::New`). The name is made from a value mixing the time, the process number and a stack address. It is not cryptographic randomness. If names collide, creation simply fails and no one else's file is overwritten |
+| `dnf`, `rpm` | Downloaded files are kept in the cache folder of the shell root. If the digest does not match, they are deleted |
+
+### Command execution
+
+- With nine files whose names contain spaces, `;`, `$(…)`, quotes, `&`, `%PATH%` and `^`, `find -exec … {} +`, `find -exec … {} \;`, `find -print0 | xargs -0` and `ls | xargs -d '\n'` were run. Each name went as it is, as one argument. Nothing is interpreted again.
+- `xargs`, `find -exec`, `env`, `timeout` and `time` run with an argument list, without going through a shell. Only `system()` and pipes (`print | "command"`) in `awk`, and `find -ok`, are interpreted by a shell. For awk that is how the feature is meant to work.
+- Command lines passed to Windows programs: eleven arguments containing spaces, `"`, a trailing `\`, `\"`, an empty argument, `%PATH%`, `^&|`, `*`, tabs and Korean text were passed to Python to confirm they were received as they are. All were the same.
+- Fixed: `env -i sh -c …` could not find `sh`. When there is no PATH, it searches `/usr/local/bin:/usr/bin:/bin`, like `execvp` on Linux.
+
+### Untrusted input
+
+| What was given | Result |
+|---|---|
+| Lines with broken UTF-8 and NUL, to 18 text tools | No panic. The bytes are passed through as they are |
+| 20-digit numbers as counts, widths, positions and amounts to skip (`head -n`, `tail -c`, `cut -c`, `fold -w`, `od -j`, `split -b`, `sort -k`, `uniq -f` and others, 35 cases) | Refused with an error or treated as the largest value. No overflow |
+| 0 and negative numbers (`fold -w 0`, `split -l 0`, `cut -f 0`, `od -w0`, `sleep -1`) | The same errors as GNU |
+| Overflow in `expr` | Fixed. Products and sums beyond 128 bits give `Numerical result out of range` (exit status 3). Before, it could panic |
+| `nl -w 999999999` | Fixed. It was a panic. The width is padded by hand |
+| `seq -f '%.9999999f'`, `printf '%.99999999f'` | Fixed. They were panics. The precision passed to the formatting macro is capped at 1,100 and the remaining zeros are appended by hand (in a double-precision number everything after that is always 0) |
+| `touch -d '@99999999999999999'` | Fixed. It was a panic. It is refused with `invalid date format` |
+| A very large year, a day that does not exist (`2024-02-30`), `25:00` to `date -d` | `invalid date` |
+| Shell arithmetic: `9223372036854775807 + 1`, `1 << 64`, `2 ** -1`, `1 / 0`, the smallest number divided by -1 | Wraps around as in bash, or an error. No panic |
+| `${x:bignum}`, `a[bignum]=1`, `{1..bignum}`, `read -n bignum`, `exec bignum>&1`, `kill bignum` | Error. No panic |
+| Format strings `printf '%'`, `stat -c '%-'`, `find -printf '%'`, `date +%99999999d` | An error, or written as they are. No endless loop |
+
+### Resources
+
+| What was given | Result |
+|---|---|
+| Doubling a string forty times in `awk` | Fixed. It went on until memory ran out. When a single string exceeds 1GiB it ends with `out of memory: string too long` |
+| Input that never has a newline, to line-based tools | Fixed. The shell died trying to allocate 64GB. It ends with an error at 2GiB per line |
+| `seq 1 99999999999999999999999999`, `yes` | They stream. Memory does not grow |
+| `head -c bignum`, `tail -c bignum` | They read only as much as there is |
+| `printf '%99999999d'`, `%99999999d` in `awk` | That much is written (95MB). The same as GNU |
+| `{1..bignum}` | The number is out of range, so it is left as it is. The same as bash |
+
+Tools run as threads in the same process as the shell. So if one tool uses up the memory, the shell ends with it. The limits above (awk strings 1GiB, one line 2GiB) are there to prevent this. If a tool that reads its whole input, such as `sort` or `tac`, is given input larger than memory, the shell can still end. For such input, run the tool separately, as in `env sort`.
+
+### Terminal
+
+- ESC (`\033[31m`), CR and tabs were put into file names. When writing to a terminal (`ls`, `ls -q`), control characters are hidden as `?`. When going to a pipe they are passed through as they are, like GNU. `ls -b` writes them as `\033`, `\r`, `\t`.
+- File names in error messages are wrapped in quotes like GNU, but control characters are not hidden. GNU is the same in the C locale.
+
+### unsafe
+
+- There are 168 uses of `unsafe`, all in `zacosh-win32`. The other crates have `unsafe_code = "forbid"`.
+- 164 of them had a `// SAFETY:` explanation, and one was added to the four that had none (two external function declarations, two handlers called by the operating system).
+- The calls in `system.rs` newly added in T7 were looked at again. Calls that take a buffer (`QueryFullProcessImageNameW`, `GetComputerNameExW`, `GetConsoleProcessList`) all pass the real length of the buffer and cut only by the length returned. Handles (`CreateToolhelp32Snapshot`, `OpenProcess`) are put into an `OwnedHandle` as soon as they are received, so they are closed wherever the function ends.
+
+## Features added during the review
+
+| Feature | Details |
+|---|---|
+| `/dev/zero`, `/dev/urandom`, `/dev/random` | Readable both through redirection (`< /dev/urandom`) and as a file argument of a tool (`head -c 16 /dev/urandom`). The random data is the operating system's cryptographic randomness. When opened for writing, the data is discarded. Asking for file information, as in `ls -l /dev/zero`, does not work yet |
+| Commands called without PATH | `env -i command` and `(unset PATH; env command)` find the command in the default path |
+
+## Remaining work
+
+- Using the state table for finding the matched span in `grep -o` and `sed`.
+- Changing `join` to stream.
+- Spilling to temporary files when `sort` exceeds a memory limit.
+- File information for `/dev/zero` and the others (`test -c`, `ls -l`, `stat`).
+- Reducing the per-entry path conversion in `find`.

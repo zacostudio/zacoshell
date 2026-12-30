@@ -1,0 +1,28 @@
+[package]
+name = "zacosh"
+description = "조립 루트: 컨텍스트를 묶어 zacosh.exe를 만든다"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "zacosh"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+zacosh-kernel.workspace = true
+zacosh-execution.workspace = true
+zacosh-interactive.workspace = true
+zacosh-tools.workspace = true
+zacosh-linux.workspace = true
+zacosh-setup.workspace = true
+
+[dev-dependencies]
+zacosh-linux.workspace = true
+zacosh-win32.workspace = true
+zacosh-tools.workspace = true

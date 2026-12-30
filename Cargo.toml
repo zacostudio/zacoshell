@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "tests", "xtask"]
+
+[workspace.package]
+version = "0.1.8"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/zacostudio/zacoshell"
+edition = "2024"
+rust-version = "1.101.0"
+publish = false
+
+# unsafe 코드는 zacosh-win32 크레이트에만 둔다. 그 크레이트만 이 설정을 상속하지 않는다.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+zacosh-kernel = { path = "crates/zacosh-kernel" }
+zacosh-win32 = { path = "crates/zacosh-win32" }
+zacosh-syntax = { path = "crates/zacosh-syntax" }
+zacosh-execution = { path = "crates/zacosh-execution" }
+zacosh-interactive = { path = "crates/zacosh-interactive" }
+zacosh-tools = { path = "crates/zacosh-tools" }
+zacosh-linux = { path = "crates/zacosh-linux" }
+zacosh-setup = { path = "crates/zacosh-setup" }
+zacosh = { path = "crates/zacosh" }
+windows-sys = "0.101.0"
+
+# 도구와 실행기의 뜨거운 경로가 크레이트를 넘나들므로 한 덩어리로 최적화한다.
+[profile.release]
+lto = true
+codegen-units = 1

@@ -1,0 +1,426 @@
+//! 도구가 바깥과 닿는 통로: 표준 입출력, 현재 디렉터리, 환경 변수.
+//!
+//! 도구는 쉘 프로세스 안에서도 돌기 때문에 프로세스의 현재 디렉터리나 환경 변수를 직접 읽지 않는다.
+//! 서브쉘마다 그 값이 다르다.
+
+use std::cell::Cell;
+use std::fmt;
+use std::io::{self, Read, Write};
+
+use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::io_text::describe;
+
+use crate::application::Tool;
+use crate::domain::options::{self, Mode, Parsed, Spec};
+use crate::domain::path;
+use crate::domain::port::{
+    Clock, CommandRequest, Commands, Files, Limit, Machine, Network, Terminal,
+};
+
+/// 도구를 부르는 쪽이 넘겨주는 표준 입출력.
+pub struct Standard<'a> {
+    pub stdin: &'a mut dyn Read,
+    pub stdout: &'a mut dyn Write,
+    pub stderr: &'a mut dyn Write,
+    pub stdin_terminal: bool,
+    pub stdout_terminal: bool,
+    /// 그만두라는 요청(Ctrl+C, `kill`)이 왔는가.
+    pub interrupted: &'a dyn Fn() -> bool,
+    /// 다른 명령을 실행해 주는 통로.
+    pub commands: &'a dyn Commands,
+}
+
+pub struct ToolContext<'a> {
+    pub tool: &'static Tool,
+    pub stdin: &'a mut dyn Read,
+    pub stdout: &'a mut dyn Write,
+    pub stderr: &'a mut dyn Write,
+    /// 현재 디렉터리의 절대 경로.
+    pub directory: &'a str,
+    pub environment: &'a [(String, String)],
+    pub interrupted: &'a dyn Fn() -> bool,
+    pub stdin_terminal: bool,
+    pub stdout_terminal: bool,
+    /// 파일 시스템. 지금 사용자의 권한으로 본다: `root`가 아니면 남의 것을 고치지 못한다.
+    pub files: &'a dyn Files,
+    /// 권한을 따지지 않는 파일 시스템. 쉘이 스스로 놓는 파일(기본 설정 등)과 `sudo`가 쓴다.
+    pub all_files: &'a dyn Files,
+    pub clock: &'a dyn Clock,
+    pub terminal: &'a dyn Terminal,
+    pub network: &'a dyn Network,
+    pub machine: &'a dyn Machine,
+    pub commands: &'a dyn Commands,
+    /// 표준 출력에 쓰다 실패한 적이 있는가.
+    pub(crate) output_failed: &'a Cell<bool>,
+}
+
+/// 옵션을 잘못 썼을 때 도움말의 첫 줄(`Usage: …`)도 보여 주는 도구들.
+/// 사용법 오류의 `Try …` 줄 앞에 도구 이름을 붙이는 도구들 (GNU diffutils).
+const NAME_BEFORE_TRY: &[&str] = &["cmp", "diff"];
+
+const USAGE_IN_ERRORS: &[&str] = &["grep"];
+
+impl ToolContext<'_> {
+    /// 도구가 받은 파일 이름을 절대 경로로 바꾼다.
+    pub fn resolve(&self, name: &str) -> String {
+        path::resolve(self.directory, name)
+    }
+
+    /// 그만두라는 요청이 왔으면 오류를 돌려준다. 파일을 많이 다루는 반복문에서 `?`와 함께 쓴다.
+    pub fn check(&self) -> io::Result<()> {
+        if (self.interrupted)() {
+            Err(stopped())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 다른 명령을 실행하고 그 종료 상태를 돌려준다. 그런 명령이 없으면 `None`이다.
+    ///
+    /// 이름이 도구면 이 프로세스 안에서 바로 실행하고, 아니면 부른 쪽에 맡긴다.
+    pub fn run_command(
+        &mut self,
+        arguments: &[String],
+        environment: &[(String, String)],
+        directory: &str,
+        null_input: bool,
+    ) -> io::Result<Option<ExitStatus>> {
+        let Some(name) = arguments.first() else {
+            return Ok(None);
+        };
+        if let Some(tool) = crate::application::find(name) {
+            let mut nothing = io::empty();
+            // 명령은 받은 환경에 적힌 사용자로 돈다 (`sudo`가 그렇게 `root`로 바꾼다).
+            let guarded = crate::application::guard::Guarded::of(self.all_files, environment);
+            let mut nested = ToolContext {
+                tool,
+                stdin: if null_input {
+                    &mut nothing
+                } else {
+                    &mut *self.stdin
+                },
+                stdout: &mut *self.stdout,
+                stderr: &mut *self.stderr,
+                directory,
+                environment,
+                interrupted: self.interrupted,
+                stdin_terminal: self.stdin_terminal && !null_input,
+                stdout_terminal: self.stdout_terminal,
+                files: &guarded,
+                all_files: self.all_files,
+                clock: self.clock,
+                terminal: self.terminal,
+                network: self.network,
+                machine: self.machine,
+                commands: self.commands,
+                output_failed: self.output_failed,
+            };
+            let result = (tool.run)(&mut nested, &arguments[1..]);
+            return crate::application::settle(tool, result, self.stderr, self.output_failed.get())
+                .map(Some);
+        }
+        // 지금까지 쓴 것이 명령의 출력보다 먼저 나가게 한다.
+        self.stdout.flush()?;
+        Ok(self.commands.run(CommandRequest {
+            arguments,
+            environment,
+            directory,
+            null_input,
+            shell: false,
+            input: None,
+            capture: None,
+            limit: None,
+        }))
+    }
+
+    /// 다른 명령을 시간 제한을 두고 실행한다 (`timeout`). 도구도 쉘을 거쳐 실행해서 중간에 끝낼 수 있게 한다.
+    pub fn run_limited(
+        &mut self,
+        arguments: &[String],
+        limit: Limit<'_>,
+    ) -> io::Result<Option<ExitStatus>> {
+        self.stdout.flush()?;
+        self.stderr.flush()?;
+        Ok(self.commands.run(CommandRequest {
+            arguments,
+            environment: self.environment,
+            directory: self.directory,
+            null_input: false,
+            shell: false,
+            input: None,
+            capture: None,
+            limit: Some(limit),
+        }))
+    }
+
+    /// 패키지의 설치 스크립트처럼 남이 쓴 명령을 실행한다: 입력을 주지 않고 시간 제한을 둔다.
+    pub fn run_detached(
+        &mut self,
+        arguments: &[String],
+        limit: Limit<'_>,
+    ) -> io::Result<Option<ExitStatus>> {
+        self.stdout.flush()?;
+        self.stderr.flush()?;
+        Ok(self.commands.run(CommandRequest {
+            arguments,
+            environment: self.environment,
+            directory: self.directory,
+            null_input: true,
+            shell: false,
+            input: None,
+            capture: None,
+            limit: Some(limit),
+        }))
+    }
+
+    /// 쉘 명령줄을 실행한다 (`awk`의 `system()`, `print | "명령"`, `"명령" | getline`).
+    ///
+    /// `input`이 있으면 그것이 명령의 표준 입력이고, `capture`면 표준 출력을 모아 돌려준다.
+    /// 실행할 쉘이 없으면 `None`이다.
+    pub fn run_shell(
+        &mut self,
+        text: &str,
+        input: Option<&[u8]>,
+        capture: bool,
+    ) -> io::Result<Option<(ExitStatus, Vec<u8>)>> {
+        // 표준 출력을 먼저 내보낼지는 부르는 쪽이 정한다 (gawk의 버퍼링을 따르려고).
+        self.stderr.flush()?;
+        let mut output = Vec::new();
+        let status = self.commands.run(CommandRequest {
+            arguments: &[text.to_string()],
+            environment: self.environment,
+            directory: self.directory,
+            null_input: false,
+            shell: true,
+            input,
+            capture: capture.then_some(&mut output),
+            limit: None,
+        });
+        Ok(status.map(|status| (status, output)))
+    }
+
+    /// `도구: 질문 `을 표준 오류에 쓰고 표준 입력에서 한 줄을 읽는다. `y`나 `Y`로 시작하면 참이다.
+    pub fn confirm(&mut self, question: fmt::Arguments<'_>) -> io::Result<bool> {
+        let _ = write!(self.stderr, "{}: {question} ", self.tool.name);
+        let _ = self.stderr.flush();
+        let mut first = None;
+        let mut byte = [0u8; 1];
+        loop {
+            match self.stdin.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) if byte[0] == b'\n' => break,
+                Ok(_) => {
+                    first.get_or_insert(byte[0]);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(matches!(first, Some(b'y' | b'Y')))
+    }
+
+    /// 입력을 읽어 출력에 쓰는 일의 결과를 정리한다. 출력 쪽 오류면 그대로 돌려주어 도구를 끝내고,
+    /// 입력 쪽 오류면 `도구: 이름: 까닭`으로 알리고 `false`를 돌려준다.
+    pub fn settle(&mut self, name: &str, result: io::Result<()>) -> io::Result<bool> {
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) if self.output_failed.get() => Err(error),
+            Err(error) => {
+                self.error(format_args!("{name}: {}", describe(&error)));
+                Ok(false)
+            }
+        }
+    }
+
+    /// 환경 변수의 값. Windows처럼 이름의 대소문자를 가리지 않는다.
+    pub fn variable(&self, name: &str) -> Option<&str> {
+        self.environment
+            .iter()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// `도구: 메시지`를 표준 오류에 쓴다.
+    pub fn error(&mut self, message: fmt::Arguments<'_>) {
+        let _ = writeln!(self.stderr, "{}: {message}", self.tool.name);
+    }
+
+    /// 사용법 오류를 알리고 그때의 종료 상태를 돌려준다.
+    pub fn usage_error(&mut self, message: fmt::Arguments<'_>) -> ExitStatus {
+        let name = self.tool.name;
+        let _ = writeln!(self.stderr, "{name}: {message}");
+        // GNU grep은 사용법 한 줄을 함께 보여 준다.
+        if USAGE_IN_ERRORS.contains(&name)
+            && let Some(usage) = self.tool.help.lines().next()
+        {
+            let _ = writeln!(self.stderr, "{usage}");
+        }
+        // diffutils는 이 줄에도 도구 이름을 붙인다.
+        if NAME_BEFORE_TRY.contains(&name) {
+            let _ = write!(self.stderr, "{name}: ");
+        }
+        let _ = writeln!(self.stderr, "Try '{name} --help' for more information.");
+        ExitStatus::new(self.tool.usage_status)
+    }
+
+    /// 인자를 해석한다. `--help`와 `--version`, 잘못된 옵션은 여기서 처리하고 끝낼 종료 상태를 `Err`로 돌려준다.
+    pub fn parse(
+        &mut self,
+        specs: &[Spec],
+        arguments: &[String],
+        mode: Mode,
+    ) -> io::Result<Result<Parsed, ExitStatus>> {
+        // `POSIXLY_CORRECT`가 있으면 GNU 도구처럼 첫 피연산자에서 옵션 해석을 멈춘다.
+        let mode = Mode {
+            permute: mode.permute && self.variable("POSIXLY_CORRECT").is_none(),
+            ..mode
+        };
+        let parsed = match options::parse(specs, arguments, mode) {
+            Ok(parsed) => parsed,
+            Err(error) => return Ok(Err(self.usage_error(format_args!("{error}")))),
+        };
+        for (key, _) in &parsed.options {
+            if *key == options::HELP.key() {
+                self.stdout.write_all(self.tool.help.as_bytes())?;
+                return Ok(Err(ExitStatus::SUCCESS));
+            }
+            if *key == options::VERSION.key() {
+                writeln!(
+                    self.stdout,
+                    "{} (zacosh) {}",
+                    self.tool.name,
+                    env!("CARGO_PKG_VERSION")
+                )?;
+                return Ok(Err(ExitStatus::SUCCESS));
+            }
+        }
+        Ok(Ok(parsed))
+    }
+}
+
+fn stopped() -> io::Error {
+    io::ErrorKind::BrokenPipe.into()
+}
+
+/// 표준 입력. 그만두라는 요청이 오면 더 읽지 않는다.
+pub(crate) struct Input<'a> {
+    inner: &'a mut dyn Read,
+    interrupted: &'a dyn Fn() -> bool,
+}
+
+impl<'a> Input<'a> {
+    pub(crate) fn new(inner: &'a mut dyn Read, interrupted: &'a dyn Fn() -> bool) -> Self {
+        Self { inner, interrupted }
+    }
+}
+
+impl Read for Input<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if (self.interrupted)() {
+            return Err(stopped());
+        }
+        match self.inner.read(buffer) {
+            // 쓰는 쪽이 모두 닫힌 파이프는 끝에 이른 것이다.
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+            result => result,
+        }
+    }
+}
+
+/// 이만큼 모이면 표준 출력으로 내보낸다.
+const OUTPUT_BUFFER: usize = 64 * 1024;
+
+/// 표준 출력. 모아서 쓴다. 콘솔이면 줄마다 내보낸다.
+/// 한 번 실패하면(받는 쪽이 닫혔거나 중단 요청이 왔으면) 그 뒤로는 계속 실패한다.
+pub(crate) struct Output<'a> {
+    inner: &'a mut dyn Write,
+    interrupted: &'a dyn Fn() -> bool,
+    buffer: Vec<u8>,
+    by_line: bool,
+    failed: Option<io::ErrorKind>,
+    /// 실패했음을 도구 쪽에서도 볼 수 있게 한다.
+    flag: &'a Cell<bool>,
+}
+
+impl<'a> Output<'a> {
+    pub(crate) fn new(
+        inner: &'a mut dyn Write,
+        interrupted: &'a dyn Fn() -> bool,
+        by_line: bool,
+        flag: &'a Cell<bool>,
+    ) -> Self {
+        Self {
+            inner,
+            interrupted,
+            buffer: Vec::new(),
+            by_line,
+            failed: None,
+            flag,
+        }
+    }
+
+    /// 남은 것을 내보낸다.
+    pub(crate) fn finish(&mut self) -> io::Result<()> {
+        self.flush()
+    }
+
+    fn send(&mut self) -> io::Result<()> {
+        if let Some(kind) = self.failed {
+            return Err(kind.into());
+        }
+        let result = if (self.interrupted)() {
+            Err(stopped())
+        } else {
+            self.inner.write_all(&self.buffer)
+        };
+        self.buffer.clear();
+        result.inspect_err(|error| {
+            self.failed = Some(error.kind());
+            self.flag.set(true);
+        })
+    }
+}
+
+impl Write for Output<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Some(kind) = self.failed {
+            return Err(kind.into());
+        }
+        self.buffer.extend_from_slice(bytes);
+        if self.buffer.len() >= OUTPUT_BUFFER || (self.by_line && bytes.contains(&b'\n')) {
+            self.send()?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.buffer.is_empty() && self.failed.is_none() {
+            return Ok(());
+        }
+        self.send()
+    }
+}
+
+/// 표준 오류. 모으지 않는다. 중단 요청이 온 뒤의 메시지는 버린다.
+pub(crate) struct Diagnostics<'a> {
+    inner: &'a mut dyn Write,
+    interrupted: &'a dyn Fn() -> bool,
+}
+
+impl<'a> Diagnostics<'a> {
+    pub(crate) fn new(inner: &'a mut dyn Write, interrupted: &'a dyn Fn() -> bool) -> Self {
+        Self { inner, interrupted }
+    }
+}
+
+impl Write for Diagnostics<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if (self.interrupted)() {
+            return Ok(bytes.len());
+        }
+        self.inner.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}

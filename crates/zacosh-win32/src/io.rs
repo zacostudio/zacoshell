@@ -1,0 +1,325 @@
+//! 입출력을 기다리는 다른 스레드를 깨우고, 디렉터리를 정션으로 만든다.
+
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use std::ptr;
+
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, LockFileEx, SetFileInformationByHandle, UnlockFileEx,
+};
+use windows_sys::Win32::System::IO::{CancelSynchronousIo, DeviceIoControl, OVERLAPPED};
+
+use crate::error::Win32Error;
+
+/// 그 스레드가 지금 기다리고 있는 동기 입출력(`ReadFile`, `ReadConsoleW` 등)을 그만두게 한다.
+/// 기다리던 호출은 `ERROR_OPERATION_ABORTED`로 실패한다. 기다리는 것이 없었으면 `false`다.
+pub fn cancel_synchronous(thread: BorrowedHandle<'_>) -> bool {
+    // SAFETY: `thread`는 부른 쪽이 살려 둔 유효한 스레드 핸들이다.
+    unsafe { CancelSynchronousIo(thread.as_raw_handle()) != 0 }
+}
+
+/// `FSCTL_SET_REPARSE_POINT` 제어 코드.
+const SET_REPARSE_POINT: u32 = 0x0009_00A4;
+/// 정션(마운트 지점)의 재분석 태그.
+const MOUNT_POINT: u32 = 0xA000_0003;
+
+/// 빈 디렉터리를 `target`을 가리키는 정션으로 만든다. 심볼릭 링크와 달리 권한이 필요 없다.
+///
+/// `directory`는 재분석 지점을 따라가지 않고 쓰기로 연 빈 디렉터리의 핸들이다.
+/// `target`은 `C:\폴더` 꼴의 절대 경로여야 한다.
+pub fn make_junction(directory: BorrowedHandle<'_>, target: &str) -> Result<(), Win32Error> {
+    let substitute: Vec<u16> = format!("\\??\\{target}").encode_utf16().collect();
+    let print: Vec<u16> = target.encode_utf16().collect();
+    let (substitute_bytes, print_bytes) = (substitute.len() * 2, print.len() * 2);
+    // 머리(태그, 길이, 예약) 뒤에 이름 두 개의 위치와 길이, 그리고 NUL로 끝나는 이름 두 개가 온다.
+    let data_length = 8 + substitute_bytes + 2 + print_bytes + 2;
+    let Ok(data_length_field) = u16::try_from(data_length) else {
+        // 이름이 너무 길다 (ERROR_FILENAME_EXCED_RANGE).
+        return Err(Win32Error::from_code(206));
+    };
+    let mut buffer: Vec<u8> = Vec::with_capacity(8 + data_length);
+    buffer.extend_from_slice(&MOUNT_POINT.to_le_bytes());
+    buffer.extend_from_slice(&data_length_field.to_le_bytes());
+    buffer.extend_from_slice(&0u16.to_le_bytes());
+    for field in [0, substitute_bytes, substitute_bytes + 2, print_bytes] {
+        buffer.extend_from_slice(&(field as u16).to_le_bytes());
+    }
+    for name in [&substitute, &print] {
+        for unit in name.iter().chain([0u16].iter()) {
+            buffer.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    let mut returned = 0u32;
+    // SAFETY: `directory`는 부른 쪽이 살려 둔 유효한 핸들이고, 입력 버퍼는 적은 길이만큼 유효하다.
+    // 출력 버퍼는 쓰지 않으며 `returned`는 쓰기 가능한 지역 변수다.
+    let ok = unsafe {
+        DeviceIoControl(
+            directory.as_raw_handle(),
+            SET_REPARSE_POINT,
+            buffer.as_ptr().cast(),
+            buffer.len() as u32,
+            ptr::null_mut(),
+            0,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
+/// 열린 파일이나 디렉터리가 디스크에서 차지하는 바이트 수 (클러스터 단위로 잡힌 크기).
+///
+/// 아주 작은 파일은 따로 자리를 잡지 않아 0이다.
+/// 지금 있는 드라이브 글자들 (`C`, `D`, …).
+pub fn logical_drives() -> Vec<char> {
+    // SAFETY: 인자가 없고 실패하면 0을 돌려준다.
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (0..26u8)
+        .filter(|bit| mask & (1 << bit) != 0)
+        .map(|bit| (b'A' + bit) as char)
+        .collect()
+}
+
+/// `path`가 있는 볼륨의 크기: (전체, 빈 것, 이 사용자가 쓸 수 있는 것). 바이트다.
+pub fn disk_space(path: &std::path::Path) -> Result<(u64, u64, u64), Win32Error> {
+    let wide = crate::wide::to_wide_null(path.as_os_str())
+        .map_err(|_| Win32Error::from_code(windows_sys::Win32::Foundation::ERROR_INVALID_NAME))?;
+    let (mut available, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide`는 0으로 끝나는 살아 있는 글이고, 나머지는 호출 동안 살아 있는 지역 변수다.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &raw mut available,
+            &raw mut total,
+            &raw mut free,
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok((total, free, available))
+}
+
+pub fn allocated_size(file: BorrowedHandle<'_>) -> Result<u64, Win32Error> {
+    let mut info = FILE_STANDARD_INFO {
+        AllocationSize: 0,
+        EndOfFile: 0,
+        NumberOfLinks: 0,
+        DeletePending: 0,
+        Directory: 0,
+    };
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, `info`는 적은 크기만큼 쓸 수 있는 지역 변수다.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(u64::try_from(info.AllocationSize).unwrap_or(0))
+}
+
+fn range_at(start: u64) -> OVERLAPPED {
+    // SAFETY: 모든 비트가 0이어도 되는 구조체다. 그 위에 자리만 적는다.
+    let mut place: OVERLAPPED = unsafe { std::mem::zeroed() };
+    place.Anonymous.Anonymous.Offset = start as u32;
+    place.Anonymous.Anonymous.OffsetHigh = (start >> 32) as u32;
+    place
+}
+
+/// 파일의 `[start, start + length)`를 잠근다. 기다리지 않는다: 다른 쪽이 잠가 두었으면 `Ok(false)`다.
+/// `exclusive`가 아니면 여럿이 함께 잠글 수 있다.
+pub fn lock_range(
+    file: BorrowedHandle<'_>,
+    start: u64,
+    length: u64,
+    exclusive: bool,
+) -> Result<bool, Win32Error> {
+    let mut place = range_at(start);
+    // 1: 기다리지 않는다. 2: 혼자 잠근다.
+    let flags = if exclusive { 1 | 2 } else { 1 };
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, `place`는 부르는 동안 살아 있는 지역 변수다.
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            flags,
+            0,
+            length as u32,
+            (length >> 32) as u32,
+            &raw mut place,
+        )
+    };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let error = Win32Error::last();
+    // 33: 잠금 위반. 997: 기다려야 한다.
+    if matches!(error.code(), 33 | 997) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+/// [`lock_range`]로 잠근 범위를 푼다. 잠근 것과 똑같은 범위여야 한다.
+pub fn unlock_range(file: BorrowedHandle<'_>, start: u64, length: u64) -> Result<(), Win32Error> {
+    let mut place = range_at(start);
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, `place`는 부르는 동안 살아 있는 지역 변수다.
+    let ok = unsafe {
+        UnlockFileEx(
+            file.as_raw_handle(),
+            0,
+            length as u32,
+            (length >> 32) as u32,
+            &raw mut place,
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
+/// 디렉터리 안에서 이름의 대소문자를 가리게 한다 (`File.txt`와 `file.txt`가 다른 파일이 된다).
+/// 그 뒤에 그 안에 만드는 디렉터리도 그렇게 된다. `directory`는 속성을 쓸 수 있게 연 디렉터리여야 한다.
+/// Windows가 이 기능을 켜 두지 않았으면 실패한다.
+pub fn set_case_sensitive(directory: BorrowedHandle<'_>) -> Result<(), Win32Error> {
+    // FILE_CASE_SENSITIVE_INFO: 깃발 하나. 1은 대소문자를 가린다는 뜻이다.
+    let flags: u32 = 1;
+    // SAFETY: `directory`는 부른 쪽이 살려 둔 유효한 핸들이고, 넘기는 것은 4바이트짜리 지역 변수다.
+    // 23은 FileCaseSensitiveInfo다.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            directory.as_raw_handle(),
+            23,
+            (&raw const flags).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
+/// 돌고 있는 실행 파일을 지운다. 제거 프로그램이 자기 자신을 지울 때 쓴다.
+///
+/// Windows는 실행 중인 파일을 그냥은 지우게 두지 않는다. 파일의 내용을 다른 이름의 스트림으로 옮기면
+/// (같은 파일 안에서 이름만 바뀐다) 지울 수 있게 되고, 그 뒤에 "닫을 때 지움"을 걸면 이름이 곧 사라진다.
+/// 프로세스는 끝날 때까지 그대로 돈다.
+pub fn delete_running(path: &std::path::Path) -> Result<(), Win32Error> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // DELETE 권한만으로, 남들이 읽고 쓰고 지우는 것을 막지 않고 연다.
+    let open = || {
+        std::fs::OpenOptions::new()
+            .access_mode(0x0001_0000)
+            .share_mode(7)
+            .open(path)
+            .map_err(|error| Win32Error::from_code(error.raw_os_error().unwrap_or(5) as u32))
+    };
+    // FILE_RENAME_INFO: 깃발(4바이트)과 빈 자리, 기준 폴더(없음), 이름의 길이(바이트), 이름.
+    // 8바이트 단위로 잡아 구조체의 정렬을 맞춘다.
+    let name: Vec<u16> = ":zacosh-removed".encode_utf16().collect();
+    let size = 20 + name.len() * 2 + 2;
+    let mut buffer = vec![0u64; size.div_ceil(8)];
+    {
+        let bytes: &mut [u8] = {
+            // SAFETY: `u64` 배열을 같은 길이의 바이트로 본다. 정렬과 길이가 맞고 빌림이 겹치지 않는다.
+            unsafe {
+                std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), buffer.len() * 8)
+            }
+        };
+        bytes[16..20].copy_from_slice(&((name.len() * 2) as u32).to_le_bytes());
+        for (index, unit) in name.iter().enumerate() {
+            bytes[20 + index * 2..22 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+    let file = open()?;
+    // SAFETY: `file`은 살아 있는 핸들이고, `buffer`는 `size` 바이트 이상인 FILE_RENAME_INFO 꼴의 버퍼다.
+    // 3은 FileRenameInfo다.
+    let ok = unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), 3, buffer.as_ptr().cast(), size as u32)
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    drop(file);
+    let file = open()?;
+    // FILE_DISPOSITION_INFO_EX: 지운다(1), 이름을 곧바로 없앤다(2). 21은 FileDispositionInfoEx다.
+    let flags: u32 = 3;
+    // SAFETY: `file`은 살아 있는 핸들이고 넘기는 것은 4바이트짜리 지역 변수다.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            21,
+            (&raw const flags).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    // 예전 Windows: FILE_DISPOSITION_INFO(4)에 "지운다"만 적는다.
+    let delete: u8 = 1;
+    // SAFETY: `file`은 살아 있는 핸들이고 넘기는 것은 1바이트짜리 지역 변수다.
+    let ok = unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), 4, (&raw const delete).cast(), 1)
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
+/// 파일이 누구인지: (볼륨의 일련번호, 볼륨 안의 파일 번호). 같은 파일이면 어느 이름으로 열어도 같다.
+pub fn file_identity(file: BorrowedHandle<'_>) -> Result<(u64, u64), Win32Error> {
+    // SAFETY: 모든 비트가 0이어도 되는, 수와 시각만 든 구조체다.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, `info`는 쓸 수 있는 지역 변수다.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+    ))
+}
+
+/// 지금 읽으면 멈추지 않고 돌아오는가. 파이프는 들어 있는 것이 있거나 쓰는 쪽이 닫혔을 때,
+/// 콘솔은 입력 사건이 있을 때, 파일은 언제나 그렇다.
+pub fn readable_now(handle: BorrowedHandle<'_>) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_PIPE, GetFileType};
+    let raw = handle.as_raw_handle();
+    // SAFETY: `handle`은 빌린 동안 유효하다. 종류를 묻기만 한다.
+    match unsafe { GetFileType(raw) } {
+        FILE_TYPE_PIPE => {
+            let mut available = 0u32;
+            // SAFETY: 읽을 버퍼 없이 들어 있는 양만 묻는다. `available`은 이 호출 동안 살아 있다.
+            let ok = unsafe {
+                windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                    raw,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut available,
+                    ptr::null_mut(),
+                )
+            };
+            // 실패는 쓰는 쪽이 닫혔다는 뜻이다: 읽으면 바로 끝(0)을 본다.
+            ok == 0 || available > 0
+        }
+        FILE_TYPE_CHAR => {
+            // SAFETY: 기다리지 않고(0밀리초) 신호 상태만 본다.
+            unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(raw, 0) == 0 }
+        }
+        _ => true,
+    }
+}

@@ -1,0 +1,213 @@
+//! `mv`: 파일과 디렉터리의 이름을 바꾸거나 옮긴다.
+
+use std::io;
+
+use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::io_text::describe;
+
+use super::transfer::{self, CopyOptions};
+use crate::application::{FAILURE, Tool, ToolContext};
+use crate::domain::options::{Mode, Spec};
+
+pub(crate) const TOOL: Tool = Tool {
+    name: "mv",
+    run,
+    help: "\
+Usage: mv [OPTION]... [-T] SOURCE DEST
+  or:  mv [OPTION]... SOURCE... DIRECTORY
+  or:  mv [OPTION]... -t DIRECTORY SOURCE...
+Rename SOURCE to DEST, or move SOURCE(s) to DIRECTORY.
+
+  -f, --force                  do not prompt before overwriting
+  -i, --interactive            prompt before overwrite
+  -n, --no-clobber             do not overwrite an existing file
+  -t, --target-directory=DIRECTORY  move all SOURCE arguments into DIRECTORY
+  -T, --no-target-directory    treat DEST as a normal file
+  -u, --update                 move only when the SOURCE file is newer than
+                                 the destination file or when it is missing
+  -v, --verbose                explain what is being done
+      --help                   display this help and exit
+      --version                output version information and exit
+",
+    usage_status: 1,
+};
+
+const SPECS: &[Spec] = &[
+    Spec::new("f", "force"),
+    Spec::new("i", "interactive"),
+    Spec::new("n", "no-clobber"),
+    Spec::new("t", "target-directory").value(),
+    Spec::new("T", "no-target-directory"),
+    Spec::short("u"),
+    Spec::long("update").optional(),
+    Spec::new("v", "verbose"),
+];
+
+struct Options {
+    interactive: bool,
+    no_clobber: bool,
+    update: bool,
+    verbose: bool,
+}
+
+/// 하나를 옮긴다. 성공했으면 `true`다. 실패는 알리고 `false`를 돌려준다.
+fn rename(
+    context: &mut ToolContext<'_>,
+    options: &Options,
+    source: &str,
+    target: &str,
+) -> io::Result<bool> {
+    context.check()?;
+    let (source_path, target_path) = (context.resolve(source), context.resolve(target));
+    let metadata = match context.files.link_metadata(&source_path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            context.error(format_args!("cannot stat '{source}': {}", describe(&error)));
+            return Ok(false);
+        }
+    };
+    // 대소문자만 바꾸는 것은 같은 파일이어도 된다 (`mv File file`).
+    let case_only =
+        source_path != target_path && source_path.to_lowercase() == target_path.to_lowercase();
+    let existing = if case_only {
+        None
+    } else {
+        context.files.link_metadata(&target_path).ok()
+    };
+    if let Some(existing) = &existing {
+        if context.files.same_file(&source_path, &target_path) {
+            context.error(format_args!("'{source}' and '{target}' are the same file"));
+            return Ok(false);
+        }
+        if options.no_clobber || (options.update && existing.modified >= metadata.modified) {
+            return Ok(true);
+        }
+        if options.interactive && !context.confirm(format_args!("overwrite '{target}'?"))? {
+            return Ok(true);
+        }
+        match (metadata.is_directory(), existing.is_directory()) {
+            (false, true) => {
+                context.error(format_args!(
+                    "cannot overwrite directory '{target}' with non-directory"
+                ));
+                return Ok(false);
+            }
+            (true, false) => {
+                context.error(format_args!(
+                    "cannot overwrite non-directory '{target}' with directory '{source}'"
+                ));
+                return Ok(false);
+            }
+            // 빈 디렉터리는 바꿔치기할 수 있다. Windows는 있는 디렉터리 위로 옮기지 못하므로 먼저 지운다.
+            (true, true) => {
+                if let Err(error) = context.files.remove_directory(&target_path) {
+                    context.error(format_args!(
+                        "cannot move '{source}' to '{target}': {}",
+                        describe(&error)
+                    ));
+                    return Ok(false);
+                }
+            }
+            (false, false) => {
+                if existing.readonly {
+                    let _ = context.files.set_readonly(&target_path, false);
+                }
+            }
+        }
+    }
+    if metadata.is_directory() && !case_only && transfer::is_within(&source_path, &target_path) {
+        context.error(format_args!(
+            "cannot move '{source}' to a subdirectory of itself, '{target}'"
+        ));
+        return Ok(false);
+    }
+
+    let mut result = context.files.rename(&source_path, &target_path);
+    // 다른 드라이브로는 이름을 바꿀 수 없다. 복사한 뒤 원본을 지운다.
+    if let Err(error) = &result
+        && error.kind() == io::ErrorKind::CrossesDevices
+    {
+        let copy = CopyOptions {
+            recursive: true,
+            preserve: true,
+            follow_links: false,
+            force: true,
+            interactive: false,
+            no_clobber: false,
+            update: false,
+            verbose: false,
+            hard_link: false,
+            symbolic_link: false,
+        };
+        if !transfer::copy(context, &copy, source, target)? {
+            return Ok(false);
+        }
+        result = transfer::remove_tree(context, &source_path);
+        if let Err(error) = &result {
+            context.error(format_args!(
+                "cannot remove '{source}': {}",
+                describe(error)
+            ));
+            return Ok(false);
+        }
+    }
+    match result {
+        Ok(()) => {
+            if options.verbose {
+                writeln!(context.stdout, "renamed '{source}' -> '{target}'")?;
+            }
+            Ok(true)
+        }
+        Err(error) => {
+            context.error(format_args!(
+                "cannot move '{source}' to '{target}': {}",
+                describe(&error)
+            ));
+            Ok(false)
+        }
+    }
+}
+
+fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
+    let parsed = match context.parse(SPECS, arguments, Mode::DEFAULT)? {
+        Ok(parsed) => parsed,
+        Err(status) => return Ok(status),
+    };
+    let mut options = Options {
+        interactive: false,
+        no_clobber: false,
+        update: false,
+        verbose: false,
+    };
+    for (key, _) in &parsed.options {
+        match *key {
+            "force" => (options.interactive, options.no_clobber) = (false, false),
+            "interactive" => (options.interactive, options.no_clobber) = (true, false),
+            "no-clobber" => (options.no_clobber, options.interactive) = (true, false),
+            "u" | "update" => options.update = true,
+            "verbose" => options.verbose = true,
+            _ => {}
+        }
+    }
+    let (sources, target, into) = match transfer::split_operands(
+        context,
+        &parsed.operands,
+        parsed.value("target-directory"),
+        parsed.has("no-target-directory"),
+    ) {
+        Ok(split) => split,
+        Err(error) => return Ok(transfer::report(context, error)),
+    };
+    let mut status = ExitStatus::SUCCESS;
+    for source in sources {
+        let destination = if into {
+            transfer::inside(target, source)
+        } else {
+            target.to_string()
+        };
+        if !rename(context, &options, source, &destination)? {
+            status = FAILURE;
+        }
+    }
+    Ok(status)
+}

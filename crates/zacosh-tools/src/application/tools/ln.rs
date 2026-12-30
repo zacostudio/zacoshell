@@ -1,0 +1,218 @@
+//! `ln`: 하드 링크와 심벌릭 링크를 만든다.
+
+use std::io;
+
+use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::io_text::describe;
+
+use super::transfer;
+use crate::application::{FAILURE, Tool, ToolContext};
+use crate::domain::options::{Mode, Spec};
+use crate::domain::path::{directory_name, resolve};
+
+pub(crate) const TOOL: Tool = Tool {
+    name: "ln",
+    run,
+    help: "\
+Usage: ln [OPTION]... [-T] TARGET LINK_NAME
+  or:  ln [OPTION]... TARGET
+  or:  ln [OPTION]... TARGET... DIRECTORY
+  or:  ln [OPTION]... -t DIRECTORY TARGET...
+Create a link to TARGET with the name LINK_NAME, or links to each TARGET in
+DIRECTORY.  Create hard links by default, symbolic links with --symbolic.
+
+Windows lets ordinary users create symbolic links only when Developer Mode
+is on; otherwise it needs an elevated shell.
+
+  -f, --force                 remove existing destination files
+  -n, --no-dereference        treat LINK_NAME as a normal file if it is a
+                                symbolic link to a directory
+  -s, --symbolic              make symbolic links instead of hard links
+  -t, --target-directory=DIRECTORY  create the links in DIRECTORY
+  -T, --no-target-directory   treat LINK_NAME as a normal file always
+  -v, --verbose               print name of each linked file
+      --help                  display this help and exit
+      --version               output version information and exit
+",
+    usage_status: 1,
+};
+
+const SPECS: &[Spec] = &[
+    Spec::new("f", "force"),
+    Spec::new("n", "no-dereference"),
+    Spec::new("s", "symbolic"),
+    Spec::new("t", "target-directory").value(),
+    Spec::new("T", "no-target-directory"),
+    Spec::new("v", "verbose"),
+];
+
+struct Options {
+    force: bool,
+    symbolic: bool,
+    verbose: bool,
+}
+
+fn link(
+    context: &mut ToolContext<'_>,
+    options: &Options,
+    target: &str,
+    name: &str,
+) -> io::Result<bool> {
+    let link_path = context.resolve(name);
+    let what = if options.symbolic {
+        "symbolic link"
+    } else {
+        "hard link"
+    };
+    // 심벌릭 링크의 대상은 링크가 있는 디렉터리를 기준으로 읽힌다.
+    let target_path = if options.symbolic {
+        resolve(&directory_name(&link_path), target)
+    } else {
+        context.resolve(target)
+    };
+    let target_metadata = context.files.metadata(&target_path);
+    if !options.symbolic {
+        match &target_metadata {
+            Ok(metadata) if metadata.is_directory() => {
+                context.error(format_args!(
+                    "{target}: hard link not allowed for directory"
+                ));
+                return Ok(false);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                context.error(format_args!(
+                    "failed to access '{target}': {}",
+                    describe(error)
+                ));
+                return Ok(false);
+            }
+        }
+    }
+    if let Ok(existing) = context.files.link_metadata(&link_path) {
+        if !options.force {
+            context.error(format_args!(
+                "failed to create {what} '{name}': File exists"
+            ));
+            return Ok(false);
+        }
+        if !options.symbolic && context.files.same_file(&target_path, &link_path) {
+            context.error(format_args!("'{target}' and '{name}' are the same file"));
+            return Ok(false);
+        }
+        let removed = if existing.is_directory() {
+            Err(io::Error::from(io::ErrorKind::IsADirectory))
+        } else if existing.is_link() && existing.directory_link {
+            context.files.remove_directory(&link_path)
+        } else {
+            if existing.readonly {
+                let _ = context.files.set_readonly(&link_path, false);
+            }
+            context.files.remove_file(&link_path)
+        };
+        if let Err(error) = removed {
+            context.error(format_args!("cannot remove '{name}': {}", describe(&error)));
+            return Ok(false);
+        }
+    }
+    // 남의 디렉터리에는 링크를 놓지 못한다. Windows에 링크 권한이 없는 것과는 다른 까닭이라 먼저 가린다.
+    if !zacosh_kernel::domain::account::may_change_entry(
+        zacosh_kernel::domain::vpath::mounts(),
+        super::unix::current(context),
+        &link_path,
+    ) {
+        context.error(format_args!(
+            "failed to create {what} '{name}': Permission denied"
+        ));
+        return Ok(false);
+    }
+    let result = if options.symbolic {
+        let (exists, directory) = match &target_metadata {
+            Ok(metadata) => (true, metadata.is_directory()),
+            Err(_) => (false, false),
+        };
+        match context.files.symbolic_link(target, &link_path, directory) {
+            // 심볼릭 링크를 만들 권한이 없다 (개발자 모드가 꺼진 Windows). 있는 파일을 가리키는 것이면
+            // 같은 파일을 가리키는 하드 링크를, 그것도 안 되면 복사본을 대신 둔다. 설치 스크립트들이
+            // `ln -s`를 흔히 쓰는데, 실패하는 것보다 이쪽이 스크립트를 살린다.
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied && exists && !directory =>
+            {
+                context
+                    .files
+                    .hard_link(&target_path, &link_path)
+                    .or_else(|_| context.files.copy_file(&target_path, &link_path).map(drop))
+                    .map_err(|_| error)
+            }
+            result => result,
+        }
+    } else {
+        context.files.hard_link(&target_path, &link_path)
+    };
+    match result {
+        Ok(()) => {
+            if options.verbose {
+                let arrow = if options.symbolic { "->" } else { "=>" };
+                writeln!(context.stdout, "'{name}' {arrow} '{target}'")?;
+            }
+            Ok(true)
+        }
+        Err(error) => {
+            // 심볼릭 링크를 만들 권한이 없는 것은 Linux의 말로 "허락되지 않은 일"이다.
+            let reason = if options.symbolic && error.kind() == io::ErrorKind::PermissionDenied {
+                "Operation not permitted".to_string()
+            } else {
+                describe(&error)
+            };
+            context.error(format_args!("failed to create {what} '{name}': {reason}"));
+            Ok(false)
+        }
+    }
+}
+
+fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
+    let parsed = match context.parse(SPECS, arguments, Mode::DEFAULT)? {
+        Ok(parsed) => parsed,
+        Err(status) => return Ok(status),
+    };
+    let options = Options {
+        force: parsed.has("force"),
+        symbolic: parsed.has("symbolic"),
+        verbose: parsed.has("verbose"),
+    };
+    let here = [".".to_string()];
+    // `ln TARGET`: 현재 디렉터리에 같은 이름으로 만든다.
+    let operands: Vec<String> = match parsed.operands.as_slice() {
+        [only] if !parsed.has("target-directory") => vec![only.clone(), here[0].clone()],
+        operands => operands.to_vec(),
+    };
+    // `-n`: 링크 이름이 디렉터리를 가리키는 링크면 그 안에 만들지 않고 링크 자체를 바꾼다.
+    let plain_name = parsed.has("no-target-directory")
+        || (parsed.has("no-dereference")
+            && operands.len() == 2
+            && context
+                .files
+                .link_metadata(&context.resolve(&operands[1]))
+                .is_ok_and(|metadata| metadata.is_link()));
+    let (targets, name, into) = match transfer::split_operands(
+        context,
+        &operands,
+        parsed.value("target-directory"),
+        plain_name,
+    ) {
+        Ok(split) => split,
+        Err(error) => return Ok(transfer::report(context, error)),
+    };
+    let mut status = ExitStatus::SUCCESS;
+    for target in targets {
+        let link_name = if into {
+            transfer::inside(name, target)
+        } else {
+            name.to_string()
+        };
+        if !link(context, &options, target, &link_name)? {
+            status = FAILURE;
+        }
+    }
+    Ok(status)
+}

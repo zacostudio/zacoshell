@@ -1,0 +1,337 @@
+//! 파일과 디렉터리를 옮겨 적는 일. `cp`와 `mv`가 함께 쓴다.
+
+use std::io;
+
+use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::io_text::describe;
+
+use crate::application::{FAILURE, ToolContext};
+use crate::domain::path::{base_name, is_separator, join, normalize};
+use crate::domain::port::Metadata;
+
+pub(crate) struct CopyOptions {
+    pub recursive: bool,
+    /// 시각을 원본과 같게 한다. 아니면 지금 시각이 된다.
+    pub preserve: bool,
+    /// 원본의 링크를 따라가서 가리키는 것을 복사한다. 아니면 링크를 다시 만든다.
+    pub follow_links: bool,
+    /// 열 수 없는 대상 파일은 지우고 다시 만든다.
+    pub force: bool,
+    pub interactive: bool,
+    pub no_clobber: bool,
+    /// 대상이 원본보다 오래됐을 때만 복사한다.
+    pub update: bool,
+    pub verbose: bool,
+    /// 복사하지 않고 하드 링크를 만든다.
+    pub hard_link: bool,
+    /// 복사하지 않고 심벌릭 링크를 만든다.
+    pub symbolic_link: bool,
+}
+
+/// 피연산자가 잘못됐을 때 알릴 말.
+pub(crate) enum OperandError {
+    /// 사용법이 틀렸다. `--help`를 보라는 말을 덧붙인다.
+    Usage(String),
+    /// 대상이 디렉터리가 아니다.
+    Target(String),
+}
+
+/// 피연산자 오류를 알리고 종료 상태를 돌려준다.
+pub(crate) fn report(context: &mut ToolContext<'_>, error: OperandError) -> ExitStatus {
+    match error {
+        OperandError::Usage(message) => context.usage_error(format_args!("{message}")),
+        OperandError::Target(message) => {
+            context.error(format_args!("{message}"));
+            FAILURE
+        }
+    }
+}
+
+/// 받은 피연산자를 (원본들, 대상, 대상이 디렉터리인가)로 나눈다.
+///
+/// `target_directory`는 `-t DIR`, `no_target_directory`는 `-T`다.
+pub(crate) fn split_operands<'a>(
+    context: &ToolContext<'_>,
+    operands: &'a [String],
+    target_directory: Option<&'a str>,
+    no_target_directory: bool,
+) -> Result<(&'a [String], &'a str, bool), OperandError> {
+    let usage = |message: String| Err(OperandError::Usage(message));
+    let not_a_directory = |what: &str, name: &str, found: io::Result<Metadata>| {
+        let reason = match found {
+            Ok(_) => "Not a directory".to_string(),
+            Err(error) => describe(&error),
+        };
+        Err(OperandError::Target(format!("{what} '{name}': {reason}")))
+    };
+    if let Some(directory) = target_directory {
+        if operands.is_empty() {
+            return usage("missing file operand".to_string());
+        }
+        return match context.files.metadata(&context.resolve(directory)) {
+            Ok(metadata) if metadata.is_directory() => Ok((operands, directory, true)),
+            found => not_a_directory("target directory", directory, found),
+        };
+    }
+    let (target, sources) = match operands {
+        [] => return usage("missing file operand".to_string()),
+        [only] => return usage(format!("missing destination file operand after '{only}'")),
+        [sources @ .., target] => (target.as_str(), sources),
+    };
+    let found = context.files.metadata(&context.resolve(target));
+    let is_directory = found.as_ref().is_ok_and(|metadata| metadata.is_directory());
+    if no_target_directory {
+        return match sources {
+            [_] => Ok((sources, target, false)),
+            _ => usage(format!("extra operand '{target}'")),
+        };
+    }
+    if sources.len() > 1 && !is_directory {
+        return not_a_directory("target", target, found);
+    }
+    Ok((sources, target, is_directory))
+}
+
+/// 대상이 디렉터리일 때 원본이 들어갈 이름.
+pub(crate) fn inside(directory: &str, source: &str) -> String {
+    join(directory, &base_name(source))
+}
+
+/// `inner`가 `outer`와 같거나 그 안에 있는가. 둘 다 절대 경로다.
+pub(crate) fn is_within(outer: &str, inner: &str) -> bool {
+    let (outer, inner) = (
+        normalize(outer).to_lowercase(),
+        normalize(inner).to_lowercase(),
+    );
+    inner == outer || inner.starts_with(&format!("{}/", outer.trim_end_matches('/')))
+}
+
+/// 대상이 이미 있을 때 덮어써도 되는지 본다. 건너뛰어야 하면 `false`다.
+fn may_replace(
+    context: &mut ToolContext<'_>,
+    options: &CopyOptions,
+    source: &Metadata,
+    target_name: &str,
+    target: &Metadata,
+) -> io::Result<bool> {
+    if options.no_clobber {
+        return Ok(false);
+    }
+    if options.update && target.modified >= source.modified {
+        return Ok(false);
+    }
+    if options.interactive {
+        return context.confirm(format_args!("overwrite '{target_name}'?"));
+    }
+    Ok(true)
+}
+
+/// `source`를 `target`이라는 이름으로 복사한다. 성공했으면 `true`다. 실패는 알리고 `false`를 돌려준다.
+pub(crate) fn copy(
+    context: &mut ToolContext<'_>,
+    options: &CopyOptions,
+    source: &str,
+    target: &str,
+) -> io::Result<bool> {
+    context.check()?;
+    let (source_path, target_path) = (context.resolve(source), context.resolve(target));
+    let stat = if options.follow_links {
+        context.files.metadata(&source_path)
+    } else {
+        context.files.link_metadata(&source_path)
+    };
+    let metadata = match stat {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            context.error(format_args!("cannot stat '{source}': {}", describe(&error)));
+            return Ok(false);
+        }
+    };
+    let existing = context.files.link_metadata(&target_path).ok();
+    if existing.is_some() && context.files.same_file(&source_path, &target_path) {
+        context.error(format_args!("'{source}' and '{target}' are the same file"));
+        return Ok(false);
+    }
+
+    if metadata.is_directory() {
+        if !options.recursive {
+            context.error(format_args!(
+                "-r not specified; omitting directory '{source}'"
+            ));
+            return Ok(false);
+        }
+        if is_within(&source_path, &target_path) {
+            context.error(format_args!(
+                "cannot copy a directory, '{source}', into itself, '{target}'"
+            ));
+            return Ok(false);
+        }
+        match &existing {
+            Some(existing) if existing.is_directory() => {}
+            Some(_) => {
+                context.error(format_args!(
+                    "cannot overwrite non-directory '{target}' with directory '{source}'"
+                ));
+                return Ok(false);
+            }
+            None => {
+                if let Err(error) = context.files.create_directory(&target_path) {
+                    context.error(format_args!(
+                        "cannot create directory '{target}': {}",
+                        describe(&error)
+                    ));
+                    return Ok(false);
+                }
+            }
+        }
+        if options.verbose {
+            writeln!(context.stdout, "'{source}' -> '{target}'")?;
+        }
+        let mut entries = match context.files.read_directory(&source_path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                context.error(format_args!(
+                    "cannot access '{source}': {}",
+                    describe(&error)
+                ));
+                return Ok(false);
+            }
+        };
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut complete = true;
+        for entry in entries {
+            complete &= copy(
+                context,
+                options,
+                &join(source, &entry.name),
+                &join(target, &entry.name),
+            )?;
+        }
+        if options.preserve {
+            let _ = context.files.set_times(
+                &target_path,
+                Some(metadata.accessed),
+                Some(metadata.modified),
+            );
+            keep_attributes(context, &source_path, &target_path);
+        }
+        return Ok(complete);
+    }
+
+    if let Some(existing) = &existing {
+        if existing.is_directory() {
+            context.error(format_args!(
+                "cannot overwrite directory '{target}' with non-directory"
+            ));
+            return Ok(false);
+        }
+        if !may_replace(context, options, &metadata, target, existing)? {
+            return Ok(true);
+        }
+    } else if target.ends_with(is_separator) {
+        context.error(format_args!(
+            "cannot create regular file '{target}': Not a directory"
+        ));
+        return Ok(false);
+    }
+
+    let files = context.files;
+    let make = || -> io::Result<()> {
+        if metadata.is_link() {
+            let link = files.read_link(&source_path)?;
+            files.symbolic_link(&link, &target_path, metadata.directory_link)
+        } else if options.hard_link {
+            files.hard_link(&source_path, &target_path)
+        } else if options.symbolic_link {
+            files.symbolic_link(&source_path, &target_path, false)
+        } else {
+            files.copy_file(&source_path, &target_path).map(|_| ())
+        }
+    };
+    // 링크는 있는 이름 위에 만들 수 없다. 있던 것을 지우고 만든다.
+    let replaces = metadata.is_link() || options.hard_link || options.symbolic_link;
+    let remove_existing = || match &existing {
+        Some(existing) if existing.is_link() && existing.directory_link => {
+            files.remove_directory(&target_path)
+        }
+        Some(existing) => {
+            if existing.readonly {
+                let _ = files.set_readonly(&target_path, false);
+            }
+            files.remove_file(&target_path)
+        }
+        None => Ok(()),
+    };
+    if replaces && existing.is_some() {
+        let _ = remove_existing();
+    }
+    let mut result = make();
+    // 읽기 전용인 대상에는 쓸 수 없다. `-f`면 지우고 다시 만든다.
+    if result.is_err() && options.force && existing.is_some() && remove_existing().is_ok() {
+        result = make();
+    }
+    if let Err(error) = result {
+        let what = if metadata.is_link() || options.symbolic_link {
+            "cannot create symbolic link"
+        } else if options.hard_link {
+            "cannot create hard link"
+        } else {
+            "cannot create regular file"
+        };
+        context.error(format_args!("{what} '{target}': {}", describe(&error)));
+        return Ok(false);
+    }
+    // Windows의 복사는 수정 시각까지 옮긴다. 유닉스의 `cp`처럼 새 파일은 지금 시각을 갖게 한다.
+    if !options.preserve && !replaces {
+        let now = context.clock.now();
+        let _ = context.files.set_times(&target_path, Some(now), Some(now));
+    }
+    if options.preserve && !metadata.is_link() && !options.symbolic_link && !options.hard_link {
+        keep_attributes(context, &source_path, &target_path);
+    }
+    if options.verbose {
+        writeln!(context.stdout, "'{source}' -> '{target}'")?;
+    }
+    Ok(true)
+}
+
+/// `cp -p`: 원본의 권한을 그대로 옮긴다. 주인과 그룹은 Linux처럼 옮길 수 있을 때만 옮긴다
+/// (`root`는 둘 다, 다른 사용자는 자기가 든 그룹만).
+fn keep_attributes(context: &ToolContext<'_>, source: &str, target: &str) {
+    let world = zacosh_kernel::domain::permission::world();
+    let Some(from) = world.facts(source) else {
+        return;
+    };
+    let who = super::unix::identity(context);
+    if who.is_root() {
+        let _ = world.set_owner(target, Some(from.user), Some(from.group), true);
+    } else if who.groups.contains(&from.group) {
+        let _ = world.set_owner(target, None, Some(from.group), true);
+    }
+    if from.exact {
+        let _ = world.set_mode(target, from.mode);
+    }
+}
+
+/// 디렉터리와 그 안의 것을 모두 지운다. 링크는 따라가지 않는다.
+pub(crate) fn remove_tree(context: &ToolContext<'_>, path: &str) -> io::Result<()> {
+    context.check()?;
+    let metadata = context.files.link_metadata(path)?;
+    if metadata.is_link() {
+        return if metadata.directory_link {
+            context.files.remove_directory(path)
+        } else {
+            context.files.remove_file(path)
+        };
+    }
+    if !metadata.is_directory() {
+        if metadata.readonly {
+            let _ = context.files.set_readonly(path, false);
+        }
+        return context.files.remove_file(path);
+    }
+    for entry in context.files.read_directory(path)? {
+        remove_tree(context, &join(path, &entry.name))?;
+    }
+    context.files.remove_directory(path)
+}

@@ -1,0 +1,670 @@
+//! 프로세스 생성과 대기.
+//!
+//! 자식에게 넘길 핸들은 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`로 명시한다.
+//! 그래야 다른 스레드가 동시에 만드는 자식에게 파이프 핸들이 새어 나가지 않는다.
+
+use std::ffi::OsStr;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
+use std::ptr;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use windows_sys::Win32::Foundation::{
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE,
+    INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Threading::{
+    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, PROCESS_VM_READ, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
+};
+
+use crate::error::Win32Error;
+use crate::job::JobObject;
+use crate::wide::to_wide_null;
+
+/// 자식 프로세스 하나를 만드는 데 필요한 것.
+pub struct SpawnRequest<'a> {
+    /// 실행 파일의 전체 경로.
+    pub application: &'a Path,
+    /// 자식이 받을 명령줄 전체(프로그램 이름 포함).
+    pub command_line: &'a str,
+    /// 자식의 환경 변수 전체.
+    pub environment: &'a [(String, String)],
+    /// 자식의 현재 디렉터리.
+    pub directory: &'a Path,
+    /// 자식의 표준 입력, 출력, 오류. `None`이면 자식은 그 핸들을 받지 못한다.
+    pub stdin: Option<BorrowedHandle<'a>>,
+    pub stdout: Option<BorrowedHandle<'a>>,
+    pub stderr: Option<BorrowedHandle<'a>>,
+    /// 있으면 자식을 이 Job Object에 넣는다. 자식의 자손도 함께 들어간다.
+    pub job: Option<&'a JobObject>,
+    /// 자식을 새 프로세스 그룹의 우두머리로 만든다. 콘솔의 Ctrl+C가 닿지 않고,
+    /// 그 그룹에만 Ctrl+Break를 보낼 수 있다. 백그라운드 작업에 쓴다.
+    pub new_process_group: bool,
+    /// 표준 입출력 말고 자식이 더 물려받을 핸들. 이미 상속할 수 있게 만든 것([`inheritable`])이어야 하고,
+    /// 자식 안에서도 같은 값이다.
+    pub inherit: &'a [BorrowedHandle<'a>],
+}
+
+/// 실행 중이거나 끝난 자식 프로세스.
+#[derive(Debug)]
+pub struct Child {
+    process: OwnedHandle,
+    id: u32,
+    /// 이 자식의 CPU 시간을 이미 합계에 넣었다.
+    counted: std::sync::atomic::AtomicBool,
+}
+
+impl Child {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// 자식이 끝날 때까지 기다리고 종료 코드를 돌려준다.
+    pub fn wait(&self) -> Result<u32, Win32Error> {
+        let handle = self.process.as_raw_handle();
+        // SAFETY: `handle`은 `self.process`가 소유한 유효한 프로세스 핸들이다.
+        if unsafe { WaitForSingleObject(handle, INFINITE) } != WAIT_OBJECT_0 {
+            return Err(Win32Error::last());
+        }
+        let mut code = 0u32;
+        // SAFETY: `handle`은 유효하고 `code`는 이 호출 동안 살아 있는 쓰기 가능한 u32다.
+        if unsafe { GetExitCodeProcess(handle, &mut code) } == 0 {
+            return Err(Win32Error::last());
+        }
+        // 끝난 자식이 쓴 CPU 시간을 모아 둔다 (`time`, `times`). 한 자식은 한 번만 센다.
+        if !self.counted.swap(true, Ordering::Relaxed)
+            && let Some(times) = times_of(handle)
+        {
+            CHILDREN_USER.fetch_add(times.user, Ordering::Relaxed);
+            CHILDREN_KERNEL.fetch_add(times.kernel, Ordering::Relaxed);
+        }
+        Ok(code)
+    }
+}
+
+impl Child {
+    /// 자식이 끝났으면 종료 코드를, 아직 돌고 있으면 `None`을 돌려준다. 기다리지 않는다.
+    pub fn try_wait(&self) -> Result<Option<u32>, Win32Error> {
+        let handle = self.process.as_raw_handle();
+        // SAFETY: `handle`은 `self.process`가 소유한 유효한 프로세스 핸들이다.
+        match unsafe { WaitForSingleObject(handle, 0) } {
+            WAIT_OBJECT_0 => self.wait().map(Some),
+            WAIT_TIMEOUT => Ok(None),
+            _ => Err(Win32Error::last()),
+        }
+    }
+
+    /// 자식을 강제로 끝낸다. 자식의 종료 코드는 `exit_code`가 된다.
+    pub fn terminate(&self, exit_code: u32) -> Result<(), Win32Error> {
+        // SAFETY: `self.process`는 이 값이 소유한 유효한 프로세스 핸들이다.
+        if unsafe { TerminateProcess(self.process.as_raw_handle(), exit_code) } == 0 {
+            return Err(Win32Error::last());
+        }
+        Ok(())
+    }
+}
+
+/// ID로 연 다른 프로세스의 핸들.
+fn open(process_id: u32, access: u32) -> Result<OwnedHandle, Win32Error> {
+    // SAFETY: 인자는 값 셋뿐이다.
+    let handle = unsafe { OpenProcess(access, 0, process_id) };
+    if handle.is_null() {
+        return Err(Win32Error::last());
+    }
+    // SAFETY: 호출이 성공했으므로 이 프로세스가 새로 소유한 유효한 핸들이다.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// 그 ID의 프로세스가 지금 돌고 있는가.
+pub fn is_running(process_id: u32) -> bool {
+    let Ok(process) = open(process_id, PROCESS_QUERY_LIMITED_INFORMATION) else {
+        return false;
+    };
+    let mut code = 0u32;
+    // SAFETY: `process`는 유효한 핸들이고 `code`는 이 호출 동안 살아 있는 쓰기 가능한 u32다.
+    unsafe {
+        GetExitCodeProcess(process.as_raw_handle(), &mut code) != 0 && code == STILL_ACTIVE as u32
+    }
+}
+
+/// 그 ID의 프로세스를 강제로 끝낸다.
+pub fn terminate(process_id: u32, exit_code: u32) -> Result<(), Win32Error> {
+    let process = open(process_id, PROCESS_TERMINATE)?;
+    // SAFETY: `process`는 끝낼 권한으로 연 유효한 핸들이다.
+    if unsafe { TerminateProcess(process.as_raw_handle(), exit_code) } == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
+/// 이 프로세스를 만든 프로세스의 ID. 알 수 없으면 `None`이다.
+pub fn parent_id() -> Option<u32> {
+    // SAFETY: GetCurrentProcessId는 인자가 없고 실패하지 않는다.
+    parent_of(unsafe { GetCurrentProcessId() })
+}
+
+/// 그 프로세스를 만든 프로세스의 ID. 알 수 없으면 `None`이다.
+pub fn parent_of(process_id: u32) -> Option<u32> {
+    // SAFETY: 인자는 값 둘뿐이다.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: 호출이 성공했으므로 이 프로세스가 새로 소유한 유효한 핸들이다.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let own = process_id;
+    // SAFETY: PROCESSENTRY32W는 정수와 정수 배열로만 이루어져 0으로 채운 값이 유효하다.
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: `snapshot`은 유효하고 `entry`는 `dwSize`를 채운, 이 호출 동안 살아 있는 구조체다.
+    let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    while more {
+        if entry.th32ProcessID == own {
+            return Some(entry.th32ParentProcessID);
+        }
+        // SAFETY: 위와 같다.
+        more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    }
+    None
+}
+
+/// 이 프로세스의 환경 변수를 정한다 (`None`이면 지운다). 그 뒤에 띄우는 프로세스가 물려받는다.
+///
+/// 다른 스레드가 환경을 읽거나 쓰는 중이 아닐 때, 곧 프로그램이 막 시작했을 때만 부른다.
+pub fn set_environment(name: &str, value: Option<&str>) {
+    let Ok(name) = crate::wide::to_wide_null(std::ffi::OsStr::new(name)) else {
+        return;
+    };
+    let value = match value.map(|value| crate::wide::to_wide_null(std::ffi::OsStr::new(value))) {
+        Some(Ok(value)) => Some(value),
+        Some(Err(_)) => return,
+        None => None,
+    };
+    let value = value.as_ref().map_or(ptr::null(), |value| value.as_ptr());
+    // SAFETY: 이름은 호출이 끝날 때까지 살아 있는 NUL 종료 문자열이고, 값은 그런 문자열이거나 널(지우기)이다.
+    unsafe {
+        windows_sys::Win32::System::Environment::SetEnvironmentVariableW(name.as_ptr(), value);
+    }
+}
+
+/// 이 프로세스가 관리자 권한으로 올라가 있는가.
+pub fn is_elevated() -> bool {
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess`는 유효한 의사 핸들을 주고 `token`은 쓰기 가능한 지역 변수다.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    // SAFETY: 호출이 성공했으므로 이 프로세스가 새로 소유한 유효한 핸들이다.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut length = 0u32;
+    // SAFETY: `elevation`은 넘긴 크기만큼 쓰기 가능한 구조체이고 `length`는 쓰기 가능한 u32다.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut length,
+        )
+    };
+    ok != 0 && elevation.TokenIsElevated != 0
+}
+
+/// 프로세스가 쓴 CPU 시간. 단위는 100나노초다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpuTimes {
+    pub user: u64,
+    pub kernel: u64,
+}
+
+static CHILDREN_USER: AtomicU64 = AtomicU64::new(0);
+static CHILDREN_KERNEL: AtomicU64 = AtomicU64::new(0);
+
+fn times_of(process: HANDLE) -> Option<CpuTimes> {
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: `process`는 호출자가 가진 유효한 프로세스 핸들이고, 네 포인터는 이 호출 동안
+    // 살아 있는 쓰기 가능한 FILETIME을 가리킨다.
+    let ok = unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    (ok != 0).then(|| CpuTimes {
+        user: ticks(user),
+        kernel: ticks(kernel),
+    })
+}
+
+/// 이 프로세스가 지금까지 쓴 CPU 시간.
+pub fn own_cpu_times() -> CpuTimes {
+    // SAFETY: `GetCurrentProcess`는 언제나 유효한 의사 핸들을 돌려준다.
+    times_of(unsafe { GetCurrentProcess() }).unwrap_or_default()
+}
+
+/// 기다려서 끝난 것을 확인한 자식들이 쓴 CPU 시간의 합.
+pub fn children_cpu_times() -> CpuTimes {
+    CpuTimes {
+        user: CHILDREN_USER.load(Ordering::Relaxed),
+        kernel: CHILDREN_KERNEL.load(Ordering::Relaxed),
+    }
+}
+
+fn invalid_parameter<E>(_: E) -> Win32Error {
+    Win32Error::from_code(ERROR_INVALID_PARAMETER)
+}
+
+/// 핸들을 자식이 상속할 수 있는 사본으로 복제한다. 자식에게는 [`SpawnRequest::inherit`]로 넘긴다.
+pub fn inheritable(handle: BorrowedHandle<'_>) -> Result<OwnedHandle, Win32Error> {
+    duplicate_inheritable(handle)
+}
+
+/// 부모에게서 물려받은 핸들을 값으로 받아 소유한다. 핸들이 아니면 `None`이다.
+///
+/// 같은 값을 두 번 넘기면 안 된다: 한 핸들을 둘이 닫게 된다. 값은 부모가 [`inheritable`]로 만들어 알려 준 것이어야 한다.
+pub fn adopt_handle(value: u64) -> Option<OwnedHandle> {
+    let handle = value as usize as HANDLE;
+    let mut flags = 0u32;
+    // SAFETY: 값이 핸들인지 묻기만 한다. 핸들이 아니면 실패를 돌려준다.
+    if unsafe { windows_sys::Win32::Foundation::GetHandleInformation(handle, &mut flags) } == 0 {
+        return None;
+    }
+    // SAFETY: 방금 유효한 핸들임을 확인했다. 부르는 쪽이 이 값을 한 번만 넘긴다고 약속했으므로 소유자는 하나다.
+    Some(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// 다른 프로세스의 메모리를 읽으려고 연 것.
+#[derive(Debug)]
+pub struct Foreign(OwnedHandle);
+
+impl Foreign {
+    pub fn open(process_id: u32) -> Result<Self, Win32Error> {
+        open(
+            process_id,
+            PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
+        )
+        .map(Self)
+    }
+
+    /// 그 프로세스의 `address`부터 `buffer`를 채워 읽는다.
+    pub fn read(&self, address: u64, buffer: &mut [u8]) -> Result<(), Win32Error> {
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let mut done = 0usize;
+        // SAFETY: `buffer`는 이 호출 동안 살아 있는 쓰기 가능한 메모리이고 길이를 그대로 넘긴다.
+        // 저쪽 주소가 틀리면 호출이 실패할 뿐이다.
+        let ok = unsafe {
+            ReadProcessMemory(
+                self.0.as_raw_handle(),
+                address as *const std::ffi::c_void,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut done,
+            )
+        };
+        if ok == 0 || done != buffer.len() {
+            return Err(Win32Error::last());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handle(&self) -> HANDLE {
+        self.0.as_raw_handle()
+    }
+}
+
+/// 자식들 가운데 하나가 끝날 때까지(또는 `timeout` 밀리초까지) 기다린다. 끝난 것의 자리를 돌려준다.
+/// 한 번에 64개까지만 본다.
+pub fn wait_any(children: &[&Child], timeout: Option<u32>) -> Option<usize> {
+    let handles: Vec<HANDLE> = children
+        .iter()
+        .take(64)
+        .map(|child| child.process.as_raw_handle())
+        .collect();
+    if handles.is_empty() {
+        return None;
+    }
+    // SAFETY: 핸들들은 `children`이 빌려준 동안 유효한 프로세스 핸들이고, 배열의 길이를 그대로 넘긴다.
+    let result = unsafe {
+        WaitForMultipleObjects(
+            handles.len() as u32,
+            handles.as_ptr(),
+            0,
+            timeout.unwrap_or(INFINITE),
+        )
+    };
+    let index = result.wrapping_sub(WAIT_OBJECT_0) as usize;
+    (index < handles.len()).then_some(index)
+}
+
+fn duplicate_inheritable(handle: BorrowedHandle<'_>) -> Result<OwnedHandle, Win32Error> {
+    let mut duplicate: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess`는 항상 유효한 의사 핸들을 돌려준다. `handle`은 빌린 동안 유효하고,
+    // `duplicate`는 이 호출 동안 살아 있는 쓰기 가능한 위치다.
+    let ok = unsafe {
+        let current = GetCurrentProcess();
+        DuplicateHandle(
+            current,
+            handle.as_raw_handle(),
+            current,
+            &mut duplicate,
+            0,
+            1,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    // SAFETY: 호출이 성공했으므로 `duplicate`는 이 프로세스가 새로 소유한 유효한 핸들이다.
+    Ok(unsafe { OwnedHandle::from_raw_handle(duplicate) })
+}
+
+/// `이름=값\0...\0` 꼴의 UTF-16 환경 블록을 만든다. Windows 관례대로 이름순으로 정렬한다.
+fn environment_block(environment: &[(String, String)]) -> Result<Vec<u16>, Win32Error> {
+    let mut entries: Vec<&(String, String)> = environment
+        .iter()
+        .filter(|(name, _)| !name.is_empty())
+        .collect();
+    entries.sort_by_key(|(name, _)| name.to_uppercase());
+    let mut block = Vec::new();
+    for (name, value) in entries {
+        if name.contains(['=', '\0']) || value.contains('\0') {
+            return Err(invalid_parameter(()));
+        }
+        block.extend(name.encode_utf16());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_utf16());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+/// 상속할 핸들 목록을 담은 프로세스 속성 목록.
+struct HandleListAttribute {
+    /// 속성 목록이 놓인 메모리. 포인터 정렬을 맞추려고 `usize` 단위로 잡는다.
+    storage: Vec<usize>,
+    /// 속성 목록이 가리키는 핸들 배열. 목록을 지울 때까지 살아 있어야 한다.
+    _handles: Vec<HANDLE>,
+}
+
+impl HandleListAttribute {
+    fn new(handles: Vec<HANDLE>) -> Result<Self, Win32Error> {
+        let mut size = 0usize;
+        // SAFETY: 목록 포인터가 null이면 필요한 크기만 `size`에 적는다고 문서에 정해져 있다.
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size) };
+        if size == 0 {
+            return Err(Win32Error::last());
+        }
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let list: LPPROC_THREAD_ATTRIBUTE_LIST = storage.as_mut_ptr().cast();
+        // SAFETY: `storage`는 방금 받은 `size` 바이트 이상이고 포인터 정렬을 만족한다.
+        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+            return Err(Win32Error::last());
+        }
+        // 여기부터는 `Drop`이 목록을 지운다.
+        let attribute = Self {
+            storage,
+            _handles: handles,
+        };
+        // SAFETY: `list`는 초기화된 속성 목록이다. 핸들 배열은 `attribute`가 소유하므로
+        // 목록보다 오래 살고, 넘긴 크기는 그 배열의 바이트 수와 같다.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                attribute._handles.as_ptr().cast(),
+                size_of_val(attribute._handles.as_slice()),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(Win32Error::last());
+        }
+        Ok(attribute)
+    }
+
+    fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.storage.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for HandleListAttribute {
+    fn drop(&mut self) {
+        // SAFETY: `storage`에는 `new`에서 초기화한 속성 목록이 들어 있다.
+        unsafe { DeleteProcThreadAttributeList(self.storage.as_mut_ptr().cast()) };
+    }
+}
+
+/// 자식 프로세스를 만든다. 끝나기를 기다리지 않는다.
+pub fn spawn(request: &SpawnRequest<'_>) -> Result<Child, Win32Error> {
+    let application = to_wide_null(request.application.as_os_str()).map_err(invalid_parameter)?;
+    let mut command_line =
+        to_wide_null(OsStr::new(request.command_line)).map_err(invalid_parameter)?;
+    let directory = to_wide_null(request.directory.as_os_str()).map_err(invalid_parameter)?;
+    let environment = environment_block(request.environment)?;
+
+    // 자식에게 넘길 핸들만 상속 가능한 사본으로 만든다. 사본은 이 함수가 끝나면 닫힌다.
+    let duplicate =
+        |handle: Option<BorrowedHandle<'_>>| handle.map(duplicate_inheritable).transpose();
+    let stdio = [
+        duplicate(request.stdin)?,
+        duplicate(request.stdout)?,
+        duplicate(request.stderr)?,
+    ];
+    let raw = |handle: &Option<OwnedHandle>| -> HANDLE {
+        handle
+            .as_ref()
+            .map_or(ptr::null_mut(), |handle| handle.as_raw_handle())
+    };
+    let mut inherited: Vec<HANDLE> = stdio.iter().flatten().map(|h| h.as_raw_handle()).collect();
+    inherited.extend(request.inherit.iter().map(|handle| handle.as_raw_handle()));
+    inherited.sort_unstable();
+    inherited.dedup();
+
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = raw(&stdio[0]);
+    startup.StartupInfo.hStdOutput = raw(&stdio[1]);
+    startup.StartupInfo.hStdError = raw(&stdio[2]);
+
+    let mut attribute = if inherited.is_empty() {
+        None
+    } else {
+        Some(HandleListAttribute::new(inherited)?)
+    };
+    let mut flags = CREATE_UNICODE_ENVIRONMENT;
+    if request.new_process_group {
+        flags |= CREATE_NEW_PROCESS_GROUP;
+    }
+    // Job Object에 넣기 전에 자식이 자손을 만들지 못하게, 멈춘 채로 만들어 넣은 뒤에 깨운다.
+    if request.job.is_some() {
+        flags |= CREATE_SUSPENDED;
+    }
+    if let Some(attribute) = &mut attribute {
+        startup.lpAttributeList = attribute.as_ptr();
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+    } else {
+        startup.StartupInfo.cb = size_of_val(&startup.StartupInfo) as u32;
+    }
+
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: 모든 문자열은 이 호출 동안 살아 있는 NUL 종료 UTF-16 버퍼이고, 명령줄 버퍼는
+    // 쓰기 가능하다. 환경 블록은 이중 NUL로 끝난다. `startup`은 `cb`에 적은 크기만큼 유효하고,
+    // 속성 목록과 그 핸들들은 `attribute`와 `stdio`가 호출 뒤까지 붙들고 있다.
+    let ok = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            command_line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            i32::from(attribute.is_some()),
+            flags,
+            environment.as_ptr().cast(),
+            directory.as_ptr(),
+            &startup.StartupInfo,
+            &mut info,
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    // SAFETY: 호출이 성공했으므로 두 핸들은 이 프로세스가 새로 소유한 유효한 핸들이다.
+    let (process, thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(info.hProcess),
+            OwnedHandle::from_raw_handle(info.hThread),
+        )
+    };
+    if let Some(job) = request.job {
+        // 넣지 못해도(자식이 이미 다른 묶음에 있는 옛 Windows 등) 자식은 실행한다.
+        let _ = job.assign(&process);
+        // SAFETY: `thread`는 방금 받은, 멈춰 있는 주 스레드의 유효한 핸들이다.
+        unsafe { ResumeThread(thread.as_raw_handle()) };
+    }
+    drop(thread);
+    Ok(Child {
+        process,
+        id: info.dwProcessId,
+        counted: std::sync::atomic::AtomicBool::new(false),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::windows::io::AsHandle;
+
+    #[test]
+    fn environment_blocks_are_sorted_and_double_terminated() {
+        let block = environment_block(&[
+            ("b".to_string(), "2".to_string()),
+            ("A".to_string(), "1".to_string()),
+        ])
+        .unwrap();
+        assert_eq!(String::from_utf16(&block).unwrap(), "A=1\0b=2\0\0");
+        assert_eq!(environment_block(&[]).unwrap(), [0, 0]);
+        assert!(environment_block(&[("a=b".to_string(), String::new())]).is_err());
+    }
+
+    /// 이 테스트 실행 파일 자신을 자식으로 띄워 출력과 종료 코드를 받는다.
+    #[test]
+    fn a_child_gets_its_arguments_environment_and_stdout() {
+        let program = std::env::current_exe().unwrap();
+        let directory = std::env::current_dir().unwrap();
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let mut environment: Vec<(String, String)> = std::env::vars().collect();
+        environment.push(("ZACOSH_WIN32_CHILD".to_string(), "한글 값".to_string()));
+        let command_line = crate::command_line::build_command_line(&[
+            program.to_str().unwrap(),
+            "--exact",
+            "process::tests::child_side",
+            "--nocapture",
+        ]);
+        let child = spawn(&SpawnRequest {
+            application: &program,
+            command_line: &command_line,
+            environment: &environment,
+            directory: &directory,
+            stdin: None,
+            stdout: Some(writer.as_handle()),
+            stderr: None,
+            job: None,
+            new_process_group: false,
+            inherit: &[],
+        })
+        .unwrap();
+        drop(writer);
+        let mut output = String::new();
+        reader.read_to_string(&mut output).unwrap();
+        assert_eq!(child.wait().unwrap(), 0);
+        assert!(output.contains("child saw: 한글 값"), "{output:?}");
+    }
+
+    /// 위 테스트가 자식으로 실행하는 쪽. 직접 실행되면 아무것도 출력하지 않는다.
+    #[test]
+    fn child_side() {
+        if let Ok(value) = std::env::var("ZACOSH_WIN32_CHILD") {
+            println!("child saw: {value}");
+        }
+    }
+
+    /// 자식을 Job Object에 넣고 묶음을 끝내면 자식이 그 종료 코드로 끝난다.
+    #[test]
+    fn terminating_a_job_object_ends_the_child() {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let program = Path::new(&system_root).join("System32").join("ping.exe");
+        let directory = std::env::current_dir().unwrap();
+        let environment: Vec<(String, String)> = std::env::vars().collect();
+        let job = JobObject::new().unwrap();
+        let child = spawn(&SpawnRequest {
+            application: &program,
+            command_line: "ping -n 30 127.0.0.1",
+            environment: &environment,
+            directory: &directory,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            job: Some(&job),
+            new_process_group: true,
+            inherit: &[],
+        })
+        .unwrap();
+        assert_eq!(child.try_wait().unwrap(), None);
+        assert!(is_running(child.id()));
+        job.terminate(143).unwrap();
+        assert_eq!(child.wait().unwrap(), 143);
+        assert!(!is_running(child.id()));
+    }
+
+    #[test]
+    fn this_process_has_a_parent() {
+        assert!(parent_id().is_some_and(|parent| parent != 0));
+        // 권한이 어떻든 값을 읽을 수 있어야 한다.
+        let _ = is_elevated();
+    }
+
+    #[test]
+    fn a_missing_program_is_an_error() {
+        let directory = std::env::current_dir().unwrap();
+        let error = spawn(&SpawnRequest {
+            application: Path::new(r"C:\no\such\program.exe"),
+            command_line: "program",
+            environment: &[],
+            directory: &directory,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            job: None,
+            new_process_group: false,
+            inherit: &[],
+        })
+        .unwrap_err();
+        assert_eq!(error.code(), 3); // ERROR_PATH_NOT_FOUND
+    }
+}

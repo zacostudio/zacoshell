@@ -1,0 +1,435 @@
+//! `rm`: 파일과 디렉터리를 지운다.
+
+use std::io;
+
+use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::io_text::describe;
+
+use crate::application::{FAILURE, Tool, ToolContext};
+use crate::domain::options::{Mode, Parsed, Spec};
+use crate::domain::path::{base_name, is_root, join, normalize};
+use crate::domain::port::{Kind, Metadata};
+
+pub(crate) const TOOL: Tool = Tool {
+    name: "rm",
+    run,
+    help: "\
+Usage: rm [OPTION]... [FILE]...
+Remove (unlink) the FILE(s).
+
+  -f, --force           ignore nonexistent files and arguments, never prompt
+  -i                    prompt before every removal
+  -I                    prompt once before removing more than three files, or
+                          when removing recursively
+      --interactive[=WHEN]  prompt according to WHEN: never, once (-I), or
+                          always (-i); without WHEN, prompt always
+      --no-preserve-root  do not treat '/' specially
+      --preserve-root   do not remove '/' or a drive root (default)
+  -r, -R, --recursive   remove directories and their contents recursively
+  -d, --dir             remove empty directories
+  -v, --verbose         explain what is being done
+      --help            display this help and exit
+      --version         output version information and exit
+",
+    usage_status: 1,
+};
+
+const SPECS: &[Spec] = &[
+    Spec::new("f", "force"),
+    Spec::short("i"),
+    Spec::short("I"),
+    Spec::long("interactive").optional(),
+    Spec::long("no-preserve-root"),
+    Spec::long("preserve-root").optional(),
+    Spec::long("one-file-system"),
+    Spec::new("r", "recursive"),
+    Spec::short("R"),
+    Spec::new("d", "dir"),
+    Spec::new("v", "verbose"),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Never,
+    Once,
+    Always,
+}
+
+struct Options {
+    force: bool,
+    ask: Ask,
+    recursive: bool,
+    empty_directories: bool,
+    verbose: bool,
+    preserve_root: bool,
+}
+
+fn options(parsed: &Parsed) -> Result<Options, String> {
+    let mut options = Options {
+        force: false,
+        ask: Ask::Never,
+        recursive: false,
+        empty_directories: false,
+        verbose: false,
+        preserve_root: true,
+    };
+    // 뒤에 온 것이 앞의 것을 덮는다: `-f` 뒤의 `-i`는 묻고, `-i` 뒤의 `-f`는 묻지 않는다.
+    for (key, value) in &parsed.options {
+        match (*key, value.as_deref()) {
+            ("force", _) => (options.force, options.ask) = (true, Ask::Never),
+            ("i", _) | ("interactive", None | Some("always" | "yes")) => {
+                (options.force, options.ask) = (false, Ask::Always);
+            }
+            ("I", _) | ("interactive", Some("once")) => {
+                (options.force, options.ask) = (false, Ask::Once);
+            }
+            ("interactive", Some("never" | "no" | "none")) => options.ask = Ask::Never,
+            ("interactive", Some(other)) => {
+                return Err(format!("invalid argument '{other}' for '--interactive'"));
+            }
+            ("recursive" | "R", _) => options.recursive = true,
+            ("dir", _) => options.empty_directories = true,
+            ("verbose", _) => options.verbose = true,
+            ("no-preserve-root", _) => options.preserve_root = false,
+            _ => {}
+        }
+    }
+    Ok(options)
+}
+
+fn describe_kind(metadata: &Metadata) -> &'static str {
+    match metadata.kind {
+        Kind::Directory => "directory",
+        Kind::Link => "symbolic link",
+        Kind::File if metadata.size == 0 => "regular empty file",
+        Kind::File => "regular file",
+    }
+}
+
+/// 하나를 지운다. 성공했으면 `true`다. 실패는 알리고 `false`를 돌려준다.
+fn remove(context: &mut ToolContext<'_>, options: &Options, name: &str) -> io::Result<bool> {
+    context.check()?;
+    let path = context.resolve(name);
+    let metadata = match context.files.link_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if options.force && error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => {
+            context.error(format_args!("cannot remove '{name}': {}", describe(&error)));
+            return Ok(false);
+        }
+    };
+    let kind = describe_kind(&metadata);
+    if metadata.is_directory() {
+        if !options.recursive && !options.empty_directories {
+            context.error(format_args!("cannot remove '{name}': Is a directory"));
+            return Ok(false);
+        }
+        let mut complete = true;
+        if options.recursive {
+            let mut entries = match context.files.read_directory(&path) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    context.error(format_args!("cannot remove '{name}': {}", describe(&error)));
+                    return Ok(false);
+                }
+            };
+            if !entries.is_empty()
+                && options.ask == Ask::Always
+                && !context.confirm(format_args!("descend into directory '{name}'?"))?
+            {
+                return Ok(true);
+            }
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            for entry in entries {
+                complete &= remove(context, options, &join(name, &entry.name))?;
+            }
+        }
+        if !complete {
+            return Ok(false);
+        }
+        if options.ask == Ask::Always
+            && !context.confirm(format_args!("remove {kind} '{name}'?"))?
+        {
+            return Ok(true);
+        }
+        return match context.files.remove_directory(&path) {
+            Ok(()) => {
+                if options.verbose {
+                    writeln!(context.stdout, "removed directory '{name}'")?;
+                }
+                Ok(true)
+            }
+            Err(error) => {
+                context.error(format_args!("cannot remove '{name}': {}", describe(&error)));
+                Ok(false)
+            }
+        };
+    }
+
+    // 읽기 전용 파일은 유닉스의 쓰기 금지 파일에 해당한다. 터미널에서는 물어보고, 아니면 그냥 지운다.
+    let protected = metadata.readonly && !metadata.is_link();
+    let question = if options.ask == Ask::Always {
+        Some(format!("remove {kind} '{name}'?"))
+    } else if protected && !options.force && context.stdin_terminal {
+        Some(format!("remove write-protected {kind} '{name}'?"))
+    } else {
+        None
+    };
+    if let Some(question) = question
+        && !context.confirm(format_args!("{question}"))?
+    {
+        return Ok(true);
+    }
+    let delete = |context: &ToolContext<'_>| {
+        if metadata.is_link() && metadata.directory_link {
+            context.files.remove_directory(&path)
+        } else {
+            context.files.remove_file(&path)
+        }
+    };
+    let mut result = delete(context);
+    // Windows는 읽기 전용 파일을 지우지 못한다. 속성을 풀고 다시 지운다.
+    if result.is_err() && protected && context.files.set_readonly(&path, false).is_ok() {
+        result = delete(context);
+    }
+    match result {
+        Ok(()) => {
+            if options.verbose {
+                writeln!(context.stdout, "removed '{name}'")?;
+            }
+            Ok(true)
+        }
+        Err(error) => {
+            context.error(format_args!("cannot remove '{name}': {}", describe(&error)));
+            Ok(false)
+        }
+    }
+}
+
+fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
+    let parsed = match context.parse(SPECS, arguments, Mode::DEFAULT)? {
+        Ok(parsed) => parsed,
+        Err(status) => return Ok(status),
+    };
+    let options = match options(&parsed) {
+        Ok(options) => options,
+        Err(message) => return Ok(context.usage_error(format_args!("{message}"))),
+    };
+    if parsed.operands.is_empty() {
+        return Ok(if options.force {
+            ExitStatus::SUCCESS
+        } else {
+            context.usage_error(format_args!("missing operand"))
+        });
+    }
+    let count = parsed.operands.len();
+    if options.ask == Ask::Once && (options.recursive || count > 3) {
+        let noun = if count == 1 { "argument" } else { "arguments" };
+        let how = if options.recursive {
+            " recursively"
+        } else {
+            ""
+        };
+        if !context.confirm(format_args!("remove {count} {noun}{how}?"))? {
+            return Ok(ExitStatus::SUCCESS);
+        }
+    }
+    let mut status = ExitStatus::SUCCESS;
+    for name in &parsed.operands {
+        let base = base_name(name);
+        if base == "." || base == ".." {
+            context.error(format_args!(
+                "refusing to remove '.' or '..' directory: skipping '{name}'"
+            ));
+            status = FAILURE;
+            continue;
+        }
+        if options.recursive && options.preserve_root && is_root(&normalize(&context.resolve(name)))
+        {
+            context.error(format_args!(
+                "it is dangerous to operate recursively on '{name}'"
+            ));
+            context.error(format_args!(
+                "use --no-preserve-root to override this failsafe"
+            ));
+            status = FAILURE;
+            continue;
+        }
+        if !remove(context, &options, name)? {
+            status = FAILURE;
+        }
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Read, Write};
+    use std::sync::Mutex;
+    use std::time::SystemTime;
+
+    use crate::application::{Standard, find, run};
+    use crate::domain::port::{Create, Entry, Files, Kind, Metadata, System, Unavailable};
+
+    /// 무엇이든 있는 디렉터리라고 답하고, 지우라는 요청을 받아 적기만 하는 파일 시스템.
+    #[derive(Default)]
+    struct Recorder {
+        removed: Mutex<Vec<String>>,
+    }
+
+    impl Recorder {
+        fn note(&self, path: &str) -> io::Result<()> {
+            self.removed.lock().unwrap().push(path.to_string());
+            Ok(())
+        }
+    }
+
+    impl Files for Recorder {
+        fn metadata(&self, path: &str) -> io::Result<Metadata> {
+            self.link_metadata(path)
+        }
+        fn link_metadata(&self, _: &str) -> io::Result<Metadata> {
+            Ok(Metadata {
+                kind: Kind::Directory,
+                size: 0,
+                modified: SystemTime::UNIX_EPOCH,
+                accessed: SystemTime::UNIX_EPOCH,
+                created: SystemTime::UNIX_EPOCH,
+                readonly: false,
+                directory_link: false,
+            })
+        }
+        fn open(&self, path: &str) -> io::Result<Box<dyn Read>> {
+            Unavailable.open(path)
+        }
+        fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write>> {
+            Unavailable.create(path, how)
+        }
+        fn read_directory(&self, _: &str) -> io::Result<Vec<Entry>> {
+            Ok(Vec::new())
+        }
+        fn create_directory(&self, path: &str) -> io::Result<()> {
+            Unavailable.create_directory(path)
+        }
+        fn remove_file(&self, path: &str) -> io::Result<()> {
+            self.note(path)
+        }
+        fn remove_directory(&self, path: &str) -> io::Result<()> {
+            self.note(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            Unavailable.rename(from, to)
+        }
+        fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
+            Unavailable.copy_file(from, to)
+        }
+        fn hard_link(&self, original: &str, link: &str) -> io::Result<()> {
+            Unavailable.hard_link(original, link)
+        }
+        fn symbolic_link(&self, target: &str, link: &str, directory: bool) -> io::Result<()> {
+            Unavailable.symbolic_link(target, link, directory)
+        }
+        fn read_link(&self, path: &str) -> io::Result<String> {
+            Unavailable.read_link(path)
+        }
+        fn set_times(
+            &self,
+            path: &str,
+            accessed: Option<SystemTime>,
+            modified: Option<SystemTime>,
+        ) -> io::Result<()> {
+            Unavailable.set_times(path, accessed, modified)
+        }
+        fn set_readonly(&self, path: &str, readonly: bool) -> io::Result<()> {
+            Unavailable.set_readonly(path, readonly)
+        }
+        fn canonical(&self, path: &str) -> io::Result<String> {
+            Unavailable.canonical(path)
+        }
+        fn same_file(&self, _: &str, _: &str) -> bool {
+            false
+        }
+    }
+
+    /// `rm`을 `C:/work/dir`에서 실행하고 (종료 상태, 지우려 한 경로들, 표준 오류)를 돌려준다.
+    fn rm(arguments: &[&str]) -> (u8, Vec<String>, String) {
+        let recorder = Recorder::default();
+        let arguments: Vec<String> = arguments.iter().map(|a| a.to_string()).collect();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let status = run(
+            find("rm").unwrap(),
+            &arguments,
+            Standard {
+                stdin: &mut io::empty(),
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                stdin_terminal: false,
+                stdout_terminal: false,
+                interrupted: &|| false,
+                commands: &Unavailable,
+            },
+            System {
+                files: &recorder,
+                ..System::UNAVAILABLE
+            },
+            "C:/work/dir",
+            // 드라이브의 뿌리는 `root`만 지울 수 있다.
+            &[("ZACOSH_EUID".to_string(), "0".to_string())],
+        );
+        let removed = recorder.removed.lock().unwrap().clone();
+        (status.code(), removed, String::from_utf8(stderr).unwrap())
+    }
+
+    #[test]
+    fn roots_are_never_removed_recursively() {
+        for root in [
+            "/",
+            "C:/",
+            "C:\\",
+            "c:",
+            "//",
+            "/.",
+            "C:/work/..",
+            "../..",
+            "D:/x/..",
+        ] {
+            let (status, removed, stderr) = rm(&["-rf", root]);
+            assert_eq!(status, 1, "{root}");
+            assert!(removed.is_empty(), "{root}: tried to remove {removed:?}");
+            assert!(
+                stderr.contains("dangerous") || stderr.contains("refusing"),
+                "{root}: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn dot_and_dot_dot_are_refused() {
+        for name in [".", "..", "./", "../", "sub/.", "sub/..", "./.", r"sub\.."] {
+            let (status, removed, stderr) = rm(&["-rf", name]);
+            assert_eq!(status, 1, "{name}");
+            assert!(removed.is_empty(), "{name}: tried to remove {removed:?}");
+            assert!(
+                stderr.starts_with("rm: refusing to remove '.' or '..' directory"),
+                "{name}: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_root_can_be_named_only_with_the_override() {
+        // 안전장치를 끄면 요청이 파일 시스템까지 간다. 여기서는 받아 적기만 한다.
+        let (_, removed, _) = rm(&["-rf", "--no-preserve-root", "/"]);
+        assert_eq!(removed, ["C:/"]);
+    }
+
+    #[test]
+    fn ordinary_names_are_removed_under_the_current_directory() {
+        let (status, removed, stderr) = rm(&["-r", "build", "sub/out"]);
+        assert_eq!((status, stderr.as_str()), (0, ""));
+        assert_eq!(removed, ["C:/work/dir/build", "C:/work/dir/sub/out"]);
+        let (status, removed, _) = rm(&["build"]);
+        assert_eq!(status, 1, "디렉터리는 -r 없이 지우지 않는다");
+        assert!(removed.is_empty());
+    }
+}

@@ -1,0 +1,238 @@
+//! Windows의 파일을 유닉스의 눈으로 보기: 권한, 소유자, 아이노드 번호.
+//!
+//! Windows에는 유닉스 권한이 없다. `ls -l`과 같은 규칙으로 지어낸다: 읽기 전용이 아니면 주인이 쓸 수 있고,
+//! 디렉터리와 실행 파일(`PATHEXT`의 확장자)은 실행할 수 있다. 사용자는 쉘을 쓰는 사람(번호 1000)과 `root`다.
+//! 파일이 누구 것인가는 경로로 정한다 (`zacosh_kernel::domain::account`).
+
+use std::time::SystemTime;
+
+use zacosh_kernel::domain::account::Identity;
+use zacosh_kernel::domain::{account, permission, vpath};
+
+use crate::application::ToolContext;
+use crate::domain::port::{Kind, Metadata};
+
+pub(crate) const REGULAR: u32 = 0o100_000;
+pub(crate) const DIRECTORY: u32 = 0o040_000;
+pub(crate) const LINK: u32 = 0o120_000;
+
+/// 실행 파일로 보는 확장자들 (소문자, 점 포함).
+pub(crate) fn extensions(context: &ToolContext<'_>) -> Vec<String> {
+    context
+        .variable("PATHEXT")
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// 쉘을 쓰는 사람(번호 1000)의 이름. 그 사람만 든 그룹의 이름도 같다.
+pub(crate) fn login(context: &ToolContext<'_>) -> String {
+    match context.variable("USERNAME") {
+        Some(name) if !name.is_empty() => name.replace(' ', "_"),
+        _ => vpath::mounts().user_name().to_string(),
+    }
+}
+
+/// 지금 누구로 도는가: 보통은 쉘을 쓰는 사람이고 `sudo` 아래에서는 `root`다.
+pub(crate) fn current(context: &ToolContext<'_>) -> u32 {
+    account::effective(context.environment)
+}
+
+/// 지금 사용자와 그 사람이 든 그룹들.
+pub(crate) fn identity(context: &ToolContext<'_>) -> Identity {
+    Identity::of(current(context))
+}
+
+/// 새 파일의 권한에서 뺄 비트들.
+pub(crate) fn mask(context: &ToolContext<'_>) -> u32 {
+    permission::mask(context.environment)
+}
+
+/// 지금 사용자의 이름.
+pub(crate) fn user(context: &ToolContext<'_>) -> String {
+    user_name(context, current(context))
+}
+
+/// 쉘을 쓰는 사람의 이름이 장부에 처음 적힌 그대로인가. 그렇다면 환경의 이름을 쓴다 (시험에서 바꿔 준다).
+fn own(context: &ToolContext<'_>, name: &str) -> String {
+    if name == vpath::mounts().user_name() {
+        login(context)
+    } else {
+        name.to_string()
+    }
+}
+
+pub(crate) fn user_name(context: &ToolContext<'_>, id: u32) -> String {
+    let name = account::user_name(vpath::mounts(), id);
+    if id == account::USER {
+        own(context, &name)
+    } else {
+        name
+    }
+}
+
+pub(crate) fn group_name(context: &ToolContext<'_>, id: u32) -> String {
+    let name = account::group_name(vpath::mounts(), id);
+    if id == account::USER {
+        own(context, &name)
+    } else {
+        name
+    }
+}
+
+/// 이름이나 숫자(`#1000`)로 적은 사용자의 번호.
+pub(crate) fn find_user(context: &ToolContext<'_>, text: &str) -> Option<u32> {
+    if let Some(found) = account::accounts().find_user(text) {
+        return Some(found.id);
+    }
+    // 쉘을 쓰는 사람의 이름은 환경이 정한 대로도 받는다.
+    (text == login(context)).then_some(account::USER)
+}
+
+/// 파일의 소유자, 그룹, `st_mode`.
+pub(crate) struct Seen {
+    pub user: u32,
+    pub group: u32,
+    pub mode: u32,
+}
+
+/// 파일을 유닉스의 눈으로 본다. 권한이 파일에 적혀 있으면 그것을, 아니면 Windows의 속성에서 지어낸 값을 쓴다.
+pub(crate) fn seen(path: &str, metadata: &Metadata, name: &str, extensions: &[String]) -> Seen {
+    let plain = mode(metadata, name, extensions);
+    let facts = permission::world().link_facts(path);
+    let user = facts.map_or_else(|| account::owner(vpath::mounts(), path), |facts| facts.user);
+    let group = facts.map_or(
+        if user == account::ROOT {
+            account::ROOT
+        } else {
+            account::USER
+        },
+        |facts| facts.group,
+    );
+    let mode = match facts {
+        _ if metadata.kind == Kind::Link => plain,
+        Some(facts) if facts.exact => (plain & 0o170_000) | facts.mode,
+        _ => match account::fixed_mode(vpath::mounts(), path) {
+            Some(fixed) => (plain & 0o170_000) | fixed,
+            None => plain,
+        },
+    };
+    Seen { user, group, mode }
+}
+
+/// 파일 종류와 권한을 합친 값 (`st_mode`).
+pub(crate) fn mode(metadata: &Metadata, name: &str, extensions: &[String]) -> u32 {
+    if metadata.kind == Kind::Link {
+        return LINK | 0o777;
+    }
+    let directory = metadata.kind == Kind::Directory;
+    let lower = name.to_lowercase();
+    let executable = directory
+        || extensions
+            .iter()
+            .any(|extension| lower.ends_with(extension));
+    let mut permissions = 0o444;
+    if !metadata.readonly {
+        permissions |= 0o200;
+    }
+    if executable {
+        permissions |= 0o111;
+    }
+    permissions | if directory { DIRECTORY } else { REGULAR }
+}
+
+/// `-rwxr-xr-x`.
+pub(crate) fn mode_text(mode: u32) -> String {
+    let mut text = String::from(match mode & 0o170_000 {
+        DIRECTORY => "d",
+        LINK => "l",
+        _ => "-",
+    });
+    for shift in [6, 3, 0] {
+        let bits = mode >> shift;
+        text.push(if bits & 4 != 0 { 'r' } else { '-' });
+        text.push(if bits & 2 != 0 { 'w' } else { '-' });
+        text.push(if bits & 1 != 0 { 'x' } else { '-' });
+    }
+    text
+}
+
+/// `drwxrwxrwt`: setuid, setgid, sticky를 실행 자리에 적는다 (`ls -l`).
+pub(crate) fn mode_text_marked(mode: u32) -> String {
+    let mut text: Vec<char> = mode_text(mode).chars().collect();
+    for (at, special, mark) in [(3, 0o4000, 's'), (6, 0o2000, 's'), (9, 0o1000, 't')] {
+        if mode & special != 0 {
+            text[at] = if text[at] == 'x' {
+                mark
+            } else {
+                mark.to_ascii_uppercase()
+            };
+        }
+    }
+    text.into_iter().collect()
+}
+
+/// 경로에서 지어낸 아이노드 번호. 같은 파일이면 같은 번호다 (대소문자를 가리지 않는다).
+pub(crate) fn inode(path: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.bytes() {
+        let byte = if byte == b'\\' {
+            b'/'
+        } else {
+            byte.to_ascii_lowercase()
+        };
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash >> 16) | 1
+}
+
+/// 드라이브에서 지어낸 장치 번호: `C:`는 0x802.
+pub(crate) fn device(path: &str) -> u64 {
+    let path = zacosh_kernel::domain::vpath::mounts().to_windows(path);
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        0x800 + u64::from(bytes[0].to_ascii_lowercase() - b'a')
+    } else {
+        0x800
+    }
+}
+
+/// 유닉스 시간의 초와 나노초.
+pub(crate) fn epoch(time: SystemTime) -> (i64, u32) {
+    match time.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(since) => (since.as_secs() as i64, since.subsec_nanos()),
+        Err(before) => (-(before.duration().as_secs() as i64), 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modes_follow_the_windows_attributes() {
+        let mut metadata = Metadata {
+            kind: Kind::File,
+            size: 0,
+            modified: SystemTime::UNIX_EPOCH,
+            accessed: SystemTime::UNIX_EPOCH,
+            created: SystemTime::UNIX_EPOCH,
+            readonly: false,
+            directory_link: false,
+        };
+        let extensions = [".exe".to_string()];
+        assert_eq!(mode(&metadata, "a.txt", &extensions), 0o100_644);
+        assert_eq!(mode(&metadata, "A.EXE", &extensions), 0o100_755);
+        metadata.readonly = true;
+        assert_eq!(mode(&metadata, "a.txt", &extensions), 0o100_444);
+        metadata.kind = Kind::Directory;
+        assert_eq!(mode_text(mode(&metadata, "d", &extensions)), "dr-xr-xr-x");
+        assert_eq!(mode_text_marked(DIRECTORY | 0o1777), "drwxrwxrwt");
+        metadata.kind = Kind::Link;
+        assert_eq!(mode_text(mode(&metadata, "l", &extensions)), "lrwxrwxrwx");
+        assert_eq!(inode("C:/Users/A"), inode("c:\\users\\a"));
+        assert_eq!(device("D:/x"), 0x803);
+    }
+}

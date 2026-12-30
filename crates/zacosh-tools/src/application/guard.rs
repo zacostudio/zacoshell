@@ -1,0 +1,236 @@
+//! 권한을 지키는 파일 포트: Linux의 규칙대로 막고, 새로 만든 파일에 주인과 권한을 적는다.
+//!
+//! 검사와 기록은 `zacosh_kernel::domain::permission`이 한다. Windows가 따로 막는 것은 그대로 Windows가 막는다.
+
+use std::io::{self, Read, Write};
+use std::time::SystemTime;
+
+use zacosh_kernel::domain::account::Identity;
+use zacosh_kernel::domain::permission::{self, Wish};
+
+use crate::domain::port::{Create, Entry, Files, Metadata, Space};
+
+pub(crate) struct Guarded<'a> {
+    pub(crate) inner: &'a dyn Files,
+    pub(crate) who: Identity,
+    /// 새 파일의 권한에서 뺄 비트들 (`umask`).
+    pub(crate) mask: u32,
+}
+
+impl<'a> Guarded<'a> {
+    /// 환경에 적힌 사용자와 `umask`로 지킨다.
+    pub(crate) fn of(inner: &'a dyn Files, environment: &[(String, String)]) -> Self {
+        Self {
+            inner,
+            who: Identity::of(zacosh_kernel::domain::account::effective(environment)),
+            mask: permission::mask(environment),
+        }
+    }
+}
+
+impl Guarded<'_> {
+    fn read(&self, path: &str) -> io::Result<()> {
+        Ok(permission::world().access(&self.who, path, Wish::Read)?)
+    }
+
+    /// 지나갈 수 없는 디렉터리 안의 것은 있는지도 알 수 없다.
+    fn reach(&self, path: &str) -> io::Result<()> {
+        Ok(permission::world().reach(&self.who, path)?)
+    }
+
+    fn write(&self, path: &str) -> io::Result<()> {
+        Ok(permission::world().access(&self.who, path, Wish::Write)?)
+    }
+
+    fn change_entry(&self, path: &str) -> io::Result<()> {
+        Ok(permission::world().entry(&self.who, path)?)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.inner.link_metadata(path).is_ok()
+    }
+
+    /// 있는 파일이면 그 파일에, 없으면 그것이 놓일 디렉터리에 쓸 수 있어야 한다. 있었는가를 돌려준다.
+    fn write_or_create(&self, path: &str) -> io::Result<bool> {
+        if self.who.is_root() {
+            return Ok(self.exists(path));
+        }
+        self.reach(path)?;
+        if self.exists(path) {
+            self.write(path)?;
+            Ok(true)
+        } else {
+            self.change_entry(path)?;
+            Ok(false)
+        }
+    }
+
+    /// 방금 만든 파일에 주인과 권한을 적는다.
+    fn stamp(&self, path: &str, wanted: u32, directory: bool) {
+        let mode = permission::creation_mode(path, wanted, self.mask, directory);
+        permission::world().created(&self.who, path, mode, directory);
+    }
+}
+
+impl Files for Guarded<'_> {
+    fn metadata(&self, path: &str) -> io::Result<Metadata> {
+        self.reach(path)?;
+        self.inner.metadata(path)
+    }
+
+    fn link_metadata(&self, path: &str) -> io::Result<Metadata> {
+        self.reach(path)?;
+        self.inner.link_metadata(path)
+    }
+
+    fn open(&self, path: &str) -> io::Result<Box<dyn Read>> {
+        self.read(path)?;
+        self.inner.open(path)
+    }
+
+    fn allocated(&self, path: &str) -> io::Result<u64> {
+        self.reach(path)?;
+        self.inner.allocated(path)
+    }
+
+    fn space(&self, path: &str) -> io::Result<Space> {
+        self.inner.space(path)
+    }
+
+    fn volumes(&self) -> Vec<String> {
+        self.inner.volumes()
+    }
+
+    fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read>> {
+        self.read(path)?;
+        self.inner.open_from(path, offset)
+    }
+
+    fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write>> {
+        let existed = self.write_or_create(path)?;
+        let file = self.inner.create(path, how)?;
+        if !existed {
+            self.stamp(path, 0o666, false);
+        }
+        Ok(file)
+    }
+
+    fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>> {
+        self.read(path)?;
+        self.inner.read_directory(path)
+    }
+
+    fn create_directory(&self, path: &str) -> io::Result<()> {
+        // 이미 있는 것을 또 만들려 하면 권한보다 `File exists`가 먼저다.
+        let existed = self.exists(path);
+        if !existed {
+            self.reach(path)?;
+            self.change_entry(path)?;
+        }
+        self.inner.create_directory(path)?;
+        if !existed {
+            self.stamp(path, 0o777, true);
+        }
+        Ok(())
+    }
+
+    fn distinguish_case(&self, path: &str) -> io::Result<()> {
+        self.inner.distinguish_case(path)
+    }
+
+    fn remove_file(&self, path: &str) -> io::Result<()> {
+        self.reach(path)?;
+        if self.exists(path) {
+            self.change_entry(path)?;
+        }
+        self.inner.remove_file(path)
+    }
+
+    fn remove_directory(&self, path: &str) -> io::Result<()> {
+        self.reach(path)?;
+        if self.exists(path) {
+            self.change_entry(path)?;
+        }
+        self.inner.remove_directory(path)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        self.reach(from)?;
+        self.reach(to)?;
+        self.change_entry(from)?;
+        self.change_entry(to)?;
+        let result = self.inner.rename(from, to);
+        permission::forget();
+        result
+    }
+
+    fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
+        self.read(from)?;
+        let existed = self.write_or_create(to)?;
+        // Windows는 복사하면서 원본에 적힌 주인과 권한도 옮긴다. Linux에서는 새 파일은 만든 사람의 것이고,
+        // 있던 파일은 주인과 권한이 그대로다.
+        let world = permission::world();
+        let source = world.facts(from);
+        let before = if existed { world.facts(to) } else { None };
+        let copied = self.inner.copy_file(from, to)?;
+        match (before, source) {
+            (Some(before), _) if before.exact => {
+                let _ = world.set_owner(to, Some(before.user), Some(before.group), true);
+                let _ = world.set_mode(to, before.mode);
+            }
+            (Some(_), Some(source)) if !source.exact => {}
+            (Some(before), _) => {
+                // 적힌 것이 없던 파일이다. 원본의 것이 옮겨 왔으니 기본값을 적어 덮는다.
+                let _ = world.set_owner(to, Some(before.user), Some(before.group), true);
+                let _ = world.set_mode(to, before.mode);
+            }
+            (None, Some(source)) if source.exact => self.stamp(to, source.mode & 0o777, false),
+            (None, _) => self.stamp(to, 0o666, false),
+        }
+        Ok(copied)
+    }
+
+    fn hard_link(&self, original: &str, link: &str) -> io::Result<()> {
+        self.reach(link)?;
+        self.change_entry(link)?;
+        self.inner.hard_link(original, link)
+    }
+
+    fn symbolic_link(&self, target: &str, link: &str, directory: bool) -> io::Result<()> {
+        self.reach(link)?;
+        self.change_entry(link)?;
+        self.inner.symbolic_link(target, link, directory)
+    }
+
+    fn read_link(&self, path: &str) -> io::Result<String> {
+        self.reach(path)?;
+        self.inner.read_link(path)
+    }
+
+    fn set_times(
+        &self,
+        path: &str,
+        accessed: Option<SystemTime>,
+        modified: Option<SystemTime>,
+    ) -> io::Result<()> {
+        // 주인이거나 쓸 수 있어야 한다.
+        if permission::world().owned(&self.who, path).is_err() {
+            self.write(path)?;
+        }
+        self.inner.set_times(path, accessed, modified)
+    }
+
+    fn set_readonly(&self, path: &str, readonly: bool) -> io::Result<()> {
+        // 권한은 주인과 `root`만 바꾼다.
+        permission::world().owned(&self.who, path)?;
+        self.inner.set_readonly(path, readonly)
+    }
+
+    fn canonical(&self, path: &str) -> io::Result<String> {
+        self.inner.canonical(path)
+    }
+
+    fn same_file(&self, first: &str, second: &str) -> bool {
+        self.inner.same_file(first, second)
+    }
+}

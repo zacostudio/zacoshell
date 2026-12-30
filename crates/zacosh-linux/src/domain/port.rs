@@ -1,0 +1,492 @@
+//! 번역 계층이 바깥에 바라는 것: 손님의 메모리, 손님이 보는 파일과 시계.
+
+use crate::domain::errno::Errno;
+
+/// 쪽의 접근 권한 (`PROT_READ`, `PROT_WRITE`, `PROT_EXEC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Access {
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+}
+
+impl Access {
+    pub const NONE: Self = Self {
+        read: false,
+        write: false,
+        execute: false,
+    };
+    pub const READ_WRITE: Self = Self {
+        read: true,
+        write: true,
+        execute: false,
+    };
+
+    pub fn from_bits(bits: u64) -> Self {
+        Self {
+            read: bits & 1 != 0,
+            write: bits & 2 != 0,
+            execute: bits & 4 != 0,
+        }
+    }
+}
+
+/// 손님의 주소 공간. 주소와 길이는 쪽(4KB) 단위다.
+pub trait Memory {
+    /// 0으로 채운 새 메모리를 붙인다. 겹치는 것은 버린다.
+    fn map(&mut self, address: u64, length: u64, access: Access) -> Result<(), Errno>;
+    fn unmap(&mut self, address: u64, length: u64) -> Result<(), Errno>;
+    fn protect(&mut self, address: u64, length: u64, access: Access) -> Result<(), Errno>;
+    /// 손님 메모리를 읽는다. 읽을 수 없으면 `EFAULT`.
+    fn read(&self, address: u64, buffer: &mut [u8]) -> Result<(), Errno>;
+    fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Errno>;
+    /// 코드 안의 `syscall` 명령들(시작 주소)을 가로채게 한다. 그 쪽들은 지금 쓸 수 있어야 한다.
+    fn intercept(&mut self, sites: &[u64]) -> Result<(), Errno>;
+    /// 점프로 바꿔 쓴 `syscall`이 뛰어들 곳의 주소. 그 방식을 쓸 수 없으면 `None`이다.
+    /// 거기로 뛸 때는 `r11`에 돌아올 주소를 담는다.
+    fn gate(&self) -> Option<u64>;
+    /// 가로채고 있는 자리들 (`fork`로 자식에게 알려 준다).
+    fn intercepted(&self) -> Vec<u64>;
+    /// 프로세스 `source`의 주소 공간을 그대로 옮겨 온다 (`fork`의 자식). `mappings`는 (시작, 끝, 권한)이고
+    /// `sites`는 그 안에서 이미 바꿔 써 둔 `syscall` 자리들이다.
+    /// `shared`는 그 가운데 여러 프로세스가 함께 보는 것들이다: (시작, 끝, 권한, 이름). 이것들은 베끼지 않고
+    /// 같은 메모리를 붙인다.
+    fn inherit(
+        &mut self,
+        source: u32,
+        mappings: &[(u64, u64, Access)],
+        sites: &[u64],
+        shared: &[(u64, u64, Access, String)],
+    ) -> Result<(), Errno>;
+    /// 여러 프로세스가 함께 보는 메모리 `name`을 붙인다. 그런 메모리가 아직 없으면 0으로 채워 만들고 `true`를
+    /// 돌려준다(만든 쪽이 처음 내용을 채운다). 할 수 없으면 오류이고, 부르는 쪽은 혼자 쓰는 메모리로 대신한다.
+    fn map_shared(
+        &mut self,
+        _address: u64,
+        _length: u64,
+        _access: Access,
+        _name: &str,
+    ) -> Result<bool, Errno> {
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// 여러 프로세스가 함께 쓰는 신호. 함께 보는 메모리의 futex를 깨우는 데 쓴다.
+pub trait Signal: Send + Sync {
+    /// 신호가 오를 때까지 `limit`만큼 기다린다. 신호를 받았으면 `true`다.
+    fn wait(&self, limit: std::time::Duration) -> bool;
+    /// 기다리는 쪽 하나를 깨운다. 없으면 다음에 기다리는 쪽이 바로 깨어난다.
+    fn set(&self);
+}
+
+/// 시스템 콜에 답하는 쪽 (커널 역할). 돌려주는 값은 `rax`에 들어갈 값이다. 손님의 스레드들이 동시에 부른다.
+pub trait SystemCalls: Send + Sync {
+    fn system_call(&self, number: u64, arguments: [u64; 6], thread: &mut dyn Thread) -> u64;
+    /// 손님 코드를 돌던 스레드를 멈춰 세웠다([`Kicker::interrupt`]). 전할 신호가 있으면 전한다.
+    fn interrupted(&self, thread: &mut dyn Thread);
+    /// 손님 코드가 잘못을 저질렀다(`signal`은 `SIGSEGV` 등, `address`는 잘못된 주소). 프로그램의 처리기로
+    /// 보냈으면 `true`, 그 신호로 죽어야 하면 `false`다.
+    fn fault(&self, signal: u32, address: u64, thread: &mut dyn Thread) -> bool;
+}
+
+/// 다른 스레드를 건드리는 방법. 스레드는 [`Thread::id`]의 번호로 가리킨다.
+pub trait Kicker: Send + Sync {
+    /// 그 스레드가 멈춰 있는 입출력(파이프나 터미널 읽기)을 그만두게 한다.
+    fn cancel_io(&self, thread: u32);
+    /// 그 스레드가 손님 코드를 돌고 있으면 멈춰 세워 [`SystemCalls::interrupted`]를 부르게 한다.
+    fn interrupt(&self, thread: u32);
+}
+
+/// 손님 스레드의 레지스터를 뜬 것: 열여섯 레지스터(rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 … r15),
+/// 이어서 실행할 주소, FS 바탕 주소.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Registers {
+    pub general: [u64; 16],
+    pub resume: u64,
+    pub fs_base: u64,
+}
+
+/// 시스템 콜을 한 스레드.
+pub trait Thread {
+    /// 지금의 레지스터 (`fork`로 자식에게 넘긴다).
+    fn registers(&self) -> Registers;
+    /// 이 스레드의 번호 (`gettid`).
+    fn id(&self) -> u32;
+    fn fs_base(&self) -> u64;
+    fn set_fs_base(&mut self, value: u64);
+    /// 지금의 레지스터를 가진 새 스레드를 시작한다. 새 스레드는 이 시스템 콜의 다음부터 실행하고
+    /// 거기서 결과는 0이다. `fs_base`가 없으면 지금 것을 물려준다.
+    fn spawn(&mut self, id: u32, stack: u64, fs_base: Option<u64>) -> Result<(), Errno>;
+    /// 이 시스템 콜을 끝으로 이 스레드를 끝낸다.
+    fn leave(&mut self);
+    /// 플래그 레지스터.
+    fn flags(&self) -> u64;
+    /// 레지스터와 플래그를 통째로 바꾼다 (신호 처리기로 보내거나 처리기에서 돌아올 때). FS는 그대로다.
+    fn restore(&mut self, registers: &Registers, flags: u64);
+    /// 벡터 레지스터의 상태 (`xsave` 꼴).
+    fn vector_state(&self) -> Vec<u8>;
+    /// 벡터 레지스터의 상태를 바꾼다. 받아들일 수 없는 내용이면 그대로 두고 `false`다.
+    fn set_vector_state(&mut self, state: &[u8]) -> bool;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Regular,
+    Directory,
+    Link,
+    /// 터미널과 `/dev/null` 같은 장치.
+    Character,
+    Pipe,
+    Socket,
+}
+
+/// `stat`이 알려 주는 것.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Status {
+    pub kind: Kind,
+    /// 권한 비트 (`0o755` 등).
+    pub permissions: u32,
+    pub size: u64,
+    pub links: u64,
+    pub inode: u64,
+    pub device: u64,
+    /// 초와 나노초.
+    pub modified: (i64, u32),
+    pub accessed: (i64, u32),
+    pub changed: (i64, u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Open {
+    pub read: bool,
+    pub write: bool,
+    pub create: bool,
+    /// 이미 있으면 실패한다 (`O_EXCL`).
+    pub exclusive: bool,
+    pub truncate: bool,
+    pub append: bool,
+    /// 디렉터리여야 한다 (`O_DIRECTORY`).
+    pub directory: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whence {
+    Start,
+    Current,
+    End,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ready {
+    pub read: bool,
+    pub write: bool,
+}
+
+/// 열린 파일을 자식 프로세스에게 넘길 때의 모습. 핸들은 자식이 물려받게 따로 복제한 것이고,
+/// 자식을 만든 뒤 [`Host::release`]로 닫는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Passed {
+    /// 프로세스가 물려받은 표준 입출력 (0, 1, 2). 자식도 같은 것을 물려받는다.
+    Standard(u32),
+    Regular {
+        handle: u64,
+        path: String,
+        append: bool,
+    },
+    /// 파이프의 한쪽.
+    Pipe {
+        handle: u64,
+        writer: bool,
+    },
+    Directory {
+        path: String,
+    },
+    /// 번역 계층이 만든 장치 (`/dev/null` 등)와 그 상태.
+    Device {
+        kind: u8,
+        state: u64,
+    },
+    /// 소켓. `domain`, `kind`, `protocol`은 Linux의 번호다.
+    Socket {
+        handle: u64,
+        domain: u32,
+        kind: u32,
+        protocol: u32,
+        /// `socketpair`로 만든 것인가.
+        paired: bool,
+        /// 묶인 경로 (유닉스 소켓). 없으면 빈 글.
+        name: String,
+    },
+}
+
+/// 소켓의 주소.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Address {
+    /// 주소가 없다 (이름 없는 유닉스 소켓, `AF_UNSPEC`).
+    None,
+    V4 {
+        ip: [u8; 4],
+        port: u16,
+    },
+    V6 {
+        ip: [u8; 16],
+        port: u16,
+        flow: u32,
+        scope: u32,
+    },
+    /// 유닉스 소켓의 경로 (Linux식 절대 경로).
+    Path(String),
+}
+
+/// [`Socket::poll`]과 [`Waiter::wait`]가 쓰는 일의 표시. Linux의 `poll` 번호와 같다.
+pub const READABLE: u16 = 0x1;
+pub const WRITABLE: u16 = 0x4;
+pub const FAILED: u16 = 0x8;
+
+/// 소켓 하나. 어느 것도 기다리지 않는다: 당장 할 수 없으면 `EAGAIN`이다(연결은 `EINPROGRESS`).
+/// 선택 사항의 번호는 Linux의 것이다.
+pub trait Socket: Send + Sync {
+    fn bind(&self, address: &Address) -> Result<(), Errno>;
+    /// 연결을 시작한다. 아직 끝나지 않았으면 `EINPROGRESS`(다시 부르면 `EALREADY`)이고, 쓸 수 있게 되면
+    /// 다시 불러 결과를 받는다.
+    fn connect(&self, address: &Address) -> Result<(), Errno>;
+    fn listen(&self, backlog: i32) -> Result<(), Errno>;
+    fn accept(&self) -> Result<(std::sync::Arc<dyn Socket>, Address), Errno>;
+    fn send(&self, bytes: &[u8], to: Option<&Address>) -> Result<usize, Errno>;
+    /// 받는다. `peek`이면 꺼내지 않고 보기만 한다. 보낸 쪽을 모르면 [`Address::None`]이다.
+    fn receive(&self, buffer: &mut [u8], peek: bool) -> Result<(usize, Address), Errno>;
+    /// 한쪽 방향을 닫는다: 0은 받기, 1은 보내기, 2는 둘 다.
+    fn shutdown(&self, how: u32) -> Result<(), Errno>;
+    fn local(&self) -> Result<Address, Errno>;
+    fn peer(&self) -> Result<Address, Errno>;
+    fn option(&self, level: u32, name: u32) -> Result<Vec<u8>, Errno>;
+    fn set_option(&self, level: u32, name: u32, value: &[u8]) -> Result<(), Errno>;
+    /// 지금 할 수 있는 일 ([`READABLE`], [`WRITABLE`], [`FAILED`]).
+    fn poll(&self) -> u16;
+    /// 기다리지 않고 읽을 수 있는 바이트 수.
+    fn pending(&self) -> usize;
+    /// 받기(`sending`이 거짓)나 보내기를 기다릴 가장 긴 시간 (`SO_RCVTIMEO`, `SO_SNDTIMEO`).
+    fn limit(&self, sending: bool) -> Option<std::time::Duration>;
+    /// (도메인, 종류, 프로토콜). Linux의 번호다.
+    fn shape(&self) -> (u32, u32, u32);
+    /// [`Waiter::wait`]에서 이 소켓을 가리키는 값.
+    fn token(&self) -> u64;
+    /// 자식 프로세스에게 넘길 때의 모습.
+    fn pass(&self) -> Result<Passed, Errno>;
+}
+
+/// 서로 이어진 소켓 한 쌍.
+pub type SocketPair = (std::sync::Arc<dyn Socket>, std::sync::Arc<dyn Socket>);
+
+/// 소켓 여럿을 함께 기다리는 길.
+pub trait Waiter: Send + Sync {
+    /// ([`Socket::token`], 기다릴 일) 가운데 하나가 되거나 `limit`이 지날 때까지 기다린다.
+    fn wait(&self, sockets: &[(u64, u16)], limit: std::time::Duration);
+}
+
+/// 만들 자식 프로세스.
+pub struct Spawn<'a> {
+    pub program: Program<'a>,
+    /// 프로그램에게 줄 인자 (프로그램 이름은 빼고).
+    pub arguments: &'a [String],
+    /// 자식의 환경 변수. 없으면 이 프로세스의 것을 물려준다.
+    pub environment: Option<&'a [(String, String)]>,
+    /// 자식의 현재 디렉터리 (Linux식 경로).
+    pub directory: &'a str,
+    /// 자식의 표준 입력, 출력, 오류.
+    pub standard: [Option<&'a Passed>; 3],
+    /// 그 밖에 자식이 물려받을 것들.
+    pub inherit: &'a [Passed],
+    /// 자식을 이 프로세스에 묶는다: 이 프로세스가 어떻게든 끝나면 자식도 끝난다 (`execve`의 대리인).
+    pub tied: bool,
+}
+
+pub enum Program<'a> {
+    /// 이 번역기를 한 번 더 띄운다 (Linux 프로그램 실행, `fork`).
+    Translator,
+    /// Windows 프로그램 (Linux식 경로).
+    Windows(&'a str),
+}
+
+/// 이 프로세스가 만든 자식들. 기다리는 동안 커널을 잡고 있지 않도록 따로 둔다.
+pub trait Children: Send + Sync {
+    /// 끝난 자식 하나를 거둔다: (번호, 종료 코드). `id`가 없으면 아무 자식이나 본다. `block`이면 끝날 때까지
+    /// 기다리고, 아니면 아직 끝난 것이 없을 때 `None`이다. 볼 자식이 없으면 `ECHILD`다.
+    fn reap(&self, id: Option<u32>, block: bool) -> Result<Option<(u32, i32)>, Errno>;
+    /// 자식을 강제로 끝낸다. 종료 코드는 `status`가 된다.
+    fn kill(&self, id: u32, status: i32) -> Result<(), Errno>;
+    fn has(&self, id: u32) -> bool;
+    /// 지금 있는 자식들의 번호.
+    fn all(&self) -> Vec<u32>;
+    /// 자식(`id`가 없으면 아무 자식) 하나가 끝나거나 `limit`이 지날 때까지 기다린다. 거두지는 않는다.
+    fn pause(&self, id: Option<u32>, limit: std::time::Duration);
+    /// 그 자식이 끝나면 `gone`을 종료 코드와 함께 부른다 (다른 스레드에서). 거두지는 않는다.
+    fn watch(&self, id: u32, gone: Box<dyn FnOnce(i32) + Send>);
+}
+
+/// 다른 프로세스에게 신호를 보내는 길.
+pub trait Courier: Send + Sync {
+    /// 그 프로세스가 Linux 프로그램이 아니면(받는 곳이 없으면) `false`다. 신호 0은 받는 곳이 있는지만 본다.
+    fn signal(&self, process: u32, signal: u32) -> bool;
+}
+
+/// 프로세스 밖에서 오는 일.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outside {
+    /// 다른 프로세스가 보낸 신호.
+    Signal { signal: u32, sender: u32 },
+    /// 터미널에서 Ctrl+C.
+    Interrupt,
+    /// 터미널에서 Ctrl+Break.
+    Quit,
+    /// 터미널이 닫혔다.
+    HangUp,
+}
+
+/// 디렉터리의 한 항목.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub kind: Kind,
+    pub inode: u64,
+}
+
+/// 열린 파일 하나.
+pub trait File {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Errno>;
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno>;
+    fn seek(&mut self, offset: i64, whence: Whence) -> Result<u64, Errno>;
+    /// 파일 위치를 바꾸지 않고 `offset`에서 읽는다.
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, Errno>;
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<usize, Errno>;
+    fn status(&mut self) -> Result<Status, Errno>;
+    fn is_terminal(&self) -> bool;
+    /// 지금 읽거나 쓰면 멈추지 않는가 (`poll`). 보통 파일은 언제나 그렇다.
+    fn ready(&mut self) -> Ready {
+        Ready {
+            read: true,
+            write: true,
+        }
+    }
+    /// 읽기와 쓰기가 기다리지 않는가: 당장 할 수 없으면 `EAGAIN`을 주고, 될 때는 [`File::ready`]로 안다.
+    /// 그런 파일은 번역 계층이 기다려 준다.
+    fn polls(&self) -> bool {
+        false
+    }
+    /// 이 파일을 자식 프로세스에게 넘길 때의 모습. 넘길 수 없는 것이면 `EBADF`다.
+    fn pass(&self) -> Result<Passed, Errno>;
+    /// 읽기나 쓰기가 오래 멈춰 있을 수 있는가 (터미널, 파이프). 그런 파일은 다른 스레드를 막지 않게 다룬다.
+    fn may_block(&self) -> bool {
+        false
+    }
+    /// 터미널이면 (줄 수, 칸 수).
+    fn terminal_size(&self) -> Option<(u16, u16)>;
+    /// 디렉터리면 그 안의 항목들 (`.`과 `..` 포함).
+    fn entries(&mut self) -> Result<Vec<Entry>, Errno>;
+    fn truncate(&mut self, length: u64) -> Result<(), Errno>;
+    /// 보통 파일이면 그 파일이 누구인지 알려 주는 수 둘. 어느 이름으로, 어느 프로세스가 열어도 같다.
+    /// 여러 프로세스가 같은 파일을 메모리에 붙여 함께 볼 때 쓴다.
+    fn identity(&self) -> Option<(u64, u64)> {
+        None
+    }
+    /// `[start, start + length)`를 잠근다. 기다리지 않는다: 다른 프로세스가 잠가 두었으면 `EAGAIN`이다.
+    /// 잠금은 읽기와 쓰기를 막지 않는다 (서로 약속으로만 지킨다).
+    fn lock(&mut self, _start: u64, _length: u64, _exclusive: bool) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+    /// [`File::lock`]으로 잠근 범위를 푼다. 잠근 것과 똑같은 범위여야 한다.
+    fn unlock(&mut self, _start: u64, _length: u64) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+}
+
+/// 파이프의 두 끝: (읽는 쪽, 쓰는 쪽).
+pub type Ends = (Box<dyn File + Send>, Box<dyn File + Send>);
+
+/// 손님이 보는 바깥 세상. 경로는 모두 `/`로 시작하는 Linux식 절대 경로다.
+pub trait Host {
+    fn open(
+        &mut self,
+        path: &str,
+        options: Open,
+        permissions: u32,
+    ) -> Result<Box<dyn File + Send>, Errno>;
+    /// 물려받은 표준 입출력 (0, 1, 2).
+    fn standard(&mut self, number: u32) -> Box<dyn File + Send>;
+    fn status(&mut self, path: &str, follow: bool) -> Result<Status, Errno>;
+    fn read_link(&mut self, path: &str) -> Result<String, Errno>;
+    fn unlink(&mut self, path: &str) -> Result<(), Errno>;
+    fn make_directory(&mut self, path: &str, permissions: u32) -> Result<(), Errno>;
+    fn remove_directory(&mut self, path: &str) -> Result<(), Errno>;
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), Errno>;
+    /// `link` 자리에 `target`을 가리키는 심볼릭 링크를 만든다. `target`은 프로그램이 적은 그대로다
+    /// (`/`로 시작하지 않으면 링크가 놓인 디렉터리에서 본 상대 경로다).
+    fn symbolic_link(&mut self, target: &str, link: &str) -> Result<(), Errno>;
+    /// `from`과 같은 파일을 가리키는 이름 `to`를 만든다.
+    fn hard_link(&mut self, from: &str, to: &str) -> Result<(), Errno>;
+    /// 1970년부터의 초와 나노초.
+    fn real_time(&self) -> (i64, u32);
+    /// 멈추지 않고 흐르는 시계.
+    fn monotonic(&self) -> (i64, u32);
+    fn random(&mut self, buffer: &mut [u8]);
+    fn host_name(&self) -> String;
+    /// 쓸 수 있는 CPU의 수.
+    fn processors(&self) -> u32;
+    /// 손님 프로세스를 끝낸다.
+    fn exit(&mut self, status: i32) -> !;
+    /// 파일의 접근 시각과 수정 시각(초와 나노초)을 바꾼다. `None`인 쪽은 그대로 둔다.
+    /// `follow`가 아니면 링크 자체의 시각을 바꾼다.
+    fn set_times(
+        &mut self,
+        _path: &str,
+        _accessed: Option<(i64, u32)>,
+        _modified: Option<(i64, u32)>,
+        _follow: bool,
+    ) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+    /// 이름이 `name`인, 여러 프로세스가 함께 쓰는 신호. 만들 수 없으면 `None`이다.
+    fn shared_signal(&mut self, _name: &str) -> Option<std::sync::Arc<dyn Signal>> {
+        None
+    }
+    /// 파이프를 만든다: (읽는 쪽, 쓰는 쪽).
+    fn pipe(&mut self) -> Result<Ends, Errno>;
+    /// 부모가 넘겨준 파일을 되살린다.
+    fn adopt(&mut self, passed: &Passed) -> Result<Box<dyn File + Send>, Errno>;
+    /// 넘기려고 복제해 둔 핸들을 닫는다.
+    fn release(&mut self, passed: &Passed);
+    /// 자식 프로세스를 만들고 그 번호를 돌려준다. 자식은 [`Host::children`]에 들어간다.
+    fn spawn(&mut self, request: &Spawn<'_>) -> Result<u32, Errno>;
+    fn children(&self) -> std::sync::Arc<dyn Children>;
+    /// 다른 프로세스의 메모리를 읽는다 (부모가 남겨 둔 인계 자료).
+    fn read_foreign(&mut self, process: u32, address: u64, length: usize)
+    -> Result<Vec<u8>, Errno>;
+    /// 다른 프로세스에게 신호를 보내는 길.
+    fn courier(&self) -> std::sync::Arc<dyn Courier>;
+    /// 프로세스 밖에서 오는 일(다른 프로세스가 보낸 신호, 터미널의 Ctrl+C)을 `inbox`로 받기 시작한다.
+    /// `inbox`는 다른 스레드에서 불린다.
+    fn listen(&mut self, inbox: Box<dyn Fn(Outside) + Send + Sync>);
+    /// 새 소켓. 인자는 Linux의 번호다.
+    fn socket(
+        &mut self,
+        _domain: u32,
+        _kind: u32,
+        _protocol: u32,
+    ) -> Result<std::sync::Arc<dyn Socket>, Errno> {
+        Err(Errno::EAFNOSUPPORT)
+    }
+    /// 서로 이어진 소켓 한 쌍 (`socketpair`).
+    fn socket_pair(&mut self, _kind: u32) -> Result<SocketPair, Errno> {
+        Err(Errno::EAFNOSUPPORT)
+    }
+    /// 부모가 넘겨준 소켓을 되살린다.
+    fn adopt_socket(&mut self, _passed: &Passed) -> Result<std::sync::Arc<dyn Socket>, Errno> {
+        Err(Errno::EBADF)
+    }
+    /// 소켓을 기다리는 길.
+    fn waiter(&self) -> Option<std::sync::Arc<dyn Waiter>> {
+        None
+    }
+    /// Linux식 경로가 가리키는 파일이 있는가, 있다면 무엇으로 시작하는가 (앞의 몇 바이트).
+    fn peek(&mut self, path: &str, length: usize) -> Result<Vec<u8>, Errno>;
+}

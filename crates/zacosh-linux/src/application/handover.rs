@@ -1,0 +1,401 @@
+//! 자식 프로세스에게 넘기는 상태: 열린 파일, 신호 처리 방법, 그리고 `fork`라면 주소 공간과 레지스터.
+//!
+//! 부모가 이것을 바이트로 적어 자기 메모리에 두면, 자식이 부모의 메모리에서 읽어 간다.
+
+use crate::domain::port::{Access, Passed, Registers};
+
+pub(crate) struct PassedFile {
+    pub(crate) passed: Passed,
+    /// Linux식 경로 (없으면 빈 글).
+    pub(crate) path: String,
+    pub(crate) flags: u64,
+    /// 디렉터리를 읽던 자리.
+    pub(crate) entry_at: u64,
+}
+
+pub(crate) struct Fork {
+    pub(crate) directory: String,
+    pub(crate) executable: String,
+    pub(crate) heap: (u64, u64),
+    pub(crate) map_ceiling: u64,
+    /// (시작, 끝, 권한).
+    pub(crate) mappings: Vec<(u64, u64, Access)>,
+    /// 그 가운데 여러 프로세스가 함께 보는 것들: (시작, 끝, 권한, 이름).
+    pub(crate) shared: Vec<(u64, u64, Access, String)>,
+    /// 이미 바꿔 써 둔 `syscall` 자리들.
+    pub(crate) sites: Vec<u64>,
+    /// 징검돌을 둔 곳들: (시작, 끝, 다음 자리).
+    pub(crate) stones: Vec<(u64, u64, u64)>,
+    pub(crate) registers: Registers,
+    /// 자식이 자기 번호를 써 둘 주소와, 끝날 때 0을 써 줄 주소 (없으면 0).
+    pub(crate) set_tid: u64,
+    pub(crate) clear_tid: u64,
+    /// 준비가 끝났음을 알릴 파이프(쓰는 쪽)의 핸들.
+    pub(crate) ready: u64,
+}
+
+pub(crate) struct Handover {
+    /// 새 프로그램이 부모로 알 프로세스 (`getppid`).
+    pub(crate) parent: u32,
+    /// 누구로 도는가 (사용자 번호).
+    pub(crate) user: u32,
+    /// 새 파일의 권한에서 뺄 비트 (`umask`).
+    pub(crate) mask: u32,
+    /// (파일 번호, `close_on_exec`, `opened`에서의 자리).
+    pub(crate) files: Vec<(u32, bool, u32)>,
+    pub(crate) opened: Vec<PassedFile>,
+    pub(crate) actions: Vec<[u8; 32]>,
+    pub(crate) blocked: u64,
+    pub(crate) fork: Option<Fork>,
+}
+
+const MAGIC: u64 = 0x7a62_7368_686f_0001;
+
+#[derive(Default)]
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn number(&mut self, value: u64) {
+        self.0.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn text(&mut self, text: &str) {
+        self.number(text.len() as u64);
+        self.0.extend_from_slice(text.as_bytes());
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn number(&mut self) -> Option<u64> {
+        let (head, rest) = self.0.split_first_chunk::<8>()?;
+        self.0 = rest;
+        Some(u64::from_le_bytes(*head))
+    }
+
+    fn count(&mut self) -> Option<usize> {
+        // 남은 바이트보다 많은 항목은 있을 수 없다. 망가진 자료로 메모리를 크게 잡지 않는다.
+        usize::try_from(self.number()?)
+            .ok()
+            .filter(|count| *count <= self.0.len())
+    }
+
+    fn text(&mut self) -> Option<String> {
+        let length = self.count()?;
+        let (head, rest) = self.0.split_at_checked(length)?;
+        self.0 = rest;
+        String::from_utf8(head.to_vec()).ok()
+    }
+}
+
+fn access_bits(access: Access) -> u64 {
+    u64::from(access.read) | u64::from(access.write) << 1 | u64::from(access.execute) << 2
+}
+
+impl Handover {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Writer::default();
+        out.number(MAGIC);
+        out.number(u64::from(self.parent));
+        out.number(u64::from(self.user) | (u64::from(self.mask) << 32));
+        out.number(self.files.len() as u64);
+        for (number, close_on_exec, at) in &self.files {
+            out.number(u64::from(*number));
+            out.number(u64::from(*close_on_exec));
+            out.number(u64::from(*at));
+        }
+        out.number(self.opened.len() as u64);
+        for file in &self.opened {
+            match &file.passed {
+                Passed::Standard(number) => {
+                    out.number(0);
+                    out.number(u64::from(*number));
+                }
+                Passed::Regular {
+                    handle,
+                    path,
+                    append,
+                } => {
+                    out.number(1);
+                    out.number(*handle);
+                    out.text(path);
+                    out.number(u64::from(*append));
+                }
+                Passed::Pipe { handle, writer } => {
+                    out.number(2);
+                    out.number(*handle);
+                    out.number(u64::from(*writer));
+                }
+                Passed::Directory { path } => {
+                    out.number(3);
+                    out.text(path);
+                }
+                Passed::Device { kind, state } => {
+                    out.number(4);
+                    out.number(u64::from(*kind));
+                    out.number(*state);
+                }
+                Passed::Socket {
+                    handle,
+                    domain,
+                    kind,
+                    protocol,
+                    paired,
+                    name,
+                } => {
+                    out.number(5);
+                    out.number(*handle);
+                    out.number(u64::from(*domain));
+                    out.number(u64::from(*kind));
+                    out.number(u64::from(*protocol));
+                    out.number(u64::from(*paired));
+                    out.text(name);
+                }
+            }
+            out.text(&file.path);
+            out.number(file.flags);
+            out.number(file.entry_at);
+        }
+        out.number(self.actions.len() as u64);
+        for action in &self.actions {
+            out.0.extend_from_slice(action);
+        }
+        out.number(self.blocked);
+        match &self.fork {
+            None => out.number(0),
+            Some(fork) => {
+                out.number(1);
+                out.text(&fork.directory);
+                out.text(&fork.executable);
+                out.number(fork.heap.0);
+                out.number(fork.heap.1);
+                out.number(fork.map_ceiling);
+                out.number(fork.mappings.len() as u64);
+                for (start, end, access) in &fork.mappings {
+                    out.number(*start);
+                    out.number(*end);
+                    out.number(access_bits(*access));
+                }
+                out.number(fork.shared.len() as u64);
+                for (start, end, access, name) in &fork.shared {
+                    out.number(*start);
+                    out.number(*end);
+                    out.number(access_bits(*access));
+                    out.text(name);
+                }
+                out.number(fork.sites.len() as u64);
+                for site in &fork.sites {
+                    out.number(*site);
+                }
+                out.number(fork.stones.len() as u64);
+                for (start, end, next) in &fork.stones {
+                    out.number(*start);
+                    out.number(*end);
+                    out.number(*next);
+                }
+                for register in fork.registers.general {
+                    out.number(register);
+                }
+                out.number(fork.registers.resume);
+                out.number(fork.registers.fs_base);
+                out.number(fork.set_tid);
+                out.number(fork.clear_tid);
+                out.number(fork.ready);
+            }
+        }
+        out.0
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut input = Reader(bytes);
+        if input.number()? != MAGIC {
+            return None;
+        }
+        let parent = input.number()? as u32;
+        let packed = input.number()?;
+        let (user, mask) = (packed as u32, (packed >> 32) as u32 & 0o777);
+        let mut files = Vec::new();
+        for _ in 0..input.count()? {
+            files.push((
+                input.number()? as u32,
+                input.number()? != 0,
+                input.number()? as u32,
+            ));
+        }
+        let mut opened = Vec::new();
+        for _ in 0..input.count()? {
+            let passed = match input.number()? {
+                0 => Passed::Standard(input.number()? as u32),
+                1 => Passed::Regular {
+                    handle: input.number()?,
+                    path: input.text()?,
+                    append: input.number()? != 0,
+                },
+                2 => Passed::Pipe {
+                    handle: input.number()?,
+                    writer: input.number()? != 0,
+                },
+                3 => Passed::Directory {
+                    path: input.text()?,
+                },
+                4 => Passed::Device {
+                    kind: input.number()? as u8,
+                    state: input.number()?,
+                },
+                5 => Passed::Socket {
+                    handle: input.number()?,
+                    domain: input.number()? as u32,
+                    kind: input.number()? as u32,
+                    protocol: input.number()? as u32,
+                    paired: input.number()? != 0,
+                    name: input.text()?,
+                },
+                _ => return None,
+            };
+            opened.push(PassedFile {
+                passed,
+                path: input.text()?,
+                flags: input.number()?,
+                entry_at: input.number()?,
+            });
+        }
+        let mut actions = Vec::new();
+        for _ in 0..input.count()? {
+            let (head, rest) = input.0.split_first_chunk::<32>()?;
+            input.0 = rest;
+            actions.push(*head);
+        }
+        let blocked = input.number()?;
+        let fork = match input.number()? {
+            0 => None,
+            _ => {
+                let directory = input.text()?;
+                let executable = input.text()?;
+                let heap = (input.number()?, input.number()?);
+                let map_ceiling = input.number()?;
+                let mut mappings = Vec::new();
+                for _ in 0..input.count()? {
+                    let (start, end) = (input.number()?, input.number()?);
+                    mappings.push((start, end, Access::from_bits(input.number()?)));
+                }
+                let mut shared = Vec::new();
+                for _ in 0..input.count()? {
+                    let (start, end) = (input.number()?, input.number()?);
+                    let access = Access::from_bits(input.number()?);
+                    shared.push((start, end, access, input.text()?));
+                }
+                let mut sites = Vec::new();
+                for _ in 0..input.count()? {
+                    sites.push(input.number()?);
+                }
+                let mut stones = Vec::new();
+                for _ in 0..input.count()? {
+                    stones.push((input.number()?, input.number()?, input.number()?));
+                }
+                let mut general = [0; 16];
+                for register in &mut general {
+                    *register = input.number()?;
+                }
+                Some(Fork {
+                    directory,
+                    executable,
+                    heap,
+                    map_ceiling,
+                    mappings,
+                    shared,
+                    sites,
+                    stones,
+                    registers: Registers {
+                        general,
+                        resume: input.number()?,
+                        fs_base: input.number()?,
+                    },
+                    set_tid: input.number()?,
+                    clear_tid: input.number()?,
+                    ready: input.number()?,
+                })
+            }
+        };
+        Some(Self {
+            parent,
+            user,
+            mask,
+            files,
+            opened,
+            actions,
+            blocked,
+            fork,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_handover_survives_the_trip() {
+        let handover = Handover {
+            parent: 77,
+            user: 0,
+            mask: 0o022,
+            files: vec![(0, false, 0), (5, true, 1), (9, false, 1)],
+            opened: vec![
+                PassedFile {
+                    passed: Passed::Standard(0),
+                    path: String::new(),
+                    flags: 0,
+                    entry_at: 0,
+                },
+                PassedFile {
+                    passed: Passed::Regular {
+                        handle: 0x1a4,
+                        path: "C:/tmp/한글.txt".to_string(),
+                        append: true,
+                    },
+                    path: "/tmp/한글.txt".to_string(),
+                    flags: 0x401,
+                    entry_at: 3,
+                },
+            ],
+            actions: vec![[7; 32]; 3],
+            blocked: 0x4000,
+            fork: Some(Fork {
+                directory: "/home/user".to_string(),
+                executable: "/usr/bin/python3".to_string(),
+                heap: (0x1000, 0x3000),
+                map_ceiling: 0x7e00_0000_0000,
+                mappings: vec![
+                    (0x1000, 0x2000, Access::READ_WRITE),
+                    (0x8000, 0x9000, Access::NONE),
+                ],
+                shared: vec![(0x1000, 0x2000, Access::READ_WRITE, "anon-7-1".to_string())],
+                sites: vec![0x1234, 0x5678],
+                stones: vec![(0x9000, 0xa000, 0x9040)],
+                registers: Registers {
+                    general: [3; 16],
+                    resume: 0x4010,
+                    fs_base: 0x7000,
+                },
+                set_tid: 0x10,
+                clear_tid: 0x18,
+                ready: 0x2b0,
+            }),
+        };
+        let bytes = handover.encode();
+        let back = Handover::decode(&bytes).unwrap();
+        assert_eq!(back.encode(), bytes);
+        assert_eq!(back.fork.as_ref().unwrap().shared[0].3, "anon-7-1");
+        assert_eq!(back.files, handover.files);
+        assert_eq!(back.opened[1].passed, handover.opened[1].passed);
+        assert_eq!(back.fork.as_ref().unwrap().mappings[1].2, Access::NONE);
+        // 잘린 자료와 엉뚱한 자료는 받지 않는다.
+        for length in [0, 7, 8, 40, bytes.len() - 1] {
+            assert!(Handover::decode(&bytes[..length]).is_none(), "{length}");
+        }
+        let mut wrong = bytes.clone();
+        wrong[0] ^= 1;
+        assert!(Handover::decode(&wrong).is_none());
+    }
+}

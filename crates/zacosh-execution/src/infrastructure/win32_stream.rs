@@ -1,0 +1,350 @@
+//! `Stream`과 `Streams` 포트의 구현: Windows 핸들로 열린 파일, 파이프, 콘솔.
+
+use std::any::Any;
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::windows::io::{AsHandle, BorrowedHandle, OwnedHandle};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::domain::port::{Descriptor, OpenMode, Stream, Streams};
+
+/// 쉘 프로세스가 물려받은 콘솔의 어느 쪽인가.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Console {
+    Input,
+    Output,
+    Error,
+}
+
+/// Windows 핸들 하나를 가진 스트림.
+pub struct Win32Stream {
+    /// 자식 프로세스에 넘길 핸들. 파일과 파이프는 여기로 읽고 쓴다.
+    file: File,
+    /// 콘솔이면 읽고 쓰기는 표준 라이브러리의 표준 스트림을 거친다.
+    /// 콘솔은 UTF-16으로 읽고 써야 한글 같은 글자가 깨지지 않는데, 그 변환을 표준 라이브러리가 해 준다.
+    console: Option<Console>,
+}
+
+/// 콘솔에서 읽어 두고 아직 주지 않은 입력. 콘솔 입력은 프로세스에 하나라서 스트림들이 함께 쓴다.
+struct ConsoleInput {
+    /// UTF-8로 바꾼 바이트들.
+    bytes: VecDeque<u8>,
+    /// 버퍼 끝에서 잘린 대리 쌍의 앞쪽.
+    high: Option<u16>,
+}
+
+static CONSOLE_INPUT: Mutex<ConsoleInput> = Mutex::new(ConsoleInput {
+    bytes: VecDeque::new(),
+    high: None,
+});
+
+/// 콘솔에서 Ctrl+Z로 시작하는 줄은 입력의 끝이다.
+const CONTROL_Z: u16 = 0x1A;
+/// Ctrl+D. 친 것이 없으면 입력의 끝이고, 있으면 Enter 없이 그때까지 친 것을 넘긴다.
+const CONTROL_D: u16 = 0x04;
+
+impl Win32Stream {
+    /// 콘솔에서 읽는다. 기다리는 중에 Ctrl+C가 눌려 읽지 못했으면 `None`이다.
+    ///
+    /// 콘솔은 UTF-16으로 읽어야 한글 같은 글자가 깨지지 않는다. 줄 끝의 CRLF는 LF로 바꾼다.
+    fn read_console(&self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+        let mut input = CONSOLE_INPUT.lock().expect("잠금이 오염되지 않는다");
+        if input.bytes.is_empty() && !buffer.is_empty() {
+            let mut units = [0u16; 4096];
+            let Some(count) = zacosh_win32::console::read_line(self.file.as_handle(), &mut units)
+                .map_err(io::Error::from)?
+            else {
+                return Ok(None);
+            };
+            let mut text: Vec<u16> = input.high.take().into_iter().collect();
+            if units[..count].first() == Some(&CONTROL_Z) {
+                return Ok(Some(0));
+            }
+            text.extend_from_slice(&units[..count]);
+            if text.last() == Some(&CONTROL_D) {
+                text.pop();
+                if text.is_empty() {
+                    return Ok(Some(0));
+                }
+            }
+            if text
+                .last()
+                .is_some_and(|unit| (0xD800..0xDC00).contains(unit))
+            {
+                input.high = text.pop();
+            }
+            let text = String::from_utf16_lossy(&text).replace("\r\n", "\n");
+            input.bytes.extend(text.as_bytes());
+        }
+        let count = buffer.len().min(input.bytes.len());
+        for (slot, byte) in buffer.iter_mut().zip(input.bytes.drain(..count)) {
+            *slot = byte;
+        }
+        Ok(Some(count))
+    }
+
+    pub fn from_file(file: File) -> Descriptor {
+        Arc::new(Self {
+            file,
+            console: None,
+        })
+    }
+
+    /// 자식 프로세스에 물려줄 핸들.
+    pub fn handle(&self) -> BorrowedHandle<'_> {
+        self.file.as_handle()
+    }
+
+    pub fn pipe() -> io::Result<(Descriptor, Descriptor)> {
+        let (reader, writer) = io::pipe()?;
+        Ok((
+            Self::from_file(File::from(OwnedHandle::from(reader))),
+            Self::from_file(File::from(OwnedHandle::from(writer))),
+        ))
+    }
+}
+
+/// 쉘 프로세스의 표준 입력, 표준 출력, 표준 오류.
+///
+/// 표준 핸들이 없는 프로세스(창 없는 부모가 띄운 경우 등)에서는 그 자리를 `NUL` 장치로 채운다.
+pub fn standard_streams() -> io::Result<[Descriptor; 3]> {
+    fn stream<T: AsHandle + IsTerminal>(standard: &T, console: Console) -> io::Result<Descriptor> {
+        match standard.as_handle().try_clone_to_owned() {
+            Ok(handle) => Ok(Arc::new(Win32Stream {
+                file: File::from(handle),
+                console: standard.is_terminal().then_some(console),
+            })),
+            Err(_) => Ok(Win32Stream::from_file(
+                OpenOptions::new().read(true).write(true).open("NUL")?,
+            )),
+        }
+    }
+    Ok([
+        stream(&io::stdin(), Console::Input)?,
+        stream(&io::stdout(), Console::Output)?,
+        stream(&io::stderr(), Console::Error)?,
+    ])
+}
+
+impl Stream for Win32Stream {
+    fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self.console {
+            Some(Console::Input) => loop {
+                // Ctrl+C로 끊긴 읽기는 다시 한다. 그만둘지는 `read_unless`를 쓰는 쪽이 정한다.
+                if let Some(count) = self.read_console(buffer)? {
+                    return Ok(count);
+                }
+            },
+            _ => (&self.file).read(buffer),
+        }
+    }
+
+    fn read_unless(
+        &self,
+        buffer: &mut [u8],
+        stopped: &dyn Fn() -> bool,
+    ) -> io::Result<Option<usize>> {
+        if self.console != Some(Console::Input) {
+            return self.read(buffer).map(Some);
+        }
+        loop {
+            if stopped() {
+                return Ok(None);
+            }
+            if let Some(count) = self.read_console(buffer)? {
+                return Ok(Some(count));
+            }
+            // Ctrl+C로 읽기가 끊겼다. 신호는 다른 스레드가 적으므로 조금 기다려 본다.
+            let waited = Instant::now();
+            while !stopped() && waited.elapsed() < Duration::from_millis(200) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        // 콘솔에는 한 번에 다 쓰고 바로 내보낸다. 자식 프로세스의 출력과 순서가 뒤섞이지 않아야 한다.
+        match self.console {
+            Some(Console::Output) => {
+                let mut output = io::stdout().lock();
+                output.write_all(bytes)?;
+                output.flush()?;
+                Ok(bytes.len())
+            }
+            Some(Console::Error) => {
+                let mut output = io::stderr().lock();
+                output.write_all(bytes)?;
+                output.flush()?;
+                Ok(bytes.len())
+            }
+            _ => (&self.file).write(bytes),
+        }
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.console.is_some() || self.file.is_terminal()
+    }
+
+    fn read_before(&self, buffer: &mut [u8], deadline: Instant) -> io::Result<Option<usize>> {
+        // 읽기는 다른 스레드에 맡기고, 제때 오지 않으면 그 스레드의 읽기를 그만두게 한다.
+        let file = match self.console {
+            Some(Console::Input) => None,
+            _ => Some(self.file.try_clone()?),
+        };
+        let length = buffer.len();
+        let (sender, receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut bytes = vec![0u8; length];
+            let read = match &file {
+                None => Err(io::Error::other("콘솔은 글자 단위로 기다려 읽는다")),
+                Some(file) => (&*file).read(&mut bytes),
+            };
+            let _ = sender.send(read.map(|count| {
+                bytes.truncate(count);
+                bytes
+            }));
+        });
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let received = match receiver.recv_timeout(wait) {
+            Ok(received) => Some(received),
+            Err(_) => loop {
+                // 읽기에 들어가기 전일 수도 있으니 끝날 때까지 거듭 그만두게 한다.
+                zacosh_win32::io::cancel_synchronous(worker.as_handle());
+                match receiver.recv_timeout(Duration::from_millis(5)) {
+                    // 마침 그 사이에 읽은 것이 있으면 버리지 않는다.
+                    Ok(Ok(bytes)) if !bytes.is_empty() => break Some(Ok(bytes)),
+                    Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            },
+        };
+        match received {
+            None => Ok(None),
+            Some(result) => {
+                let bytes = result?;
+                buffer[..bytes.len()].copy_from_slice(&bytes);
+                Ok(Some(bytes.len()))
+            }
+        }
+    }
+
+    fn read_character(&self, timeout: Duration) -> Option<io::Result<Option<char>>> {
+        (self.console == Some(Console::Input)).then(|| {
+            zacosh_win32::console::read_character(self.file.as_handle(), timeout)
+                .map_err(io::Error::from)
+        })
+    }
+
+    fn adjust_input(&self, echo: bool, line: bool) -> Option<u32> {
+        zacosh_win32::console::adjust_input(self.file.as_handle(), echo, line).ok()
+    }
+
+    fn restore_input(&self, saved: u32) {
+        let _ = zacosh_win32::console::restore_input(self.file.as_handle(), saved);
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Win32Streams;
+
+impl Streams for Win32Streams {
+    fn open(&self, path: &str, mode: OpenMode) -> io::Result<Descriptor> {
+        if matches!(path, "/dev/zero" | "/dev/urandom" | "/dev/random") {
+            return endless(path != "/dev/zero");
+        }
+        let mut options = OpenOptions::new();
+        match mode {
+            OpenMode::Read => options.read(true),
+            OpenMode::Truncate => options.write(true).create(true).truncate(true),
+            OpenMode::Append => options.append(true).create(true),
+            OpenMode::ReadWrite => options.read(true).write(true).create(true),
+        };
+        // 쉘이 주는 경로는 가상 경로다.
+        let path = zacosh_kernel::domain::vpath::mounts().to_windows(path);
+        Ok(Win32Stream::from_file(options.open(path)?))
+    }
+
+    fn pipe(&self) -> io::Result<(Descriptor, Descriptor)> {
+        Win32Stream::pipe()
+    }
+}
+
+/// 끝없이 나오는 장치(`/dev/zero`, `/dev/urandom`)를 읽는 쪽.
+///
+/// Windows에는 이런 장치가 없다. 파이프를 만들고 스레드가 채운다. 읽는 쪽이 모두 닫히면 쓰기가
+/// 실패하고 스레드가 끝난다.
+fn endless(random: bool) -> io::Result<Descriptor> {
+    let (reader, writer) = Win32Stream::pipe()?;
+    std::thread::Builder::new()
+        .name("device".to_string())
+        .spawn(move || {
+            let mut block = vec![0u8; 64 * 1024];
+            loop {
+                if random && !zacosh_win32::random::fill(&mut block) {
+                    break;
+                }
+                if crate::domain::port::write_all(&*writer, &block).is_err() {
+                    break;
+                }
+            }
+        })?;
+    Ok(reader)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::port::{read_to_end, write_all};
+
+    #[test]
+    fn endless_devices_give_as_much_as_is_read() {
+        use crate::domain::port::{OpenMode, Streams};
+        let zero = Win32Streams.open("/dev/zero", OpenMode::Read).unwrap();
+        let mut buffer = [1u8; 100];
+        assert_eq!(zero.read(&mut buffer).unwrap(), 100);
+        assert_eq!(buffer, [0u8; 100]);
+        let random = Win32Streams.open("/dev/urandom", OpenMode::Read).unwrap();
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        random.read(&mut a).unwrap();
+        random.read(&mut b).unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_pipe_carries_bytes_and_ends_when_the_writer_is_dropped() {
+        let (reader, writer) = Win32Stream::pipe().unwrap();
+        write_all(&*writer, "한글 bytes".as_bytes()).unwrap();
+        drop(writer);
+        assert_eq!(read_to_end(&*reader).unwrap(), "한글 bytes".as_bytes());
+    }
+
+    #[test]
+    fn files_open_in_each_mode() {
+        let path = std::env::temp_dir().join(format!("zacosh-stream-test-{}", std::process::id()));
+        let path = path.to_string_lossy().replace('\\', "/");
+        let streams = Win32Streams;
+        write_all(&*streams.open(&path, OpenMode::Truncate).unwrap(), b"one\n").unwrap();
+        write_all(&*streams.open(&path, OpenMode::Append).unwrap(), b"two\n").unwrap();
+        let read = read_to_end(&*streams.open(&path, OpenMode::Read).unwrap()).unwrap();
+        assert_eq!(read, b"one\ntwo\n");
+        write_all(&*streams.open(&path, OpenMode::Truncate).unwrap(), b"x").unwrap();
+        let read = read_to_end(&*streams.open(&path, OpenMode::ReadWrite).unwrap()).unwrap();
+        assert_eq!(read, b"x");
+        std::fs::remove_file(&path).unwrap();
+        assert!(streams.open(&path, OpenMode::Read).is_err());
+        // 장치 이름
+        let null = streams.open("NUL", OpenMode::Truncate).unwrap();
+        write_all(&*null, b"discarded").unwrap();
+        assert_eq!(
+            read_to_end(&*streams.open("NUL", OpenMode::Read).unwrap()).unwrap(),
+            b""
+        );
+    }
+}

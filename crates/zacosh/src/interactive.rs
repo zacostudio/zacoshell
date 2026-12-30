@@ -1,0 +1,200 @@
+//! 대화형 쉘: 줄 편집기(`zacosh-interactive`)가 읽은 줄을 실행 컨텍스트(`zacosh-execution`)의 세션에 넘긴다.
+//!
+//! 두 컨텍스트는 서로를 모른다. 여기서 잇는다: 히스토리는 편집기의 것을 `history` 내장 명령에 보여 주고,
+//! 완성 후보는 세션에게 물어 편집기에 준다.
+
+use std::io;
+use std::sync::{Mutex, MutexGuard};
+
+use zacosh_execution::application::{Completion, Fed, HistoryLog, Session};
+use zacosh_interactive::application::{
+    Candidate, CandidateSource, History, HistoryControl, HistoryStore, Read, Terminal, read_line,
+};
+use zacosh_interactive::infrastructure::history_file::HistoryFile;
+use zacosh_interactive::infrastructure::win32_terminal::{self, Win32Terminal};
+use zacosh_kernel::domain::ExitStatus;
+
+/// `HISTFILE`의 기본값. 홈 디렉터리 아래에 둔다.
+const DEFAULT_HISTORY_FILE: &str = ".bash_history";
+
+/// 이 프로세스의 명령 히스토리. 줄 편집기가 채우고 `history` 내장 명령이 들여다본다.
+pub struct SharedHistory(Mutex<History>);
+
+/// 프로세스에 하나뿐인 히스토리.
+pub static HISTORY: SharedHistory = SharedHistory(Mutex::new(History::new(History::DEFAULT_LIMIT)));
+
+impl SharedHistory {
+    fn lock(&self) -> MutexGuard<'_, History> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl HistoryLog for SharedHistory {
+    fn entries(&self) -> Vec<String> {
+        self.lock().entries().to_vec()
+    }
+
+    fn clear(&self) {
+        self.lock().clear();
+    }
+
+    fn delete(&self, index: usize) -> bool {
+        self.lock().remove(index)
+    }
+
+    fn add(&self, line: &str) {
+        self.lock().add(line, HistoryControl::default());
+    }
+
+    fn read_file(&self, path: &str) -> io::Result<()> {
+        let text = HistoryFile.read(path)?;
+        self.lock().load(&text);
+        Ok(())
+    }
+
+    fn write_file(&self, path: &str) -> io::Result<()> {
+        let text = self.lock().dump(usize::MAX);
+        HistoryFile.write(path, &text)
+    }
+}
+
+/// 세션이 아는 것(명령 이름, 변수, 파일)으로 완성 후보를 댄다.
+struct SessionCandidates<'a>(&'a Session);
+
+impl CandidateSource for SessionCandidates<'_> {
+    fn candidates(&self, word: &str, command: bool) -> Vec<Candidate> {
+        self.0
+            .completions(word, command)
+            .into_iter()
+            .map(|completion| {
+                let Completion {
+                    replacement,
+                    display,
+                    open,
+                } = completion;
+                Candidate {
+                    replacement,
+                    display,
+                    open,
+                }
+            })
+            .collect()
+    }
+}
+
+/// 수로 된 변수의 값 (`HISTSIZE`).
+fn number(session: &Session, name: &str) -> Option<usize> {
+    session.variable(name)?.trim().parse().ok()
+}
+
+/// 히스토리 파일의 경로를 정한다. `HISTFILE`이 없으면 기본값을 넣어 둔다.
+fn history_file(session: &mut Session) -> Option<String> {
+    if session.variable("HISTFILE").is_none() {
+        let home = session.variable("HOME").filter(|home| !home.is_empty())?;
+        session.set_variable(
+            "HISTFILE",
+            format!("{}/{DEFAULT_HISTORY_FILE}", home.trim_end_matches('/')),
+        );
+    }
+    session.variable("HISTFILE").filter(|file| !file.is_empty())
+}
+
+/// 히스토리를 파일에 쓴다. `HISTFILE`은 세션 중에 바뀌었을 수 있으니 다시 읽는다.
+fn save_history(session: &Session) {
+    let Some(file) = session.variable("HISTFILE").filter(|file| !file.is_empty()) else {
+        return;
+    };
+    let limit = number(session, "HISTFILESIZE")
+        .or_else(|| number(session, "HISTSIZE"))
+        .unwrap_or(History::DEFAULT_LIMIT);
+    let text = HISTORY.lock().dump(limit);
+    // 쓰지 못해도(읽기 전용 홈 등) 쉘을 끝내는 데는 지장이 없다.
+    let _ = HistoryFile.write(&file, &text);
+}
+
+/// 대화형 세션을 끝까지 돌린다.
+///
+/// 표준 입력과 표준 오류가 콘솔이면 줄 편집기를 쓰고, 아니면(`zacosh -i < 파일`) 표준 입력에서 줄을 읽는다.
+pub fn run(mut session: Session) -> ExitStatus {
+    if !(session.is_terminal(0) && session.is_terminal(2)) {
+        return session.run_plain();
+    }
+    let Ok(mut terminal) = Win32Terminal::open() else {
+        return session.run_plain();
+    };
+    terminal.enable_virtual_terminal();
+    win32_terminal::accept_interrupts();
+
+    if let Some(limit) = number(&session, "HISTSIZE") {
+        HISTORY.lock().set_limit(limit);
+    }
+    if let Some(file) = history_file(&mut session)
+        && let Ok(text) = HistoryFile.read(&file)
+    {
+        HISTORY.lock().load(&text);
+    }
+
+    // 여러 줄에 걸친 명령은 히스토리에 한 항목으로 넣는다.
+    let mut entry = String::new();
+    let mut recorded = false;
+    loop {
+        for line in session.notifications() {
+            let _ = terminal.write(&format!("{line}\r\n"));
+        }
+        // 편집하는 동안 `history` 내장 명령이 돌 일은 없지만, 잠금을 쥔 채 키를 기다리지 않게 사본을 쓴다.
+        let snapshot = HISTORY.lock().clone();
+        let prompt = session.prompt(snapshot.len() + 1);
+        let read = read_line(
+            &mut terminal,
+            &prompt,
+            &snapshot,
+            &SessionCandidates(&session),
+        );
+        match read {
+            Ok(Read::Line(line)) => {
+                // 실행하기 전에 히스토리에 넣는다. `history` 명령이 자기 자신도 보여야 한다.
+                if entry.is_empty() {
+                    entry.push_str(&line);
+                    let control =
+                        HistoryControl::parse(&session.variable("HISTCONTROL").unwrap_or_default());
+                    if let Some(limit) = number(&session, "HISTSIZE") {
+                        HISTORY.lock().set_limit(limit);
+                    }
+                    recorded = HISTORY.lock().add(&entry, control);
+                } else {
+                    entry.push('\n');
+                    entry.push_str(&line);
+                    if recorded {
+                        HISTORY.lock().replace_last(&entry);
+                    }
+                }
+                let fed = session.feed(&line);
+                if fed == Fed::Incomplete {
+                    continue;
+                }
+                entry.clear();
+                if let Fed::Exit(status) = fed {
+                    let _ = terminal.write("exit\r\n");
+                    save_history(&session);
+                    return session.finish(Some(status));
+                }
+            }
+            Ok(Read::Interrupted) => {
+                entry.clear();
+                session.discard();
+            }
+            Ok(Read::Eof) if session.is_continuing() => {
+                // 명령을 쓰다 만 채로 입력을 끝냈다. bash처럼 구문 오류로 알리고 계속한다.
+                entry.clear();
+                session.end_of_input();
+            }
+            Ok(Read::Eof) | Err(_) => {
+                let _ = terminal.write("exit\r\n");
+                save_history(&session);
+                return session.finish(None);
+            }
+        }
+    }
+}

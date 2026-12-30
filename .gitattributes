@@ -1,0 +1,7 @@
+# 스펙과 소스는 어디서 체크아웃해도 LF다. 줄 끝이 바뀌면 스펙의 기대 출력이 어긋난다.
+* text=auto eol=lf
+*.exe binary
+*.elf binary
+*.zst binary
+*.gz binary
+*.ico binary

@@ -1,0 +1,411 @@
+# ZacoShell 도구와 GNU 도구의 차이
+
+[English](tool-differences.md) | **한국어** | [日本語](tool-differences.ja.md)
+
+갱신: 2026-12-27
+
+zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르게 동작하는 곳을 모은 문서다. 여기 없는 동작은 GNU와 같아야 한다. 다르면 버그다.
+
+## 조사한 방법
+
+- 같은 스크립트를 zacosh와 Git for Windows의 bash(GNU coreutils 8.32)에서 실행해 표준 출력, 표준 오류, 종료 상태를 줄 단위로 견줬다.
+- `ls`는 터미널일 때와 아닐 때 출력이 달라서, 가상 콘솔에 두 프로그램을 띄워 화면을 견줬다(옵션 조합 24가지).
+- Git for Windows의 도구는 MSYS 위에서 돌기 때문에 Linux와 다른 곳이 있다. 그런 곳에서는 Linux 쪽을 따랐고 아래 "Git Bash와 다른 곳"에 적었다.
+- `rev`는 Git for Windows에 없어서 util-linux의 문서를 기준으로 했다.
+
+## 모든 도구에 공통인 차이
+
+| 항목 | GNU (Linux) | zacosh | 까닭 |
+|---|---|---|---|
+| 글자 순서 | 로캘의 순서 (`en_US.UTF-8`이면 `a A b B`) | 언제나 바이트 순서 (`LC_ALL=C`와 같다: `A B a b`) | 로캘 데이터가 없다. `sort`, `ls`, `comm`, `join`, `uniq`에 해당한다 |
+| 메시지의 따옴표 | UTF-8 로캘에서는 굽은 따옴표 `‘이름’` | 곧은 따옴표 `'이름'` | C 로캘의 GNU와 같다 |
+| 메시지의 언어 | 로캘을 따른다 | 영어 | 번역 데이터가 없다 |
+| 경로 | 실제 디렉터리 구조 | Linux처럼 보이는 가상 경로다(`/home/사용자`, `/tmp`, `/c/…`). `C:/…`와 `\`로 쓴 경로도 받는다 | Windows의 폴더에 이어 붙인 것이다. 배치는 `docs/user-guide.md`에 있다 |
+| 루트 `/`의 내용 | 실제 디렉터리 | 드라이브(`c`, `d`), `home`, `tmp`, `bin`, `usr`, `dev`, `mnt`와 zacosh 루트 폴더의 내용 | 가상 폴더다 |
+| 파일 이름의 대소문자 | 가린다 | 가리지 않는다. 다만 `rpm`과 `dnf`가 쉘의 루트 안에 만든 디렉터리에서는 가린다 | Windows 파일 시스템. 패키지에는 대소문자만 다른 이름이 들어 있다 |
+| 권한, 소유자 | 파일마다 적힌 권한 비트와 소유자 | 소유자는 경로로 정한다(시스템 폴더는 `root`, 홈과 드라이브는 사용자). 권한 비트는 읽기 전용 속성과 실행 파일 여부로 근사 | Windows에 없는 정보. 아래 "사용자와 권한, sudo" 절 |
+| 장치 파일 | `/dev` 아래의 실제 장치 | `/dev/null`, `/dev/tty`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`, `/dev/zero`, `/dev/urandom`, `/dev/random`만 있다. 읽고 쓸 수 있지만 `ls -l /dev/zero`처럼 파일 정보를 묻는 것은 안 된다 | Windows에 없는 것을 쉘이 흉내 낸다 |
+| 아주 긴 줄 | 메모리가 되는 데까지 | 한 줄이 2GiB를 넘으면 `Cannot allocate memory`로 끝난다 | 도구가 쉘 안에서 돌기 때문에 메모리가 바닥나면 쉘도 끝난다. `docs/tool-audit.md` 참고 |
+| 콘솔에서 입력의 끝 | Ctrl+D | Ctrl+D, 그리고 줄 맨 앞의 Ctrl+Z와 Enter | Windows 방식도 받는다 |
+
+## 도구별 차이
+
+### ls
+
+| 항목 | GNU (Linux) | zacosh |
+|---|---|---|
+| `-l`의 권한 | 실제 권한 비트 | 읽기 전용이면 `w` 없음. 디렉터리, `PATHEXT`의 확장자, `#!`로 시작하는 파일에 `x` |
+| `-l`의 링크 수 | 실제 수 | 언제나 1 |
+| `-l`의 소유자와 그룹 | 실제 이름 | 둘 다 `USERNAME`. `-n`이면 1000 |
+| `total`, `-s`의 블록 수 | 파일 시스템이 알려 주는 값 | NTFS가 잡아 둔 크기. 아주 작은 파일은 1, 디렉터리는 0 (Git Bash와 같다) |
+| `-Z`, `--author`, `--block-size`, `-D`, `--hyperlink` | 있음 | 없음 |
+| `-i` | 아이노드 번호 | 경로에서 지어낸 번호 (`stat -c %i`와 같은 규칙). 같은 파일이면 같은 번호다 |
+| `--sort=width`, `--zero` (coreutils 9) | 있음 | 없음 |
+| 색 | `LS_COLORS`의 모든 종류 | `di` `ln` `ex` `fi` `or`와 `*.확장자`. 파이프, 소켓, 장치, setuid 등의 색은 없다(그런 파일이 없다) |
+| 이름에 든 탭, 줄바꿈 | 따옴표로 적는다 | 같다. 다만 Windows에는 그런 이름의 파일이 없다 |
+
+터미널에 쓸 때의 단 배치, 이름의 따옴표(`'sp ace'`, `"it's"`)와 줄 맞춤 공백, 탭을 쓰는 단 사이 띄우기, 색 코드는 GNU와 같다.
+
+### cp, mv, rm, ln, mkdir, rmdir, touch
+
+| 도구 | 항목 | GNU (Linux) | zacosh |
+|---|---|---|---|
+| `cp` | 자기 안으로 복사 (`cp -r d d/x`) | 8.32는 `d/x`를 만든 뒤 실패 | 아무것도 만들지 않고 실패 |
+| `cp`, `mv` | 대상 오류 문구 | 8.32: `target 'x' is not a directory` | 9 이후: `target 'x': No such file or directory` |
+| `cp` | `-p`가 보존하는 것 | 권한, 소유자, 시각 | 속성과 시각 |
+| `cp` | `--sparse`, `--reflink`, `-x`, `-Z` | 있음 | 없음 |
+| `rm` | 읽기 전용 파일 | 터미널이면 묻고 지운다 | 같다. 지울 때 읽기 전용 속성을 먼저 푼다 (Windows는 그 속성이 있으면 지우지 못한다) |
+| `rm` | 열려 있는 파일 | 지운다 | `Device or resource busy`로 실패 (Windows가 막는다) |
+| `mv` | 대소문자만 다른 이름 | 다른 파일이다 | 이름을 바꾼다 |
+| `ln -s` | 권한 | 누구나 만든다 | 개발자 모드나 관리자 권한이 필요. 없으면 디렉터리는 정션으로, 있는 파일은 하드 링크(안 되면 복사본)로 대신한다. 그렇게 만든 것은 `ls -l`에 링크로 보이지 않고, 대상이 새 파일로 바뀌면 따라가지 않는다 |
+| `ln -s` | 없는 대상 | 만든다 | 권한이 있을 때만 만든다. 없으면 `Operation not permitted` |
+| `mkdir` | `-m` | 권한을 정한다 | 받기만 한다 |
+| `touch` | `-h` | 링크 자체의 시각을 바꾼다 | 받기만 한다 |
+
+### cat, tee, head, tail, wc
+
+| 도구 | 항목 | GNU (Linux) | zacosh |
+|---|---|---|---|
+| `wc` | `wc < 파일`의 열 폭 | 파일 크기의 자릿수 | 7칸 (표준 입력의 크기를 미리 알지 못한다). `wc 파일`과 `wc -l < 파일`은 같다 |
+| `wc` | `-m`, `-L` | 로캘의 글자 | 언제나 UTF-8 글자. 한글은 두 칸 |
+| `wc` | `--files0-from`, `--total` | 있음 | 없음 |
+| `tail` | `-f`의 방식 | 파일 설명자를 따라간다 (`--follow=name`이면 이름) | 언제나 이름을 따라간다. 1초마다 크기를 본다 |
+| `tail` | `-f`에서 읽는 쪽이 끝남 | 곧 알아채고 끝난다 | 다음에 쓸 때 알아챈다 |
+| `tail` | `--pid`, `--max-unchanged-stats` | 있음 | 받기만 한다 / 없음 |
+| `tee` | `--output-error` | 있음 | 없음 (`-p`는 받는다) |
+
+### sort, uniq, comm, join
+
+| 도구 | 항목 | GNU (Linux) | zacosh |
+|---|---|---|---|
+| `sort` | 큰 입력 | 임시 파일로 나눠 정렬 | 모두 메모리에 올린다 |
+| `sort` | `-R`, `--random-source`, `--debug`, `--files0-from`, `--compress-program` | 있음 | 없음 |
+| `sort` | `-S`, `-T`, `--parallel`, `--batch-size` | 동작을 바꾼다 | 받기만 한다 |
+| `sort` | `-m` | 정렬된 입력을 합친다 | 정렬한다 (정렬된 입력이면 결과가 같다) |
+| `sort` | `-M` | 로캘의 달 이름 | 영어 달 이름 |
+| `uniq` | `--group` | 있음 | 없음 |
+| `comm`, `join` | 순서 어긋남 알림의 위치 | 어긋난 줄을 만난 때 | 출력을 마친 뒤 |
+| `join` | 입력 | 줄 단위로 읽는다 | 두 파일을 모두 읽은 뒤 잇는다 |
+
+### cut, tr, paste, fold, expand, nl, tac, rev, split
+
+| 도구 | 항목 | GNU (Linux) | zacosh |
+|---|---|---|---|
+| `cut` | `-c` | 바이트 (GNU는 `-c`를 `-b`처럼 다룬다) | UTF-8 글자. `echo 한글 \| cut -c1`이 `한`이다 |
+| `cut` | `-d` | 한 바이트 | 한 글자 (한글도 된다) |
+| `tr` | ASCII 밖의 글자 | 바이트 단위라 한글을 깨뜨린다 | 집합에 한글 등이 있으면 글자 단위로 바꾼다 |
+| `tr` | 여집합 바꾸기 (`-c`)에 한글 집합 | (해당 없음) | SET1에 없는 글자는 모두 SET2의 마지막 글자가 된다 |
+| `fold` | 폭 | 8.32는 바이트 | 화면의 칸 수 (한글은 두 칸). `-b`면 바이트 |
+| `expand` | 폭 | 바이트 | 화면의 칸 수 |
+| `nl` | `-b pBRE` (정규식에 맞는 줄만) | 있음 | 같다 |
+| `tac` | `-r` (정규식 구분자) | Emacs식 정규식 (`+` `?`가 반복 기호, `\+`는 글자 `+`). 끝에서부터 거꾸로 찾는다 | 같다. 거꾸로 찾는 것도 흉내 낸다 (`--*`는 `---`를 셋으로 본다) |
+| `split` | `--filter`, `-t`, `-n K/N`, `-n r/N` | 있음 | 없음 |
+| `split` | 접미사가 모자랄 때 | 길이를 늘린다 (`-a`가 없으면) | 같다 |
+| `unexpand` | | 있음 | 없음 |
+
+### seq, sleep, yes, basename, dirname, realpath, env, which
+
+| 도구 | 항목 | GNU (Linux) | zacosh |
+|---|---|---|---|
+| `env` | 명령 찾기 | `PATH`의 실행 파일 | 쉘과 같은 규칙. 도구와 내장 명령도 실행한다 |
+| `env` | `-S`, `--block-signal` 등 | 있음 | 없음 |
+| `which` | 출력 | 찾은 경로 | 같다. 붙여서 찾은 `.exe`는 Git Bash처럼 빼고 보여 준다 (`/usr/bin/ls`, `/c/Windows/system32/cmd`) |
+| `which` | 찾는 확장자 | 없음 | `PATHEXT`의 확장자를 붙여 본다 |
+| `realpath` | 출력 | `/`로 시작하는 경로 | 같다 (가상 경로). 같은 폴더의 이름이 여럿이면 가장 구체적인 것이다: `/c/Users/me`는 `/home/me` |
+| `sleep` | 정밀도 | 나노초 | Windows 타이머 (약 1~15ms) |
+
+### grep, find, xargs
+
+정규식 엔진은 직접 만든 것이다. 기본 정규식(BRE)과 확장 정규식(ERE), GNU 확장(`\w` `\s` `\b` `\<` `\>` `\+` `\?` `\|`), 역참조(`\1`~`\9`)를 알고, POSIX처럼 가장 왼쪽의 가장 긴 일치를 고른다. 오류 문구는 glibc와 같다(`Unmatched ( or \(` 등).
+
+| 도구 | 항목 | GNU (Linux) | zacosh |
+|---|---|---|---|
+| `grep` | `-P` (Perl 정규식) | 있음 | 없음. `grep: Perl matching not supported in a --disable-perl-regexp build`로 끝난다 (종료 상태 2) |
+| `grep` | `-T` (탭 맞춤) | 있음 | 없음 |
+| `grep` | 글자 단위 | 로캘을 따른다 | 언제나 UTF-8. `.`은 한글 한 글자와 맞는다. UTF-8이 아닌 바이트는 어떤 글자와도 맞지 않는다 |
+| `grep` | 대소문자 무시 (`-i`) | 로캘의 규칙 | 유니코드의 단순 대소문자 변환 |
+| `grep` | 바이너리 파일 | `grep: 파일: binary file matches` (표준 오류, 3.5 이후) | 같다. NUL 바이트가 있으면 바이너리로 본다 |
+| `grep` | `--color=auto` | 터미널이고 `TERM`이 `dumb`가 아니면 색 | 터미널이면 색 (`TERM`이 없어도) |
+| `grep` | `-r`로 걷는 순서 | 디렉터리가 주는 순서 | 같다 (NTFS는 이름순으로 준다) |
+| `grep` | 역참조가 있는 패턴 | 되짚어 찾는다 | 같다. 역참조가 없으면 입력 길이에 비례하는 시간에 끝난다 |
+| `grep` | 부분식의 범위 (`-o`와는 무관, `sed`·`awk`가 쓸 것) | POSIX 규칙 (부분식도 가장 길게) | 전체 일치는 가장 길게, 부분식은 되짚기 순서 (Perl식). 드문 경우에만 다르다 |
+| `find` | `-user` `-group` | 소유자를 본다 | 지금 사용자 이름과 같으면 참 (`ls -l`이 보여 주는 것과 같다) |
+| `find` | `-uid` `-gid` `-inum` `-nouser` `-nogroup` | 있음 | 언제나 거짓 |
+| `find` | `-perm`, `-printf %m %M` | 유닉스 권한 | `ls -l`과 같은 근사값 (읽기 전용이면 쓰기 없음, 실행 확장자면 실행) |
+| `find` | `-executable` | 실행 권한 | 디렉터리이거나 `PATHEXT`의 확장자 |
+| `find` | `-ctime` `-cmin` `-newer` 계열 | 상태 변경 시각 | 수정 시각을 쓴다 (Windows에는 따로 없다) |
+| `find` | `-links`, `-printf %n` | 하드 링크 수 | 언제나 1 |
+| `find` | `-ls` `-fls` `-fprint` `-fprintf` `-newerXY` `-used` `-fstype` `-context` | 있음 | 없음 |
+| `find` | `-ok` | 터미널에서 답을 읽는다 | 표준 입력에서 답을 읽는다 |
+| `find` | `-exec … {} +`가 모으는 양 | 128KiB쯤 | 30000자 (Windows 명령줄 한도) |
+| `find` | 오류 문구의 따옴표 | 일부 문구는 `` `-name' `` 꼴 | 같다 (findutils를 그대로 따른다) |
+| `xargs` | 명령줄 한도 (`-s`의 기본값과 최댓값) | 128KiB쯤 | 30000자 |
+| `xargs` | `-P` (동시에 여러 개) | 있음 | 받기만 하고 하나씩 실행한다 |
+| `xargs` | `-p` (실행 전에 묻기) | 터미널에서 답을 읽는다 | 물어보지만 답을 읽지 못해 실행하지 않는다 |
+| `xargs` | `-o` (터미널을 표준 입력으로) | 있음 | 받기만 한다. 실행하는 명령의 표준 입력은 비어 있다 |
+| `xargs` | `--show-limits` `--process-slot-var` | 있음 | 받기만 한다 |
+| `xargs`, `find -exec` | 실행하는 명령 | 프로그램만 | 쉘 안에서는 내장 명령(`echo` 등)과 도구도 바로 실행한다. `bin/xargs.exe`로 따로 실행하면 `PATH`의 프로그램만 |
+
+### sed
+
+GNU sed 4.9와 견줬다. 명령(`s` `y` `p` `d` `a` `i` `c` `n` `N` `D` `P` `h` `H` `g` `G` `x` `b` `t` `T` `r` `R` `w` `W` `l` `=` `q` `Q` `F` `z`), 주소(`N` `$` `/정규식/` `처음~간격` `주소,+N` `주소,~N` `0,/정규식/` `!`), `s`의 깃발(`g` `p` `N` `i` `m` `w`), 바꿀 말의 `\U \L \u \l \E`, `-i`, `-n`, `-E`, `-s`, `-z`가 같다. 오류 문구와 `char N` 자리, 종료 상태(1, 2, 4)도 같다.
+
+| 도구 | 항목 | GNU (Linux) | zacosh |
+|---|---|---|---|
+| `sed` | `e` 명령, `s///e` (명령 실행) | 있음 | 없음. `unknown command`로 끝난다 |
+| `sed` | `--debug` | 스크립트와 실행 과정을 보여 준다 | 받기만 한다 |
+| `sed` | `--posix`, `-b`, `--follow-symlinks` | 있음 | 받기만 한다 |
+| `sed` | 정규식의 `` \` ``와 `\'` (버퍼의 처음과 끝) | 있음 | 없음 |
+| `sed` | 글자 단위 | 로캘을 따른다 | 언제나 UTF-8. `.`과 `y`가 한글 한 글자를 다룬다 |
+| `sed` | `l`이 적는 ASCII 밖의 글자 | 로캘에 따라 글자 그대로이거나 8진수 | 언제나 8진수 (`\355\225\234`) |
+| `sed` | `-i`가 쓰는 임시 파일 | 같은 폴더의 `sedXXXXXX` | 같다. 권한과 소유자는 옮기지 않는다 |
+| `sed` | `-i`로 읽기 전용 파일 고치기 | 폴더에 쓸 수 있으면 된다 | Windows가 이름 바꾸기를 막으면 실패한다 |
+| `sed` | `w /dev/stdout`, `w /dev/stderr` | 있음 | 같다 |
+| `sed` | 부분식의 범위 | POSIX 규칙 | 전체 일치는 가장 길게, 부분식은 되짚기 순서. `s/\(a*\)*/\1/` 같은 드문 꼴에서만 다르다 |
+
+### awk
+
+기준은 GNU Awk(gawk) 5.4.1이다. 8묶음(수백 가지 프로그램)의 출력, 오류 문구, 종료 상태가 같다.
+
+| 도구 | 항목 | GNU | zacosh |
+|---|---|---|---|
+| `awk` | `rand()`의 수열 | glibc `random()` | 다른 난수 발생기. 같은 씨앗이어도 값이 다르다 (`srand()`가 돌려주는 값은 같다) |
+| `awk` | `print \| "명령"`의 실행 시점 | 명령이 바로 시작해 awk과 함께 돈다 | 쓴 것을 모아 두었다가 `close()`나 끝날 때 한 번에 실행한다. 출력의 순서는 gawk과 같게 맞췄지만, 끝나지 않는 awk의 출력을 명령이 실시간으로 받지는 못한다 |
+| `awk` | `"명령" \| getline` | 한 줄씩 읽어 온다 | 명령을 끝까지 실행한 뒤 그 출력을 읽는다. 결과는 같다 |
+| `awk` | `system()`, 파이프의 명령을 읽는 쉘 | `/bin/sh` | zacosh 자신. 다른 쉘을 띄우지 않는다 |
+| `awk` | `\|&` (양방향 파이프), `/inet/…` 네트워크 | 있음 | 없음 |
+| `awk` | `@include`, `@load`, `@namespace`, 간접 호출 `@f()` | 있음 | 없음 |
+| `awk` | `switch`, 다차원 배열의 배열(`a[1][2]`), `FPAT`, `FIELDWIDTHS`, `--csv` | 있음 | 없음 |
+| `awk` | `IGNORECASE`, `BINMODE`, `LINT`, `TEXTDOMAIN`, `ERRNO`, `SYMTAB`, `FUNCTAB` | 있음 | 변수는 받지만 아무 일도 하지 않는다 |
+| `awk` | `PROCINFO` | 여러 항목 | `version`(`5.4.1`)과 `FS`만 있다. `PROCINFO["sorted_in"]`은 듣지 않는다 |
+| `awk` | `for (k in a)`의 순서 | 해시 순서 (정해져 있지 않다) | 넣은 순서 |
+| `awk` | `-M`(큰 수), `-d`, `-D`, `-p`, `-o`, `-l`, `-i`, `-E`, `-L`, `-g`, `-I`, `-k` | 있음 | 없음. 사용법을 보이고 끝난다 |
+| `awk` | `-b`, `-c`, `-P`, `-r`, `-S`, `-t`, `-n`, `-N`, `-O`, `-s` | 있음 | 받기만 한다 |
+| `awk` | 사용법 (`--help`, 인자 없이 실행) | gawk의 옵션 목록 | 같은 글을 보인다. 그 안의 옵션 가운데 위에 적은 것은 없다 |
+| `awk` | `--version` | `GNU Awk 5.4.1, API …` | `GNU Awk 5.4.1 compatible (zacosh awk 버전)` |
+| `awk` | 글자 단위 | 로캘을 따른다 | 언제나 UTF-8. `length`, `substr`, `index`, `match`가 글자로 센다 |
+| `awk` | UTF-8이 아닌 입력 | 바이트 그대로 | 깨진 바이트는 U+FFFD로 바뀐다 |
+| `awk` | 열지 못한 입력 파일 | 치명적 오류, 종료 상태 2 | 같다. `BEGINFILE`에서 `ERRNO`로 넘기는 것은 없다 |
+| `awk` | 함수 호출 깊이 | 메모리가 허락하는 만큼 | 스택을 24MiB 쓰면(수천 단계) 오류를 낸다 |
+| `awk` | 실행 중의 경고와 오류에 붙는 줄 번호 | 그 식이 있는 줄 | 그 식이 든 문장이 시작하는 줄 |
+| `awk` | 속도 | 바이트코드 실행 | 레코드 처리는 1.0~1.7배, 계산만 하는 반복문은 약 2배 시간이 든다. 정규식 일치와 `gsub`, `substr`은 더 빠르다 |
+
+## Git Bash와 다른 곳
+
+Git for Windows의 도구가 Linux와 다르게 동작해서, zacosh가 Git Bash와 달라 보이는 곳이다. zacosh는 Linux 쪽과 같다.
+
+| 항목 | Git Bash | zacosh (Linux와 같음) |
+|---|---|---|
+| 모르는 긴 옵션 | `unknown option -- bogus` | `unrecognized option '--bogus'` |
+| `ls -l`의 그룹 | 숫자 (`197121`) | 이름 |
+| 홈과 임시 폴더 | `/c/Users/사용자`, `/tmp`(Git 설치 폴더 아래) | `/home/사용자`, `/tmp`(`%TEMP%`) |
+| `/usr/bin`, `/bin` | Git 설치 폴더의 도구 | zacosh의 도구 폴더 |
+| `env -i 이름=값 env` | `env`를 찾지 못한다 | 된다 |
+| `ln -s` | 권한이 없으면 파일을 복사해 둔다 | 하드 링크를 먼저 해 보고 안 되면 복사한다. 없는 대상은 실패한다 (2026-12-28에 바꿈: 전에는 실패했는데, 패키지의 설치 스크립트가 `ln -s`에서 멈췄다) |
+| `"`, 탭이 든 파일 이름 | 다른 글자로 바꿔 저장한다 | Windows가 받지 않는 이름이라 실패한다 |
+| `cat -z` 등 없는 옵션의 문구 | MSYS 문구 | glibc 문구 |
+
+## 쉘 쪽에서 드러난 것
+
+도구를 견주다가 고친 쉘의 동작이다.
+
+- `printf '-5\n'`: bash는 `-`로 시작하는 형식을 옵션으로 보고 오류를 낸다. zacosh도 같게 고쳤다. `printf -- '-5\n'`로 적는다.
+- 콘솔에서 `cat`, `read`가 입력을 기다릴 때 Ctrl+C가 바로 듣지 않던 것을 고쳤다.
+
+### md5sum, sha1sum, sha256sum, base64, cmp, mktemp
+
+| 항목 | GNU (Git Bash) | zacosh | 까닭 |
+|---|---|---|---|
+| 해시 줄의 읽기 표시 | Git Bash는 `해시 *이름` (MSYS만 그렇다) | `해시  이름` (공백 둘) | Linux의 출력을 따른다. `-b`를 주면 `*`를 적는다. |
+| 맞는 줄이 없을 때 | 8.32: `no properly formatted MD5 checksum lines found` | `no properly formatted checksum lines found` | coreutils 9의 문구를 따른다. |
+| Windows가 받지 않는 이름을 읽을 때 (줄바꿈, `?` 등) | `No such file or directory` | 같다 | Windows의 "잘못된 이름" 오류를 읽기에서는 "없다"로 바꿔 알린다. |
+| `mktemp` 이름의 글자 | 영문자와 숫자 62가지 | 같다. 다만 Windows는 대소문자를 가리지 않으므로 겹칠 수 있는 이름의 수가 적다 | 겹치면 다른 이름으로 다시 만든다(1000번까지). 파일은 "없을 때만 만들기"로 연다. |
+| `mktemp`가 만든 것의 권한 | 파일 `0600`, 디렉터리 `0700` | Windows의 상속된 권한 | 사용자 임시 폴더는 본인만 쓰게 되어 있다. T8에서 다시 본다. |
+
+### od
+
+GNU od와 출력이 같다. 다른 점은 없다. `--traditional`의 옛 주소 표기(`+10.`)는 받지 않는다.
+
+### stat, chmod, du, df
+
+Windows에는 유닉스의 권한, 소유자, 아이노드가 없어서 다음 값을 지어낸다. `ls -l`이 보여 주는 것과 같다.
+
+| 무엇 | GNU (Linux) | zacosh | 까닭 |
+|---|---|---|---|
+| 권한 | 파일 시스템에 적힌 9비트 | 읽기 전용이 아니면 `0644`, 읽기 전용이면 `0444`. 디렉터리와 실행 파일(`PATHEXT`의 확장자)은 `0755`/`0555` | Windows가 남기는 것은 읽기 전용 속성뿐이다 |
+| `chmod` | 모든 비트를 바꾼다 | 주인의 쓰기 권한(`u+w`, `u-w`)만 실제로 바뀐다. 나머지는 받아 주고 성공으로 끝난다. `-v`는 바뀌었을 값을 적는다. 남의 파일이면 Linux처럼 `Operation not permitted`로 거절한다 | `chmod +x script.sh`가 든 스크립트가 그대로 돌아야 한다 |
+| 디렉터리의 `chmod -w` | 디렉터리에 파일을 못 만든다 | 아무것도 바꾸지 않는다 | Windows에서 디렉터리의 읽기 전용 속성은 뜻이 다르다 |
+| 소유자, 그룹 | 파일마다 적힌 계정 | 경로로 정한다: 자기 홈과 그 아래, `/tmp` 안의 것, 드라이브(`/c/…`)는 사용자(이름은 `USERNAME`, 번호 1000). 그 밖의 `/usr`, `/etc`, `/var`, `/opt` 등은 `root`(0) | 아래 "사용자와 권한, sudo" 절 |
+| 정해진 권한 | | `/`는 `0555`, `/root`는 `0550`, `/tmp`와 `/var/tmp`는 `1777`, 자기 홈은 `0700`, `/etc/shadow`는 `0000`, `/etc/sudoers`는 `0440` | Red Hat의 값이다 |
+| 아이노드 (`%i`) | 파일 시스템의 번호 | 경로에서 계산한 번호 | 같은 파일이면 같은 번호가 나오지만 이름을 바꾸면 달라진다 |
+| 장치 (`%d`, `%D`) | 장치 번호 | 드라이브 글자에서 만든 번호 (`C:`는 `802`) | |
+| 링크 수 (`%h`) | 하드 링크의 수 | 언제나 1 | |
+| `Change` 시각 | 상태가 바뀐 시각 | 내용이 바뀐 시각과 같다 | Windows의 기록이 표준 API로 드러나지 않는다 |
+| `Birth` 시각 | 파일 시스템이 주면 보여 준다 | 만든 시각을 언제나 보여 준다 | |
+| `IO Block` (`%o`) | 파일 시스템의 값 | 4096 | |
+| `stat -f` | 파일 시스템의 종류와 아이노드 수 | 종류는 `ntfs`, 블록 크기 4096, 아이노드 수 0 | |
+| `du`의 크기 | 차지한 블록 | Windows가 잡아 둔 크기. 아주 작은 파일은 따로 자리를 잡지 않으므로 파일 크기를 올림한 값 | |
+| `df`의 파일 시스템 | 붙어 있는 장치들 | 드라이브마다 하나(`C:` → `/c`)와 쉘의 루트 폴더(`/`) | `/`는 그 폴더가 있는 드라이브의 크기를 보여 준다 |
+| `df -i` | 아이노드 수 | 모두 `-` | |
+| `df --output` | 칸을 고른다 | 없다 | |
+
+### diff
+
+GNU diffutils 3.12와 견주었다. 차이를 찾는 차례(헷갈리는 줄 솎아내기, 가운데 뱀 찾기, 바뀐 구간 밀기)를 같게 만들어서, 답이 여럿일 때도 같은 것을 고른다. 무작위로 만든 파일 900쌍을 네 가지 옵션으로 견주어 출력이 모두 같았다.
+
+| 무엇 | GNU | zacosh | 까닭 |
+|---|---|---|---|
+| 나란히 보기 (`-y`, `-W`, `--left-column`, `--suppress-common-lines`) | 있다 | 없다 | 스크립트에서 거의 쓰지 않는다 |
+| `-D`, `--line-format`, `--*-group-format` | 있다 | 없다 | |
+| `-F 정규식`, `-I 정규식` | 있다 | 없다. `-p`는 있다 | |
+| `-t`, `-T`, `--tabsize`, `--suppress-blank-empty`, `-l` | 있다 | 없다 | |
+| `-X 파일`, `-S 파일`, `--from-file`, `--to-file`, `--ignore-file-name-case` | 있다 | 없다. `-x 패턴`은 있다 | |
+| `--color` | 색을 입힌다 | 받기만 하고 색을 입히지 않는다 | |
+| `-d`, `-H`, `--binary`, `--no-dereference` | 동작을 바꾼다 | 받기만 한다 | 결과는 기본 동작과 같다 |
+| 대소문자 무시 (`-i`) | 로캘을 따른다 | ASCII 글자만 | |
+| 파일 시각의 나노초 | 파일 시스템의 정밀도 | Windows의 100나노초 단위 | |
+
+없는 옵션을 주면 `unrecognized option`으로 끝난다(종료 상태 2). 조용히 무시하지 않는다.
+
+### 점검(T8)에서 정한 것
+
+| 도구 | GNU | zacosh | 까닭 |
+|---|---|---|---|
+| `sed -i` (읽기 전용 파일) | 파일을 바꿔 넣는다. Linux에서는 디렉터리에 쓸 수 있으면 된다 | `cannot rename`으로 알리고 종료 상태 4. 원본은 그대로다 | Windows의 읽기 전용 속성을 지킨다 |
+| `awk`의 문자열 | 메모리가 되는 데까지 | 문자열 하나가 1GiB를 넘으면 `out of memory: string too long` | 쉘이 같이 끝나지 않게 한다 |
+| `sort`, `tac`, `join` | 큰 입력은 임시 파일로 넘기거나 흘려보낸다 | 입력을 모두 메모리에 올린다 | 메모리보다 큰 입력은 다루지 못한다 |
+| `expr` | 끝없이 큰 수 | 128비트. 넘으면 `Numerical result out of range` | |
+
+### uname, whoami, id, hostname, nproc
+
+| 무엇 | GNU (Linux) | zacosh | 까닭 |
+|---|---|---|---|
+| `uname -s` | `Linux` | `MINGW64_NT-10.0-빌드번호` | Git Bash와 같은 꼴이다. 설치 스크립트들이 `MINGW*`를 보고 Windows용 길을 고른다. `Linux`라고 답하면 Windows에서 쓸 수 없는 길을 고른다 |
+| `uname -o` | `GNU/Linux` | `Msys` | 위와 같다 |
+| `uname -r`, `-v` | 커널의 판 | zacosh의 판 (`0.1.0-zacosh.x86_64`, `zacosh 0.1.0`) | |
+| `uname -p`, `-i` | 프로세서 종류 | `unknown` | GNU도 알 수 없으면 이렇게 답한다 |
+| `id`, `whoami` | 계정의 번호와 그룹들 | 사용자는 `uid=1000(이름) gid=1000(이름) groups=1000(이름),10(wheel)`, `sudo` 아래에서는 `uid=0(root) gid=0(root) groups=0(root)` | 사용자는 쉘을 쓰는 사람과 `root` 둘뿐이다. 이름은 `USERNAME`이다 |
+| `id 다른사용자` | 그 사용자의 번호 | `root`와 자기 이름만 안다. 그 밖에는 `no such user` | |
+| `hostname 새이름` | 이름을 바꾼다 | 거절한다 | Windows를 바꾸지 않는다 |
+| `hostname -i`, `-d`, `-A` 등 | 있다 | 없다. `-s`와 `-f`만 있다 | |
+| `nproc` | 이 프로세스가 쓸 수 있는 프로세서 수 | 같다 (`OMP_NUM_THREADS`, `OMP_THREAD_LIMIT`도 따른다) | |
+
+Linux 프로그램(T9)이 묻는 `uname`은 이것과 달리 `Linux`라고 답한다. 그 프로그램은 Linux 위에 있다고 알아야 하기 때문이다. Linux 프로그램(Linux용 `bash`, `make` 등)이 `uname` 도구를 부를 때도 같다: `Linux`, `6.6.0-zacosh`, `GNU/Linux`라고 답한다(번역기가 자식에게 `ZACOSH_CALLER=linux`를 넘겨 알린다). `configure`가 이 답으로 만들 대상을 정하기 때문이다. zacosh가 직접 읽는 스크립트에서 Linux용 컴파일러로 빌드하려면 `./configure --build=x86_64-pc-linux-gnu`처럼 대상을 적어 준다.
+
+### date
+
+| 무엇 | GNU | zacosh | 까닭 |
+|---|---|---|---|
+| 시간대 | `TZ`와 시스템의 시간대 자료 | `TZ`가 POSIX 꼴(`UTC`, `EST5EDT`, `KST-9`)이면 그것, 아니면 Windows에 설정된 시간대 | Windows에는 `America/New_York` 같은 이름의 자료가 없다. 그런 이름은 무시하고 현지 시각을 쓴다 |
+| `-d`가 읽는 글 | 아주 너그럽다 | 날짜(`2024-03-05`, `20240305`, `Mar 5 2024`, `5 March 2024`), 시각(`14:07:09`, `3pm`, `10:30 PM`), 시간대(`+0900`, `Z`, `UTC`, `EST` 등 약자 몇 가지), `@초`, 요일(`monday`, `next friday`, `last sunday`), 상대 표현(`tomorrow`, `3 days ago`, `+2 hours`, `next month`, `now - 30 minutes`) | 스크립트에서 쓰는 꼴은 GNU와 같은 답을 낸다 |
+| `시각 - 3 hours` | 시간대 `-03:00`에 1시간을 더한 것으로 읽는다 (널리 알려진 함정이다) | 3시간을 뺀다 | 적은 뜻대로 읽는다 |
+| `-s`, 시각을 주는 인자 | 시계를 바꾼다 | 거절한다 | Windows를 바꾸지 않는다 |
+| `%Z` | 시간대의 약자 | Windows의 시간대에서 만든 약자 (`KST` 등) | |
+| `--debug` | 읽은 과정을 보여 준다 | 받기만 한다 | |
+
+### expr
+
+GNU expr과 같다. 수는 128비트까지 셈한다(GNU는 끝없이 큰 수를 셈한다). 정규식은 기본 정규식(BRE)이고 로캘은 보지 않는다.
+
+### timeout
+
+| 무엇 | GNU (Linux) | zacosh | 까닭 |
+|---|---|---|---|
+| 신호 | 고른 신호를 명령에 보낸다 | Windows 프로그램은 어느 신호든 강제로 끝낸다(종료 상태 128+신호). Linux 프로그램과 쉘에 든 도구는 다음 일을 하기 전에 멈춘다 | Windows에는 신호가 없다 |
+| 손자 프로세스 | 같은 프로세스 그룹이면 함께 받는다 | 명령이 띄운 프로세스를 모두 함께 끝낸다 (작업 개체) | |
+| `-v`의 알림 | 신호를 보낼 때 | 명령이 끝난 뒤 | |
+| `--foreground` | 터미널 입력을 넘겨준다 | 받기만 한다. 언제나 터미널을 쓸 수 있다 | |
+| 종료 상태 | 124, 125, 126, 127, 137 | 같다 | |
+
+### time
+
+쉘의 예약어 `time`(파이프라인 앞)은 bash와 같다. `env time`, `command time`처럼 프로그램으로 불렸을 때는 GNU time의 모양으로 알린다. 메모리와 입출력 횟수는 재지 않고 0으로 적는다. `-p`만 있고 `-f`, `-o`, `-v`는 없다.
+
+### ps
+
+Linux의 procps를 닮게 만든 도구다. GNU의 것이 아니고 Windows에서 알 수 있는 것만 채운다.
+
+| 무엇 | procps (Linux) | zacosh |
+|---|---|---|
+| 고르기 | 아주 많다 | 옵션 없이는 이 터미널(콘솔)의 프로세스, `-e` `-A` `-a` `-x`와 `ax`는 모두, `-p 목록`, `-u 사용자` |
+| 모양 | 아주 많다 | 기본, `-f`, `aux`(`u`), `-o 칸들`. 칸은 `pid ppid comm args cmd command user uid tty time stime start rss vsz pcpu pmem stat` |
+| `CMD`, `COMMAND` | 명령줄 전체 | 실행 파일의 경로(`/c/…` 꼴). 다른 프로세스의 인자는 보여 주지 않는다 |
+| `USER` | 계정 이름 | 열 수 있는 프로세스는 이 사용자, 열 수 없는 것은 `SYSTEM` |
+| `TTY` | 터미널 이름 | 같은 콘솔이면 `pts/0`, 아니면 `?` |
+| `STAT` | 프로세스의 상태 | 언제나 `S` |
+| `VSZ`, `RSS` | 가상 메모리, 올라 있는 메모리 | 잡아 둔 메모리(커밋), 작업 집합 |
+| 쉘 안의 서브쉘과 도구 | 프로세스마다 한 줄 | `zacosh` 한 줄. 스레드로 돌기 때문이다 |
+| 프로세스 ID | Linux의 PID | Windows의 PID. `kill`이 받는 번호와 같다 |
+
+### rpm
+
+`rpm`은 GNU 도구가 아니라 RedHat 계열의 패키지 관리자다. 쉘 안에서 Linux 패키지를 쓰려고 직접 구현했다. Linux의 rpm 4.16(RHEL 9)과 다음이 다르다.
+
+- 파일을 쉘의 루트 폴더(`/`가 가리키는 곳, 기본값 `%LOCALAPPDATA%\zacosh\root`) 안에만 쓴다. Windows의 다른 곳은 건드리지 않는다. `/home`, `/tmp`, 드라이브를 가리키는 파일은 건너뛴다.
+- 쉘에 든 도구와 이름이 같은 프로그램(`/usr/bin/ls`, `/usr/bin/which` 등)은 설치하지 않는다. 그 이름은 쉘의 도구가 맡는다. 패키지가 필요로 하는 `/bin/sh`, `/usr/bin/bash`와 쉘 도구들은 있는 것으로 친다.
+- `/bin`, `/sbin`, `/lib`, `/lib64`는 Linux 배포판처럼 `/usr` 아래를 가리킨다. 링크가 아니라 쉘이 경로를 바꿔 준다.
+- 설치 스크립트(`%pre`, `%post`, `%preun`, `%postun`)는 zacosh가 실행한다. Linux의 rpm과 다른 점: `%post`는 패키지마다 바로가 아니라 모든 패키지를 푼 뒤에 차례로 실행한다. 실패하면 경고만 하고 설치는 그대로 둔다(`%pre`가 실패해도 같다). rpm에 든 Lua로 쓴 스크립트(`-p <lua>`, glibc 등)와 트리거(`%triggerin`, `%posttrans`)는 건너뛴다. 스크립트 하나에 2분의 제한이 있다. `--noscripts`로 끈다.
+- `rpm -i`는 서명(GPG)을 검사하지 않는다(`dnf`가 받아 설치할 때는 검사한다). 파일마다의 해시와 내용 전체의 해시는 검사한다. `-qi`에 `Signature` 줄이 없고 `--import`, `-K`가 없다.
+- 의존성은 이름만 본다. 판 조건(`>= 1.2`)은 보지 않는다.
+- 내용을 zstd, xz, gzip으로 누른 패키지를 설치한다. bzip2와 lzma로 누른 아주 옛 패키지는 안 된다.
+- 심볼릭 링크를 만들 권한이 없으면(Windows의 개발자 모드가 꺼져 있을 때) 파일 링크는 하드 링크나 복사본으로, 디렉터리 링크는 정션으로 대신한다.
+- 소유자와 권한 비트는 기록만 하고 파일에 적용하지 않는다. 장치 파일은 만들지 않는다.
+- 설치 기록은 rpm의 데이터베이스 형식이 아니라 패키지 머리를 그대로 `/var/lib/rpm/zacosh`에 둔다. `-qa`는 이름 순서로 보여 준다.
+- `--version`은 `rpm (zacosh) 판`을 보여 준다.
+- 설치와 삭제(`-i`, `-U`, `-e`)는 `root`만 한다. 보통 사용자에게는 Linux처럼 `error: can't create transaction lock on /var/lib/rpm/.rpm.lock (Permission denied)`라고 답한다. 조회(`-q`)는 누구나 한다.
+
+### dnf, yum
+
+`dnf`도 직접 구현했다. `yum`은 같은 도구의 다른 이름이다. Linux의 dnf 4(RHEL 9)와 다음이 다르다.
+
+- 명령은 `install` `remove` `upgrade` `list` `info` `search` `provides` `repolist` `makecache` `clean` `group`만 있다. 모듈, 기록(`history`), 플러그인은 없다.
+- `root`여야 하는 일(`install`, `upgrade`, `remove`, `group install`·`remove`·`mark`)을 보통 사용자로 하면 Linux와 같은 말로 거절한다: `Error: This command has to be run with superuser privileges (under the root user on most systems).` 앞에 `sudo`를 붙인다. 찾기와 목록은 누구나 한다. 이때 받아 둔 목록은 Linux처럼 `/var/cache/dnf`가 아니라 `/var/tmp/dnf-사용자`에 둔다.
+- 그룹: `group list`(`--hidden`, `--installed`, `--available`, `--ids`, 또는 낱말 `hidden` `installed` `available` `ids`), `group info`, `group summary`, `group install`(`--with-optional`), `group remove`, `group upgrade`, `group mark install`·`remove`, 옛 이름 `groupinstall` `groupremove` `grouplist` `groupinfo` `groupupdate`, 그리고 `install @그룹`과 `install @^환경`. 이름은 ID(`development`)와 보이는 이름(`"Development Tools"`) 어느 쪽으로도, 대소문자를 가리지 않고, `*`로도 찾는다. Linux의 dnf와 다른 점: 그룹 이름과 설명은 언제나 영어다(번역은 읽지 않는다). 조건부 패키지(다른 패키지가 있을 때만 넣는 것)는 그 패키지가 이미 설치되어 있을 때만 넣는다. 같은 설치에서 함께 들어오는 경우는 보지 않는다. 설치한 그룹은 dnf의 기록 데이터베이스가 아니라 `/var/lib/dnf/zacosh-groups`에 적는다. `group remove`는 그 그룹이 새로 설치한 패키지만 지우고, 함께 들어온 의존 패키지는 남긴다(`autoremove`가 없다). 그룹을 설치하기 전부터 있던 패키지는 지우지 않는다.
+- 저장소 설정(`/etc/yum.repos.d/*.repo`)에서 `name`, `baseurl`, `mirrorlist`, `metalink`, `enabled`만 본다. 변수는 `$releasever`(기본 `9`, `--releasever`로 바꾼다), `$basearch`(`x86_64`), `$contentdir`, `$sigcontentdir`, `$rltype`을 채운다.
+- 거울 목록에서 https 주소를 적힌 순서대로 써 보고, 답하지 않거나 거절하는 거울은 건너뛴다. 가장 빠른 거울을 재지는 않는다.
+- 패키지 서명(GPG): 저장소 설정에 `gpgcheck=1`이 있으면 받은 패키지마다 머리에 한 서명을 `gpgkey`의 키로 확인하고, 하나라도 맞지 않으면 아무것도 설치하지 않는다(`Error: GPG check FAILED`). `--nogpgcheck`로 끈다. Linux의 dnf와 다른 점: 키를 rpm 데이터베이스에 넣지 않고 그때마다 `gpgkey`에서 읽는다(받아 온 키는 `/var/cache/dnf/저장소/keys`에 둔다). 키를 들일지 묻지 않는다. RSA 키와 SHA-256(또는 SHA-1) 서명만 안다. 다른 알고리즘(Ed25519, 양자 내성 서명)으로 한 서명은 `unsupported signature`로 거절한다. 저장소 목록(`repomd.xml`)의 서명(`repo_gpgcheck`)은 보지 않는다. 목록은 TLS로 받고, 패키지는 목록의 SHA-256과도 견준다.
+- 목록이 gzip, zstd, xz로 눌린 저장소를 쓴다(EPEL 9는 xz다). bzip2는 안 된다.
+- 약한 의존성(`Recommends`, `Suggests`)은 설치하지 않는다. `Conflicts`와 `Obsoletes`는 보지 않는다. 모듈에 딸린 패키지는 목록에서 뺀다.
+- 의존성을 채우는 패키지가 여럿이면 이름이 같은 것, 앞선 저장소, 짧은 이름의 순서로 고른다. dnf의 풀이기(libsolv)와 고르는 것이 다를 수 있다. 언어 묶음은 `glibc-minimal-langpack`을 고른다.
+- 아키텍처는 `x86_64`와 `noarch`만 본다.
+- 받아 둔 목록은 48시간 뒤에 다시 받는다(`metadata_expire` 설정은 보지 않는다). 읽기 빠른 자체 형식으로 `/var/cache/dnf/저장소/packages.cache`에 둔다.
+- 출력의 표와 진행 표시는 dnf를 닮게 했지만 칸 너비와 속도 표시가 같지 않다. 스크립트는 종료 상태와 `rpm -q`로 확인하는 것이 안전하다.
+- 설치는 `rpm` 도구가 하므로 rpm 절의 차이가 그대로 적용된다.
+
+### 사용자와 권한, sudo
+
+Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/etc/group`·`/etc/shadow`에, 규칙은 `/etc/sudoers`와 `/etc/sudoers.d`에 있고, 파일마다 소유자·그룹·권한 비트가 적혀 있으며(`chown`, `chgrp`, `chmod`), `sudo`는 암호를 묻고 진짜 관리자 권한으로 명령을 실행한다. `useradd`·`usermod`·`userdel`·`groupadd`·`groupmod`·`groupdel`·`gpasswd`·`passwd`·`su`·`visudo`·`getent`·`groups`가 있다. `sudo`는 Windows에 든 `sudo.exe`가 아니라 zacosh의 것이다.
+
+같은 것: `wheel` 그룹이 `sudo`를 쓴다. 암호는 5분 동안 터미널마다 기억한다(`-k`, `-K`, `-v`). 세 번 틀리면 `3 incorrect password attempts`. `env_reset`·`env_keep`·`secure_path`(`/sbin:/bin:/usr/sbin:/usr/bin`)·`always_set_home`, `NOPASSWD:`·별칭·`#includedir`·`!명령`, `sudo -l`의 출력, 처음 쓸 때의 안내문, `/etc/shadow`의 `$6$` (SHA-512) 해시, 권한 검사(조상 디렉터리의 검색 권한, 소유자·그룹·그 밖, 끈적 비트, setgid 디렉터리, `umask`).
+
+남은 차이는 다음과 같다.
+
+| 무엇 | Linux (RHEL 9) | zacosh | 까닭 |
+|---|---|---|---|
+| `root`가 되는 길 | `sudo`가 setuid 프로그램이다 | 로그온한 뒤 처음 `sudo`(또는 `su`, `passwd`)를 쓸 때 Windows가 승격 확인 창(UAC)을 한 번 띄운다. 그때 뜬 도우미가 로그오프할 때까지 남아 그 뒤의 `sudo`를 받는다. 창에서 거절하면 `sudo: administrator rights were refused at the Windows prompt` | Windows에는 setuid가 없다. 서비스를 깔지 않으려고(설치에 관리자 권한이 필요 없게) 도우미를 그때 띄운다 |
+| 처음 암호 | 설치할 때 정한다 | 암호가 없는 계정(`/etc/shadow`의 `!!`)으로 처음 `sudo`를 쓰면 그 자리에서 새 암호를 두 번 받는다 | 설치 과정에 암호를 묻는 단계가 없다. Windows 계정의 암호는 쓰지 않는다 |
+| 사용자 사이의 경계 | 커널이 계정마다 가른다 | `root`와 그 밖의 계정 사이만 Windows가 지킨다. `useradd`로 만든 계정들과 쉘을 쓰는 사람은 Windows에서는 한 사람이므로, 서로의 파일은 zacosh와 Linux 프로그램 안에서만 막힌다(탐색기나 Windows 프로그램은 고칠 수 있다) | Windows 계정을 만들지 않는다 |
+| `sudo -u 다른사람` | 그 사람의 권한으로 내려간다 | 그 사람으로 보이고 zacosh의 검사도 그 사람 기준이지만, 프로세스는 Windows의 관리자 권한을 가진 채다 | 위와 같다 |
+| 시스템 폴더 지키기 | 커널 | 도우미가 처음 뜰 때 루트 폴더(`%LOCALAPPDATA%\zacosh\root`)의 주인을 Administrators로 바꾸고, 파일마다 "그 Linux 권한이 `root` 아닌 사람에게 허락한 만큼"을 Windows 접근 권한으로 적는다. 그 뒤로는 탐색기와 Windows 프로그램도 `/etc`, `/usr`를 고치지 못하고 `/etc/shadow`를 읽지 못한다. 처음 한 번은 파일 수만큼 시간이 걸린다(`protecting the system folders (only the first time)...`) | |
+| 도우미가 뜨기 전 | | 루트 폴더가 아직 잠기지 않았다. zacosh와 Linux 프로그램은 규칙대로 막지만 Windows 프로그램은 고칠 수 있다 | 설치가 관리자 권한을 쓰지 않는다 |
+| `ZACOSH_ROOT`로 정한 다른 루트 폴더 | | 잠그지 않고 승격도 하지 않는다. `sudo`는 암호와 규칙을 그대로 따지지만 `root`는 zacosh 안에서만 `root`다 | 시험과 실험용이다. 아무 폴더의 주인을 바꾸지 않는다 |
+| 홈 | `/home/이름` | 쉘을 쓰는 사람의 홈은 Windows 프로필 폴더다(`/home/프로필폴더이름`). `useradd`로 만든 계정의 홈은 루트 폴더 안 `home/이름`이다. `userdel -r`도 Windows 프로필은 지우지 않는다 | Windows 프로그램과 같은 홈을 쓴다 |
+| `sudo`가 남기는 환경 | `env_keep`에 든 것만 | 거기에 더해 Windows가 필요로 하는 변수(`SystemRoot`, `TEMP`, `USERPROFILE`, `USERNAME`, `LOCALAPPDATA` 등)와 `ZACOSH_*`를 늘 남긴다 | 없으면 Windows 프로그램과 zacosh가 돌지 못한다 |
+| `sudo`의 `PATH` | `secure_path` | 같다. 그래서 `sudo` 아래에서는 Windows의 `PATH`에 있던 프로그램(`notepad`, `git.exe` 등)을 이름만으로 찾지 못한다. 경로로 부르거나 `sudo env "PATH=$PATH" 명령`, 또는 `/etc/sudoers`의 `secure_path`를 고친다 | Red Hat과 같게 했다 |
+| 소유자를 적는 곳 | 파일 시스템 | NTFS의 확장 속성(`$LXUID`, `$LXGID`, `$LXMOD`; WSL과 같은 이름). NTFS가 아닌 곳(FAT, 네트워크 드라이브)과 속성이 없는 파일은 경로로 정한다: 드라이브와 홈은 사용자의 것, 루트 폴더는 `root`의 것 | |
+| 실행 권한 | 권한 비트 | 권한이 적힌 파일만 비트를 본다. 적히지 않은 파일(Windows에서 만든 것)은 종류로 정한다 | Windows 파일에는 실행 비트가 없다 |
+| 드라이브(`/c/Windows` 등) | | zacosh의 규칙에 더해 Windows의 권한이 그대로 적용된다. `sudo` 아래에서는 관리자 권한으로 고칠 수 있다 | |
+| 관리자 권한으로 띄운 zacosh | | 처음부터 `root`다(프롬프트 `#`). 잠긴 루트 폴더에서는 관리자 권한이 없는 프로세스가 `ZACOSH_EUID=0`이라고 해도 믿지 않는다 | Linux에서 `root`로 로그인한 것과 같다 |
+| `sudo -g 그룹` | 그 그룹으로 실행 | 규칙만 따지고 그룹은 바꾸지 않는다 | |
+| `usermod -u`, `groupmod -g` | 홈의 파일들의 번호도 바꾼다 | 계정 파일만 고친다 | |
+| `/etc/gshadow`, 그룹 암호(`newgrp`, `gpasswd` 암호) | 있다 | 없다. `gpasswd`는 `-a`, `-d`, `-M`만 | |
+| `useradd` 등의 자리 | `/usr/sbin` | `/usr/bin` | 도구가 한 폴더에 있다 |
+| 암호 품질 검사 | `pwquality`(사전 포함) | 8자 미만, 사용자 이름이 든 것, 한 글자의 반복만 거절한다 (`root`가 바꿀 때는 경고만) | 사전이 없다 |
+| `sudoedit`, `sudo -e`, PAM, SELinux, `sudo` 로그(`/var/log/secure`) | 있다 | 없다 | |
+| 지우기 | | 잠긴 뒤의 루트 폴더는 관리자 권한으로 지워야 한다 | 주인이 Administrators다 |
+| Windows에 남기는 것 | | 루트 폴더를 잠근 뒤 `HKLM\SOFTWARE\zacosh\Roots`에 값 하나(사용자의 SID → 잠근 폴더가 누구인지)를 적는다. 제거해도 남는다 | 잠근 폴더를 다른 폴더로 바꿔치기한 것을 알아보려면 사용자가 못 고치는 곳에 적어 둬야 한다 |
+| 암호가 없는 계정(`!!`) | 잠긴 계정 | 같다. 다만 쉘을 쓰는 사람의 첫 암호는 승격 확인을 거친 그 `sudo`에서 정한다. 그때 정하지 않고 나오면 다음 `sudo`가 승격 확인부터 다시 한다 | |
+| `sudo 이름=값 명령` | `SETENV`가 있어야 하는 변수가 있다 | `ZACOSH_*`, `PATH`, `PATHEXT`는 `root`가 아니면 거절한다 | 누가 `root`인지와 프로그램을 찾는 길을 바꾸는 변수다 |
+| 틀린 암호 | 약 2초 쉰다 | 같다 | |
+| 관리자 권한에서 도구를 실행할 때 | | `ls`, `sh` 같은 도구와 쉘은 도구 폴더의 파일이 아니라 `zacosh.exe` 자신으로 실행한다 | 도구 폴더는 사용자가 고칠 수 있다 |
+| 권한이 바뀐 것을 아는 때 | 바로 | 다른 프로그램이 권한을 바꾼 것은 최대 0.3초 뒤에 안다 (같은 쉘과 도구가 바꾼 것은 바로) | 파일을 번번이 다시 열지 않으려고 잠깐 기억한다 |

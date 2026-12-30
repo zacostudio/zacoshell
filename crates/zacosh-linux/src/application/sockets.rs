@@ -1,0 +1,792 @@
+//! 소켓 시스템 콜. 바깥의 소켓은 기다리지 않으므로, 기다리는 일은 여기서 한다: 커널을 놓고, 될 때까지
+//! 잠깐씩 기다리며 다시 해 본다. 신호가 오면 그만둔다.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::kernel::{Descriptor, Kernel, Opened, Outcome};
+use crate::domain::errno::Errno;
+use crate::domain::port::{
+    Address, Entry, File, Kind, Passed, READABLE, Ready, Socket, Status, WRITABLE, Whence,
+};
+
+const HERE: u64 = -100i64 as u64;
+const NON_BLOCKING: u64 = 0x800;
+const CLOSE_ON_EXEC: u64 = 0x8_0000;
+const PEEK: u64 = 0x2;
+const DONT_WAIT: u64 = 0x40;
+const NO_SIGNAL: u64 = 0x4000;
+const UNIX: u32 = 1;
+const STREAM: u32 = 1;
+/// 한 번에 주고받는 가장 큰 크기.
+const CHUNK: usize = 1 << 20;
+/// 기다리다가 신호가 왔는지 돌아보는 간격.
+const SLICE: Duration = Duration::from_millis(25);
+
+/// 파일 번호 표에 들어가는 소켓의 모습 (`fstat`, 자식에게 넘기기).
+struct SocketFile(Arc<dyn Socket>);
+
+impl File for SocketFile {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Errno> {
+        self.0.receive(buffer, false).map(|(count, _)| count)
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
+        self.0.send(bytes, None)
+    }
+
+    fn seek(&mut self, _offset: i64, _whence: Whence) -> Result<u64, Errno> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn read_at(&mut self, _offset: u64, _buffer: &mut [u8]) -> Result<usize, Errno> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn write_at(&mut self, _offset: u64, _bytes: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::ESPIPE)
+    }
+
+    fn status(&mut self) -> Result<Status, Errno> {
+        Ok(Status {
+            kind: Kind::Socket,
+            permissions: 0o777,
+            size: 0,
+            links: 1,
+            inode: self.0.token() | 1,
+            device: 8,
+            modified: (0, 0),
+            accessed: (0, 0),
+            changed: (0, 0),
+        })
+    }
+
+    fn is_terminal(&self) -> bool {
+        false
+    }
+
+    fn ready(&mut self) -> Ready {
+        let found = self.0.poll();
+        Ready {
+            read: found & READABLE != 0,
+            write: found & WRITABLE != 0,
+        }
+    }
+
+    fn pass(&self) -> Result<Passed, Errno> {
+        self.0.pass()
+    }
+
+    fn terminal_size(&self) -> Option<(u16, u16)> {
+        None
+    }
+
+    fn entries(&mut self) -> Result<Vec<Entry>, Errno> {
+        Err(Errno::ENOTDIR)
+    }
+
+    fn truncate(&mut self, _length: u64) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+}
+
+/// 소켓이 파일 번호 표에 들어갈 꼴.
+pub(crate) fn opened(socket: &Arc<dyn Socket>, flags: u64) -> Opened {
+    Opened {
+        file: Box::new(SocketFile(Arc::clone(socket))),
+        path: String::new(),
+        // O_RDWR.
+        flags: 2 | flags & NON_BLOCKING,
+        entries: None,
+        entry_at: 0,
+    }
+}
+
+/// `msghdr`에서 읽은 것.
+struct Message {
+    name: u64,
+    name_room: u32,
+    vectors: Vec<(u64, u64)>,
+    control: u64,
+    control_length: u64,
+}
+
+impl Kernel {
+    /// 그 번호의 소켓과, 그 소켓이 기다리는 방식인가.
+    fn socket_of(&self, number: u64) -> Result<(Arc<dyn Socket>, bool), Errno> {
+        let descriptor = self.descriptor(number)?;
+        let socket = descriptor.socket.clone().ok_or(Errno::ENOTSOCK)?;
+        let flags = descriptor
+            .opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .flags;
+        Ok((socket, flags & NON_BLOCKING == 0))
+    }
+
+    /// 그 번호가 소켓인가.
+    pub(crate) fn is_socket(&self, number: u64) -> bool {
+        self.descriptor(number)
+            .is_ok_and(|descriptor| descriptor.socket.is_some())
+    }
+
+    fn install_socket(&mut self, socket: Arc<dyn Socket>, flags: u64) -> Outcome {
+        let descriptor = Descriptor {
+            opened: Arc::new(Mutex::new(opened(&socket, flags))),
+            close_on_exec: flags & CLOSE_ON_EXEC != 0,
+            socket: Some(socket),
+            poller: None,
+        };
+        self.install(descriptor, 0)
+    }
+
+    /// `work`를 해 본다. 당장 할 수 없고(`EAGAIN`) `waits`면, `events`가 되기를 기다리며 다시 해 본다.
+    /// 그동안 다른 스레드가 커널을 쓴다. 신호가 오면 `ERESTARTSYS`, `limit`이 지나면 `EAGAIN`으로 끝난다.
+    /// 어느 쪽이든 결과는 `finish`가 받는다.
+    fn attempt<T: Send + 'static>(
+        &mut self,
+        socket: Arc<dyn Socket>,
+        events: u16,
+        waits: bool,
+        limit: Option<Duration>,
+        mut work: impl FnMut(&dyn Socket) -> Result<T, Errno> + Send + 'static,
+        finish: impl FnOnce(&mut Kernel, Result<T, Errno>) -> Outcome + Send + 'static,
+    ) -> Outcome {
+        match work(&*socket) {
+            Err(Errno::EAGAIN) if waits => {}
+            result => {
+                // `epoll`의 가장자리 방식이 알아야 한다: 이 소켓에서 "당장은 안 된다"를 보았다.
+                if self.polling && matches!(result, Err(Errno::EAGAIN | Errno::EINPROGRESS)) {
+                    *self
+                        .drained
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .entry(socket.token())
+                        .or_default() |= events;
+                }
+                return finish(self, result);
+            }
+        }
+        let waiter = self.host.waiter();
+        let wake = Arc::clone(&self.current);
+        let deadline = limit.map(|limit| Instant::now() + limit);
+        self.block(Box::new(move || {
+            let result = loop {
+                if wake.kicked() {
+                    break Err(Errno::ERESTARTSYS);
+                }
+                let mut slice = SLICE;
+                if let Some(deadline) = deadline {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break Err(Errno::EAGAIN);
+                    }
+                    slice = slice.min(left);
+                }
+                match &waiter {
+                    Some(waiter) => waiter.wait(&[(socket.token(), events)], slice),
+                    None => std::thread::sleep(slice),
+                }
+                match work(&*socket) {
+                    Err(Errno::EAGAIN) => {}
+                    result => break result,
+                }
+            };
+            Box::new(move |kernel: &mut Kernel| finish(kernel, result))
+        }))
+    }
+
+    // ---- 주소 ----
+
+    /// 손님이 준 `sockaddr`를 읽는다. 이름만 있는(파일이 없는) 유닉스 주소는 쓸 수 없다: `absent`를 돌려준다.
+    fn read_address(&self, address: u64, length: u64, absent: Errno) -> Result<Address, Errno> {
+        if !(2..=128).contains(&length) {
+            return Err(Errno::EINVAL);
+        }
+        let bytes = self.read_bytes(address, length as usize)?;
+        let port = || u16::from_be_bytes([bytes[2], bytes[3]]);
+        match u16::from_le_bytes([bytes[0], bytes[1]]) {
+            0 => Ok(Address::None),
+            1 => {
+                let raw = &bytes[2..];
+                if raw.first().is_none_or(|first| *first == 0) {
+                    return Err(absent);
+                }
+                let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+                let path = std::str::from_utf8(&raw[..end]).map_err(|_| Errno::EINVAL)?;
+                Ok(Address::Path(self.resolve(HERE, path)?))
+            }
+            2 if bytes.len() >= 16 => Ok(Address::V4 {
+                ip: [bytes[4], bytes[5], bytes[6], bytes[7]],
+                port: port(),
+            }),
+            10 if bytes.len() >= 24 => {
+                let mut ip = [0; 16];
+                ip.copy_from_slice(&bytes[8..24]);
+                let scope = bytes.get(24..28).map_or(0, |scope| {
+                    u32::from_le_bytes([scope[0], scope[1], scope[2], scope[3]])
+                });
+                Ok(Address::V6 {
+                    ip,
+                    port: port(),
+                    flow: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+                    scope,
+                })
+            }
+            2 | 10 => Err(Errno::EINVAL),
+            _ => Err(Errno::EAFNOSUPPORT),
+        }
+    }
+
+    /// 주소를 Linux의 `sockaddr`로 적는다. 주소가 없으면 유닉스 소켓은 이름 없는 주소, 그 밖은 빈 것이다.
+    fn address_bytes(from: &Address, domain: u32) -> Vec<u8> {
+        match from {
+            Address::None if domain == UNIX => vec![1, 0],
+            Address::None => Vec::new(),
+            Address::V4 { ip, port } => {
+                let mut bytes = vec![0; 16];
+                bytes[0] = 2;
+                bytes[2..4].copy_from_slice(&port.to_be_bytes());
+                bytes[4..8].copy_from_slice(ip);
+                bytes
+            }
+            Address::V6 {
+                ip,
+                port,
+                flow,
+                scope,
+            } => {
+                let mut bytes = vec![0; 28];
+                bytes[0] = 10;
+                bytes[2..4].copy_from_slice(&port.to_be_bytes());
+                bytes[4..8].copy_from_slice(&flow.to_be_bytes());
+                bytes[8..24].copy_from_slice(ip);
+                bytes[24..28].copy_from_slice(&scope.to_le_bytes());
+                bytes
+            }
+            Address::Path(path) => {
+                let mut bytes = vec![1, 0];
+                bytes.extend(path.bytes().take(107));
+                bytes.push(0);
+                bytes
+            }
+        }
+    }
+
+    /// 주소를 손님의 버퍼에 적는다. 버퍼가 작으면 잘라 적고, 길이 칸에는 온전한 길이를 적는다.
+    fn write_address(
+        &mut self,
+        address: u64,
+        length_at: u64,
+        from: &Address,
+        domain: u32,
+    ) -> Result<(), Errno> {
+        if address == 0 || length_at == 0 {
+            return Ok(());
+        }
+        let room = self.read_u32(length_at)? as usize;
+        let bytes = Self::address_bytes(from, domain);
+        self.write_bytes(address, &bytes[..bytes.len().min(room)])?;
+        self.write_bytes(length_at, &(bytes.len() as u32).to_le_bytes())
+    }
+
+    // ---- 만들기와 잇기 ----
+
+    pub(crate) fn socket(&mut self, domain: u64, kind: u64, protocol: u64) -> Outcome {
+        let socket = self
+            .host
+            .socket(domain as u32, (kind & 0xF) as u32, protocol as u32)?;
+        self.install_socket(socket, kind)
+    }
+
+    pub(crate) fn socket_pair(&mut self, domain: u64, kind: u64, address: u64) -> Outcome {
+        if domain as u32 != UNIX {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let (first, second) = self.host.socket_pair((kind & 0xF) as u32)?;
+        let first = self.install_socket(first, kind)?;
+        let second = self.install_socket(second, kind).inspect_err(|_| {
+            self.files[first as usize] = None;
+        })?;
+        let mut numbers = (first as u32).to_le_bytes().to_vec();
+        numbers.extend((second as u32).to_le_bytes());
+        if let Err(errno) = self.write_bytes(address, &numbers) {
+            self.files[first as usize] = None;
+            self.files[second as usize] = None;
+            return Err(errno);
+        }
+        Ok(0)
+    }
+
+    pub(crate) fn bind(&mut self, number: u64, address: u64, length: u64) -> Outcome {
+        let (socket, _) = self.socket_of(number)?;
+        let address = self.read_address(address, length, Errno::EADDRNOTAVAIL)?;
+        socket.bind(&address).map(|()| 0)
+    }
+
+    pub(crate) fn listen(&mut self, number: u64, backlog: u64) -> Outcome {
+        let (socket, _) = self.socket_of(number)?;
+        socket.listen(backlog.min(4096) as i32).map(|()| 0)
+    }
+
+    pub(crate) fn connect(&mut self, number: u64, address: u64, length: u64) -> Outcome {
+        let (socket, waits) = self.socket_of(number)?;
+        let to = self.read_address(address, length, Errno::ECONNREFUSED)?;
+        let limit = socket.limit(true);
+        self.attempt(
+            socket,
+            WRITABLE,
+            waits,
+            limit,
+            // 기다리는 소켓은 연결이 끝날 때까지 다시 묻는다.
+            move |socket| match socket.connect(&to) {
+                Err(Errno::EINPROGRESS | Errno::EALREADY) if waits => Err(Errno::EAGAIN),
+                result => result,
+            },
+            |_, result| result.map(|()| 0),
+        )
+    }
+
+    pub(crate) fn accept(
+        &mut self,
+        number: u64,
+        address: u64,
+        length_at: u64,
+        flags: u64,
+    ) -> Outcome {
+        let (socket, waits) = self.socket_of(number)?;
+        let limit = socket.limit(false);
+        self.attempt(
+            socket,
+            READABLE,
+            waits,
+            limit,
+            |socket| socket.accept(),
+            move |kernel, result| {
+                let (accepted, from) = result?;
+                let domain = accepted.shape().0;
+                let number = kernel.install_socket(accepted, flags)?;
+                if let Err(errno) = kernel.write_address(address, length_at, &from, domain) {
+                    kernel.files[number as usize] = None;
+                    return Err(errno);
+                }
+                Ok(number)
+            },
+        )
+    }
+
+    pub(crate) fn shut_down(&mut self, number: u64, how: u64) -> Outcome {
+        let (socket, _) = self.socket_of(number)?;
+        socket.shutdown(how.min(3) as u32).map(|()| 0)
+    }
+
+    /// `getsockname`과 `getpeername`.
+    pub(crate) fn socket_name(
+        &mut self,
+        number: u64,
+        address: u64,
+        length_at: u64,
+        peer: bool,
+    ) -> Outcome {
+        let (socket, _) = self.socket_of(number)?;
+        let name = if peer {
+            socket.peer()?
+        } else {
+            socket.local()?
+        };
+        self.write_address(address, length_at, &name, socket.shape().0)?;
+        Ok(0)
+    }
+
+    pub(crate) fn socket_option(
+        &mut self,
+        number: u64,
+        level: u64,
+        name: u64,
+        value: u64,
+        length_at: u64,
+    ) -> Outcome {
+        let (socket, _) = self.socket_of(number)?;
+        let room = self.read_u32(length_at)? as usize;
+        let bytes = socket.option(level as u32, name as u32)?;
+        let count = bytes.len().min(room);
+        self.write_bytes(value, &bytes[..count])?;
+        self.write_bytes(length_at, &(count as u32).to_le_bytes())?;
+        Ok(0)
+    }
+
+    pub(crate) fn set_socket_option(
+        &mut self,
+        number: u64,
+        level: u64,
+        name: u64,
+        value: u64,
+        length: u64,
+    ) -> Outcome {
+        let (socket, _) = self.socket_of(number)?;
+        if length > 256 {
+            return Err(Errno::EINVAL);
+        }
+        let bytes = self.read_bytes(value, length as usize)?;
+        socket
+            .set_option(level as u32, name as u32, &bytes)
+            .map(|()| 0)
+    }
+
+    /// `ioctl(FIONREAD)`: 기다리지 않고 읽을 수 있는 바이트 수.
+    pub(crate) fn socket_pending(&mut self, number: u64, address: u64) -> Outcome {
+        let (socket, _) = self.socket_of(number)?;
+        let count = socket.pending().min(i32::MAX as usize) as u32;
+        self.write_bytes(address, &count.to_le_bytes())?;
+        Ok(0)
+    }
+
+    // ---- 보내기 ----
+
+    /// `bytes`를 보낸다. 흐름 소켓이 기다리는 방식이면 다 보낼 때까지 기다린다.
+    fn transmit(
+        &mut self,
+        socket: Arc<dyn Socket>,
+        waits: bool,
+        bytes: Vec<u8>,
+        to: Option<Address>,
+        flags: u64,
+    ) -> Outcome {
+        let waits = waits && flags & DONT_WAIT == 0;
+        let stream = socket.shape().1 == STREAM;
+        let quiet = flags & NO_SIGNAL != 0;
+        let limit = socket.limit(true);
+        let done = Arc::new(AtomicUsize::new(0));
+        let progress = Arc::clone(&done);
+        self.attempt(
+            socket,
+            WRITABLE,
+            waits,
+            limit,
+            move |socket| {
+                loop {
+                    let at = done.load(Ordering::Relaxed);
+                    let at = at + socket.send(&bytes[at..], to.as_ref())?;
+                    done.store(at, Ordering::Relaxed);
+                    if at >= bytes.len() || !stream || !waits {
+                        return Ok(());
+                    }
+                }
+            },
+            move |kernel, result| {
+                let sent = progress.load(Ordering::Relaxed) as u64;
+                match result {
+                    Ok(()) => Ok(sent),
+                    // 보내다 만 것은 보낸 만큼으로 끝낸다.
+                    Err(_) if sent > 0 => Ok(sent),
+                    Err(Errno::EPIPE) => {
+                        if stream && !quiet {
+                            kernel.broken_pipe();
+                        }
+                        Err(Errno::EPIPE)
+                    }
+                    Err(errno) => Err(errno),
+                }
+            },
+        )
+    }
+
+    /// `sendto` (`write`도 이리로 온다).
+    pub(crate) fn send_to(
+        &mut self,
+        number: u64,
+        buffer: u64,
+        length: u64,
+        flags: u64,
+        address: u64,
+        address_length: u64,
+    ) -> Outcome {
+        let (socket, waits) = self.socket_of(number)?;
+        let to = if address == 0 {
+            None
+        } else {
+            Some(self.read_address(address, address_length, Errno::ECONNREFUSED)?)
+        };
+        if socket.shape().1 != STREAM && length > 65_535 {
+            return Err(Errno::EMSGSIZE);
+        }
+        let bytes = self.read_bytes(buffer, (length as usize).min(CHUNK))?;
+        self.transmit(socket, waits, bytes, to, flags)
+    }
+
+    /// 조각들을 한데 모은다.
+    fn gather(&self, vectors: &[(u64, u64)]) -> Result<Vec<u8>, Errno> {
+        let mut bytes = Vec::new();
+        for (base, length) in vectors {
+            let room = CHUNK - bytes.len();
+            bytes.extend(self.read_bytes(*base, (*length as usize).min(room))?);
+            if bytes.len() >= CHUNK {
+                break;
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// 받은 것을 조각들에 나눠 담는다.
+    fn scatter(&mut self, vectors: &[(u64, u64)], mut bytes: &[u8]) -> Result<(), Errno> {
+        for (base, length) in vectors {
+            if bytes.is_empty() {
+                break;
+            }
+            let count = bytes.len().min(*length as usize);
+            self.write_bytes(*base, &bytes[..count])?;
+            bytes = &bytes[count..];
+        }
+        Ok(())
+    }
+
+    fn read_message(&self, message: u64) -> Result<Message, Errno> {
+        Ok(Message {
+            name: self.read_u64(message)?,
+            name_room: self.read_u32(message + 8)?,
+            vectors: self.vectors(self.read_u64(message + 16)?, self.read_u64(message + 24)?)?,
+            control: self.read_u64(message + 32)?,
+            control_length: self.read_u64(message + 40)?,
+        })
+    }
+
+    /// 메시지에서 보낼 것과 받는 곳을 꺼낸다.
+    fn outgoing(&self, message: u64) -> Result<(Vec<u8>, Option<Address>), Errno> {
+        let message = self.read_message(message)?;
+        // 파일 번호를 딸려 보내는 것(SCM_RIGHTS)은 할 수 없다. 조용히 빼면 받는 쪽이 헤매므로 실패로 알린다.
+        if message.control != 0
+            && message.control_length >= 16
+            && self.read_u32(message.control + 8)? == 1
+            && self.read_u32(message.control + 12)? == 1
+        {
+            return Err(Errno::EINVAL);
+        }
+        let to = if message.name == 0 || message.name_room == 0 {
+            None
+        } else {
+            Some(self.read_address(
+                message.name,
+                u64::from(message.name_room),
+                Errno::ECONNREFUSED,
+            )?)
+        };
+        Ok((self.gather(&message.vectors)?, to))
+    }
+
+    pub(crate) fn send_message(&mut self, number: u64, message: u64, flags: u64) -> Outcome {
+        let (socket, waits) = self.socket_of(number)?;
+        let (bytes, to) = self.outgoing(message)?;
+        self.transmit(socket, waits, bytes, to, flags)
+    }
+
+    /// `sendmmsg`: 메시지 여럿. 기다리지 않고 보낼 수 있는 데까지 보내고, 하나도 못 보냈으면 첫 것을 기다려 보낸다.
+    pub(crate) fn send_messages(
+        &mut self,
+        number: u64,
+        messages: u64,
+        count: u64,
+        flags: u64,
+    ) -> Outcome {
+        let (socket, waits) = self.socket_of(number)?;
+        let mut sent = 0;
+        for index in 0..count.min(1024) {
+            let at = messages + index * 64;
+            let (bytes, to) = self.outgoing(at)?;
+            match socket.send(&bytes, to.as_ref()) {
+                Ok(done) => {
+                    self.write_bytes(at + 56, &(done as u32).to_le_bytes())?;
+                    sent += 1;
+                }
+                Err(_) if sent > 0 => break,
+                Err(Errno::EAGAIN) if waits && flags & DONT_WAIT == 0 => {
+                    let done = self.transmit(Arc::clone(&socket), waits, bytes, to, flags)?;
+                    if self.pending.is_some() {
+                        // 기다리는 중이다. 끝나면 보낸 길이를 적고 하나를 보낸 것으로 답한다.
+                        let wait = self.pending.take().ok_or(Errno::EIO)?;
+                        return self.block(Box::new(move || {
+                            let finish = wait();
+                            Box::new(move |kernel: &mut Kernel| {
+                                let done = finish(kernel)?;
+                                kernel.write_bytes(at + 56, &(done as u32).to_le_bytes())?;
+                                Ok(1)
+                            })
+                        }));
+                    }
+                    self.write_bytes(at + 56, &(done as u32).to_le_bytes())?;
+                    sent += 1;
+                }
+                Err(Errno::EPIPE) => {
+                    if flags & NO_SIGNAL == 0 {
+                        self.broken_pipe();
+                    }
+                    return Err(Errno::EPIPE);
+                }
+                Err(errno) => return Err(errno),
+            }
+        }
+        Ok(sent)
+    }
+
+    /// `writev`.
+    pub(crate) fn send_vectors(&mut self, number: u64, address: u64, count: u64) -> Outcome {
+        let (socket, waits) = self.socket_of(number)?;
+        let bytes = self.gather(&self.vectors(address, count)?)?;
+        self.transmit(socket, waits, bytes, None, 0)
+    }
+
+    // ---- 받기 ----
+
+    /// 길어야 `length`바이트를 받아 `finish`에 넘긴다.
+    fn collect(
+        &mut self,
+        socket: Arc<dyn Socket>,
+        waits: bool,
+        length: usize,
+        flags: u64,
+        finish: impl FnOnce(&mut Kernel, Vec<u8>, Address) -> Outcome + Send + 'static,
+    ) -> Outcome {
+        let waits = waits && flags & DONT_WAIT == 0;
+        let peek = flags & PEEK != 0;
+        let limit = socket.limit(false);
+        let mut buffer = vec![0u8; length.min(CHUNK)];
+        self.attempt(
+            socket,
+            READABLE,
+            waits,
+            limit,
+            move |socket| {
+                let (count, from) = socket.receive(&mut buffer, peek)?;
+                let mut bytes = std::mem::take(&mut buffer);
+                bytes.truncate(count);
+                Ok((bytes, from))
+            },
+            move |kernel, result| {
+                let (bytes, from) = result?;
+                finish(kernel, bytes, from)
+            },
+        )
+    }
+
+    /// `recvfrom` (`read`도 이리로 온다).
+    pub(crate) fn receive(
+        &mut self,
+        number: u64,
+        buffer: u64,
+        length: u64,
+        flags: u64,
+        address: u64,
+        length_at: u64,
+    ) -> Outcome {
+        let (socket, waits) = self.socket_of(number)?;
+        let domain = socket.shape().0;
+        self.collect(
+            socket,
+            waits,
+            length as usize,
+            flags,
+            move |kernel, bytes, from| {
+                kernel.write_bytes(buffer, &bytes)?;
+                kernel.write_address(address, length_at, &from, domain)?;
+                Ok(bytes.len() as u64)
+            },
+        )
+    }
+
+    /// 받은 것을 메시지의 조각들에 담고, 보낸 쪽과 나머지 칸을 채운다.
+    fn fill_message(
+        &mut self,
+        at: u64,
+        message: &Message,
+        bytes: &[u8],
+        from: &Address,
+        domain: u32,
+    ) -> Result<(), Errno> {
+        self.scatter(&message.vectors, bytes)?;
+        if message.name != 0 {
+            let name = Self::address_bytes(from, domain);
+            let count = name.len().min(message.name_room as usize);
+            self.write_bytes(message.name, &name[..count])?;
+            self.write_bytes(at + 8, &(name.len() as u32).to_le_bytes())?;
+        }
+        // 딸린 자료는 없다. 깃발도 없다.
+        self.write_bytes(at + 40, &0u64.to_le_bytes())?;
+        self.write_bytes(at + 48, &0u32.to_le_bytes())
+    }
+
+    pub(crate) fn receive_message(&mut self, number: u64, at: u64, flags: u64) -> Outcome {
+        let (socket, waits) = self.socket_of(number)?;
+        let message = self.read_message(at)?;
+        let domain = socket.shape().0;
+        let room: u64 = message.vectors.iter().map(|(_, length)| *length).sum();
+        self.collect(
+            socket,
+            waits,
+            room.min(CHUNK as u64) as usize,
+            flags,
+            move |kernel, bytes, from| {
+                kernel.fill_message(at, &message, &bytes, &from, domain)?;
+                Ok(bytes.len() as u64)
+            },
+        )
+    }
+
+    /// `recvmmsg`: 첫 메시지는 기다려 받고, 나머지는 이미 와 있는 것만 받는다.
+    pub(crate) fn receive_messages(
+        &mut self,
+        number: u64,
+        messages: u64,
+        count: u64,
+        flags: u64,
+    ) -> Outcome {
+        if count == 0 {
+            return Ok(0);
+        }
+        let (socket, waits) = self.socket_of(number)?;
+        let first = self.read_message(messages)?;
+        let domain = socket.shape().0;
+        let room: u64 = first.vectors.iter().map(|(_, length)| *length).sum();
+        let more = Arc::clone(&socket);
+        self.collect(
+            socket,
+            waits,
+            room.min(CHUNK as u64) as usize,
+            flags,
+            move |kernel, bytes, from| {
+                kernel.fill_message(messages, &first, &bytes, &from, domain)?;
+                kernel.write_bytes(messages + 56, &(bytes.len() as u32).to_le_bytes())?;
+                let mut received = 1;
+                while received < count.min(1024) {
+                    let at = messages + received * 64;
+                    let message = kernel.read_message(at)?;
+                    let room: u64 = message.vectors.iter().map(|(_, length)| *length).sum();
+                    let mut buffer = vec![0u8; room.min(CHUNK as u64) as usize];
+                    let Ok((got, from)) = more.receive(&mut buffer, flags & PEEK != 0) else {
+                        break;
+                    };
+                    kernel.fill_message(at, &message, &buffer[..got], &from, domain)?;
+                    kernel.write_bytes(at + 56, &(got as u32).to_le_bytes())?;
+                    received += 1;
+                }
+                Ok(received)
+            },
+        )
+    }
+
+    /// `readv`.
+    pub(crate) fn receive_vectors(&mut self, number: u64, address: u64, count: u64) -> Outcome {
+        let (socket, waits) = self.socket_of(number)?;
+        let vectors = self.vectors(address, count)?;
+        let room: u64 = vectors.iter().map(|(_, length)| *length).sum();
+        self.collect(
+            socket,
+            waits,
+            room.min(CHUNK as u64) as usize,
+            0,
+            move |kernel, bytes, _| {
+                kernel.scatter(&vectors, &bytes)?;
+                Ok(bytes.len() as u64)
+            },
+        )
+    }
+}

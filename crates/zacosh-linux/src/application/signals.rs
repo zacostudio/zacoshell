@@ -1,0 +1,1294 @@
+//! 신호: 프로그램이 정해 둔 처리기를 부르고, 타이머와 자식의 죽음과 터미널의 Ctrl+C를 신호로 바꾼다.
+//!
+//! 신호는 두 곳에서 전한다. 시스템 콜을 마치고 손님 코드로 돌아가기 직전([`Kernel::settle`])과, 손님 코드를
+//! 돌던 스레드를 멈춰 세웠을 때([`Kernel::settle_stopped`])다. 전한다는 것은 손님의 스택에 Linux 커널과
+//! 같은 꼴의 틀(`rt_sigframe`)을 쓰고 레지스터를 처리기의 첫머리로 돌려놓는 일이다. 처리기가 끝나면
+//! `rt_sigreturn`이 그 틀에서 레지스터를 되돌린다.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use zacosh_kernel::domain::exit_status;
+
+use super::kernel::{Kernel, Outcome};
+use crate::domain::errno::Errno;
+use crate::domain::port::{Children, Courier, Outside, Registers, Thread};
+
+pub(crate) const SIGHUP: u32 = 1;
+pub(crate) const SIGINT: u32 = 2;
+pub(crate) const SIGQUIT: u32 = 3;
+pub(crate) const SIGKILL: u32 = 9;
+pub(crate) const SIGSEGV: u32 = 11;
+pub(crate) const SIGPIPE: u32 = 13;
+pub(crate) const SIGALRM: u32 = 14;
+pub(crate) const SIGCHLD: u32 = 17;
+const SIGSTOP: u32 = 19;
+
+/// `sigaction`의 표시들.
+const ON_STACK: u64 = 0x0800_0000;
+const RESTART: u64 = 0x1000_0000;
+const NO_DEFER: u64 = 0x4000_0000;
+const RESET_HANDLER: u64 = 0x8000_0000;
+
+/// 처리기 자리의 특별한 값.
+const DEFAULT: u64 = 0;
+const IGNORE: u64 = 1;
+
+/// 레지스터 열여섯 가운데의 자리.
+const RAX: usize = 0;
+const RDX: usize = 2;
+const RSP: usize = 4;
+const RSI: usize = 6;
+const RDI: usize = 7;
+const R11: usize = 11;
+
+/// `ucontext`의 크기와 그 안의 자리들.
+const CONTEXT_SIZE: u64 = 304;
+const CONTEXT_REGISTERS: usize = 40;
+const CONTEXT_VECTORS: usize = 224;
+const CONTEXT_MASK: usize = 296;
+const INFO_SIZE: u64 = 128;
+/// `ucontext`에 레지스터가 적힌 순서: r8 … r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp.
+const CONTEXT_ORDER: [usize; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 3, 2, 0, 1, 4];
+
+/// 막을 수 없는 신호: SIGKILL과 SIGSTOP.
+const UNMASKABLE: u64 = 1 << (SIGKILL - 1) | 1 << (SIGSTOP - 1);
+
+fn bit(signal: u32) -> u64 {
+    1 << (signal - 1)
+}
+
+/// 기본 동작이 "무시"인 신호. 멈추는 신호도 여기에 넣는다(프로세스를 멈춰 두지는 못한다).
+fn ignored_by_default(signal: u32) -> bool {
+    matches!(signal, 17 | 18 | 23 | 28 | 19..=22)
+}
+
+/// 신호에 딸린 정보 (`siginfo`). 뜻은 신호마다 다르다.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Info {
+    /// `si_code`: 0은 `kill`, -6은 `tgkill`, -2는 타이머, 양수는 커널이 낸 것.
+    pub(crate) code: i32,
+    /// 16번째 바이트부터의 네 바이트 둘과 여덟 바이트 하나.
+    pub(crate) first: u32,
+    pub(crate) second: u32,
+    pub(crate) third: u64,
+}
+
+impl Info {
+    /// 프로세스 `sender`가 보냈다.
+    pub(crate) fn sent_by(sender: u32) -> Self {
+        Self {
+            code: 0,
+            first: sender,
+            second: 1000,
+            third: 0,
+        }
+    }
+
+    fn bytes(&self, signal: u32) -> [u8; INFO_SIZE as usize] {
+        let mut bytes = [0; INFO_SIZE as usize];
+        bytes[..4].copy_from_slice(&signal.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.code.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.first.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.second.to_le_bytes());
+        bytes[24..32].copy_from_slice(&self.third.to_le_bytes());
+        bytes
+    }
+}
+
+/// 스레드마다의 신호 상태.
+#[derive(Debug, Default)]
+pub(crate) struct ThreadSignals {
+    /// 막아 둔 신호들.
+    pub(crate) mask: u64,
+    /// 이 스레드에게 온 신호들.
+    raised: u64,
+    /// 시스템 콜이 잠깐 바꿔 둔 가림(`sigsuspend`, `ppoll`)의 본래 값.
+    restore_mask: Option<u64>,
+    /// `sigtimedwait`로 기다리는 신호들.
+    waiting: u64,
+    /// 처리기가 쓸 따로 잡은 스택: 바닥과 크기. 크기가 0이면 없다.
+    stack: (u64, u64),
+    /// 방금의 시스템 콜을 다시 하는 중이다. 기다릴 시간은 처음에 정한 것을 쓴다.
+    restarting: bool,
+    deadline: Option<Instant>,
+}
+
+struct Timer {
+    id: i32,
+    signal: u32,
+    value: u64,
+    /// 이 스레드에게만 보낸다 (`SIGEV_THREAD_ID`).
+    thread: Option<u32>,
+    /// 알리지 않는다 (`SIGEV_NONE`).
+    silent: bool,
+    /// 시각을 재는 시계 (0은 벽시계).
+    clock: u64,
+    next: Option<Instant>,
+    interval: Duration,
+    overrun: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct Signals {
+    /// 프로세스에게 온 신호들.
+    raised: u64,
+    infos: HashMap<u32, Info>,
+    pub(crate) threads: HashMap<u32, ThreadSignals>,
+    timers: Vec<Timer>,
+    next_timer: i32,
+    /// 그만둔 시스템 콜을 다시 하게 하는 코드 조각의 주소.
+    restart: Option<u64>,
+}
+
+/// 스레드 하나를 깨우는 손잡이. 오래 기다리는 시스템 콜은 이것으로 기다리고, 신호가 오면 이것으로 깨운다.
+pub(crate) struct Wake {
+    state: Mutex<WakeState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct WakeState {
+    kicked: bool,
+    /// 지금 멈춰 있을 수 있는 입출력을 하는 중이다.
+    io: bool,
+}
+
+/// [`Wake::wait`]가 끝난 까닭.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Woke {
+    Done,
+    Kicked,
+    TimedOut,
+}
+
+impl Wake {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(WakeState::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, WakeState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 신호가 왔다고 알린다. 입출력에 멈춰 있으면 `cancel`로 그만두게 한다.
+    pub(crate) fn kick(&self, cancel: impl FnOnce()) {
+        let mut state = self.state();
+        state.kicked = true;
+        if state.io {
+            cancel();
+        }
+        self.changed.notify_all();
+    }
+
+    /// 기다리는 조건이 바뀌었을 수 있다고 알린다.
+    pub(crate) fn notify(&self) {
+        let _state = self.state();
+        self.changed.notify_all();
+    }
+
+    fn clear(&self) {
+        self.state().kicked = false;
+    }
+
+    pub(crate) fn kicked(&self) -> bool {
+        self.state().kicked
+    }
+
+    /// `done`이 참이 되거나, 신호가 오거나, `deadline`이 될 때까지 기다린다.
+    /// `done`을 바꾸는 쪽은 바꾼 뒤에 [`Wake::notify`]를 불러야 한다.
+    pub(crate) fn wait(&self, deadline: Option<Instant>, done: impl Fn() -> bool) -> Woke {
+        let mut state = self.state();
+        loop {
+            if done() {
+                return Woke::Done;
+            }
+            if state.kicked {
+                return Woke::Kicked;
+            }
+            state = match deadline {
+                None => self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Woke::TimedOut;
+                    }
+                    self.changed
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0
+                }
+            };
+        }
+    }
+
+    /// 멈춰 있을 수 있는 입출력 `work`를 한다. 그동안 신호가 오면 그 입출력을 그만두게 한다.
+    /// 시작하기 전에 이미 신호가 와 있으면 하지 않고 `None`이다.
+    pub(crate) fn io<T>(&self, work: impl FnOnce() -> T) -> Option<T> {
+        {
+            let mut state = self.state();
+            if state.kicked {
+                return None;
+            }
+            state.io = true;
+        }
+        let result = work();
+        // 깨우는 쪽이 그만두게 하는 동안에는 이 잠금을 쥐고 있다. 그래서 여기를 지난 뒤의 다른 입출력은 건드리지 못한다.
+        self.state().io = false;
+        Some(result)
+    }
+}
+
+/// 신호를 살피는 스레드를 깨우는 손잡이와, 이 프로세스가 대리인일 때 대신 돌고 있는 프로세스.
+pub(crate) struct Pump {
+    state: Mutex<bool>,
+    changed: Condvar,
+    /// `execve` 뒤에 새 프로그램을 돌리는 프로세스의 번호. 0이면 대리인이 아니다.
+    pub(crate) proxy: AtomicU32,
+    /// 대리인이 신호를 넘길 때 쓰는 것들. 대리인이 되면 커널을 영영 잡고 있으므로 미리 꺼내 둔다.
+    forwarders: Mutex<Option<Forwarders>>,
+}
+
+type Forwarders = (Arc<dyn Courier>, Arc<dyn Children>);
+
+impl Pump {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(false),
+            changed: Condvar::new(),
+            proxy: AtomicU32::new(0),
+            forwarders: Mutex::new(None),
+        }
+    }
+
+    /// 대리인이 받은 신호를 `target`에게 넘긴다. 그 프로세스가 신호를 받지 못하는 것(Windows 프로그램)이고
+    /// 죽이는 신호였으면 끝낸다.
+    fn forward(&self, target: u32, signal: u32) {
+        let forwarders = self
+            .forwarders
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some((courier, children)) = forwarders
+            && !courier.signal(target, signal)
+            && signal != 0
+            && !ignored_by_default(signal)
+        {
+            let _ = children.kill(target, exit_status::signaled(signal) as i32);
+        }
+    }
+
+    /// 살필 것이 생겼다.
+    pub(crate) fn notify(&self) {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        self.changed.notify_one();
+    }
+
+    fn wait(&self, limit: Option<Duration>) {
+        let mut pending = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*pending {
+            pending = match limit {
+                None => self
+                    .changed
+                    .wait(pending)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Some(limit) => {
+                    self.changed
+                        .wait_timeout(pending, limit)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0
+                }
+            };
+        }
+        *pending = false;
+    }
+}
+
+/// 커널을 잡고 `work`를 한다. 이 프로세스가 대리인이 되었으면(커널은 영영 잡혀 있다) 하지 않고 그 프로세스의 번호를 돌려준다.
+fn with_kernel(
+    kernel: &Weak<Mutex<Kernel>>,
+    pump: &Pump,
+    work: impl FnOnce(&mut Kernel),
+) -> Option<u32> {
+    let kernel = kernel.upgrade()?;
+    loop {
+        let proxy = pump.proxy.load(Ordering::SeqCst);
+        if proxy != 0 {
+            return Some(proxy);
+        }
+        match kernel.try_lock() {
+            Ok(mut guard) => {
+                work(&mut guard);
+                return None;
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                work(&mut poisoned.into_inner());
+                return None;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    }
+}
+
+/// 타이머를 울리고, 신호를 받아야 할 스레드를 깨우는 스레드. 프로세스마다 하나다.
+pub(crate) fn pump(kernel: Weak<Mutex<Kernel>>, pump: Arc<Pump>) {
+    loop {
+        let mut limit = None;
+        let proxy = with_kernel(&kernel, &pump, |kernel| {
+            let now = Instant::now();
+            kernel.fire_timers(now);
+            limit = if kernel.kick_threads() {
+                // 아직 받지 못한 스레드가 있다. 곧 다시 본다.
+                Some(Duration::from_millis(2))
+            } else {
+                kernel
+                    .signals
+                    .timers
+                    .iter()
+                    .filter_map(|timer| timer.next)
+                    .min()
+                    .map(|next| next.saturating_duration_since(now))
+            };
+        });
+        if proxy.is_some() || kernel.strong_count() == 0 {
+            return;
+        }
+        pump.wait(limit);
+    }
+}
+
+/// 프로세스 밖에서 온 일을 받는 함수를 만든다.
+pub(crate) fn inbox(kernel: Weak<Mutex<Kernel>>, pump: Arc<Pump>) -> impl Fn(Outside) {
+    move |event| {
+        let proxy = with_kernel(&kernel, &pump, |kernel| kernel.outside(event));
+        // 대리인이면 새 프로그램을 돌리는 프로세스에게 그대로 넘긴다. 터미널의 Ctrl+C는 그 프로세스도 직접 받는다.
+        if let (Some(target), Outside::Signal { signal, .. }) = (proxy, event) {
+            pump.forward(target, signal);
+        }
+    }
+}
+
+impl Kernel {
+    /// 이 프로세스는 이제 `child`의 대리인이다: 받는 신호를 그 프로세스에게 넘긴다.
+    pub(crate) fn become_proxy(&mut self, child: u32) {
+        *self
+            .pump
+            .forwarders
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((Arc::clone(&self.courier), Arc::clone(&self.children)));
+        self.pump.proxy.store(child, Ordering::SeqCst);
+        self.pump.notify();
+    }
+
+    pub(crate) fn signals_of(&mut self, thread: u32) -> &mut ThreadSignals {
+        let mask = self.blocked;
+        self.signals
+            .threads
+            .entry(thread)
+            .or_insert_with(|| ThreadSignals {
+                mask,
+                ..ThreadSignals::default()
+            })
+    }
+
+    /// 새 스레드 `thread`는 만든 스레드의 가림을 물려받는다.
+    pub(crate) fn inherit_mask(&mut self, thread: u32, from: u32) {
+        let mask = self.signals_of(from).mask;
+        self.signals.threads.insert(
+            thread,
+            ThreadSignals {
+                mask,
+                ..ThreadSignals::default()
+            },
+        );
+    }
+
+    pub(crate) fn forget_thread(&mut self, thread: u32) {
+        self.signals.threads.remove(&thread);
+        self.wakes.remove(&thread);
+    }
+
+    fn handler_of(&self, signal: u32) -> (u64, u64, u64, u64) {
+        let action = &self.actions[signal as usize];
+        let word = |at: usize| u64::from_le_bytes(action[at..at + 8].try_into().unwrap_or([0; 8]));
+        (word(0), word(8), word(16), word(24))
+    }
+
+    /// 신호를 낸다. `thread`가 있으면 그 스레드에게, 없으면 프로세스에게 온 것이다.
+    pub(crate) fn raise(&mut self, signal: u32, info: Info, thread: Option<u32>) {
+        if signal == 0 || signal > 64 {
+            return;
+        }
+        let (handler, ..) = self.handler_of(signal);
+        if handler == IGNORE || (handler == DEFAULT && ignored_by_default(signal)) {
+            // 무시하는 신호는 버린다. 막아 두었거나 `sigwait`로 기다리는 스레드가 있을 때만 남겨 둔다.
+            let wanted = |state: &ThreadSignals| (state.mask | state.waiting) & bit(signal) != 0;
+            let kept = match thread {
+                Some(thread) => self.signals.threads.get(&thread).is_some_and(wanted),
+                None => {
+                    self.signals
+                        .threads
+                        .values()
+                        .any(|state| state.waiting & bit(signal) != 0)
+                        || (!self.signals.threads.is_empty()
+                            && self.threads.keys().all(|thread| {
+                                self.signals
+                                    .threads
+                                    .get(thread)
+                                    .map_or(self.blocked, |state| state.mask)
+                                    & bit(signal)
+                                    != 0
+                            }))
+                }
+            };
+            if !kept {
+                return;
+            }
+        }
+        match thread {
+            Some(thread) => self.signals_of(thread).raised |= bit(signal),
+            None => self.signals.raised |= bit(signal),
+        }
+        self.signals.infos.insert(signal, info);
+        self.pump.notify();
+    }
+
+    /// 이 스레드가 지금 받을 수 있는 신호 하나를 꺼낸다. `among`에 든 것만 본다.
+    fn take(&mut self, thread: u32, among: u64) -> Option<(u32, Info)> {
+        let process = self.signals.raised;
+        let state = self.signals_of(thread);
+        let ready = (state.raised | process) & among;
+        if ready == 0 {
+            return None;
+        }
+        let signal = ready.trailing_zeros() + 1;
+        if state.raised & bit(signal) != 0 {
+            state.raised &= !bit(signal);
+        } else {
+            self.signals.raised &= !bit(signal);
+        }
+        let info = self.signals.infos.get(&signal).copied().unwrap_or_default();
+        Some((signal, info))
+    }
+
+    /// 신호 `signal`로 프로세스가 죽는다.
+    pub(crate) fn die(&mut self, signal: u32) -> ! {
+        self.leave(exit_status::signaled(signal) as i32)
+    }
+
+    /// 기다릴 시간의 끝. 그만뒀다가 다시 하는 시스템 콜이면 처음에 정한 것을 그대로 쓴다.
+    pub(crate) fn deadline(&mut self, limit: Option<Duration>) -> Option<Instant> {
+        let thread = self.current_thread;
+        let state = self.signals_of(thread);
+        if !state.restarting {
+            state.deadline = limit.map(|limit| Instant::now() + limit);
+        }
+        state.deadline
+    }
+
+    /// 시스템 콜을 마무리한다: 받을 신호가 있으면 전한다. 돌려주는 값은 `rax`에 들어갈 값이고,
+    /// `None`이면 이 시스템 콜을 처음부터 다시 해야 한다.
+    pub(crate) fn settle(
+        &mut self,
+        number: u64,
+        outcome: Outcome,
+        thread: &mut dyn Thread,
+    ) -> Option<u64> {
+        let id = thread.id();
+        let interrupted = match outcome {
+            Err(Errno::ERESTARTSYS) => Some(true),
+            Err(Errno::ERESTARTNOHAND) => Some(false),
+            _ => None,
+        };
+        let value = match outcome {
+            Ok(value) => value,
+            Err(errno) => errno.as_result(),
+        };
+        if self.signals.raised == 0
+            && interrupted.is_none()
+            && self
+                .signals
+                .threads
+                .get(&id)
+                .is_none_or(|state| state.raised == 0 && state.restore_mask.is_none())
+        {
+            // 흔한 경우: 살필 것이 없다.
+            if let Some(state) = self.signals.threads.get_mut(&id) {
+                state.restarting = false;
+            }
+            return Some(value);
+        }
+        let mut saved = thread.registers();
+        let flags = thread.flags();
+        loop {
+            let mask = self.signals_of(id).mask;
+            let Some((signal, info)) = self.take(id, !mask) else {
+                break;
+            };
+            let (handler, action_flags, ..) = self.handler_of(signal);
+            if handler == IGNORE || (handler == DEFAULT && ignored_by_default(signal)) {
+                continue;
+            }
+            if handler == DEFAULT {
+                self.die(signal);
+            }
+            // 처리기를 부른다. 그만둔 시스템 콜은 처리기가 끝난 뒤에 다시 하거나 `EINTR`로 끝난다.
+            let restart = interrupted == Some(true) && action_flags & RESTART != 0;
+            let stub = if restart { self.restart_stub() } else { None };
+            match stub {
+                Some(stub) => {
+                    // 처리기에서 돌아오면 그 코드 조각이 같은 시스템 콜을 다시 한다. 시스템 콜이 본래
+                    // 망가뜨리는 `r11`에 돌아갈 주소를 실어 둔다.
+                    saved.general[RAX] = number;
+                    saved.general[R11] = saved.resume;
+                    saved.resume = stub;
+                }
+                None => {
+                    saved.general[RAX] = if interrupted.is_some() {
+                        Errno::EINTR.as_result()
+                    } else {
+                        value
+                    };
+                }
+            }
+            self.push_frame(thread, signal, info, &saved, flags);
+            self.signals_of(id).restarting = false;
+            return Some(0);
+        }
+        // 처리기를 부르지 않았다.
+        let state = self.signals_of(id);
+        if let Some(mask) = state.restore_mask.take() {
+            state.mask = mask;
+        }
+        if let Some(wake) = self.wakes.get(&id) {
+            wake.clear();
+        }
+        let state = self.signals_of(id);
+        if interrupted.is_some() {
+            state.restarting = true;
+            None
+        } else {
+            state.restarting = false;
+            Some(value)
+        }
+    }
+
+    /// 손님 코드를 돌다가 멈춰 선 스레드에게 받을 신호가 있으면 전한다.
+    pub(crate) fn settle_stopped(&mut self, thread: &mut dyn Thread) {
+        let id = thread.id();
+        let saved = thread.registers();
+        let flags = thread.flags();
+        loop {
+            let mask = self.signals_of(id).mask;
+            let Some((signal, info)) = self.take(id, !mask) else {
+                break;
+            };
+            let (handler, ..) = self.handler_of(signal);
+            if handler == IGNORE || (handler == DEFAULT && ignored_by_default(signal)) {
+                continue;
+            }
+            if handler == DEFAULT {
+                self.die(signal);
+            }
+            self.push_frame(thread, signal, info, &saved, flags);
+            return;
+        }
+        if let Some(wake) = self.wakes.get(&id) {
+            wake.clear();
+        }
+    }
+
+    /// 손님 코드가 저지른 잘못(`SIGSEGV` 등)을 처리기에게 넘긴다. 처리기가 없거나 막혀 있으면 `false`다.
+    pub(crate) fn fault(&mut self, signal: u32, address: u64, thread: &mut dyn Thread) -> bool {
+        let id = thread.id();
+        let (handler, ..) = self.handler_of(signal);
+        if handler == DEFAULT || handler == IGNORE || self.signals_of(id).mask & bit(signal) != 0 {
+            return false;
+        }
+        let info = Info {
+            code: 1,
+            first: address as u32,
+            second: (address >> 32) as u32,
+            third: 0,
+        };
+        let saved = thread.registers();
+        let flags = thread.flags();
+        self.push_frame(thread, signal, info, &saved, flags);
+        true
+    }
+
+    /// 그만둔 시스템 콜을 다시 하게 하는 코드 조각: 시스템 콜을 받는 문으로 뛰는 명령 하나.
+    fn restart_stub(&mut self) -> Option<u64> {
+        if self.signals.restart.is_none() {
+            let anchor = self
+                .stones
+                .first()
+                .map_or(self.layout.high.start, |pool| pool.start);
+            let (at, cell) = self.stone_space(anchor, anchor + 1, 8)?;
+            // jmp [rip + 거리].
+            let distance = i32::try_from(cell.wrapping_sub(at + 6) as i64).ok()?;
+            let mut code = vec![0xFF, 0x25];
+            code.extend(distance.to_le_bytes());
+            self.memory.write(at, &code).ok()?;
+            self.signals.restart = Some(at);
+        }
+        self.signals.restart
+    }
+
+    /// 손님의 스택에 신호의 틀을 쓰고 레지스터를 처리기의 첫머리로 돌린다. `saved`는 처리기가 끝난 뒤에
+    /// 되돌릴 레지스터다. 스택에 쓸 수 없으면 프로세스는 `SIGSEGV`로 죽는다.
+    fn push_frame(
+        &mut self,
+        thread: &mut dyn Thread,
+        signal: u32,
+        info: Info,
+        saved: &Registers,
+        flags: u64,
+    ) {
+        let id = thread.id();
+        let (handler, action_flags, restorer, action_mask) = self.handler_of(signal);
+        let state = self.signals_of(id);
+        let (stack, stack_size) = state.stack;
+        let on_stack = stack_size != 0 && (stack..stack + stack_size).contains(&saved.general[RSP]);
+        // 처리기가 끝나면 되돌릴 가림. 시스템 콜이 잠깐 바꿔 둔 것이 있으면 그 전의 값이다.
+        let old_mask = state.restore_mask.take().unwrap_or(state.mask);
+        let mut top = if action_flags & ON_STACK != 0 && stack_size != 0 && !on_stack {
+            stack + stack_size
+        } else {
+            // 스택 꼭대기 아래 128바이트는 함수가 쓰고 있을 수 있다 (레드 존).
+            saved.general[RSP].wrapping_sub(128)
+        };
+        // 벡터 레지스터. Linux 커널처럼 `xsave` 꼴 그대로, 뒤에 표시를 붙여 둔다.
+        let mut vectors = thread.vector_state();
+        let size = vectors.len();
+        if size >= 576 {
+            let features: [u8; 8] = vectors[512..520].try_into().unwrap_or([0; 8]);
+            vectors[464..468].copy_from_slice(&0x4650_5853u32.to_le_bytes());
+            vectors[468..472].copy_from_slice(&(size as u32 + 4).to_le_bytes());
+            vectors[472..480].copy_from_slice(&features);
+            vectors[480..484].copy_from_slice(&(size as u32).to_le_bytes());
+        }
+        vectors.extend(0x4650_5845u32.to_le_bytes());
+        top = top.wrapping_sub(vectors.len() as u64) & !63;
+        let vectors_at = top;
+        // 틀: 돌아갈 주소, `ucontext`, `siginfo`. 처리기는 막 불린 함수처럼 스택이 맞춰진 채로 시작한다.
+        top = (top.wrapping_sub(8 + CONTEXT_SIZE + INFO_SIZE) & !15).wrapping_sub(8);
+        let (context_at, info_at) = (top + 8, top + 8 + CONTEXT_SIZE);
+        let mut context = [0u8; CONTEXT_SIZE as usize];
+        let mut put = |at: usize, value: u64| {
+            context[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        // uc_flags: 벡터 상태가 `xsave` 꼴로 들어 있다.
+        put(0, 1);
+        put(16, stack);
+        put(
+            24,
+            if stack_size == 0 {
+                2
+            } else {
+                u64::from(on_stack)
+            },
+        );
+        put(32, stack_size);
+        for (slot, register) in CONTEXT_ORDER.iter().enumerate() {
+            put(CONTEXT_REGISTERS + slot * 8, saved.general[*register]);
+        }
+        put(CONTEXT_REGISTERS + 16 * 8, saved.resume);
+        put(CONTEXT_REGISTERS + 17 * 8, flags);
+        // cs, gs, fs, ss: 64비트 사용자 코드의 값.
+        put(CONTEXT_REGISTERS + 18 * 8, 0x002b_0000_0000_0033);
+        put(CONTEXT_VECTORS, vectors_at);
+        put(CONTEXT_MASK, old_mask);
+        let written = self
+            .memory
+            .write(vectors_at, &vectors)
+            .and_then(|()| self.memory.write(top, &restorer.to_le_bytes()))
+            .and_then(|()| self.memory.write(context_at, &context))
+            .and_then(|()| self.memory.write(info_at, &info.bytes(signal)));
+        if written.is_err() {
+            self.die(SIGSEGV);
+        }
+        let mut entered = *saved;
+        entered.general[RAX] = 0;
+        entered.general[RDI] = u64::from(signal);
+        entered.general[RSI] = info_at;
+        entered.general[RDX] = context_at;
+        entered.general[RSP] = top;
+        entered.resume = handler;
+        // 처리기는 방향 플래그가 꺼진 채로 시작한다.
+        thread.restore(&entered, flags & !0x400);
+        let state = self.signals_of(id);
+        state.mask |= action_mask & !UNMASKABLE;
+        if action_flags & NO_DEFER == 0 {
+            state.mask |= bit(signal);
+        }
+        if action_flags & RESET_HANDLER != 0 {
+            self.actions[signal as usize] = [0; 32];
+        }
+    }
+
+    /// `rt_sigreturn`: 처리기가 끝났다. 틀에 적어 둔 대로 되돌린다.
+    pub(crate) fn signal_return(&mut self, thread: &mut dyn Thread) -> Outcome {
+        let id = thread.id();
+        let mut registers = thread.registers();
+        // 처리기가 `ret`으로 돌아갈 주소를 꺼냈으므로 스택 꼭대기가 `ucontext`다.
+        let context_at = registers.general[RSP];
+        let context = match self.read_bytes(context_at, CONTEXT_SIZE as usize) {
+            Ok(context) => context,
+            Err(_) => self.die(SIGSEGV),
+        };
+        let word = |at: usize| u64::from_le_bytes(context[at..at + 8].try_into().unwrap_or([0; 8]));
+        for (slot, register) in CONTEXT_ORDER.iter().enumerate() {
+            registers.general[*register] = word(CONTEXT_REGISTERS + slot * 8);
+        }
+        registers.resume = word(CONTEXT_REGISTERS + 16 * 8);
+        let flags = word(CONTEXT_REGISTERS + 17 * 8);
+        let vectors_at = word(CONTEXT_VECTORS);
+        if vectors_at != 0
+            && let Ok(head) = self.read_bytes(vectors_at, 512)
+        {
+            // 커널이 붙여 둔 표시가 있으면 그 크기만큼, 없으면 옛 꼴(512바이트)과 빈 머리로 본다.
+            let marked = head[464..468] == 0x4650_5853u32.to_le_bytes();
+            let size = if marked {
+                u32::from_le_bytes(head[480..484].try_into().unwrap_or([0; 4])) as usize
+            } else {
+                512
+            };
+            if let Ok(mut state) = self.read_bytes(vectors_at, size.clamp(512, 1 << 16)) {
+                if state.len() < 576 {
+                    state.resize(576, 0);
+                    // 머리: x87과 SSE의 상태가 들어 있다.
+                    state[512] = 3;
+                }
+                state[464..512].fill(0);
+                thread.set_vector_state(&state);
+            }
+        }
+        thread.restore(&registers, flags);
+        self.signals_of(id).mask = word(CONTEXT_MASK) & !UNMASKABLE;
+        Ok(registers.general[RAX])
+    }
+
+    // ---- 시스템 콜 ----
+
+    /// `rt_sigaction`.
+    pub(crate) fn signal_action(&mut self, signal: u64, new: u64, old: u64) -> Outcome {
+        let slot = signal as usize;
+        // SIGKILL(9)과 SIGSTOP(19)은 바꿀 수 없다.
+        if slot == 0 || slot >= self.actions.len() || (new != 0 && matches!(slot, 9 | 19)) {
+            return Err(Errno::EINVAL);
+        }
+        let before = self.actions[slot];
+        if new != 0 {
+            let mut action = [0; 32];
+            self.memory.read(new, &mut action)?;
+            self.actions[slot] = action;
+            // 무시하기로 하면 와 있던 것도 버린다.
+            let (handler, ..) = self.handler_of(signal as u32);
+            if handler == IGNORE || (handler == DEFAULT && ignored_by_default(signal as u32)) {
+                let gone = !bit(signal as u32);
+                self.signals.raised &= gone;
+                for state in self.signals.threads.values_mut() {
+                    state.raised &= gone;
+                }
+            }
+        }
+        if old != 0 {
+            self.write_bytes(old, &before)?;
+        }
+        Ok(0)
+    }
+
+    /// `rt_sigprocmask`: 이 스레드가 막아 둘 신호들.
+    pub(crate) fn signal_mask(&mut self, how: u64, new: u64, old: u64) -> Outcome {
+        let thread = self.current_thread;
+        let before = self.signals_of(thread).mask;
+        if new != 0 {
+            let set = self.read_u64(new)?;
+            let mask = match how {
+                0 => before | set,
+                1 => before & !set,
+                2 => set,
+                _ => return Err(Errno::EINVAL),
+            };
+            self.signals_of(thread).mask = mask & !UNMASKABLE;
+        }
+        if old != 0 {
+            self.write_bytes(old, &before.to_le_bytes())?;
+        }
+        Ok(0)
+    }
+
+    /// 시스템 콜이 도는 동안만 가림을 바꾼다 (`ppoll`, `pselect6`, `sigsuspend`).
+    pub(crate) fn swap_mask(&mut self, address: u64) -> Result<(), Errno> {
+        if address == 0 {
+            return Ok(());
+        }
+        let mask = self.read_u64(address)? & !UNMASKABLE;
+        let thread = self.current_thread;
+        let state = self.signals_of(thread);
+        // 다시 하는 중이면 본래 값은 이미 적혀 있다.
+        if state.restore_mask.is_none() {
+            state.restore_mask = Some(state.mask);
+        }
+        state.mask = mask;
+        Ok(())
+    }
+
+    /// `pause`와 `rt_sigsuspend`: 처리기가 불릴 때까지 기다린다.
+    pub(crate) fn suspend(&mut self, mask: u64) -> Outcome {
+        self.swap_mask(mask)?;
+        let wake = Arc::clone(&self.current);
+        self.block(Box::new(move || {
+            wake.wait(None, || false);
+            Box::new(|_| Err(Errno::ERESTARTNOHAND))
+        }))
+    }
+
+    /// `rt_sigtimedwait`: `set`에 든 신호 하나가 올 때까지 기다려 꺼낸다.
+    pub(crate) fn signal_wait(&mut self, set: u64, info: u64, limit: u64) -> Outcome {
+        let set = self.read_u64(set)? & !UNMASKABLE;
+        let thread = self.current_thread;
+        if let Some((signal, found)) = self.take(thread, set) {
+            self.signals_of(thread).waiting = 0;
+            if info != 0 {
+                self.write_bytes(info, &found.bytes(signal))?;
+            }
+            return Ok(u64::from(signal));
+        }
+        let limit = if limit == 0 {
+            None
+        } else {
+            Some(self.read_duration(limit)?)
+        };
+        if limit == Some(Duration::ZERO) {
+            return Err(Errno::EAGAIN);
+        }
+        let deadline = self.deadline(limit);
+        self.signals_of(thread).waiting = set;
+        let wake = Arc::clone(&self.current);
+        self.block(Box::new(move || {
+            let woke = wake.wait(deadline, || false);
+            Box::new(move |kernel: &mut Kernel| {
+                kernel.signals_of(thread).waiting = 0;
+                Err(if woke == Woke::TimedOut {
+                    Errno::EAGAIN
+                } else {
+                    Errno::ERESTARTNOHAND
+                })
+            })
+        }))
+    }
+
+    /// `rt_sigpending`.
+    pub(crate) fn signal_pending(&mut self, address: u64) -> Outcome {
+        let thread = self.current_thread;
+        let process = self.signals.raised;
+        let state = self.signals_of(thread);
+        let pending = (state.raised | process) & state.mask;
+        self.write_bytes(address, &pending.to_le_bytes())?;
+        Ok(0)
+    }
+
+    /// `sigaltstack`: 처리기가 쓸 스택을 따로 정한다.
+    pub(crate) fn alternate_stack(&mut self, new: u64, old: u64, stack_pointer: u64) -> Outcome {
+        const DISABLE: u32 = 2;
+        let thread = self.current_thread;
+        let (base, size) = self.signals_of(thread).stack;
+        let on_stack = size != 0 && (base..base + size).contains(&stack_pointer);
+        if old != 0 {
+            let mut bytes = [0; 24];
+            bytes[..8].copy_from_slice(&base.to_le_bytes());
+            let flags = if size == 0 {
+                DISABLE
+            } else {
+                u32::from(on_stack)
+            };
+            bytes[8..12].copy_from_slice(&flags.to_le_bytes());
+            bytes[16..].copy_from_slice(&size.to_le_bytes());
+            self.write_bytes(old, &bytes)?;
+        }
+        if new != 0 {
+            if on_stack {
+                return Err(Errno::EPERM);
+            }
+            let base = self.read_u64(new)?;
+            let flags = self.read_u32(new + 8)?;
+            let size = self.read_u64(new + 16)?;
+            self.signals_of(thread).stack = if flags & DISABLE != 0 {
+                (0, 0)
+            } else if size < 2048 {
+                return Err(Errno::ENOMEM);
+            } else {
+                (base, size)
+            };
+        }
+        Ok(0)
+    }
+
+    /// 이 프로세스의 스레드 하나에게 신호를 보낸다 (`tkill`, `tgkill`).
+    pub(crate) fn kill_thread(&mut self, thread: u64, signal: u64) -> Outcome {
+        if signal > 64 {
+            return Err(Errno::EINVAL);
+        }
+        let Some(thread) = u32::try_from(thread)
+            .ok()
+            .filter(|thread| self.threads.contains_key(thread))
+        else {
+            return Err(Errno::ESRCH);
+        };
+        let info = Info {
+            code: -6,
+            ..Info::sent_by(self.process)
+        };
+        self.raise(signal as u32, info, Some(thread));
+        Ok(0)
+    }
+
+    // ---- 타이머 ----
+
+    fn timer(&mut self, id: i32) -> Option<&mut Timer> {
+        self.signals.timers.iter_mut().find(|timer| timer.id == id)
+    }
+
+    /// 타이머를 건다. 남아 있던 시간과 되풀이 간격을 돌려준다.
+    fn arm(
+        &mut self,
+        id: i32,
+        after: Duration,
+        interval: Duration,
+    ) -> Option<(Duration, Duration)> {
+        let now = Instant::now();
+        let timer = self.timer(id)?;
+        let before = (
+            timer
+                .next
+                .map_or(Duration::ZERO, |next| next.saturating_duration_since(now)),
+            timer.interval,
+        );
+        timer.next = (!after.is_zero()).then(|| now + after);
+        timer.interval = interval;
+        timer.overrun = 0;
+        self.pump.notify();
+        Some(before)
+    }
+
+    /// `setitimer`가 쓰는 타이머. 없으면 만든다.
+    fn interval_timer(&mut self, which: u64) -> Result<i32, Errno> {
+        let (id, signal) = match which {
+            0 => (-1, SIGALRM),
+            1 => (-2, 26),
+            2 => (-3, 27),
+            _ => return Err(Errno::EINVAL),
+        };
+        if self.timer(id).is_none() {
+            self.signals.timers.push(Timer {
+                id,
+                signal,
+                value: 0,
+                thread: None,
+                silent: false,
+                clock: 1,
+                next: None,
+                interval: Duration::ZERO,
+                overrun: 0,
+            });
+        }
+        Ok(id)
+    }
+
+    /// `alarm`: 몇 초 뒤에 `SIGALRM`을 받는다. 앞서 걸어 둔 것의 남은 초를 돌려준다.
+    pub(crate) fn alarm(&mut self, seconds: u64) -> Outcome {
+        let id = self.interval_timer(0)?;
+        let (left, _) = self
+            .arm(id, Duration::from_secs(seconds), Duration::ZERO)
+            .unwrap_or_default();
+        Ok(left.as_secs() + u64::from(left.subsec_nanos() > 0))
+    }
+
+    fn write_interval(
+        &mut self,
+        address: u64,
+        (left, interval): (Duration, Duration),
+        micro: bool,
+    ) -> Result<(), Errno> {
+        let mut bytes = Vec::with_capacity(32);
+        for time in [interval, left] {
+            bytes.extend(time.as_secs().to_le_bytes());
+            let fraction = if micro {
+                u64::from(time.subsec_micros())
+            } else {
+                u64::from(time.subsec_nanos())
+            };
+            bytes.extend(fraction.to_le_bytes());
+        }
+        self.write_bytes(address, &bytes)
+    }
+
+    /// (되풀이 간격, 첫 시간)을 읽는다. `micro`면 `timeval` 꼴이다.
+    fn read_interval(&self, address: u64, micro: bool) -> Result<(Duration, Duration), Errno> {
+        let mut times = [Duration::ZERO; 2];
+        for (index, time) in times.iter_mut().enumerate() {
+            let at = address + index as u64 * 16;
+            let seconds = self.read_u64(at)? as i64;
+            let fraction = self.read_u64(at + 8)? as i64;
+            let unit = if micro { 1_000 } else { 1 };
+            if seconds < 0 || !(0..1_000_000_000 / unit).contains(&fraction) {
+                return Err(Errno::EINVAL);
+            }
+            *time = Duration::new(seconds as u64, (fraction * unit) as u32);
+        }
+        Ok((times[0], times[1]))
+    }
+
+    /// `setitimer`.
+    pub(crate) fn set_interval_timer(&mut self, which: u64, new: u64, old: u64) -> Outcome {
+        let id = self.interval_timer(which)?;
+        let (interval, after) = if new == 0 {
+            (Duration::ZERO, Duration::ZERO)
+        } else {
+            self.read_interval(new, true)?
+        };
+        let before = self.arm(id, after, interval).unwrap_or_default();
+        if old != 0 {
+            self.write_interval(old, before, true)?;
+        }
+        Ok(0)
+    }
+
+    /// `getitimer`.
+    pub(crate) fn get_interval_timer(&mut self, which: u64, address: u64) -> Outcome {
+        let id = self.interval_timer(which)?;
+        let left = self.left(id).ok_or(Errno::EINVAL)?;
+        self.write_interval(address, left, true)?;
+        Ok(0)
+    }
+
+    fn left(&mut self, id: i32) -> Option<(Duration, Duration)> {
+        let now = Instant::now();
+        let timer = self.timer(id)?;
+        Some((
+            timer
+                .next
+                .map_or(Duration::ZERO, |next| next.saturating_duration_since(now)),
+            timer.interval,
+        ))
+    }
+
+    /// `timer_create`.
+    pub(crate) fn timer_create(&mut self, clock: u64, event: u64, out: u64) -> Outcome {
+        const NONE: u32 = 1;
+        const THREAD_ID: u32 = 4;
+        let id = self.signals.next_timer;
+        let mut timer = Timer {
+            id,
+            signal: SIGALRM,
+            value: id as u64,
+            thread: None,
+            silent: false,
+            clock,
+            next: None,
+            interval: Duration::ZERO,
+            overrun: 0,
+        };
+        if event != 0 {
+            timer.value = self.read_u64(event)?;
+            timer.signal = self.read_u32(event + 8)?;
+            let notify = self.read_u32(event + 12)?;
+            timer.silent = notify == NONE;
+            if notify == THREAD_ID {
+                timer.thread = Some(self.read_u32(event + 16)?);
+            }
+            if !timer.silent && !(1..=64).contains(&timer.signal) {
+                return Err(Errno::EINVAL);
+            }
+        }
+        self.write_bytes(out, &id.to_le_bytes())?;
+        self.signals.next_timer += 1;
+        self.signals.timers.push(timer);
+        Ok(0)
+    }
+
+    /// `timer_settime`.
+    pub(crate) fn timer_set(&mut self, id: u64, flags: u64, new: u64, old: u64) -> Outcome {
+        let id = id as i32;
+        let (interval, mut after) = self.read_interval(new, false)?;
+        let clock = self.timer(id).ok_or(Errno::EINVAL)?.clock;
+        // `TIMER_ABSTIME`: 그 시계로 잰 시각이다.
+        if flags & 1 != 0 && !after.is_zero() {
+            let (seconds, nanos) = if clock == 0 {
+                self.host.real_time()
+            } else {
+                self.host.monotonic()
+            };
+            let now = Duration::new(seconds.max(0) as u64, nanos);
+            after = after.saturating_sub(now).max(Duration::from_nanos(1));
+        }
+        let before = self.arm(id, after, interval).ok_or(Errno::EINVAL)?;
+        if old != 0 {
+            self.write_interval(old, before, false)?;
+        }
+        Ok(0)
+    }
+
+    /// `timer_gettime`.
+    pub(crate) fn timer_get(&mut self, id: u64, address: u64) -> Outcome {
+        let left = self.left(id as i32).ok_or(Errno::EINVAL)?;
+        self.write_interval(address, left, false)?;
+        Ok(0)
+    }
+
+    /// `timer_getoverrun`.
+    pub(crate) fn timer_overrun(&mut self, id: u64) -> Outcome {
+        self.timer(id as i32)
+            .map(|timer| u64::from(timer.overrun))
+            .ok_or(Errno::EINVAL)
+    }
+
+    /// `timer_delete`.
+    pub(crate) fn timer_delete(&mut self, id: u64) -> Outcome {
+        let id = id as i32;
+        let before = self.signals.timers.len();
+        self.signals.timers.retain(|timer| timer.id != id || id < 0);
+        if self.signals.timers.len() == before {
+            return Err(Errno::EINVAL);
+        }
+        Ok(0)
+    }
+
+    /// 시간이 된 타이머들의 신호를 낸다.
+    fn fire_timers(&mut self, now: Instant) {
+        let mut due = Vec::new();
+        for timer in &mut self.signals.timers {
+            let Some(next) = timer.next.filter(|next| *next <= now) else {
+                continue;
+            };
+            timer.overrun = 0;
+            timer.next = if timer.interval.is_zero() {
+                None
+            } else {
+                // 놓친 차례는 세기만 한다.
+                let mut next = next + timer.interval;
+                while next <= now {
+                    next += timer.interval;
+                    timer.overrun = timer.overrun.saturating_add(1);
+                }
+                Some(next)
+            };
+            if !timer.silent {
+                let info = Info {
+                    code: if timer.id < 0 { 0x80 } else { -2 },
+                    first: timer.id.max(0) as u32,
+                    second: timer.overrun,
+                    third: timer.value,
+                };
+                due.push((timer.signal, info, timer.thread));
+            }
+        }
+        for (signal, info, thread) in due {
+            self.raise(signal, info, thread);
+        }
+    }
+
+    /// 받을 신호가 있는 스레드들을 깨운다. 그런 스레드가 있었으면 `true`다.
+    fn kick_threads(&mut self) -> bool {
+        let mut process = self.signals.raised;
+        // 프로세스에게 온 신호는 첫 스레드가 먼저 받는다.
+        let mut threads: Vec<u32> = self.threads.keys().copied().collect();
+        threads.sort_by_key(|thread| *thread != self.process);
+        let mut any = false;
+        for thread in threads {
+            let state = self.signals_of(thread);
+            let ready = (state.raised | process) & !state.mask;
+            let waited = (state.raised | process) & state.waiting;
+            if ready | waited == 0 {
+                continue;
+            }
+            // 기본 동작이 "죽는다"인 신호는 그 스레드가 무엇을 하고 있든 바로 프로세스를 끝낸다.
+            let mut left = ready;
+            while left != 0 {
+                let signal = left.trailing_zeros() + 1;
+                left &= left - 1;
+                let (handler, ..) = self.handler_of(signal);
+                if handler == DEFAULT && !ignored_by_default(signal) {
+                    self.die(signal);
+                }
+            }
+            process &= !(ready | waited);
+            any = true;
+            let kicker = self.kicker.clone();
+            if let Some(wake) = self.wakes.get(&thread) {
+                wake.kick(|| {
+                    if let Some(kicker) = &kicker {
+                        kicker.cancel_io(thread);
+                    }
+                });
+            }
+            if let Some(kicker) = &kicker {
+                kicker.interrupt(thread);
+            }
+        }
+        any
+    }
+
+    /// 프로세스 밖에서 온 일.
+    fn outside(&mut self, event: Outside) {
+        match event {
+            Outside::Signal { signal, sender } => {
+                if signal == SIGKILL {
+                    self.die(SIGKILL);
+                }
+                self.raise(signal, Info::sent_by(sender), None);
+            }
+            Outside::Interrupt => self.raise(SIGINT, Info::sent_by(0), None),
+            Outside::Quit => self.raise(SIGQUIT, Info::sent_by(0), None),
+            Outside::HangUp => self.raise(SIGHUP, Info::sent_by(0), None),
+        }
+    }
+
+    /// 자식 `id`가 끝나면 `SIGCHLD`를 받게 한다.
+    pub(crate) fn watch_child(&mut self, id: u32) {
+        let (kernel, pump) = (self.this.clone(), Arc::clone(&self.pump));
+        self.children.watch(
+            id,
+            Box::new(move |code| {
+                with_kernel(&kernel, &pump, |kernel| {
+                    let info = match exit_status::signal_of(code as u32) {
+                        Some(signal) => Info {
+                            code: 2,
+                            first: id,
+                            second: 1000,
+                            third: u64::from(signal),
+                        },
+                        None => Info {
+                            code: 1,
+                            first: id,
+                            second: 1000,
+                            third: (code & 0xff) as u64,
+                        },
+                    };
+                    kernel.raise(SIGCHLD, info, None);
+                });
+            }),
+        );
+    }
+}

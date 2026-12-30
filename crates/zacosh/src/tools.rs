@@ -1,0 +1,251 @@
+//! 도구 컨텍스트를 쉘에 잇는다.
+
+use std::io::{self, IsTerminal};
+
+use zacosh_execution::application::{ToolCall, ToolCommand, Tools};
+use zacosh_kernel::domain::ExitStatus;
+use zacosh_tools::infrastructure::SYSTEM;
+use zacosh_tools::interface::multicall::{self, CommandRequest, Commands, Invocation, Standard};
+
+/// 쉘에 함께 들어 있는 도구 세트.
+pub struct Bundled;
+
+impl Tools for Bundled {
+    fn names(&self) -> Vec<&'static str> {
+        multicall::names().collect()
+    }
+
+    fn has(&self, name: &str) -> bool {
+        multicall::has(name)
+    }
+
+    fn run(&self, name: &str, call: ToolCall<'_>) -> Option<ExitStatus> {
+        multicall::run(
+            name,
+            Invocation {
+                arguments: call.arguments,
+                standard: Standard {
+                    stdin: call.stdin,
+                    stdout: call.stdout,
+                    stderr: call.stderr,
+                    stdin_terminal: call.stdin_terminal,
+                    stdout_terminal: call.stdout_terminal,
+                    interrupted: call.interrupted,
+                    commands: &ShellCommands(call.run),
+                },
+                system: SYSTEM,
+                directory: call.directory,
+                environment: call.environment,
+            },
+        )
+    }
+}
+
+/// 쉘 안에서 도는 도구가 부탁한 명령은 쉘이 실행한다.
+struct ShellCommands<'a>(&'a dyn Fn(ToolCommand<'_>) -> Option<ExitStatus>);
+
+impl Commands for ShellCommands<'_> {
+    fn run(&self, request: CommandRequest<'_>) -> Option<ExitStatus> {
+        (self.0)(ToolCommand {
+            arguments: request.arguments,
+            environment: request.environment,
+            directory: request.directory,
+            null_input: request.null_input,
+            shell: request.shell,
+            input: request.input,
+            capture: request.capture,
+            limit: request
+                .limit
+                .map(|limit| zacosh_execution::application::ToolLimit {
+                    after: limit.after,
+                    signal: limit.signal,
+                    kill_after: limit.kill_after,
+                    expired: limit.expired,
+                    killed: limit.killed,
+                }),
+        })
+    }
+}
+
+/// 실행 파일로 불린 도구가 쉘 명령줄을 실행할 때 쓸 쉘: 이 도구와 함께 놓인 `zacosh`.
+fn own_shell() -> Option<std::path::PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    // `root`의 권한을 쥐고 있으면 옆에 놓인 다른 파일이 아니라 자기 자신만 쓴다.
+    if zacosh_tools::infrastructure::win32_authority::held() {
+        return Some(executable);
+    }
+    let directory = executable.parent()?;
+    [
+        directory.join("sh.exe"),
+        directory.join("zacosh.exe"),
+        directory.parent()?.join("zacosh.exe"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+/// 실행 파일로 불린 도구가 부탁한 명령은 새 프로세스로 실행한다.
+struct ProcessCommands;
+
+impl Commands for ProcessCommands {
+    fn run(&self, request: CommandRequest<'_>) -> Option<ExitStatus> {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        let mounts = zacosh_kernel::domain::vpath::mounts();
+        // 쉘이 스스로 하는 명령(`true`, `pwd` 등)은 프로그램으로는 없다. 함께 놓인 쉘에게 시킨다.
+        let by_shell = !request.shell
+            && request.arguments.first().is_some_and(|name| {
+                zacosh_tools::application::SHELL_PROGRAMS.contains(&name.as_str())
+            });
+        // `root`의 권한을 쥐고 있으면 도구와 쉘은 도구 폴더의 파일(사용자가 고칠 수 있다)이 아니라 이 실행
+        // 파일로 실행한다.
+        let held = zacosh_tools::infrastructure::win32_authority::held();
+        let own_name = (held && !request.shell)
+            .then(|| request.arguments.first())
+            .flatten()
+            .and_then(|first| {
+                let name = first.rsplit('/').next().unwrap_or(first);
+                let in_tools = !first.contains('/')
+                    || mounts
+                        .to_windows(first)
+                        .rsplit_once('/')
+                        .is_some_and(|(folder, _)| folder.eq_ignore_ascii_case(&mounts.tools));
+                (in_tools && mounts.names_tool(name)).then(|| name.to_string())
+            });
+        let mut command = if let Some(name) = own_name {
+            let mut command = Command::new(own_shell()?);
+            if matches!(name.as_str(), "sh" | "bash" | "zacosh") {
+                command.args(&request.arguments[1..]);
+            } else {
+                command
+                    .args(["-c", "\"$0\" \"$@\"", &name])
+                    .args(&request.arguments[1..]);
+            }
+            command
+        } else if by_shell {
+            let mut command = Command::new(own_shell()?);
+            command
+                .args(["-c", "\"$0\" \"$@\""])
+                .args(request.arguments);
+            command
+        } else if request.shell {
+            // 명령줄은 다른 쉘이 아니라 함께 놓인 이 쉘이 읽는다. 그 쉘은 가상 경로를 안다.
+            let mut command = Command::new(own_shell()?);
+            command.arg("-c").args(request.arguments);
+            command
+        } else {
+            // 띄울 프로그램은 가상 경로를 모른다고 보고 Windows 경로로 바꿔 넘긴다.
+            let arguments = mounts.arguments_to_windows(request.arguments);
+            let (program, arguments) = arguments.split_first()?;
+            let mut command = Command::new(mounts.to_windows(program));
+            command.args(arguments);
+            command
+        };
+        command
+            .env_clear()
+            .envs(mounts.environment_to_windows(request.environment, true))
+            .current_dir(mounts.to_windows(request.directory));
+        if request.null_input {
+            command.stdin(Stdio::null());
+        }
+        if request.input.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        if request.capture.is_some() {
+            command.stdout(Stdio::piped());
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(_) => return Some(ExitStatus::new(126)),
+        };
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+        std::thread::scope(|scope| {
+            // 쓰는 일과 읽는 일을 함께 해야 서로 막히지 않는다.
+            if let (Some(mut stdin), Some(bytes)) = (stdin, request.input) {
+                scope.spawn(move || {
+                    // 명령이 다 읽지 않고 끝나도 괜찮다.
+                    let _ = stdin.write_all(bytes);
+                });
+            }
+            if let (Some(mut stdout), Some(output)) = (stdout, request.capture) {
+                let _ = stdout.read_to_end(output);
+            }
+        });
+        if let Some(limit) = request.limit {
+            // 시간 제한: 때가 되면 프로세스를 끝낸다. Windows에는 신호가 없어 어느 신호든 강제 종료다.
+            let started = std::time::Instant::now();
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        return Some(ExitStatus::new(status.code().unwrap_or(1) as u8));
+                    }
+                    Ok(None) => {}
+                    Err(_) => return Some(ExitStatus::new(126)),
+                }
+                if !limit.after.is_zero() && started.elapsed() >= limit.after {
+                    limit
+                        .expired
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some(ExitStatus::new(128 + limit.signal));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        match child.wait() {
+            // Windows의 종료 코드는 32비트다. 쉘처럼 아래 8비트만 쓴다.
+            Ok(status) => Some(ExitStatus::new(status.code().unwrap_or(1) as u8)),
+            Err(_) => Some(ExitStatus::new(126)),
+        }
+    }
+}
+
+/// 실행 파일이 도구 이름으로 불렸을 때: 프로세스의 표준 입출력, 현재 디렉터리, 환경 변수로 도구를 실행한다.
+pub fn run_standalone(program: &str, arguments: &[String]) -> Option<ExitStatus> {
+    let name = multicall::invoked_as(program)?;
+    crate::install_mounts();
+    let lossy = |text: std::ffi::OsString| text.to_string_lossy().into_owned();
+    let environment: Vec<(String, String)> = std::env::vars_os()
+        .map(|(name, value)| (lossy(name), lossy(value)))
+        .collect();
+    run_named(name, arguments, &environment)
+}
+
+/// 이 프로세스의 표준 입출력과 현재 디렉터리로, 주어진 환경에서 도구를 실행한다.
+pub fn run_named(
+    name: &str,
+    arguments: &[String],
+    environment: &[(String, String)],
+) -> Option<ExitStatus> {
+    let directory = match std::env::current_dir() {
+        Ok(directory) => {
+            zacosh_kernel::domain::vpath::mounts().to_virtual(&directory.to_string_lossy())
+        }
+        Err(error) => {
+            eprintln!("{name}: cannot determine the current directory: {error}");
+            return Some(ExitStatus::new(2));
+        }
+    };
+    let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), io::stderr());
+    let (stdin_terminal, stdout_terminal) = (stdin.is_terminal(), stdout.is_terminal());
+    multicall::run(
+        name,
+        Invocation {
+            arguments,
+            standard: Standard {
+                stdin: &mut stdin.lock(),
+                stdout: &mut stdout.lock(),
+                stderr: &mut stderr.lock(),
+                stdin_terminal,
+                stdout_terminal,
+                interrupted: &|| false,
+                commands: &ProcessCommands,
+            },
+            system: SYSTEM,
+            directory: &directory,
+            environment,
+        },
+    )
+}

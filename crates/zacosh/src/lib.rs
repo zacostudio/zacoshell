@@ -1,0 +1,460 @@
+//! 조립 루트. 포트에 어댑터를 연결하고 컨텍스트를 묶는다.
+//!
+//! `main.rs`와 테스트 러너가 같은 진입점을 쓰도록 라이브러리로 둔다.
+
+mod interactive;
+pub mod linux;
+mod tools;
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::windows::io::OwnedHandle;
+use std::thread;
+
+use zacosh_execution::application::{Descriptor, Host};
+use zacosh_execution::infrastructure::win32_clock::Win32Clock;
+use zacosh_execution::infrastructure::win32_file_system::Win32FileSystem;
+use zacosh_execution::infrastructure::win32_process::Win32ProcessLauncher;
+use zacosh_execution::infrastructure::win32_signals::{self, Win32Signals};
+use zacosh_execution::infrastructure::win32_stream::{Win32Stream, Win32Streams};
+use zacosh_execution::interface::cli::{self, Start, Startup};
+use zacosh_kernel::domain::ExitStatus;
+
+pub use zacosh_execution::infrastructure::win32_stream::standard_streams;
+
+/// Ctrl+C와 Ctrl+Break, 콘솔 창 닫힘을 쉘이 직접 다루게 한다 (`trap`). 실행 파일이 시작할 때 한 번 부른다.
+/// 실패하면(콘솔이 없는 경우 등) 그런 이벤트의 기본 동작이 그대로 남는다.
+pub fn handle_console_events() {
+    let _ = win32_signals::install();
+}
+
+/// 콘솔의 코드 페이지를 UTF-8로 바꾼다. 돌려준 값이 사라질 때 원래대로 돌아간다.
+/// 실행 파일이 시작할 때 한 번 부르고, 끝날 때까지 값을 쥐고 있는다.
+pub fn utf8_console() -> Option<impl Drop> {
+    zacosh_interactive::infrastructure::win32_terminal::Utf8Console::enter()
+}
+
+/// 실행 파일이 도구의 이름(`ls.exe`)으로 불렸으면 그 도구를 실행한다. 아니면 `None`이다.
+///
+/// 쉘 밖의 프로그램(`make`, `git` 등)이 도구를 실행 파일로 찾을 수 있게, `zacosh.exe`를 도구 이름으로
+/// 복사하거나 하드 링크해 둔다. 그 파일이 실행되면 여기로 온다.
+/// 설치 파일로 불렸거나(`zacosh-…-setup.exe`) `--install`, `--uninstall`을 받았으면 그 일을 하고 종료 코드를
+/// 돌려준다. 아니면 `None`이다.
+pub fn run_as_setup(program: &str, arguments: &[String]) -> Option<u8> {
+    let mut tools: Vec<&str> = zacosh_tools::interface::multicall::names().collect();
+    // 다른 곳에서 만든 스크립트와 프로그램은 쉘을 `sh`, `bash`로 부른다.
+    tools.extend(["sh", "bash"]);
+    // `sudo`의 도우미는 자기 실행 파일을 붙잡고 있다. 파일을 바꾸거나 지우기 전에 끝내게 한다.
+    let first = arguments.first().map(String::as_str);
+    if zacosh_setup::domain::options::mode(program, first).is_some() {
+        install_mounts();
+        zacosh_tools::infrastructure::win32_authority::stop();
+    }
+    zacosh_setup::application::run(
+        &mut zacosh_setup::infrastructure::windows::Windows,
+        program,
+        arguments,
+        &tools,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+pub fn run_as_tool(program: &str, arguments: &[String]) -> Option<ExitStatus> {
+    tools::run_standalone(program, arguments)
+}
+
+/// `root`의 권한을 주는 도우미와 관련해 불렸으면 그 일을 하고 종료 코드를 돌려준다.
+///
+/// - `--setuid 프로그램 인자…`: 전달자. 쉘이 `sudo`, `su`, `passwd` 대신 띄운다.
+/// - `--sudo-helper …`: 도우미. 전달자가 관리자 권한으로 띄운다.
+/// - `--sudo-worker 번호`: 작업자. 도우미가 부탁마다 띄운다.
+pub fn run_for_authority(arguments: &[String]) -> Option<u8> {
+    use zacosh_tools::infrastructure::win32_authority as authority;
+    match arguments.first().map(String::as_str) {
+        Some("--setuid") => {
+            let program = arguments.get(1)?;
+            if !authority::PROGRAMS.contains(&program.as_str()) {
+                return Some(1);
+            }
+            install_mounts();
+            Some(authority::relay(program, &arguments[2..]))
+        }
+        Some("--sudo-helper") => Some(authority::serve(&arguments[1..], &install_mounts)),
+        Some("--sudo-worker") => {
+            let client = arguments.get(1)?.parse().ok()?;
+            let Some(job) = authority::accept(client) else {
+                return Some(1);
+            };
+            install_mounts();
+            let status = tools::run_named(&job.program, &job.arguments, &job.environment)
+                .map_or(1, |status| status.code());
+            Some(job.finish(status))
+        }
+        _ => None,
+    }
+}
+
+/// 실행 파일 옆의 `bin` 폴더(도구 이름의 실행 파일들이 있는 곳)를 `PATH`의 맨 앞에 넣는다.
+///
+/// 쉘 자신은 도구를 `PATH`와 상관없이 찾는다. 쉘이 띄운 프로그램이 `rm` 같은 도구를 찾을 때를 위한 것이다.
+/// 폴더가 없거나 이미 `PATH`에 있으면 그대로 둔다.
+pub fn add_tools_to_path(environment: &mut Vec<(String, String)>) {
+    let Some(bin) = tools_folder() else {
+        return;
+    };
+    let bin = bin.to_string_lossy().into_owned();
+    let same = |entry: &str| entry.replace('/', "\\").eq_ignore_ascii_case(&bin);
+    match environment
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+    {
+        Some((_, path)) if path.split(';').any(same) => {}
+        Some((_, path)) => *path = format!("{bin};{path}"),
+        None => environment.push(("PATH".to_string(), bin)),
+    }
+}
+
+/// 도구들이 있는 폴더: 실행 파일 옆의 `bin`. 실행 파일이 그 `bin` 안에 있으면(`bin/sh.exe`, `bin/ls.exe`) 그 폴더다.
+fn tools_folder() -> Option<std::path::PathBuf> {
+    let program = std::env::current_exe().ok()?;
+    let folder = program.parent()?;
+    let beside = folder.join("bin");
+    if beside.is_dir() {
+        Some(beside)
+    } else if folder
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+    {
+        Some(folder.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// 가상 경로의 배치를 정한다: 쉘 안의 Linux식 경로가 실제로 어디인지.
+///
+/// | 가상 경로 | 실제 위치 |
+/// |---|---|
+/// | `/home` | 사용자 프로필(`USERPROFILE`)의 상위 폴더 |
+/// | `/tmp` | 임시 폴더 (`TEMP`) |
+/// | `/usr/bin`의 도구 이름 | 도구 폴더: 실행 파일 옆의 `bin` |
+/// | `/bin`, `/sbin`, `/lib`, `/lib64` | `/usr` 아래의 같은 이름 |
+/// | 그 밖의 `/…` | `ZACOSH_ROOT`, 없으면 `%LOCALAPPDATA%\zacosh\root` |
+///
+/// Windows는 건드리지 않는다. 루트 폴더와 그 아래의 빈 폴더 몇 개만 처음에 만든다.
+pub fn install_mounts() {
+    use std::path::{Path, PathBuf};
+    use zacosh_kernel::domain::vpath::{self, Mounts};
+
+    let plain = |path: &Path| {
+        let text = path.to_string_lossy().replace('\\', "/");
+        let text = text.strip_prefix("//?/").unwrap_or(&text).to_string();
+        if text.len() > 3 {
+            text.trim_end_matches('/').to_string()
+        } else {
+            text
+        }
+    };
+    let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let home = variable("USERPROFILE")
+        .and_then(|profile| Some(plain(Path::new(&profile).parent()?)))
+        .unwrap_or_default();
+    // 환경 변수가 없으면 Windows는 엉뚱한 폴더(Windows 폴더)를 임시 폴더로 준다. 그때는 `/tmp`를 잇지 않는다.
+    let temp = variable("TEMP")
+        .or_else(|| variable("TMP"))
+        .map(|temp| plain(Path::new(&temp)))
+        .unwrap_or_default();
+    let tools = tools_folder()
+        .map(|folder| plain(&folder))
+        .unwrap_or_default();
+    // 사용자 이름: 빈칸은 `_`로 바꾼다 (유닉스의 이름에는 빈칸이 없다).
+    let user = variable("USERNAME")
+        .map(|name| name.to_string_lossy().replace(' ', "_"))
+        .filter(|name| !name.is_empty() && !name.contains([':', '\n']))
+        .unwrap_or_else(|| "user".to_string());
+    let own_home = variable("USERPROFILE")
+        .and_then(|profile| {
+            let name = Path::new(&profile).file_name()?;
+            Some(name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    let root = variable("ZACOSH_ROOT").map(PathBuf::from).or_else(|| {
+        let local = PathBuf::from(variable("LOCALAPPDATA")?);
+        let folder = local.join("zacosh");
+        // 이름을 바꾸기 전(`zbsh`)에 쓰던 데이터 폴더가 있으면 새 이름으로 옮긴다.
+        let before = local.join("zbsh");
+        if !folder.exists() && before.join("root").is_dir() {
+            // 옛 이름의 캐시는 가져오지 않는다. 새 이름의 폴더에 다시 만들어진다.
+            if std::fs::rename(&before, &folder).is_ok() {
+                let _ = std::fs::remove_dir_all(folder.join("root/var/cache/zbsh"));
+            }
+        }
+        Some(folder.join("root"))
+    });
+    let root = root
+        .filter(|root| {
+            // 처음 한 번만 만든다. Linux 스크립트가 있으리라 여기는 폴더들이다.
+            if !root.join("usr/bin").is_dir() {
+                for name in [
+                    "dev",
+                    "etc",
+                    "mnt",
+                    "opt",
+                    "root",
+                    "usr/bin",
+                    "usr/lib",
+                    "usr/lib64",
+                    "usr/local",
+                    "usr/sbin",
+                    "var",
+                ] {
+                    let _ = std::fs::create_dir_all(root.join(name));
+                }
+            }
+            // `root`의 홈과 `/var/tmp`. 전에 만든 루트 폴더에는 없을 수 있다.
+            for name in ["root", "var/tmp"] {
+                if root.join("var").is_dir() && !root.join(name).is_dir() {
+                    let _ = std::fs::create_dir_all(root.join(name));
+                }
+            }
+            // 사용자 이름을 묻는 Linux 프로그램(`id`, `ls -l`, `whoami`)이 읽는 파일들.
+            if root.join("etc").is_dir() {
+                let name = user.clone();
+                // 패키지(`setup`)가 이 파일들을 깔았더라도 지금 사용자의 줄은 없다. 없으면 덧붙인다.
+                let ensure = |file: &str, first: &str, own: String| {
+                    let path = root.join(file);
+                    let existing = std::fs::read_to_string(&path).ok();
+                    let known = existing.as_deref().is_some_and(|text| {
+                        text.lines()
+                            .any(|line| line.split(':').nth(2) == Some("1000"))
+                    });
+                    if !known {
+                        let mut text = existing.unwrap_or_else(|| first.to_string());
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        text.push_str(&own);
+                        let _ = std::fs::write(&path, text);
+                    }
+                };
+                ensure(
+                    "etc/passwd",
+                    "root:x:0:0:root:/root:/bin/bash\n",
+                    format!("{name}:x:1000:1000:{name}:/home/{own_home}:/bin/bash\n"),
+                );
+                ensure("etc/group", "root:x:0:\n", format!("{name}:x:1000:\n"));
+                // 사용자는 `wheel`에 든다 (`sudo`를 쓸 수 있는 그룹).
+                let group = root.join("etc/group");
+                if let Ok(text) = std::fs::read_to_string(&group)
+                    && !text
+                        .lines()
+                        .any(|line| line.split(':').nth(2) == Some("10"))
+                {
+                    let mut text = text;
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("wheel:x:10:{name}\n"));
+                    let _ = std::fs::write(&group, text);
+                }
+                // 암호(`/etc/shadow`): 처음에는 아무도 암호가 없다 (`!!`). `passwd`나 첫 `sudo`가 정한다.
+                let shadow = root.join("etc/shadow");
+                let existing = std::fs::read_to_string(&shadow).unwrap_or_default();
+                let has = |wanted: &str| {
+                    existing
+                        .lines()
+                        .any(|line| line.split(':').next() == Some(wanted))
+                };
+                let day = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_secs() / 86400);
+                // 쉘을 쓰는 사람의 이름은 계정 파일에 적힌 것이 맞다 (환경이 달라져도 그대로다).
+                let own = std::fs::read_to_string(root.join("etc/passwd"))
+                    .ok()
+                    .and_then(|text| {
+                        text.lines().find_map(|line| {
+                            let mut fields = line.split(':');
+                            let found = fields.next()?;
+                            (fields.nth(1) == Some("1000")).then(|| found.to_string())
+                        })
+                    })
+                    .unwrap_or_else(|| name.clone());
+                let mut added = String::new();
+                for wanted in ["root", own.as_str()] {
+                    if !has(wanted) && !wanted.is_empty() {
+                        added.push_str(&format!("{wanted}:!!:{day}:0:99999:7:::\n"));
+                    }
+                }
+                if !added.is_empty() {
+                    let mut text = existing;
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    let _ = std::fs::write(&shadow, text + &added);
+                }
+                // `sudo`의 규칙. RHEL이 까는 것과 같은 내용이다.
+                let sudoers = root.join("etc/sudoers");
+                if !sudoers.exists() {
+                    let _ = std::fs::write(&sudoers, zacosh_tools::domain::sudoers::DEFAULT);
+                }
+                for folder in ["etc/sudoers.d", "home"] {
+                    if !root.join(folder).is_dir() {
+                        let _ = std::fs::create_dir_all(root.join(folder));
+                    }
+                }
+                // 새 사용자의 홈에 넣어 주는 파일들 (`useradd`).
+                let skel = root.join("etc/skel");
+                if !skel.is_dir() && std::fs::create_dir_all(&skel).is_ok() {
+                    for (file, text) in SKELETON {
+                        let _ = std::fs::write(skel.join(file), text);
+                    }
+                }
+            }
+            root.is_dir()
+        })
+        .map(|root| plain(&root))
+        .unwrap_or_default();
+    vpath::install(Mounts {
+        home,
+        temp,
+        tools,
+        root,
+        // `/usr/bin`에서 이 이름들만 도구 폴더의 것이다. 나머지는 설치한 패키지의 프로그램이다.
+        tool_names: zacosh_tools::application::TOOLS
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .chain(["sh".to_string(), "bash".to_string(), "zacosh".to_string()])
+            .collect(),
+        user,
+        own_home,
+    });
+    zacosh_tools::infrastructure::win32_identity::install();
+}
+
+/// `/etc/skel`에 까는 파일들. RHEL의 `bash` 패키지가 까는 것과 같다.
+const SKELETON: &[(&str, &str)] = &[
+    (".bash_logout", "# ~/.bash_logout\n\n"),
+    (
+        ".bash_profile",
+        "# .bash_profile\n\n# Get the aliases and functions\nif [ -f ~/.bashrc ]; then\n\t. ~/.bashrc\nfi\n\n# User specific environment and startup programs\n",
+    ),
+    (
+        ".bashrc",
+        "# .bashrc\n\n# Source global definitions\nif [ -f /etc/bashrc ]; then\n\t. /etc/bashrc\nfi\n\n# User specific environment\nif ! [[ \"$PATH\" =~ \"$HOME/.local/bin:$HOME/bin:\" ]]\nthen\n    PATH=\"$HOME/.local/bin:$HOME/bin:$PATH\"\nfi\nexport PATH\n\n# User specific aliases and functions\n",
+    ),
+];
+
+/// 쉘을 실행하는 스레드의 스택 크기.
+///
+/// 파서와 실행기는 재귀로 동작하는데 Windows 메인 스레드의 스택은 1MB뿐이라
+/// 깊이 중첩된 스크립트를 감당하지 못한다. 예약만 크게 잡으며 실제 메모리는 쓰는 만큼만 든다.
+pub const SHELL_STACK_SIZE: usize = 64 * 1024 * 1024;
+
+/// 쉘을 한 번 실행하는 데 필요한 것 전부. 전역 상태를 읽지 않도록 모두 밖에서 받는다.
+pub struct Invocation<'a> {
+    /// 프로그램 이름을 뺀 명령줄 인자.
+    pub arguments: &'a [String],
+    pub environment: Vec<(String, String)>,
+    /// 현재 디렉터리의 절대 경로.
+    pub directory: String,
+    pub process_id: u32,
+    /// 표준 입력, 표준 출력, 표준 오류.
+    pub stdio: [Descriptor; 3],
+}
+
+/// 쉘을 한 번 실행한다.
+pub fn run(mut invocation: Invocation<'_>) -> ExitStatus {
+    // 잠긴 루트 폴더에서는 관리자 권한으로 도는 프로세스만 `root`다. 환경 변수로 `root`라고 해도 믿지 않는다.
+    {
+        use zacosh_kernel::domain::account;
+        use zacosh_tools::infrastructure::win32_authority as authority;
+        let claims_root = account::effective(&invocation.environment) == account::ROOT;
+        if claims_root && authority::protected() && !authority::is_elevated() {
+            invocation
+                .environment
+                .retain(|(name, _)| name != account::VARIABLE);
+        }
+    }
+    let started = cli::start(
+        invocation.arguments,
+        Startup {
+            environment: invocation.environment,
+            directory: invocation.directory,
+            process_id: invocation.process_id,
+            stdio: invocation.stdio,
+        },
+        Host {
+            launcher: &Win32ProcessLauncher,
+            files: &Win32FileSystem,
+            streams: &Win32Streams,
+            clock: &Win32Clock,
+            signals: &Win32Signals,
+            history: &interactive::HISTORY,
+            tools: &tools::Bundled,
+        },
+    );
+    match started {
+        Start::Finished(status) => status,
+        Start::Interactive(session) => interactive::run(*session),
+    }
+}
+
+/// 쉘의 출력을 받아 둔 실행 결과.
+pub struct Captured {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// 쉘을 실행하고 표준 출력과 표준 오류를 모아 돌려준다. 표준 입력은 비어 있다.
+///
+/// 쉘과 그 자식 프로세스의 출력을 파이프로 받는다. 같은 프로세스 안에서 쉘을 호출하는 테스트가 쓴다.
+pub fn run_captured(
+    arguments: &[String],
+    environment: Vec<(String, String)>,
+    directory: String,
+    process_id: u32,
+) -> io::Result<Captured> {
+    let (output_reader, output_writer) = io::pipe()?;
+    let (error_reader, error_writer) = io::pipe()?;
+    let stdio = [
+        Win32Stream::from_file(File::open("NUL")?),
+        Win32Stream::from_file(File::from(OwnedHandle::from(output_writer))),
+        Win32Stream::from_file(File::from(OwnedHandle::from(error_writer))),
+    ];
+    // 한쪽 파이프가 가득 차 쉘이 멈추지 않도록 두 출력을 쉘과 동시에 읽는다.
+    thread::scope(|scope| {
+        let read_all = |mut reader: io::PipeReader| {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).map(|_| bytes)
+        };
+        let output = scope.spawn(move || read_all(output_reader));
+        let error = scope.spawn(move || read_all(error_reader));
+        // 쉘이 끝나면 쓰는 쪽이 모두 닫혀 읽는 스레드가 끝을 본다.
+        // 실행기는 재귀로 동작하므로 실제 쉘처럼 스택이 큰 스레드에서 돌린다.
+        let shell = thread::Builder::new()
+            .stack_size(SHELL_STACK_SIZE)
+            .spawn_scoped(scope, move || {
+                run(Invocation {
+                    arguments,
+                    environment,
+                    directory,
+                    process_id,
+                    stdio,
+                })
+            })?;
+        let status = shell
+            .join()
+            .map_err(|_| io::Error::other("the shell thread panicked"))?;
+        let join = |reader: thread::ScopedJoinHandle<'_, io::Result<Vec<u8>>>| {
+            reader
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("the reader thread panicked")))
+        };
+        Ok(Captured {
+            status,
+            stdout: join(output)?,
+            stderr: join(error)?,
+        })
+    })
+}

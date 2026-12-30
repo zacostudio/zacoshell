@@ -1,0 +1,13 @@
+//! 공유 커널의 도메인 계층.
+
+pub mod exit_status;
+
+pub use exit_status::ExitStatus;
+pub mod account;
+pub mod calendar;
+pub mod io_text;
+pub mod pattern;
+pub mod permission;
+pub mod regex;
+pub mod vpath;
+pub mod width;

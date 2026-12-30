@@ -1,0 +1,158 @@
+# ZacoShell user guide
+
+**English** | [한국어](user-guide.ko.md) | [日本語](user-guide.ja.md)
+
+ZacoShell (command name `zacosh`) is a bash-compatible shell that runs on Windows. It is a single executable, `zacosh.exe`, and it calls no other shell or runtime. This document describes what works and where it differs from bash on Linux. For anything not listed here, the goal is to behave the same as bash 5.3.
+
+## Getting started
+
+- Build: `cargo dist`. The result is `build/zacosh.exe`.
+- Install: run `build/zacosh-<version>-setup.exe`, which `cargo installer` creates. It sets up `PATH`, a Windows Terminal profile and a Start menu shortcut. To uninstall, run `zacosh --uninstall`. For details, see [installer.md](installer.md).
+- Interactive use: run `zacosh` in a terminal. At startup it reads `~/.bashrc` (with `-l`, the first one that exists of `~/.bash_profile`, `~/.bash_login` and `~/.profile`).
+- Running a script: `zacosh script.sh args…`, `zacosh -c 'command'`, or through standard input.
+- Options: `-c`, `-i`, `-l`/`--login`, `-s`, `--norc`, `--noprofile`, `--rcfile file`, `--version`, and the options of `set` (`-e`, `-u`, `-x`, `-o name` and so on).
+
+To use it as your default shell, put `C:\…\build\zacosh.exe -l` as the command line of a Windows Terminal profile.
+
+## What works
+
+- Syntax: pipelines, `&&` `||` `;` `&`, all redirections (here-document, here-string, `&>`, `{name}>file`), `if` `while` `until` `for` `for (( ))` `case` (including `;&` `;;&`) `select`, `[[ ]]` (including `=~`), `(( ))`, functions, `{ }`, `( )`, `time`, `!`.
+- Expansions: brace, tilde, parameter (all of bash's operators: `${x:-}` `${x#}` `${x/a/b}` `${x^^}` `${x~}` `${x:1:2}` `${x@Q}` `${!x}` `${!prefix*}` and so on), command substitution, arithmetic, process substitution, field splitting, globbing (including `extglob`, `globstar`, `nullglob`, `dotglob`, `nocaseglob`), `$'…'`.
+- Variables: indexed and associative arrays, the integer, read-only, export and case attributes, name references (`declare -n`), local variables, and special variables such as `RANDOM` `SRANDOM` `SECONDS` `LINENO` `EPOCHSECONDS` `PIPESTATUS` `FUNCNAME` `BASH_SOURCE` `BASH_LINENO` `DIRSTACK`.
+- Builtins: `.` `:` `[` `alias` `bg` `bind` `break` `builtin` `caller` `cd` `command` `compgen` `complete` `compopt` `continue` `declare` `dirs` `disown` `echo` `enable` `eval` `exec` `exit` `export` `false` `fg` `getopts` `hash` `help` `history` `jobs` `kill` `let` `local` `mapfile` `popd` `printf` `pushd` `pwd` `read` `readarray` `readonly` `return` `set` `shift` `shopt` `source` `test` `times` `trap` `true` `type` `typeset` `ulimit` `umask` `unalias` `unset` `wait`.
+- Jobs and signals: background execution, `wait` (including `-n`, `-p`), `jobs`, `kill`, `trap` (`EXIT` `ERR` `DEBUG` `RETURN` and signals), Ctrl+C.
+- Interactive use: `PS1`/`PS2`/`PROMPT_COMMAND` (all of bash's escapes such as `\u \h \w \$`), emacs-style line editing, history (`~/.bash_history`, Ctrl+R), Tab completion (commands, files, variables), aliases, and full-width characters such as Korean.
+
+## Differences from bash on Linux
+
+### Paths and files
+
+- Paths look like Linux paths. Your home is `/home/user`, the temporary folder is `/tmp`, and drives are `/c` `/d`. They are really Windows folders, and Windows is not changed. The layout is in "Linux-looking paths" below. Windows paths (`C:/Users/me`, or `'C:\Users\me'` inside quotes) are also accepted everywhere.
+- `PATH` is separated by `:` as on Linux (`/usr/bin:/c/Windows/System32`). Windows programs receive it in Windows form, separated by `;`. When looking for a command, the shell tries the extensions in `PATHEXT` (`.exe`, `.cmd` and so on). `which git` and `command -v git` show the result without the added `.exe` (`/c/Program Files/Git/cmd/git`), and the command also runs under that name. File names are case-insensitive.
+- `/dev/null` is opened as `NUL`, `/dev/tty` as the console, and `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N` as the corresponding fd of the shell. `/proc` and other device files do not exist.
+- There are no execute permission bits. `[ -x file ]` is true if the file has an executable extension or starts with `#!`. `umask` only remembers its value. `ulimit` is always `unlimited`, and requests to change it are accepted and ignored.
+- CR at the end of a line: CRLF line endings in a script are read as LF. `read` and command substitution also drop the CR at the end of a line. So scripts written in a Windows editor and the output of Windows programs work as they are.
+
+- `ln -s` creates a Windows symbolic link. To create one, you must turn on Developer Mode in Windows Settings or run as administrator. Without that privilege, a directory link is still created as a junction, but a file link fails. Hard links (`ln`) need no privilege.
+- The permissions and link count in `ls -l` are approximations, because Windows does not have this information. They reflect only the read-only attribute and whether the file is executable. The owner is decided by the rules in "Users and permissions" below.
+- In the console, the end of input is Ctrl+D at the start of a line, as on Linux (`cat > file` and so on). The Windows way, Ctrl+Z and Enter, also works. Other programs the shell runs (`python` and so on) read input in their own way, so only Ctrl+Z may work for them.
+
+### Linux-looking paths
+
+Inside zacosh, paths look like Linux paths, and they are really Windows folders. Nothing is installed into or changed in Windows.
+
+| Path inside zacosh | Real location |
+|---|---|
+| `/c/…`, `/d/…` (`/mnt/c/…` is the same) | Drives `C:\`, `D:\` |
+| `/home/user` (`~`, `$HOME`) | `C:\Users\user` |
+| `/tmp` | `%TEMP%` |
+| `/bin`, `/usr/bin` | The tool folder of zacosh (`bin` next to `zacosh.exe`) |
+| `/etc`, `/opt`, `/var`, `/usr/local` and every other `/…` | Under `%LOCALAPPDATA%\zacosh\root` (you can change it with `ZACOSH_ROOT`) |
+
+- `pwd`, `$PWD`, the prompt, `realpath` and `which` all show paths in this form. When several names point to the same folder, the most specific one is used: `C:\Users\me\AppData\Local\Temp` is `/tmp`, `C:\Users\me` is `/home/me`, and any other `C:\x` is `/c/x`.
+- Scripts that start with `#!/bin/bash`, `#!/bin/sh` or `#!/usr/bin/env bash` are run by zacosh. `sh -c '…'` and `bash script` are also zacosh (`sh.exe` and `bash.exe` in the tool folder).
+- The tools built into zacosh appear as files in `/usr/bin`: `type ls` gives `ls is /usr/bin/ls`, and `[ -x /usr/bin/env ]` is true.
+- When you run a Windows program (`git`, `python`, `cmd` and so on), these paths in arguments and environment variables are converted to Windows paths before they are passed: `notepad /home/me/a.txt` opens `C:\Users\me\a.txt`. A value is converted only when the whole argument (or the part after `--option=`) starts with a known root such as `/c/…`, `/home/…`, `/tmp/…`, `/usr/bin/…` or `/etc/…`. Windows-style options such as `/c` and `/all`, and values such as `/api/v1`, are left as they are.
+- To prevent the conversion, put `MSYS_NO_PATHCONV=1` (the same name as in Git Bash) or `ZACOSH_NO_PATHCONV=1` before the command. Even then, `PATH` and `HOME` are passed in Windows form.
+- Paths printed by Windows programs (`C:\…`, `C:/…`) are not converted. You can use them as arguments as they are.
+- A Windows-style option that contains `?` or `*`, such as `/?`, can be expanded to file names as in bash (`/?` becomes `/c /d`). Quote it: `cmd /c dir '/?'`.
+
+### Users and permissions
+
+They are the same as in Red Hat Enterprise Linux. The person using the shell is an ordinary user in the `wheel` group, and the system belongs to `root`.
+
+```sh
+id                         # uid=1000(name) gid=1000(name) groups=1000(name),10(wheel)
+touch /etc/my.conf         # touch: cannot touch '/etc/my.conf': Permission denied
+sudo touch /etc/my.conf    # [sudo] password for name:
+sudo -i                    # root's shell (the prompt changes to #). Leave with exit
+sudo dnf install gcc       # only root installs packages
+passwd                     # change your own password
+sudo useradd -m bob && sudo passwd bob
+su - bob                   # asks for bob's password
+sudo chown bob:bob file; chmod 640 file
+sudo visudo                # edits /etc/sudoers (checks the syntax)
+```
+
+- **The first time you use `sudo`**, you do two things, once each. When Windows asks "Do you want to allow this app to make changes to your device?" (zacosh), click "Yes". It does not ask again until you log off. Then, because there is no password yet, enter a new password twice. This password belongs to zacosh (`/etc/shadow`) and has nothing to do with the password of your Windows account.
+- The first elevation can take a moment, because it locks the system folders. After that, programs outside zacosh cannot modify `/etc` or `/usr` either.
+- If you left without setting a password the first time, run `sudo` again. It starts again from the elevation prompt.
+- The password is not asked again in that terminal for 5 minutes. `sudo -k` makes it forget.
+- To use `sudo` without a password, run `sudo visudo` and enable the `%wheel ALL=(ALL) NOPASSWD: ALL` line (the same as in Red Hat).
+- `PATH` under `sudo` is `/sbin:/bin:/usr/sbin:/usr/bin`. Call Windows programs by their path.
+- In your own home (`/home/name` = your Windows profile), in `/tmp` and on the drives (`/c/…`), you can do everything without `sudo`.
+- The remaining differences from Linux are in the "Users and permissions, sudo" section of `docs/tool-differences.md`.
+
+### Processes
+
+- There is no `fork`. Subshells `( )`, each stage of a pipeline, command substitutions and shell commands in the background run as threads inside the shell process, and they use copies of the variables and the current directory. The visible behavior is the same. `$BASHPID` is the same as `$$`.
+- When you start a single external program with `&`, `$!` is the ID of that process. When you start a shell command (a function or a compound command) with `&`, `$!` is a number made up by the shell (odd numbers from 100001), and you can use it with `wait` and `kill`.
+- When the shell exits, it waits for the background jobs running inside the shell to finish (bash exits first). It does not wait for external programs.
+- There is no job control: Ctrl+Z, `fg`, `bg` and `suspend` do not work. There is no `set -m` either.
+- `kill` ends the whole process tree of a job. Windows has no signals, so any signal sent to another process is a forced termination. A signal sent to the shell itself (`kill -USR1 $$`) is received by `trap`.
+- Signals are translated console events: Ctrl+C is `INT`, Ctrl+Break is `TERM`, and closing the window is `HUP`. Signal numbers are those of Linux.
+- `.bat` and `.cmd` files are run by `cmd.exe`. A script whose `#!` line points to `sh`, `bash` or `zacosh` is run directly by zacosh. For any other `#!` (for example `#!/usr/bin/env python`), the shell finds that program in `PATH` and runs it.
+- `exec command` cannot replace the process. It runs the command and ends the shell with its exit status.
+- `UID`/`EUID` is 0 with administrator privileges and 1000 otherwise. `PPID` is the real parent process.
+
+### Process substitution
+
+- When used in a redirection (`while read … done < <(command)`, `exec > >(command)`), it is connected by a pipe and runs concurrently, as in bash.
+- When used as an argument (`diff <(a) <(b)`, `tee >(command)`), it becomes the path of a temporary file. This is because Windows has no `/dev/fd`, and a named pipe breaks if the receiving program asks for file information first or opens it twice. `<(command)` holds the output after the command has finished, and the command of `>(command)` runs after the receiving command has finished. The result is the same, but the data does not flow in real time. A command that never ends (`<(tail -f log)`) cannot be used in the argument form. The path has the form `/tmp/zacosh-…tmp` (Windows programs receive it as `C:\…\Temp\zacosh-…tmp`), and it is deleted when the command ends.
+
+### Interactive use
+
+- There is no history expansion (`!!`, `!$`, `^a^b`). `!` is an ordinary character. There is no `fc` either.
+- The line editor has only the emacs style. `set -o vi`, key rebinding with `bind`, and `~/.inputrc` are not available (`bind` passes without an error).
+- There is no programmable completion. `complete` passes without an error, and `compgen` can only be used to produce lists of names.
+- Aliases are expanded when a command is run, not when the line is read. `alias x=…; x` works right away on the same line, and an alias that produces a reserved word (`alias w=while`) does not work.
+- `help` shows only the list of builtins. For the description of each command, see the bash manual.
+
+### Other
+
+- An fd opened with `{name}>file` is closed when that command ends, unless it is used with `exec` (bash leaves it open).
+- `read -e` (reading with the line editor) and `read -i` are accepted and ignored.
+- The order of `trap -p` and `kill -l` follows the Linux signal numbers.
+- `coproc`, `enable -f` (loading builtins), `enable -n` (disabling builtins) and the translation of `$"…"` are not available.
+- The locale is always UTF-8. `LANG` and `LC_*` do not change the behavior of the shell. Sorting and case conversion are based on Unicode code points.
+
+## Using Linux packages
+
+Inside the shell, you download and install packages of the Red Hat family (Rocky Linux 9) and run the Linux programs in them as they are. There is no virtual machine or launcher to start separately. The shell recognizes Linux executables and runs them automatically.
+
+```sh
+sudo dnf install python3 jq # download from the repository and install (with the packages it depends on)
+python3 -c 'print(1+1)'     # run an installed program by name
+echo '{"a":1}' | jq .a      # mix with shell tools and Windows programs in pipes
+dnf search word             # search
+dnf list installed          # what is installed
+sudo dnf remove jq          # remove
+sudo rpm -i file.rpm        # install a package file you already have
+rpm -ql python3             # the files in a package
+
+dnf group list                              # list of groups
+sudo dnf group install "Development Tools"  # gcc, make, git and more, all at once
+sudo yum groupinstall "Development Tools"   # the same with yum and the old name
+sudo dnf install @development               # this form is also the same
+```
+
+- `yum` is the same tool as `dnf`. Commands that install and remove need `sudo`, as on Linux.
+- "Development Tools" is about 400 packages (around 1GB) and takes time to install. When it finishes, you can compile right away with the Linux `gcc` and `make`.
+
+- Packages are installed only inside the shell's root folder (the place `/` points to, by default `%LOCALAPPDATA%\zacosh\root`). Nothing else in Windows is touched. If you delete the root folder, everything you installed is gone.
+- Installed programs appear in `/usr/bin` together with the shell tools. `/usr/bin` must be in `PATH` for them to be found by name alone.
+- The repository configuration is `/etc/yum.repos.d/*.repo`. On first use, BaseOS and AppStream of Rocky Linux 9 are added.
+- Threads and child processes inside Linux programs work: Python's `threading`, `subprocess` and `os.fork`, and GNU `make`, work. A Linux program can also start Windows programs and the shell's tools as children. A script that starts with `#!/usr/bin/env python3` is run by the installed Linux Python.
+- Signals in Linux programs work: handlers, timers (`alarm`, `setitimer`), the GNU `timeout` command, and Ctrl+C, which is delivered as `SIGINT` and raises `KeyboardInterrupt` in Python. The exit status of a program killed by a signal is `128 + signal number`, as in bash (143 for `SIGTERM`).
+- The shell's `kill` delivers the signal to a Linux program as it is (`kill -USR1 %1`, `kill -TERM PID`). The program's handler receives it, and if there is no handler, the program dies from that signal.
+- Networking in Linux programs works: TCP, UDP, IPv6, Unix sockets, and DNS name resolution (it uses the DNS servers of Windows). Python's `socket`, `http.server`, `urllib` (HTTP) and `asyncio` work.
+- The install scripts of packages are run. So the certificate bundle is created and HTTPS works in Linux programs (checked with Python's `urllib`).
+- `dnf` verifies the signature (GPG) of a downloaded package with the repository's key before installing it.
+- Programs in which processes share memory or lock files, such as Python's `multiprocessing` and sqlite, also work.
+- What does not work yet: install scripts written in Lua. For details, see `docs/linux-runtime.md` and the rpm and dnf sections of `docs/tool-differences.md`.
+
+## If something goes wrong
+
+- If a script that works in bash runs differently in zacosh, it is a bug to be fixed, unless it is in the lists above.
+- Linux programs (x86-64 ELF) are run as they are. Both statically linked programs and dynamically linked programs installed from packages work. When you call one as `./program` or by a name placed in `PATH`, the shell recognizes it and runs it. There is no separate launcher to call. For details, see `docs/linux-runtime.md`.
+- Unix tools (`ls`, `grep`, `sed` and so on) are being added to the shell. The ones included now are `awk` `base64` `basename` `cat` `chmod` `cmp` `comm` `cp` `cut` `date` `df` `diff` `dirname` `du` `env` `expand` `expr` `find` `fold` `grep` `head` `hostname` `id` `join` `ln` `ls` `md5sum` `mkdir` `mktemp` `mv` `nl` `nproc` `od` `paste` `ps` `realpath` `rev` `rm` `rmdir` `sed` `seq` `sha1sum` `sha256sum` `sleep` `sort` `split` `stat` `tac` `tail` `tee` `time` `timeout` `touch` `tr` `uname` `uniq` `wc` `which` `whoami` `xargs` `yes` `rpm` `dnf` `yum`. Options and output follow GNU coreutils. The places that differ from GNU are collected in `docs/tool-differences.md`. An included tool is used before `PATH`, and for a tool that is not included yet, another implementation in `PATH` (such as the one from Git for Windows) is used. To see what is included, use `compgen -b` or look in the `build/bin/` folder.

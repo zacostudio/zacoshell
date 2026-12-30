@@ -287,6 +287,24 @@ Tools run as threads in the same process as the shell. So if one tool uses up th
 | `/dev/zero`, `/dev/urandom`, `/dev/random` | Readable both through redirection (`< /dev/urandom`) and as a file argument of a tool (`head -c 16 /dev/urandom`). The random data is the operating system's cryptographic randomness. When opened for writing, the data is discarded. Asking for file information, as in `ls -l /dev/zero`, does not work yet |
 | Commands called without PATH | `env -i command` and `(unset PATH; env command)` find the command in the default path |
 
+## 0.1.11: `/proc`, terminal settings, homes inside the root folder
+
+After Linux programs were given `/proc` and terminal settings and the homes were moved into the root folder, a reviewer other than the author read the changed code. No way was found to get around the permission checks through `/proc`, and the arguments and environment of other processes are not shown.
+
+| Found | Fix |
+|---|---|
+| A name in the account file made folders outside the root folder | When the name of uid 1000 or `USERNAME` looked like `..\..\x` or `\\server\share\x`, the home was made there and the startup files written. Only names made of letters, digits, `.` `_` `-` are used |
+| System calls that write to `/proc` | `mkdir /proc/x` and `rename` by `root` made real entries in the root folder. Not even `root` can change `/proc` |
+| `/proc` links followed without end | When the path of the executable became `/proc/self/exe`, `stat` used up the stack. Following has a limit, and `execve` runs the real file the link points to |
+| Editing keys thrown away in line input | Events without a character are discarded while checking for input only in character input |
+| `poll` did not know about input left over when reading byte by byte | The runtime holds what it has read and hands it out. It answers that the rest of `ESC [ A` has arrived |
+| Names under `/dev` were not turned into Windows names | `/dev/shm/a:b` became an NTFS alternate data stream. Names that are not devices are converted like any other path |
+| Owner of `/proc/self/…` | The user running the program, the same as for the path written with the number |
+
+Left as it is: terminal settings are put back when the program ends (on Linux `stty -echo` stays). A program that is killed cannot put them back. `/proc/<own>/cmdline` has no arguments. An inherited `/proc` file is reopened by path in the child. Signals arrive late while waiting for `VTIME`. With more than 64 processors only one group is counted.
+
+Speed (release build, about 190 processes): reading all 768 process files in `/proc` takes 37 ms, a read that takes a new snapshot 11 ms, and an ordinary file read 0.9 ms as before. A snapshot is not taken again for 0.3 seconds.
+
 ## Remaining work
 
 - Using the state table for finding the matched span in `grep -o` and `sed`.

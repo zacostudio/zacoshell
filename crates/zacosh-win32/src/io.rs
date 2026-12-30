@@ -337,6 +337,10 @@ fn console_readable(raw: std::os::windows::io::RawHandle) -> Option<bool> {
     if unsafe { GetConsoleMode(raw, &mut mode) } == 0 {
         return None;
     }
+    // 줄 단위로 받는 동안에는 콘솔이 화살표 같은 키로 줄을 고치게 해 준다. 그 키들을 버리면 안 된다.
+    if mode & windows_sys::Win32::System::Console::ENABLE_LINE_INPUT != 0 {
+        return None;
+    }
     // SAFETY: INPUT_RECORD는 정수로만 이루어져 0으로 채운 값이 유효하다.
     let mut records: [INPUT_RECORD; 64] = unsafe { std::mem::zeroed() };
     loop {

@@ -37,6 +37,14 @@ pub struct Mounts {
     pub own_home: String,
 }
 
+/// `/dev` 바로 아래에서 쉘이 장치로 여는 이름인가. 나머지 이름은 루트 폴더 안의 보통 파일이다.
+fn is_device(name: &str) -> bool {
+    matches!(
+        name,
+        "null" | "tty" | "stdin" | "stdout" | "stderr" | "zero" | "urandom" | "random" | "fd"
+    )
+}
+
 impl Mounts {
     /// `/home`이 루트 폴더 안에 있는가: 그 안에 쉘을 쓰는 사람의 홈(Windows 프로필)만 따로 끼워 보인다.
     /// 루트 폴더가 없으면 예전처럼 `/home`이 프로필들의 폴더(`C:/Users`)다.
@@ -189,7 +197,10 @@ impl Mounts {
         }
         // 장치 이름(`/dev/…`)은 그대로 두고, 나머지는 Windows가 받는 이름으로 바꾼다.
         let stored: Vec<String> = folded.iter().map(|part| stored_name(part)).collect();
-        if folded.first() != Some(&"dev") {
+        // `/dev` 안의 다른 이름(`/dev/shm/a:b`)은 보통 파일이므로 바꾼다.
+        let device = folded.first() == Some(&"dev")
+            && (self.root.is_empty() || folded.get(1).is_some_and(|name| is_device(name)));
+        if !device {
             folded = stored.iter().map(String::as_str).collect();
         }
         let Some((first, rest)) = folded.split_first() else {
@@ -257,19 +268,7 @@ impl Mounts {
                 }
                 // `/dev` 자체와 그 안의 폴더(`/dev/shm`)는 루트 폴더 안에 있다. 그래야 거기로 옮겨 가서도
                 // 프로그램을 띄울 수 있다.
-                let device = rest.first().is_some_and(|name| {
-                    matches!(
-                        *name,
-                        "tty"
-                            | "stdin"
-                            | "stdout"
-                            | "stderr"
-                            | "zero"
-                            | "urandom"
-                            | "random"
-                            | "fd"
-                    )
-                });
+                let device = rest.first().is_some_and(|name| is_device(name));
                 if device || self.root.is_empty() {
                     return path;
                 }

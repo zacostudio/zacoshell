@@ -348,11 +348,13 @@ impl Kernel {
 
     /// `/proc` 안의 것의 주인: 프로세스의 디렉터리는 그 프로세스의 주인, 나머지는 `root`다.
     pub(crate) fn made_owner(&mut self, path: &str) -> u32 {
-        let id = path
+        let name = path
             .strip_prefix("/proc/")
-            .and_then(|rest| rest.split('/').next())
-            .and_then(|name| name.parse::<u32>().ok());
-        let Some(id) = id else {
+            .and_then(|rest| rest.split('/').next());
+        if name == Some("self") {
+            return self.user;
+        }
+        let Some(id) = name.and_then(|name| name.parse::<u32>().ok()) else {
             return 0;
         };
         self.machine()

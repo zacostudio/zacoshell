@@ -131,6 +131,10 @@ Red Hat Enterprise Linux 9와 같게 (2026-12-29에 다시 만듦).
 - [x] 공개 전 정리 | 저작권 표시는 ZacoStudio. 도구 79개의 `--help`를 원래 프로그램과 견주어 고지 파일의 표를 맞춤. shadow-utils·sudo 라이선스 본문 추가. 문서의 개인 경로 지움
 - [x] GitHub 릴리스 | 저장소는 GitHub(`zacostudio/zacoshell`)만 씀. `v<판>` 태그를 올리면 워크플로가 설치 파일을 만들어 릴리스에 붙임(테스트가 통과해야 만듦). `master`와 태그는 보호됨(강제 푸시·삭제·이동 금지). 0.1.9부터 이 방식
 - [x] CI | 커밋과 풀 리퀘스트마다 서식·린트·테스트. 러너가 관리자 권한이라 테스트는 보통 사용자로 돌림. 처음 돌리면서 찾은 것: `cmd.exe`에서 띄운 쉘이 프로그램을 하나도 실행하지 못하던 버그(`=C:` 같은 숨은 환경 변수를 거절함)를 고침, 디스크 크기에 따라 깨지던 `stat -f` 스펙을 고침. 0.1.10으로 릴리스
+- [x] Linux 프로그램의 `/proc` | Windows가 알려 주는 것으로 만든 읽기 전용 `/proc`(`stat`, `meminfo`, `cpuinfo`, `uptime`, `loadavg`, `mounts`, 프로세스마다 `stat` `status` `statm` `comm` `cmdline`). `statfs`는 디스크의 진짜 크기. `btop`(EPEL)이 뜨고 CPU·메모리·디스크·프로세스를 보여 주며 `q`로 끝나는 것을 콘솔에서 확인
+- [x] Linux 프로그램의 터미널 | 터미널 설정(`termios`)이 콘솔에 적용됨: 줄 단위/글자 단위 입력, 메아리, `VMIN`/`VTIME`, 글자 단위에서는 키가 이스케이프 순서로 옴. 끝나면 되돌림. `TERM=xterm-256color`, `COLORTERM=truecolor`가 기본값. 창 크기 바뀜 알림(`SIGWINCH`)은 아직 없음
+- [x] 홈을 루트 폴더 안으로 | `/home`과 `/root`가 쉘의 루트 폴더 안에 있어 Windows의 사용자 폴더에 점 파일이 쌓이지 않음. 두 홈에 `.bashrc` `.bash_profile` `.profile`을 넣음. Windows 프로그램에는 여전히 Windows의 사용자 폴더를 `HOME`으로 알림. 대화형 쉘은 홈에서 시작
+- [x] 써 보다 찾은 것 (0.1.11) | `/dev`로 옮겨 가면 프로그램을 띄우지 못하던 것, `/usr/bin`의 와일드카드가 설치한 프로그램을 못 찾던 것, `which`가 Linux 프로그램을 못 찾던 것을 고침. Windows Terminal 프로필에 아이콘
 - [x] 진짜 설정에서 확인 | 이 컴퓨터에 설치해 "설치된 앱" 등록, 시작 메뉴, `PATH`, Windows Terminal 프로필(`wt -p ZacoShell`)을 확인하고 제거. 제거 뒤 `PATH`가 설치 전과 같음
 
 ## 기타

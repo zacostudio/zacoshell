@@ -1007,6 +1007,9 @@ fn linux_programs_read_the_machine_from_proc() {
          mounts: true\n\
          write: Err(PermissionDenied)\n\
          missing: Err(NotFound)\n\
+         mkdir: Err(PermissionDenied)\n\
+         rename: Err(PermissionDenied)\n\
+         own binary: true\n\
          kind: true true\n\
          space: 0 true true\n\
          not a terminal: -1\n"

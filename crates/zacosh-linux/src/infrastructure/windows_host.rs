@@ -442,6 +442,19 @@ impl File for Directory {
     }
 }
 
+/// 표준 입력에서 읽어 왔지만 프로그램이 아직 가져가지 않은 바이트들.
+///
+/// 한 번에 넉넉히 읽어 여기 둔다. 프로그램이 한 바이트씩 읽어도(`ESC [ A`의 `ESC`만) 나머지가 와 있다는
+/// 것을 `poll`이 알 수 있어야 하기 때문이다. 표준 라이브러리 안의 버퍼는 들여다볼 수 없다.
+static PENDING: Mutex<std::collections::VecDeque<u8>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+fn pending() -> std::sync::MutexGuard<'static, std::collections::VecDeque<u8>> {
+    PENDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// 이 프로그램이 터미널의 입력 방식을 바꾸기 전의 모드.
 static INPUT_MODE: OnceLock<u32> = OnceLock::new();
 
@@ -464,7 +477,21 @@ impl File for Standard {
         if self.number != 0 {
             return Err(Errno::EBADF);
         }
-        io::stdin().lock().read(buffer).map_err(errno)
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if pending().is_empty() {
+            // 표준 라이브러리의 버퍼(8KB)만큼 큰 곳에 읽으면 그 버퍼에 남는 것이 없다.
+            let mut chunk = vec![0u8; 8192];
+            let count = io::stdin().lock().read(&mut chunk).map_err(errno)?;
+            pending().extend(&chunk[..count]);
+        }
+        let mut held = pending();
+        let count = buffer.len().min(held.len());
+        for (slot, byte) in buffer.iter_mut().zip(held.drain(..count)) {
+            *slot = byte;
+        }
+        Ok(count)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
@@ -516,7 +543,9 @@ impl File for Standard {
 
     fn ready(&mut self) -> Ready {
         Ready {
-            read: self.number == 0 && standard_handle(0).is_none_or(zacosh_win32::io::readable_now),
+            read: self.number == 0
+                && (!pending().is_empty()
+                    || standard_handle(0).is_none_or(zacosh_win32::io::readable_now)),
             write: self.number != 0,
         }
     }

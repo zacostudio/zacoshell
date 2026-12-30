@@ -379,6 +379,52 @@ cd /usr/bin && echo inst* && ls /usr/bin/inst* /bin/c[a]t*; which installed; ins
     std::fs::remove_dir_all(&base).unwrap();
 }
 
+/// 계정 파일에 적힌 이름이 경로를 벗어나게 생겼으면 그 이름으로 홈을 만들지 않는다.
+#[test]
+fn a_name_that_leaves_the_root_makes_no_home() {
+    let base = home_directory("escape");
+    let folder = |name: &str| {
+        let folder = base.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    let (profile, root) = (folder("Users/me"), folder("deep/root"));
+    for name in ["etc", "var"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::write(
+        root.join("etc/passwd"),
+        "root:x:0:0:root:/root:/bin/bash\n..\\..\\out:x:1000:1000::/home/x:/bin/bash\n",
+    )
+    .unwrap();
+    for user in ["me", "..", "a\\b"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+            .args(["-c", "echo $HOME"])
+            .env("USERPROFILE", &profile)
+            .env("USERNAME", user)
+            .env("HOME", &profile)
+            .env("ZACOSH_ROOT", &root)
+            .env_remove("ZACOSH_EUID")
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        let home = text(&output.stdout);
+        assert!(!home.contains(".."), "{home}");
+        assert!(!home.contains('\\'), "{home}");
+    }
+    assert!(!base.join("out").exists());
+    assert!(!base.join("deep/out").exists());
+    let made: Vec<String> = std::fs::read_dir(root.join("home"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        made.iter().all(|name| name == "me" || name == "user"),
+        "{made:?}"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
 /// 권한은 Red Hat 계열 Linux를 따른다: 쉘을 쓰는 사람은 보통 사용자이고, 시스템 폴더는 `root`의 것이라
 /// `sudo` 없이는 고치지 못한다.
 #[test]

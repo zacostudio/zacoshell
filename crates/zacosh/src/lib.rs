@@ -170,7 +170,7 @@ pub fn install_mounts() {
     // 사용자 이름: 빈칸은 `_`로 바꾼다 (유닉스의 이름에는 빈칸이 없다).
     let user = variable("USERNAME")
         .map(|name| name.to_string_lossy().replace(' ', "_"))
-        .filter(|name| !name.is_empty() && !name.contains([':', '\n']))
+        .filter(|name| plain_name(name))
         .unwrap_or_else(|| "user".to_string());
     let profile_name = variable("USERPROFILE")
         .and_then(|profile| {
@@ -352,6 +352,8 @@ pub fn install_mounts() {
                 let found = fields.next()?;
                 (fields.nth(1) == Some("1000")).then(|| found.to_string())
             })
+            // 이 이름으로 폴더를 만든다. 경로를 벗어나게 하는 이름은 쓰지 않는다.
+            .filter(|name| plain_name(name))
             .unwrap_or_else(|| user.clone());
         // 홈은 루트 폴더 안의 `/home/<이름>`이다. 전에 만든 계정 파일에는 Windows의 사용자 폴더가 적혀 있을 수
         // 있다. Linux 프로그램이 그 파일을 읽으므로 고쳐 둔다.
@@ -407,6 +409,17 @@ pub fn install_mounts() {
         own_home,
     });
     zacosh_tools::infrastructure::win32_identity::install();
+}
+
+/// 폴더 이름으로 써도 되는 사용자 이름인가: 글자, 숫자, `.` `_` `-`만 있고 `.`이나 `-`로 시작하지 않는다.
+/// 경로 구분자나 `..`가 든 이름으로 홈 폴더를 만들면 루트 폴더 밖에 파일을 쓰게 된다.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(['.', '-'])
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// `/etc/skel`에 까는 파일들. RHEL의 `bash` 패키지가 까는 것과 같다.

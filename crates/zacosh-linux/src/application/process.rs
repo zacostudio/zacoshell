@@ -719,7 +719,12 @@ impl Kernel {
 
     pub(crate) fn execute(&mut self, path: u64, arguments: u64, environment: u64) -> Outcome {
         let path = self.read_text(path)?;
-        let mut program = self.resolve(-100i64 as u64, &path)?;
+        // `/proc/self/exe`를 다시 실행하는 프로그램이 있다. 가리키는 진짜 파일을 실행한다.
+        let program = self.resolve(-100i64 as u64, &path)?;
+        let mut program = self.through_made(program)?;
+        if super::procfs::covers(&program) {
+            return Err(Errno::EACCES);
+        }
         let mut arguments = self.read_texts(arguments)?;
         let mut environment: Vec<(String, String)> = self
             .read_texts(environment)?

@@ -609,6 +609,9 @@ fn machine() {
     println!("mounts: {}", read("/proc/mounts").lines().any(|line| line.split(' ').nth(1) == Some("/")));
     println!("write: {:?}", std::fs::write("/proc/meminfo", "x").map_err(|error| error.kind()));
     println!("missing: {:?}", std::fs::read("/proc/none").map_err(|error| error.kind()));
+    println!("mkdir: {:?}", std::fs::create_dir("/proc/made").map_err(|error| error.kind()));
+    println!("rename: {:?}", std::fs::rename("/proc/self/stat", "/proc/x").map_err(|error| error.kind()));
+    println!("own binary: {}", std::fs::metadata("/proc/self/exe").unwrap().len() == std::fs::metadata(std::env::current_exe().unwrap()).unwrap().len());
     println!("kind: {} {}", std::fs::metadata("/proc").unwrap().is_dir(), std::fs::metadata("/proc/self/stat").unwrap().is_file());
     let mut space = [0u64; 15];
     let found = unsafe { statfs("/\0".as_ptr(), space.as_mut_ptr()) };

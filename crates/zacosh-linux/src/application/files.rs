@@ -197,10 +197,14 @@ impl Kernel {
         if procfs::covers(path) {
             return match self.made(path)? {
                 Node::Link(target) if follow => {
-                    if procfs::covers(&target) {
-                        self.status_of(&target, true)
-                    } else {
-                        self.host.status(&target, true)
+                    // 링크를 따라가는 횟수에는 끝이 있다.
+                    let target = self.through_made(target)?;
+                    if !procfs::covers(&target) {
+                        return self.host.status(&target, true);
+                    }
+                    match self.made(&target)? {
+                        Node::Link(_) => Err(Errno::ELOOP),
+                        _ => self.status_of(&target, false),
                     }
                 }
                 Node::Link(_) => Ok(procfs::status(Kind::Link)),
@@ -212,7 +216,7 @@ impl Kernel {
     }
 
     /// `/proc` 안의 링크를 끝까지 따라간 경로. 그 밖의 경로는 그대로다.
-    fn through_made(&mut self, path: String) -> Result<String, Errno> {
+    pub(crate) fn through_made(&mut self, path: String) -> Result<String, Errno> {
         let mut path = path;
         for _ in 0..8 {
             if !procfs::covers(&path) {
@@ -962,6 +966,10 @@ impl Kernel {
 
     /// 지금 사용자가 그 경로에 그 일을 할 수 있는가. Linux의 권한 그대로다.
     fn may(&self, wish: Wish, path: &str) -> bool {
+        // `/proc`은 `root`도 고치지 못한다: 만들기, 지우기, 이름 바꾸기가 진짜 폴더에 닿지 않게 한다.
+        if procfs::covers(path) {
+            return matches!(wish, Wish::Read | Wish::Execute);
+        }
         if self.user == account::ROOT && wish != Wish::Execute {
             return true;
         }
@@ -1173,6 +1181,10 @@ impl Kernel {
         let path = self.read_text(path)?;
         let path = self.resolve(directory, &path)?;
         self.status_of(&path, follow)?;
+        // 주인, 권한, 시각을 바꾸는 일은 `/proc`에 하지 못한다.
+        if procfs::covers(&path) {
+            return Err(Errno::EPERM);
+        }
         Ok(path)
     }
 

@@ -44,7 +44,8 @@ set PATH=$cargoHome\bin;%PATH%
 cd /d "$workspace"
 whoami > "$out" 2>&1
 echo %USERPROFILE% %TEMP% >> "$out"
-cargo test --workspace --no-fail-fast >> "$out" 2>&1
+rem 이 프로세스에는 콘솔이 없다. 표준 입력을 NUL로 이어 준다.
+cargo test --workspace --no-fail-fast < NUL >> "$out" 2>&1
 echo %ERRORLEVEL% > "$code"
 "@ | Set-Content -Path $script -Encoding ascii
 '' | Set-Content $out

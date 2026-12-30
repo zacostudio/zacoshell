@@ -95,7 +95,7 @@ sudo visudo                # /etc/sudoers를 고친다 (문법을 검사한다)
 - `fork`가 없다. 서브쉘 `( )`, 파이프라인의 각 단계, 명령 치환, 백그라운드의 쉘 명령은 쉘 프로세스 안의 스레드로 돌고, 변수와 현재 디렉터리는 복사본을 쓴다. 겉으로 보이는 동작은 같다. `$BASHPID`는 `$$`와 같다.
 - 외부 프로그램 하나를 `&`로 띄우면 `$!`는 그 프로세스의 ID다. 쉘 명령(함수, 복합 명령)을 `&`로 띄우면 `$!`는 쉘이 지어낸 번호(100001부터의 홀수)이고 `wait`와 `kill`에 쓸 수 있다.
 - 쉘은 끝날 때 쉘 안에서 도는 백그라운드 작업이 끝나기를 기다린다(bash는 먼저 끝난다). 외부 프로그램은 기다리지 않는다.
-- 작업 제어: 실행 중인 명령에서 Ctrl+Z를 누르면 그 명령이 멈추고 작업이 된다(`[1]+  Stopped`). `jobs`로 보고, `fg`로 다시 앞에서, `bg`로 뒤에서 이어 간다. `kill -STOP`과 `kill -CONT`도 된다. zsh 같은 Linux 쉘 안에서도 같다. 다만 루프나 함수처럼 쉘 안에서 도는 코드가 낀 파이프라인은 멈추지 않고, 키보드를 직접 읽는 Windows 프로그램은 Ctrl+Z를 글쇠로 받는다. `suspend`와 `set -m`은 없다.
+- 작업 제어: 실행 중인 명령에서 Ctrl+Z를 누르면 그 명령이 멈추고 작업이 된다(`[1]+  Stopped`). `jobs`로 보고, `fg`로 다시 앞에서, `bg`로 뒤에서 이어 간다. `kill -STOP`과 `kill -CONT`도 된다. zsh 같은 Linux 쉘 안에서도 같다. 다만 루프나 함수처럼 쉘 안에서 도는 코드가 낀 파이프라인은 멈추지 않고, Windows 콘솔 프로그램(`cmd`, `powershell`, Windows용 편집기)도 멈춘다: 쉘이 만든 가상 콘솔 안에서 돌기 때문이다. 그 방식이 맞지 않는 프로그램은 `export ZACOSH_NO_PTY=이름`(여럿이면 빈칸으로 구분, `1`이면 전부)으로 예전처럼 콘솔을 직접 쓰게 한다. `suspend`와 `set -m`은 없다.
 - `kill`은 작업의 프로세스 트리 전체를 끝낸다. Windows에는 신호가 없어서, 다른 프로세스에는 어떤 신호를 보내든 강제 종료가 된다. 쉘 자신에게 보낸 신호(`kill -USR1 $$`)는 `trap`이 받는다.
 - 신호는 콘솔 이벤트를 옮긴 것이다: Ctrl+C는 `INT`, Ctrl+Break는 `TERM`, 창 닫기는 `HUP`이다. 신호 번호는 Linux의 것을 쓴다.
 - `.bat`과 `.cmd`는 `cmd.exe`가 실행한다. `#!` 줄이 `sh`, `bash`, `zacosh`를 가리키는 스크립트는 zacosh가 직접 실행한다. 그 밖의 `#!`(예: `#!/usr/bin/env python`)는 `PATH`에서 그 프로그램을 찾아 실행한다.
@@ -162,6 +162,25 @@ sudo dnf install @development               # 이렇게 써도 같다
 - 패키지에 든 도구와 쉘에 든 도구의 이름이 같으면(`sed`, `ls`, `grep`, `bash` 등. `coreutils`는 다른 패키지를 깔 때 함께 깔린다) 쉘에 든 것을 쓴다. 프로세스를 띄우지 않아 훨씬 빠르고 Windows 경로를 안다. `sed --version`이 `sed (zacosh)`라고 답하는 것은 그래서다. 패키지의 것을 쓰려면 루트 폴더 쪽 경로로 부른다: `/c/Users/이름/AppData/Local/zacosh/root/usr/bin/sed --version`.
 - Linux 프로그램의 터미널 설정이 콘솔에 적용된다: 줄 단위 입력과 글자 단위(raw) 입력, 에코, Ctrl+C를 신호로 받을지 글자로 받을지. raw 방식에서 키는 유닉스 터미널처럼 이스케이프 열로 오고, 색과 커서 이동이 된다. 설정은 Linux에서처럼 프로그램이 끝나도 남는다(`stty -echo`는 `stty echo`를 할 때까지다). 창 크기가 바뀌면 프로그램에 알린다(`SIGWINCH`). `nano`, `vi`, `less`(파이프로 받은 것도)가 된다.
 - 아직 안 되는 것: Lua로 쓴 설치 스크립트. 자세한 것은 `docs/linux-runtime.md`와 `docs/tool-differences.md`의 rpm, dnf 절에 있다.
+
+## 서비스 돌리기
+
+Linux의 서비스(데몬)를 `systemctl`로 띄우고 멈춘다. 유닛 파일은 systemd와 같은 자리에서 같은 꼴로 읽으므로 패키지가 깔아 주는 것이 그대로 쓰인다.
+
+```sh
+sudo dnf install nginx
+sudo systemctl start nginx       # 띄운다. curl http://127.0.0.1/ 로 확인
+systemctl status nginx           # 상태, 프로세스, 마지막 기록
+sudo systemctl reload nginx      # 설정을 다시 읽게 한다
+sudo systemctl enable nginx      # Windows에 로그인할 때 뜨게 한다
+sudo systemctl stop nginx
+journalctl -u nginx -f           # 서비스가 쓴 것을 따라가며 본다
+```
+
+- 직접 만든 서비스는 `/etc/systemd/system/이름.service`에 둔다. `ExecStart=`에는 Linux 프로그램, 쉘 스크립트, Windows 프로그램을 모두 쓸 수 있다.
+- 띄우고 멈추고 켜는 것은 `root`만 한다(`sudo`). 상태는 누구나 본다.
+- 서비스는 터미널을 닫아도 계속 돈다. 켜 둔(`enable`) 서비스는 컴퓨터가 켜질 때가 아니라 Windows에 로그인할 때 뜬다.
+- 되는 것은 서비스 유닛뿐이다. 소켓, 타이머, 타깃 유닛과 `After=` 같은 순서 지정은 없다. 자세한 것은 `docs/tool-differences.md`의 "systemctl, service, journalctl" 절에 있다.
 
 ## 문제가 생기면
 

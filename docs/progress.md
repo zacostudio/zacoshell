@@ -2,9 +2,9 @@
 
 **English** | [한국어](progress.ko.md) | [日本語](progress.ja.md)
 
-Updated: 2026-12-30
+Updated: 2026-12-31
 
-Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pieces of work to gain more speed (the last line of T9.7 below) and the "Remaining work" in `docs/tool-audit.md`. 64 tools, 525 tests
+Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pieces of work to gain more speed (the last line of T9.7 below) and the "Remaining work" in `docs/tool-audit.md`. 83 tools, 546 tests
 
 ## Shell stages
 
@@ -31,6 +31,9 @@ Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pie
   - [x] S9 decisions recorded in the plan document, `build/zacosh.exe` updated
   - [x] Job control | Ctrl+Z to stop, `fg`, `bg`, `jobs`, `kill -STOP`/`-CONT`, `exit` warning. Works inside zsh and for Linux programs (`less` and others). Checked in a real console
   - [x] Mid-course check (security, performance) | Two independent reviews. Big-array assignment with 20,000 elements: seconds → 0.3 s, command locations remembered. Results under 0.1.20 in `docs/tool-audit.md`
+  - [x] `--init-command 'line'` | After the startup files, runs that command line once and stays at the prompt. For programs that open a tab to run something
+  - [x] Skipping the Microsoft Store placeholders | `python` and `python3` no longer pick up the empty program that says "install from the Store". `command not found` as on Linux, or the real Python
+  - [x] Job control for Windows console programs | `cmd`, `powershell` and Windows editors in the foreground run in a virtual console (ConPTY), so Ctrl+Z stops them and `fg` redraws the screen. Inside zsh too. `ZACOSH_NO_PTY` turns it off. Checked on a real console
 
 ## Tool set
 
@@ -119,6 +122,9 @@ The same as Red Hat Enterprise Linux 9 (rebuilt on 2026-12-29).
 - [x] Unlocking a root folder locked earlier | A root folder that `sudo` locked up to 0.1.12 is unlocked with one elevation when the shell starts, and the home is created. No prompt after that
 - [ ] Trying the unlock by hand | It needs elevation, so there is no automatic test. Someone has to try it once on a locked PC
 - [x] `dnf` and `yum` groups | `group list`, `info`, `install`, `remove`, `mark`, old names such as `groupinstall`, `install @group`. Installing and removing are for `root` only (`rpm` too)
+- [x] `dnf install ./file.rpm` | Installs a downloaded package file from any folder (Windows folders too) and fetches what it needs from the repositories
+- [x] Services | `systemctl`, `service`, `journalctl`. Reads systemd unit files as they are; each service has a supervisor process and a named Job Object. `Restart=`, `Type=forking` (`PIDFile`), `oneshot`, `enable` (starts at login). Checked by installing nginx with `dnf`, starting it and fetching pages
+- [ ] Left for services | Socket, timer and target units, `After=` ordering, `trap` in shell-script services, passing descriptors between processes (`SCM_RIGHTS` in `sendmsg`)
 - [x] Linux programs | Run as the same user as the shell (`getuid`, owner, permission bits, the `chown` and `chmod` system calls)
 - [x] Security and performance review | Including an independent review. Fixed 3 critical issues (claiming `root` with the value `00`, swapping the executable, swapping the root folder) and 10 others. Read-side speed was brought back to what it was before the permission work. The results and the remaining limits are in `docs/tool-audit.md`
 - [x] Name | The official name is **ZacoShell** (no space; the installed app, Start menu, Windows Terminal profile, installer messages, `--version`, document titles). The name used for the command and files is `zacosh` (executable, messages, `ZACOSH_*`, data folder, crates). The former `zbsh` data folder is moved at first run and the old cache is discarded

@@ -95,7 +95,7 @@ sudo visudo                # edits /etc/sudoers (checks the syntax)
 - There is no `fork`. Subshells `( )`, each stage of a pipeline, command substitutions and shell commands in the background run as threads inside the shell process, and they use copies of the variables and the current directory. The visible behavior is the same. `$BASHPID` is the same as `$$`.
 - When you start a single external program with `&`, `$!` is the ID of that process. When you start a shell command (a function or a compound command) with `&`, `$!` is a number made up by the shell (odd numbers from 100001), and you can use it with `wait` and `kill`.
 - When the shell exits, it waits for the background jobs running inside the shell to finish (bash exits first). It does not wait for external programs.
-- Job control: pressing Ctrl+Z while a command runs stops it and makes it a job (`[1]+  Stopped`). `jobs` lists the jobs, `fg` continues one in the foreground and `bg` in the background. `kill -STOP` and `kill -CONT` work too. It is the same inside a Linux shell such as zsh. A pipeline that has a stage of shell code (a loop or a function) does not stop, and a Windows program that reads the keyboard itself receives Ctrl+Z as a key. There is no `suspend` and no `set -m`.
+- Job control: pressing Ctrl+Z while a command runs stops it and makes it a job (`[1]+  Stopped`). `jobs` lists the jobs, `fg` continues one in the foreground and `bg` in the background. `kill -STOP` and `kill -CONT` work too. It is the same inside a Linux shell such as zsh. A pipeline that has a stage of shell code (a loop or a function) does not stop, and Windows console programs (`cmd`, `powershell`, editors built for Windows) stop too, because they run inside a virtual console the shell makes. For a program that does not get along with that, `export ZACOSH_NO_PTY=name` (several names separated by spaces, or `1` for all) lets it use the console directly as before. There is no `suspend` and no `set -m`.
 - `kill` ends the whole process tree of a job. Windows has no signals, so any signal sent to another process is a forced termination. A signal sent to the shell itself (`kill -USR1 $$`) is received by `trap`.
 - Signals are translated console events: Ctrl+C is `INT`, Ctrl+Break is `TERM`, and closing the window is `HUP`. Signal numbers are those of Linux.
 - `.bat` and `.cmd` files are run by `cmd.exe`. A script whose `#!` line points to `sh`, `bash` or `zacosh` is run directly by zacosh. For any other `#!` (for example `#!/usr/bin/env python`), the shell finds that program in `PATH` and runs it.
@@ -162,6 +162,25 @@ sudo dnf install @development               # this form is also the same
 - When a tool in a package has the same name as a tool built into the shell (`sed`, `ls`, `grep`, `bash` and so on; `coreutils` comes along when other packages are installed), the shell's own is used. It starts no process, so it is much faster, and it knows Windows paths. This is why `sed --version` answers `sed (zacosh)`. To use the package's, call it by its path in the root folder: `/c/Users/NAME/AppData/Local/zacosh/root/usr/bin/sed --version`.
 - The terminal settings of a Linux program are applied to the console: line input or character-at-a-time (raw) input, echo, and whether Ctrl+C is a signal or a character. In raw mode keys arrive as escape sequences, as on a Unix terminal, and colors and cursor movement work. The settings stay after the program ends, as on Linux (`stty -echo` lasts until `stty echo`). A change of the window size is reported to the program (`SIGWINCH`). `nano`, `vi` and `less` (also on a pipe) work.
 - What does not work yet: install scripts written in Lua. For details, see `docs/linux-runtime.md` and the rpm and dnf sections of `docs/tool-differences.md`.
+
+## Running services
+
+Linux services (daemons) are started and stopped with `systemctl`. Unit files are read from the same places and in the same form as systemd reads them, so the ones a package installs work as they are.
+
+```sh
+sudo dnf install nginx
+sudo systemctl start nginx       # start it; check with curl http://127.0.0.1/
+systemctl status nginx           # state, processes, last log lines
+sudo systemctl reload nginx      # make it read its configuration again
+sudo systemctl enable nginx      # start it when you log in to Windows
+sudo systemctl stop nginx
+journalctl -u nginx -f           # follow what the service writes
+```
+
+- Put your own service in `/etc/systemd/system/name.service`. `ExecStart=` can name a Linux program, a shell script or a Windows program.
+- Only `root` starts, stops and enables services (`sudo`). Anyone can look at their state.
+- A service keeps running after you close the terminal. An enabled service starts when you log in to Windows, not when the computer boots.
+- Only service units work. There are no socket, timer or target units and no ordering such as `After=`. Details are in the "systemctl, service, journalctl" section of `docs/tool-differences.md`.
 
 ## If something goes wrong
 

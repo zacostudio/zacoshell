@@ -7,7 +7,11 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - New start option `--init-command 'line'`: the shell reads your startup files, runs that command line once, and then stays at the prompt. Programs that open a ZacoShell tab to run something can use it.
 - `dnf install ./package.rpm` installs a package file you downloaded, from any folder including Windows ones, and fetches what it needs from the repositories.
 - `python3` no longer picks up the Microsoft Store placeholder that only says "install Python from the Store". You get `command not found` as on Linux, or the real Python if one is installed (`sudo dnf install python3`).
-- Known limit, now written down: a Windows program that reads the keyboard itself (`cmd`, `powershell`, editors built for Windows) takes Ctrl+Z and is not stopped. `kill -STOP` from another window still works.
+- Ctrl+Z now also stops Windows programs that read the keyboard themselves, such as `cmd`, `powershell` and editors built for Windows. `fg` brings them back with their screen redrawn. This works at the ZacoShell prompt and inside zsh. If a program misbehaves with it, `export ZACOSH_NO_PTY=name` turns it off for that program.
+- New: `systemctl`, `service` and `journalctl`. You can run Linux services: `sudo dnf install nginx`, then `sudo systemctl start nginx`. `status`, `stop`, `restart`, `reload`, `enable` and the rest work the way they do on Red Hat, and a service that crashes is restarted when its unit file says so.
+- A service keeps running after you close the terminal. An enabled service starts when you log in to Windows.
+- Your own service can be a Linux program, a shell script or a Windows program: put a unit file in `/etc/systemd/system`.
+- nginx now serves pages (it needed a few things from the Linux side that were missing).
 - After Ctrl+C on a line with several commands, `$?` is 130 as in bash (it was 1).
 
 ## 0.1.20 (2026-12-30)

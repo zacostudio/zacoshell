@@ -27,7 +27,7 @@ zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르�
 | 장치 파일 | `/dev` 아래의 실제 장치 | `/dev/null`, `/dev/tty`, `/dev/zero`, `/dev/urandom`, `/dev/random`과, 표준 입출력을 가리키는 `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N`만 있다. 읽고 쓸 수 있고, `ls -l /dev/null`은 Linux처럼 `crw-rw-rw- 1 root root 1, 3`으로 보인다. 도구에게 `/dev/stdin`은 `-`와 같고, 링크 `/dev/stdin`이 가리키는 곳은 늘 `/dev/tty`로 보인다(파이프여도). `/proc`과 `/sys`도 도구에게 보인다(읽기 전용, [linux-runtime.ko.md](linux-runtime.ko.md)). `/dev` 자체는 루트 폴더의 진짜 폴더여서 `cd /dev`가 되고 거기서 프로그램을 띄울 수 있다 | Windows에 없는 것을 쉘이 흉내 낸다 |
 | 아주 긴 줄 | 메모리가 되는 데까지 | 한 줄이 2GiB를 넘으면 `Cannot allocate memory`로 끝난다 | 도구가 쉘 안에서 돌기 때문에 메모리가 바닥나면 쉘도 끝난다. `docs/tool-audit.md` 참고 |
 | 콘솔에서 입력의 끝 | Ctrl+D | Ctrl+D, 그리고 줄 맨 앞의 Ctrl+Z와 Enter | Windows 방식도 받는다 |
-| 작업 제어 (Ctrl+Z, `fg`, `bg`) | 터미널이 앞쪽 프로세스 그룹에 `SIGTSTP`을 보낸다 | 쉘이 그 명령과 그 명령이 띄운 모든 프로세스의 스레드를 멈추고, `fg`와 `bg`에서 다시 돌린다. Linux 프로그램은 Linux처럼 `SIGTSTP`(과 `SIGCONT`)을 받으므로 `vim`과 `less`는 화면을 먼저 되돌린다. 프롬프트에 친 도구는 멈출 수 있게 따로 프로세스로 돈다. 쉘 코드가 낀 파이프라인은 멈추지 않고, 키보드를 읽는 Windows 프로그램(`cmd`, `powershell`, Windows용 편집기 등)은 Ctrl+Z를 그 프로그램이 받아 가서 멈추지 않고(다른 창에서 `kill -STOP 번호`와 `kill -CONT 번호`로는 멈추고 돌릴 수 있다), 터미널을 읽는 백그라운드 작업은 멈추지 않으며(`SIGTTIN`), 콘솔의 Linux 프로그램에서 Ctrl+Z는 더는 입력의 끝이 아니다 | Windows에는 멈추는 신호도 프로세스 그룹도 없다 |
+| 작업 제어 (Ctrl+Z, `fg`, `bg`) | 터미널이 앞쪽 프로세스 그룹에 `SIGTSTP`을 보낸다 | 쉘이 그 명령과 그 명령이 띄운 모든 프로세스의 스레드를 멈추고, `fg`와 `bg`에서 다시 돌린다. Linux 프로그램은 Linux처럼 `SIGTSTP`(과 `SIGCONT`)을 받으므로 `vim`과 `less`는 화면을 먼저 되돌린다. 프롬프트에 친 도구는 멈출 수 있게 따로 프로세스로 돈다. 쉘 코드가 낀 파이프라인은 멈추지 않고, 앞쪽에서 도는 Windows 콘솔 프로그램(`cmd`, `powershell`, Windows용 편집기 등)은 쉘이 만든 가상 콘솔(ConPTY) 안에서 돌아서 Ctrl+Z로 멈추고 `fg`에서 화면을 다시 그린다(명령 하나에 약 17ms가 더 든다. `ZACOSH_NO_PTY=이름`이나 `=1`이면 예전처럼 콘솔을 직접 쓰고, 그때는 Ctrl+Z를 그 프로그램이 받아 간다. 창을 띄우는 프로그램과 입출력을 돌린 명령은 가상 콘솔을 쓰지 않는다), 터미널을 읽는 백그라운드 작업은 멈추지 않으며(`SIGTTIN`), 콘솔의 Linux 프로그램에서 Ctrl+Z는 더는 입력의 끝이 아니다 | Windows에는 멈추는 신호도 프로세스 그룹도 없다 |
 | Microsoft Store의 자리표시 (`python`, `python3`) | 없다 | 명령을 찾을 때 없는 것으로 친다: `python3`는 `command not found`이거나 `PATH`의 다음 폴더에 있는 진짜가 돈다. `.exe`까지 적은 경로로 부르면 그대로 실행된다. 실제로 설치된 Store 앱(`winget` 등)은 그대로 찾는다 | 자리표시는 "스토어에서 설치하라"는 안내만 찍는다. Linux에서는 없는 명령이다 |
 
 ## 도구별 차이
@@ -414,3 +414,27 @@ Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/et
 | 틀린 암호 | 약 2초 쉰다 | 같다 | |
 | 관리자 권한에서 도구를 실행할 때 | | `ls`, `sh` 같은 도구와 쉘은 도구 폴더의 파일이 아니라 `zacosh.exe` 자신으로 실행한다 | 도구 폴더는 사용자가 고칠 수 있다 |
 | 권한이 바뀐 것을 아는 때 | 바로 | 다른 프로그램이 권한을 바꾼 것은 최대 0.3초 뒤에 안다 (같은 쉘과 도구가 바꾼 것은 바로) | 파일을 번번이 다시 열지 않으려고 잠깐 기억한다 |
+
+### systemctl, service, journalctl
+
+systemd가 하는 일 가운데 서비스 유닛을 띄우고 멈추고 살피는 부분만 한다. 늘 떠 있는 관리자(PID 1)는 없고, 서비스마다 창 없는 감독 프로세스가 하나씩 뜬다.
+
+| 항목 | Red Hat | zacosh | 이유 |
+|---|---|---|---|
+| 유닛의 종류 | 서비스, 소켓, 타이머, 타깃, 마운트 등 | `.service`만. 다른 종류를 띄우려 하면 그렇다고 알린다 | 서비스를 돌리는 데 필요한 것만 만들었다 |
+| 유닛 파일의 자리 | `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system` | 같다 (`/usr/local/lib/systemd/system`도). 덧붙이는 파일(`이름.service.d/*.conf`)은 읽지 않는다 | |
+| 읽는 항목 | 수백 가지 | `Description`, `Type`(`simple`·`forking`·`oneshot`. `notify` 등은 `simple`로 본다), `ExecStartPre`·`ExecStart`·`ExecStartPost`·`ExecReload`·`ExecStop`·`ExecStopPost`, `Restart`, `RestartSec`, `TimeoutStopSec`, `RemainAfterExit`, `PIDFile`, `User`, `WorkingDirectory`, `Environment`, `EnvironmentFile`, `KillSignal`, `WantedBy`, `Alias`. 나머지는 무시한다 | 샌드박스, cgroup 한도, 권한 줄이기는 Windows에 맞는 것이 없다 |
+| 순서와 의존 (`After=`, `Requires=`, `Wants=`) | 지킨다 | 무시한다. 유닛 하나만 띄운다 | 타깃과 의존 그래프가 없다 |
+| 서비스의 프로세스 묶음 | cgroup | 이름 붙은 Job Object. `stop`은 `KillSignal`을 주 프로세스에 보내고 `TimeoutStopSec`(최대 90초) 뒤에 묶음을 통째로 끝낸다 | cgroup이 없다 |
+| 다시 띄우기 | `Restart=`, `StartLimitBurst=` 등 | `Restart=`를 따른다. 10초 안에 5번 뜨면 그만둔다(`start-limit-hit`). 한도는 바꿀 수 없다 | |
+| 명령이 실행되는 방식 | systemd가 직접 `execve` | 감독이 쉘에게 시킨다. Linux 프로그램, 스크립트, Windows 프로그램을 쓸 수 있다. `$변수`와 `${변수}`는 systemd의 규칙으로 푼다 | 쉘이 프로그램의 종류를 가려 띄운다 |
+| 쉘 스크립트 서비스가 받는 `SIGTERM` | `trap`이 돈다 | 스크립트는 `trap`을 돌리지 않고 끝난다. Linux 프로그램은 신호를 받는다 | 쉘이 다른 프로세스가 보낸 신호를 아직 `trap`으로 넘기지 않는다 |
+| 켜 둔 서비스가 뜨는 때 | 부팅할 때 | 그 사용자가 Windows에 로그인할 때 (`HKCU\…\Run`의 "ZacoShell services"). 켜 둔 것이 없으면 그 값을 지운다. 기본 루트 폴더에서만 등록한다 | 로그인 전에는 이 쉘의 것이 돌지 않는다 |
+| `enable`이 만드는 것 | 심볼릭 링크 | 같다. 심볼릭 링크를 만들 수 없는 Windows에서는 하드 링크나 복사본 | 개발자 모드가 꺼져 있으면 링크 권한이 없다 |
+| 기록 (`journalctl`) | 저널(이진), 모든 유닛과 커널 | 서비스가 표준 출력과 오류에 쓴 것을 `/var/log/journal/유닛.log`에 그대로 모은다. 줄마다 시각을 붙이지 않고(관리자의 말만 붙는다), `-u`, `-n`, `-f`, `-r`만 뜻이 있다. `--since` 등은 받기만 한다 | 저널이 없다 |
+| `status`의 프로세스 목록 | cgroup의 프로세스 | 묶음의 프로세스에서 감독을 뺀 것. `Memory:`, `CPU:` 줄은 없다 | |
+| 권한 | polkit | 띄우기·멈추기·켜기·끄기·`kill`·`reset-failed`·`daemon-reload`는 `root`만. 나머지는 누구나 | polkit이 없다 |
+| `daemon-reload` | 유닛 파일을 다시 읽는다 | 할 일이 없다(쓸 때마다 읽는다). 돌고 있는 서비스는 다시 띄울 때 새 파일을 본다 | |
+| `service` | `/etc/init.d` 스크립트도 돌린다 | `systemctl`로 넘기기만 한다 | init 스크립트가 없다 |
+| `--user`, `mask`, `edit`, `isolate`, `list-dependencies`, `list-timers` 등 | 있다 | 없다 | |
+| 패키지에 든 `systemctl` | | `systemd` 패키지를 깔아도 쉘에 든 것을 쓴다 | 그 프로그램은 PID 1의 systemd와 이야기해야 한다 |

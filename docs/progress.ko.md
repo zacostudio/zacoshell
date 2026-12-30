@@ -2,9 +2,9 @@
 
 [English](progress.md) | **한국어** | [日本語](progress.ja.md)
 
-갱신: 2026-12-30
+갱신: 2026-12-31
 
-지금: 계획한 단계(S0~S9, T0~T9)를 모두 마침. 남은 것은 속도를 더 내는 일 둘(아래 T9.7의 마지막 줄)과 `docs/tool-audit.md`의 "남은 일". 도구 64개, 테스트 525개
+지금: 계획한 단계(S0~S9, T0~T9)를 모두 마침. 남은 것은 속도를 더 내는 일 둘(아래 T9.7의 마지막 줄)과 `docs/tool-audit.md`의 "남은 일". 도구 83개, 테스트 546개
 
 ## 쉘 단계
 
@@ -31,6 +31,9 @@
   - [x] 계획 문서에 S9 결정 사항 기록, `build/zacosh.exe` 갱신
   - [x] 작업 제어 | Ctrl+Z로 멈춤, `fg`, `bg`, `jobs`, `kill -STOP`/`-CONT`, `exit` 경고. zsh 안과 Linux 프로그램(`less` 등)에서도 동작. 실제 콘솔에서 확인
   - [x] 중간 점검(보안·성능) | 독립 검토 둘. 큰 배열 대입 20,000개에서 수 초 → 0.3초, 명령 위치 기억. 결과는 `docs/tool-audit.md`의 0.1.20
+  - [x] `--init-command 줄` | 시작 파일을 읽은 뒤 그 명령 줄을 한 번 실행하고 프롬프트에 남음. 탭을 열어 명령을 돌리는 프로그램용
+  - [x] Microsoft Store 자리표시 건너뛰기 | `python`, `python3`가 "Store에서 설치하라"는 빈 프로그램을 잡지 않음. Linux처럼 `command not found`이거나 진짜 Python
+  - [x] Windows 콘솔 프로그램의 작업 제어 | 앞쪽의 `cmd`·`powershell`·Windows용 편집기를 가상 콘솔(ConPTY)에서 돌려 Ctrl+Z로 멈추고 `fg`에서 화면을 다시 그림. zsh 안에서도. `ZACOSH_NO_PTY`로 끔. 실제 콘솔에서 확인
 
 ## 도구 세트
 
@@ -119,6 +122,9 @@ Red Hat Enterprise Linux 9와 같게 (2026-12-29에 다시 만듦).
 - [x] 예전에 잠근 루트 폴더 풀기 | 0.1.12까지 `sudo`가 잠근 루트 폴더는 쉘을 켤 때 한 번 승격해 풀고 홈을 만듦. 그 뒤로는 확인 창 없음
 - [ ] 잠금 풀기 직접 해 보기 | 승격이 필요한 흐름이라 자동 시험이 없음. 잠긴 PC에서 사람이 한 번 해 봐야 함
 - [x] `dnf`·`yum` 그룹 | `group list`·`info`·`install`·`remove`·`mark`, `groupinstall` 등 옛 이름, `install @그룹`. 설치와 삭제는 `root`만(`rpm`도)
+- [x] `dnf install ./파일.rpm` | 내려받은 패키지 파일을 어느 폴더에서든(Windows 폴더 포함) 설치하고, 필요한 것은 저장소에서 가져옴
+- [x] 서비스 | `systemctl`·`service`·`journalctl`. systemd의 유닛 파일을 그대로 읽고, 서비스마다 감독 프로세스와 이름 붙은 Job Object. `Restart=`, `Type=forking`(`PIDFile`), `oneshot`, `enable`(로그인할 때 뜸). nginx를 `dnf`로 깔아 띄우고 페이지를 받는 것까지 확인
+- [ ] 서비스에서 남은 것 | 소켓·타이머·타깃 유닛, `After=` 순서, 쉘 스크립트 서비스의 `trap`, 프로세스 사이 fd 전달(`sendmsg`의 `SCM_RIGHTS`)
 - [x] Linux 프로그램 | 쉘과 같은 사용자로 돎(`getuid`, 소유자, 권한 비트, `chown`·`chmod` 시스템 콜)
 - [x] 보안·성능 점검 | 독립 검토 포함. 치명적 3건(값이 `00`인 `root` 주장, 실행 파일 바꿔치기, 루트 폴더 바꿔치기)과 그 밖의 10건을 고침. 읽는 쪽 속도는 권한 작업 전과 같게 되돌림. 결과와 남은 한계는 `docs/tool-audit.md`
 - [x] 이름 | 정식 이름은 **ZacoShell**(공백 없이. 설치된 앱, 시작 메뉴, Windows Terminal 프로필, 설치 안내, `--version`, 문서 제목). 명령과 파일에 쓰는 이름은 `zacosh`(실행 파일, 메시지, `ZACOSH_*`, 데이터 폴더, 크레이트). 예전 `zbsh` 데이터 폴더는 처음 실행 때 옮기고 옛 캐시는 버림

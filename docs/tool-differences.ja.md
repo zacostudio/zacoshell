@@ -27,7 +27,7 @@ zacoshに含まれるツール(`ls`、`cat`、`sort`など)が、LinuxのGNUツ�
 | デバイスファイル | `/dev`の下の実際のデバイス | `/dev/null`、`/dev/tty`、`/dev/zero`、`/dev/urandom`、`/dev/random`と、標準入出力を指す`/dev/stdin`、`/dev/stdout`、`/dev/stderr`、`/dev/fd/N`だけがある。読み書きができ、`ls -l /dev/null`はLinuxと同じく`crw-rw-rw- 1 root root 1, 3`と表示される。ツールにとって`/dev/stdin`は`-`と同じで、リンク`/dev/stdin`の指す先は常に`/dev/tty`に見える(パイプでも)。`/proc`と`/sys`もツールに見える(読み取り専用、[linux-runtime.ja.md](linux-runtime.ja.md))。`/dev`自体はルートフォルダーの本物のフォルダーなので、`cd /dev`ができ、そこからプログラムを起動できる | Windowsにないものをシェルが模倣する |
 | 非常に長い行 | メモリが許す限り | 1行が2GiBを超えると`Cannot allocate memory`で終了する | ツールがシェルの中で動くため、メモリが尽きるとシェルも終了する。`docs/tool-audit.md`を参照 |
 | コンソールでの入力の終わり | Ctrl+D | Ctrl+D、および行頭のCtrl+ZとEnter | Windowsの方式も受け付ける |
-| ジョブ制御 (Ctrl+Z、`fg`、`bg`) | ターミナルがフォアグラウンドのプロセスグループに `SIGTSTP` を送る | シェルがそのコマンドと、それが起動したすべてのプロセスのスレッドを止め、`fg` と `bg` で再び動かす。Linux プログラムは Linux と同じく `SIGTSTP`(と `SIGCONT`)を受け取るので、`vim` や `less` は先に画面を戻す。プロンプトで打ったツールは、止められるように別のプロセスで動く。シェルのコードを含むパイプラインは止まらず、キーボードを読む Windows プログラム(`cmd`、`powershell`、Windows 用のエディタなど)は Ctrl+Z を自分で受け取るので止まらず(別のウィンドウから `kill -STOP 番号` と `kill -CONT 番号` で止めて再開することはできる)、ターミナルを読むバックグラウンドジョブは止まらない(`SIGTTIN`)。コンソールの Linux プログラムでは Ctrl+Z はもう入力の終わりではない | Windows には停止シグナルもプロセスグループもない |
+| ジョブ制御 (Ctrl+Z、`fg`、`bg`) | ターミナルがフォアグラウンドのプロセスグループに `SIGTSTP` を送る | シェルがそのコマンドと、それが起動したすべてのプロセスのスレッドを止め、`fg` と `bg` で再び動かす。Linux プログラムは Linux と同じく `SIGTSTP`(と `SIGCONT`)を受け取るので、`vim` や `less` は先に画面を戻す。プロンプトで打ったツールは、止められるように別のプロセスで動く。シェルのコードを含むパイプラインは止まらず、フォアグラウンドで動く Windows のコンソールプログラム(`cmd`、`powershell`、Windows 用のエディタなど)はシェルが作る仮想コンソール(ConPTY)の中で動くので、Ctrl+Z で止まり、`fg` で画面を描き直す(コマンド 1 つにつき約 17ms 余分にかかる。`ZACOSH_NO_PTY=名前` または `=1` なら以前のようにコンソールを直接使い、そのときは Ctrl+Z をそのプログラムが受け取る。ウィンドウを開くプログラムと、入出力を付け替えたコマンドは仮想コンソールを使わない)、ターミナルを読むバックグラウンドジョブは止まらない(`SIGTTIN`)。コンソールの Linux プログラムでは Ctrl+Z はもう入力の終わりではない | Windows には停止シグナルもプロセスグループもない |
 | Microsoft Store のプレースホルダー (`python`、`python3`) | ない | コマンドを探すときは無いものとして扱う: `python3` は `command not found` になるか、`PATH` の後ろのフォルダにある本物が動く。`.exe` まで書いたパスで呼べばそのまま実行される。実際にインストールされた Store アプリ(`winget` など)はこれまでどおり見つかる | プレースホルダーは「ストアからインストールせよ」という案内を出すだけである。Linux には存在しないコマンドだ |
 
 ## ツールごとの違い
@@ -414,3 +414,27 @@ Red Hat Enterprise Linux 9と同じになるように作った。アカウント
 | 間違ったパスワード | 約2秒待つ | 同じ | |
 | 管理者権限でツールを実行するとき | | `ls`、`sh`のようなツールとシェルは、ツールフォルダーのファイルではなく`zacosh.exe`自身で実行する | ツールフォルダーはユーザーが変更できる |
 | 権限が変わったことを知るタイミング | すぐ | 他のプログラムが権限を変更したことは最大0.3秒後に知る (同じシェルとツールが変更したものはすぐ) | ファイルを毎回開き直さないように、少しの間記憶する |
+
+### systemctl、service、journalctl
+
+systemd の仕事のうち、サービスユニットを起動し、停止し、調べる部分だけがある。常に動いているマネージャ(PID 1)はなく、サービスごとにウィンドウのない監督プロセスが 1 つ動く。
+
+| 項目 | Red Hat | zacosh | 理由 |
+|---|---|---|---|
+| ユニットの種類 | サービス、ソケット、タイマー、ターゲット、マウントなど | `.service` だけ。ほかの種類を起動しようとすると、そう知らせる | サービスを動かすのに要るものだけを作った |
+| ユニットファイルの場所 | `/etc/systemd/system`、`/run/systemd/system`、`/usr/lib/systemd/system` | 同じ(`/usr/local/lib/systemd/system` も)。追加ファイル(`名前.service.d/*.conf`)は読まない | |
+| 読む項目 | 数百 | `Description`、`Type`(`simple`・`forking`・`oneshot`。`notify` などは `simple` として扱う)、`ExecStartPre`・`ExecStart`・`ExecStartPost`・`ExecReload`・`ExecStop`・`ExecStopPost`、`Restart`、`RestartSec`、`TimeoutStopSec`、`RemainAfterExit`、`PIDFile`、`User`、`WorkingDirectory`、`Environment`、`EnvironmentFile`、`KillSignal`、`WantedBy`、`Alias`。ほかは無視する | サンドボックス、cgroup の上限、権限の削減は Windows に対応するものがない |
+| 順序と依存(`After=`、`Requires=`、`Wants=`) | 守る | 無視する。指定したユニットだけを起動する | ターゲットも依存グラフもない |
+| サービスのプロセスのまとまり | cgroup | 名前付きの Job Object。`stop` は `KillSignal` を主プロセスに送り、`TimeoutStopSec`(最大 90 秒)の後でまとまりごと終わらせる | cgroup がない |
+| 再起動 | `Restart=`、`StartLimitBurst=` など | `Restart=` に従う。10 秒以内に 5 回起動するとやめる(`start-limit-hit`)。上限は変えられない | |
+| コマンドの実行方法 | systemd が自分で `execve` する | 監督がシェルに任せる。Linux プログラム、スクリプト、Windows プログラムが使える。`$変数` と `${変数}` は systemd の規則で展開する | シェルがプログラムの種類を見分けて起動する |
+| シェルスクリプトのサービスが受ける `SIGTERM` | `trap` が動く | スクリプトは `trap` を動かさずに終わる。Linux プログラムはシグナルを受け取る | シェルは、ほかのプロセスが送ったシグナルをまだ `trap` に渡さない |
+| 有効にしたサービスが起動する時 | ブート時 | そのユーザーが Windows にログインした時(`HKCU\…\Run` の「ZacoShell services」)。有効なものがなければその値を消す。既定のルートフォルダでだけ登録する | ログイン前にはこのシェルのものは動かない |
+| `enable` が作るもの | シンボリックリンク | 同じ。シンボリックリンクを作れない Windows ではハードリンクかコピー | 開発者モードが切れているとリンクを作る権限がない |
+| 記録(`journalctl`) | ジャーナル(バイナリ)、すべてのユニットとカーネル | サービスが標準出力とエラーに書いたものを `/var/log/journal/ユニット.log` にそのまま集める。行ごとの時刻は付かず(マネージャの行にだけ付く)、意味があるのは `-u`、`-n`、`-f`、`-r` だけである。`--since` などは受け取るだけ | ジャーナルがない |
+| `status` のプロセス一覧 | cgroup のプロセス | まとまりのプロセスから監督を除いたもの。`Memory:` と `CPU:` の行はない | |
+| 権限 | polkit | 起動・停止・有効化・無効化・`kill`・`reset-failed`・`daemon-reload` は `root` だけ。ほかは誰でも | polkit がない |
+| `daemon-reload` | ユニットファイルを読み直す | することがない(使うたびに読む)。動いているサービスは次の起動で新しいファイルを見る | |
+| `service` | `/etc/init.d` のスクリプトも動かす | `systemctl` に渡すだけ | init スクリプトがない |
+| `--user`、`mask`、`edit`、`isolate`、`list-dependencies`、`list-timers` など | ある | ない | |
+| パッケージに入っている `systemctl` | | `systemd` パッケージを入れても、シェルに入っているものを使う | そのプログラムは PID 1 の systemd と話す必要がある |

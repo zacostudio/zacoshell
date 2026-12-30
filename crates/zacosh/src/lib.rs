@@ -78,17 +78,17 @@ pub fn run_for_authority(arguments: &[String]) -> Option<u8> {
             }
             install_mounts();
             // 예전 판이 잠근 루트 폴더: 먼저 풀고(Windows가 한 번 확인한다) 보통 권한으로 그 일을 한다.
-            if authority::protected() && !authority::is_elevated() {
-                if !unlock_root() {
-                    return Some(1);
-                }
-                let environment: Vec<(String, String)> = std::env::vars().collect();
-                return Some(
-                    tools::run_named(program, &arguments[2..], &environment)
-                        .map_or(1, |status| status.code()),
-                );
+            if authority::testing() {
+                return Some(authority::relay(program, &arguments[2..]));
             }
-            Some(authority::relay(program, &arguments[2..]))
+            if authority::protected() && !authority::is_elevated() && !unlock_root() {
+                return Some(1);
+            }
+            let environment: Vec<(String, String)> = std::env::vars().collect();
+            Some(
+                tools::run_named(program, &arguments[2..], &environment)
+                    .map_or(1, |status| status.code()),
+            )
         }
         Some("--sudo-helper") => Some(authority::serve(&arguments[1..], &install_mounts)),
         Some("--sudo-worker") => {
@@ -114,7 +114,11 @@ pub fn unlock_root() -> bool {
          administrator rights this one time"
     );
     match authority::unlock_root() {
-        Ok(()) => true,
+        Ok(()) => {
+            // 잠긴 동안 만들지 못한 것(홈, 시작 파일, 계정 파일의 고칠 곳)을 이제 만든다.
+            install_mounts();
+            true
+        }
         // 1223: 사용자가 승격을 거절했다.
         Err(error) if error.raw_os_error() == Some(1223) => {
             eprintln!("zacosh: administrator rights were refused; the folders stay locked");
@@ -284,7 +288,21 @@ pub fn install_mounts() {
             }
             // 사용자 이름을 묻는 Linux 프로그램(`id`, `ls -l`, `whoami`)이 읽는 파일들.
             if root.join("etc").is_dir() {
-                let name = user.clone();
+                // Windows 사용자 이름이 이미 있는 계정의 이름(`root`, `games` 등)이면 다른 이름을 쓴다:
+                // 같은 이름의 줄을 덧붙이면 번호 1000이 이름 없는 계정이 된다.
+                let taken = |candidate: &str| {
+                    std::fs::read_to_string(root.join("etc/passwd")).is_ok_and(|text| {
+                        text.lines().any(|line| {
+                            let mut fields = line.split(':');
+                            fields.next() == Some(candidate) && fields.nth(1) != Some("1000")
+                        })
+                    })
+                };
+                let name = [user.as_str(), "user", "zacosh"]
+                    .into_iter()
+                    .find(|candidate| !taken(candidate))
+                    .unwrap_or("zacosh")
+                    .to_string();
                 // 패키지(`setup`)가 이 파일들을 깔았더라도 지금 사용자의 줄은 없다. 없으면 덧붙인다.
                 let ensure = |file: &str, first: &str, own: String| {
                     let path = root.join(file);
@@ -516,6 +534,74 @@ pub fn install_mounts() {
         own_home,
     });
     zacosh_tools::infrastructure::win32_identity::install();
+    stamp_system_files();
+}
+
+/// 쉘이 시작하면서 만든 시스템 폴더와 파일에 주인과 권한을 적어 둔다 (NTFS 확장 속성).
+///
+/// 적혀 있지 않은 파일은 경로로 주인을 정하는데, 경로는 링크나 다른 적기(`/c/…/root/etc`)로 돌아갈 수 있다.
+/// 파일에 적어 두면 어느 길로 닿든 같은 주인과 권한이다. 루트 폴더 자신에 적혀 있으면 이미 한 것으로 본다.
+fn stamp_system_files() {
+    use zacosh_kernel::domain::permission::{self, DIRECTORY, REGULAR};
+    let mounts = zacosh_kernel::domain::vpath::mounts();
+    if mounts.root.is_empty() {
+        return;
+    }
+    let world = permission::world();
+    if world.link_facts("/").is_none_or(|facts| facts.exact) {
+        return;
+    }
+    let own = format!("/home/{}", mounts.own_home);
+    let folders: [(&str, u32, u32); 19] = [
+        ("/etc", 0, 0o755),
+        ("/etc/skel", 0, 0o755),
+        ("/etc/sudoers.d", 0, 0o750),
+        ("/home", 0, 0o755),
+        ("/mnt", 0, 0o755),
+        ("/opt", 0, 0o755),
+        ("/root", 0, 0o550),
+        ("/usr", 0, 0o755),
+        ("/usr/bin", 0, 0o755),
+        ("/usr/lib", 0, 0o755),
+        ("/usr/lib64", 0, 0o755),
+        ("/usr/local", 0, 0o755),
+        ("/usr/sbin", 0, 0o755),
+        ("/var", 0, 0o755),
+        ("/var/tmp", 0, 0o1777),
+        ("/dev", 0, 0o755),
+        ("/proc", 0, 0o555),
+        ("/sys", 0, 0o555),
+        (own.as_str(), 1000, 0o700),
+    ];
+    let files: [(&str, u32); 5] = [
+        ("/etc/passwd", 0o644),
+        ("/etc/group", 0o644),
+        ("/etc/shadow", 0),
+        ("/etc/sudoers", 0o440),
+        ("/etc/fstab", 0o644),
+    ];
+    let missing = |path: &str| world.link_facts(path).is_some_and(|facts| !facts.exact);
+    for (path, user, mode) in folders {
+        if missing(path) && std::path::Path::new(&mounts.to_windows(path)).is_dir() {
+            let _ = world.assign(path, user, user, mode | DIRECTORY);
+        }
+    }
+    for (path, mode) in files {
+        if missing(path) {
+            let _ = world.assign(path, 0, 0, mode | REGULAR);
+        }
+    }
+    // 두 홈의 시작 파일.
+    for (home, user) in [("/root", 0), (own.as_str(), 1000)] {
+        for (file, _) in SKELETON {
+            let path = format!("{home}/{file}");
+            if missing(&path) {
+                let _ = world.assign(&path, user, user, 0o644 | REGULAR);
+            }
+        }
+    }
+    // 맨 끝에 루트 폴더 자신: 다 적었다는 표시다.
+    let _ = world.assign("/", 0, 0, 0o555 | DIRECTORY);
 }
 
 /// 폴더 이름으로 써도 되는 사용자 이름인가: 글자, 숫자, `.` `_` `-`만 있고 `.`이나 `-`로 시작하지 않는다.

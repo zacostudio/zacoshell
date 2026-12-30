@@ -64,6 +64,12 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     } else {
         context.environment.to_vec()
     };
+    // 누구로 도는가(`ZACOSH_EUID`)는 `root`만 바꾼다: 유닉스에서 사용자 번호는 환경 변수가 아니다.
+    let who = zacosh_kernel::domain::account::effective(context.environment);
+    let own = |name: &str| {
+        who != zacosh_kernel::domain::account::ROOT
+            && name.eq_ignore_ascii_case(zacosh_kernel::domain::account::VARIABLE)
+    };
     for (key, value) in &parsed.options {
         if let ("unset", Some(name)) = (*key, value) {
             if name.is_empty() || name.contains('=') {
@@ -81,9 +87,11 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         if name.is_empty() {
             break;
         }
-        match position(&environment, name) {
-            Some(at) => environment[at] = (name.to_string(), value.to_string()),
-            None => environment.push((name.to_string(), value.to_string())),
+        if !own(name) {
+            match position(&environment, name) {
+                Some(at) => environment[at] = (name.to_string(), value.to_string()),
+                None => environment.push((name.to_string(), value.to_string())),
+            }
         }
         operands = &operands[1..];
     }

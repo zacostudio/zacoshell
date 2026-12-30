@@ -193,6 +193,30 @@ impl Files for Guarded<'_> {
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()> {
         self.reach(link)?;
         self.change_entry(link)?;
+        // Red Hat(`protected_hardlinks`)처럼: 자기 것이 아니고 읽고 쓸 수도 없는 파일에는 링크를 만들지 못한다.
+        if self.who.user != zacosh_kernel::domain::account::ROOT {
+            let world = zacosh_kernel::domain::permission::world();
+            let own = world
+                .facts(original)
+                .is_some_and(|facts| facts.user == self.who.user);
+            let open = world
+                .access(
+                    &self.who,
+                    original,
+                    zacosh_kernel::domain::permission::Wish::Read,
+                )
+                .is_ok()
+                && world
+                    .access(
+                        &self.who,
+                        original,
+                        zacosh_kernel::domain::permission::Wish::Write,
+                    )
+                    .is_ok();
+            if !own && !open {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+        }
         self.inner.hard_link(original, link)
     }
 

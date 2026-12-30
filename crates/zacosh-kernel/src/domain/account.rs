@@ -417,6 +417,56 @@ pub(crate) fn parts(mounts: &Mounts, path: &str) -> Option<Vec<String>> {
     {
         parts.remove(0);
     }
+    // 드라이브 꼴(`/c/…`)로 적은 경로가 루트 폴더나 임시 폴더 안이면 거기의 이름으로 본다: 같은 파일이다.
+    if parts.first().is_some_and(|first| is_drive(first)) {
+        let windows = format!(
+            "{}:/{}",
+            parts[0].to_ascii_uppercase(),
+            parts[1..].join("/")
+        );
+        let shown = mounts.to_virtual(&windows);
+        let again: Vec<String> = shown
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !again.first().is_some_and(|first| is_drive(first)) {
+            parts = again;
+        }
+    }
+    // NTFS는 대소문자를 가리지 않는다. 규칙이 이름으로 가리키는 곳(`/etc/shadow`, `/root`)은 어떻게 적든
+    // 같은 곳이다.
+    const SYSTEM: [&str; 24] = [
+        "bin",
+        "db",
+        "dev",
+        "etc",
+        "fd",
+        "gshadow",
+        "home",
+        "lectured",
+        "lib",
+        "lib64",
+        "pts",
+        "root",
+        "run",
+        "sbin",
+        "shadow",
+        "shm",
+        "sudo",
+        "sudoers",
+        "sudoers.d",
+        "sudoers.tmp",
+        "tmp",
+        "ts",
+        "usr",
+        "var",
+    ];
+    for part in parts.iter_mut().take(4) {
+        if let Some(name) = SYSTEM.iter().find(|name| part.eq_ignore_ascii_case(name)) {
+            *part = (*name).to_string();
+        }
+    }
     if parts
         .first()
         .is_some_and(|first| matches!(first.as_str(), "bin" | "sbin" | "lib" | "lib64"))

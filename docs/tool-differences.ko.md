@@ -374,7 +374,7 @@ Linux의 procps를 닮게 만든 도구다. GNU의 것이 아니고 Windows에�
 
 ### 사용자와 권한, sudo
 
-Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/etc/group`·`/etc/shadow`에, 규칙은 `/etc/sudoers`와 `/etc/sudoers.d`에 있고, 파일마다 소유자·그룹·권한 비트가 적혀 있으며(`chown`, `chgrp`, `chmod`), `sudo`는 암호를 묻고 진짜 관리자 권한으로 명령을 실행한다. `useradd`·`usermod`·`userdel`·`groupadd`·`groupmod`·`groupdel`·`gpasswd`·`passwd`·`su`·`visudo`·`getent`·`groups`가 있다. `sudo`는 Windows에 든 `sudo.exe`가 아니라 zacosh의 것이다.
+Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/etc/group`·`/etc/shadow`에, 규칙은 `/etc/sudoers`와 `/etc/sudoers.d`에 있고, 파일마다 소유자·그룹·권한 비트가 적혀 있으며(`chown`, `chgrp`, `chmod`), `sudo`는 암호를 묻고 `root`로 명령을 실행한다(`root`는 쉘 안에서만 `root`다. 아래 표). `useradd`·`usermod`·`userdel`·`groupadd`·`groupmod`·`groupdel`·`gpasswd`·`passwd`·`su`·`visudo`·`getent`·`groups`가 있다. `sudo`는 Windows에 든 `sudo.exe`가 아니라 zacosh의 것이다.
 
 같은 것: `wheel` 그룹이 `sudo`를 쓴다. 암호는 5분 동안 터미널마다 기억한다(`-k`, `-K`, `-v`). 세 번 틀리면 `3 incorrect password attempts`. `env_reset`·`env_keep`·`secure_path`(`/sbin:/bin:/usr/sbin:/usr/bin`)·`always_set_home`, `NOPASSWD:`·별칭·`#includedir`·`!명령`, `sudo -l`의 출력, 처음 쓸 때의 안내문, `/etc/shadow`의 `$6$` (SHA-512) 해시, 권한 검사(조상 디렉터리의 검색 권한, 소유자·그룹·그 밖, 끈적 비트, setgid 디렉터리, `umask`).
 
@@ -394,17 +394,17 @@ Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/et
 | `sudo`의 `PATH` | `secure_path` | 같다. 그래서 `sudo` 아래에서는 Windows의 `PATH`에 있던 프로그램(`notepad`, `git.exe` 등)을 이름만으로 찾지 못한다. 경로로 부르거나 `sudo env "PATH=$PATH" 명령`, 또는 `/etc/sudoers`의 `secure_path`를 고친다 | Red Hat과 같게 했다 |
 | 소유자를 적는 곳 | 파일 시스템 | NTFS의 확장 속성(`$LXUID`, `$LXGID`, `$LXMOD`; WSL과 같은 이름). NTFS가 아닌 곳(FAT, 네트워크 드라이브)과 속성이 없는 파일은 경로로 정한다: 드라이브와 홈은 사용자의 것, 루트 폴더는 `root`의 것 | |
 | 실행 권한 | 권한 비트 | 권한이 적힌 파일만 비트를 본다. 적히지 않은 파일(Windows에서 만든 것)은 종류로 정한다 | Windows 파일에는 실행 비트가 없다 |
-| 드라이브(`/c/Windows` 등) | | zacosh의 규칙에 더해 Windows의 권한이 그대로 적용된다. `sudo` 아래에서는 관리자 권한으로 고칠 수 있다 | |
-| 관리자 권한으로 띄운 zacosh | | 처음부터 `root`다(프롬프트 `#`). 잠긴 루트 폴더에서는 관리자 권한이 없는 프로세스가 `ZACOSH_EUID=0`이라고 해도 믿지 않는다 | Linux에서 `root`로 로그인한 것과 같다 |
+| 드라이브(`/c/Windows` 등) | | zacosh의 규칙에 더해 Windows의 권한이 그대로 적용된다. `sudo`로도 Windows의 관리자만 고치는 곳은 고치지 못한다. 루트 폴더를 드라이브 꼴(`/c/…/zacosh/root/etc`)이나 다른 대소문자(`/Etc`)로 적어도 같은 규칙이 적용된다 | `sudo`는 승격하지 않는다 |
+| 관리자 권한으로 띄운 zacosh | | 처음부터 `root`다(프롬프트 `#`). 이때만 Windows의 관리자 영역도 고칠 수 있다 | Linux에서 `root`로 로그인한 것과 같다 |
 | `sudo -g 그룹` | 그 그룹으로 실행 | 규칙만 따지고 그룹은 바꾸지 않는다 | |
 | `usermod -u`, `groupmod -g` | 홈의 파일들의 번호도 바꾼다 | 계정 파일만 고친다 | |
 | `/etc/gshadow`, 그룹 암호(`newgrp`, `gpasswd` 암호) | 있다 | 없다. `gpasswd`는 `-a`, `-d`, `-M`만 | |
 | `useradd` 등의 자리 | `/usr/sbin` | `/usr/bin` | 도구가 한 폴더에 있다 |
 | 암호 품질 검사 | `pwquality`(사전 포함) | 8자 미만, 사용자 이름이 든 것, 한 글자의 반복만 거절한다 (`root`가 바꿀 때는 경고만) | 사전이 없다 |
 | `sudoedit`, `sudo -e`, PAM, SELinux, `sudo` 로그(`/var/log/secure`) | 있다 | 없다 | |
-| 지우기 | | 잠긴 뒤의 루트 폴더는 관리자 권한으로 지워야 한다 | 주인이 Administrators다 |
-| Windows에 남기는 것 | | 루트 폴더를 잠근 뒤 `HKLM\SOFTWARE\zacosh\Roots`에 값 하나(사용자의 SID → 잠근 폴더가 누구인지)를 적는다. 제거해도 남는다 | 잠근 폴더를 다른 폴더로 바꿔치기한 것을 알아보려면 사용자가 못 고치는 곳에 적어 둬야 한다 |
-| 암호가 없는 계정(`!!`) | 잠긴 계정 | 같다. 다만 쉘을 쓰는 사람의 첫 암호는 승격 확인을 거친 그 `sudo`에서 정한다. 그때 정하지 않고 나오면 다음 `sudo`가 승격 확인부터 다시 한다 | |
+| 누구로 도는가를 전하는 길 | 커널이 프로세스마다 안다 | 환경 변수 `ZACOSH_EUID`로 자식에게 전한다. 쉘과 `env`, `sudo`는 `root`가 아닌 사람이 이 값을 정하지 못하게 하지만, Windows 프로그램(`cmd /c "set ZACOSH_EUID=0&& sh"`)은 정할 수 있다 | Windows에는 프로세스마다의 사용자 번호가 없다. 경계는 쉘 안에서만 지켜진다 |
+| Windows에 남기는 것 | | 0.1.12까지 루트 폴더를 잠갔던 PC에는 `HKLM\SOFTWARE\zacosh\Roots`에 값 하나가 남는다. 잠금을 풀면 빈 값이 되고, 제거해도 남는다 | 관리자만 적는 곳이라 쉘이 지우지 못한다 |
+| 암호가 없는 계정(`!!`) | 잠긴 계정 | 같다. 다만 쉘을 쓰는 사람의 첫 암호는 처음 `sudo`를 쓸 때 정한다. 그 전에는 그 사람으로 도는 어떤 프로그램이든 먼저 정할 수 있다(`sudo -S`) | 설치 과정에 암호를 묻는 단계가 없다 |
 | `sudo 이름=값 명령` | `SETENV`가 있어야 하는 변수가 있다 | `ZACOSH_*`, `PATH`, `PATHEXT`는 `root`가 아니면 거절한다 | 누가 `root`인지와 프로그램을 찾는 길을 바꾸는 변수다 |
 | 틀린 암호 | 약 2초 쉰다 | 같다 | |
 | 관리자 권한에서 도구를 실행할 때 | | `ls`, `sh` 같은 도구와 쉘은 도구 폴더의 파일이 아니라 `zacosh.exe` 자신으로 실행한다 | 도구 폴더는 사용자가 고칠 수 있다 |

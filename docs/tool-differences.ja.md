@@ -374,7 +374,7 @@ Linuxのprocpsに似せて作ったツールである。GNUのものではなく
 
 ### ユーザーと権限、sudo
 
-Red Hat Enterprise Linux 9と同じになるように作った。アカウントは`/etc/passwd`・`/etc/group`・`/etc/shadow`に、ルールは`/etc/sudoers`と`/etc/sudoers.d`にあり、ファイルごとに所有者・グループ・権限ビットが記録されていて(`chown`、`chgrp`、`chmod`)、`sudo`はパスワードを尋ねて本物の管理者権限でコマンドを実行する。`useradd`・`usermod`・`userdel`・`groupadd`・`groupmod`・`groupdel`・`gpasswd`・`passwd`・`su`・`visudo`・`getent`・`groups`がある。`sudo`はWindowsに含まれる`sudo.exe`ではなく、zacoshのものである。
+Red Hat Enterprise Linux 9と同じになるように作った。アカウントは`/etc/passwd`・`/etc/group`・`/etc/shadow`に、ルールは`/etc/sudoers`と`/etc/sudoers.d`にあり、ファイルごとに所有者・グループ・権限ビットが記録されていて(`chown`、`chgrp`、`chmod`)、`sudo`はパスワードを尋ねて`root`でコマンドを実行する(`root`はシェルの中でだけ`root`である。下の表)。`useradd`・`usermod`・`userdel`・`groupadd`・`groupmod`・`groupdel`・`gpasswd`・`passwd`・`su`・`visudo`・`getent`・`groups`がある。`sudo`はWindowsに含まれる`sudo.exe`ではなく、zacoshのものである。
 
 同じもの: `wheel`グループが`sudo`を使う。パスワードは5分間、端末ごとに記憶する(`-k`、`-K`、`-v`)。3回間違えると`3 incorrect password attempts`。`env_reset`・`env_keep`・`secure_path`(`/sbin:/bin:/usr/sbin:/usr/bin`)・`always_set_home`、`NOPASSWD:`・エイリアス・`#includedir`・`!コマンド`、`sudo -l`の出力、初めて使うときの案内文、`/etc/shadow`の`$6$` (SHA-512) ハッシュ、権限の検査(祖先ディレクトリの検索権限、所有者・グループ・その他、スティッキービット、setgidディレクトリ、`umask`)。
 
@@ -394,17 +394,17 @@ Red Hat Enterprise Linux 9と同じになるように作った。アカウント
 | `sudo`の`PATH` | `secure_path` | 同じ。そのため`sudo`の下では、Windowsの`PATH`にあったプログラム(`notepad`、`git.exe`など)を名前だけでは見つけられない。パスで呼ぶか、`sudo env "PATH=$PATH" コマンド`、または`/etc/sudoers`の`secure_path`を修正する | Red Hatと同じにした |
 | 所有者を記録する場所 | ファイルシステム | NTFSの拡張属性(`$LXUID`、`$LXGID`、`$LXMOD`; WSLと同じ名前)。NTFSでない場所(FAT、ネットワークドライブ)と属性のないファイルはパスで決める: ドライブとホームはユーザーのもの、ルートフォルダーは`root`のもの | |
 | 実行権限 | 権限ビット | 権限が記録されたファイルだけビットを見る。記録されていないファイル(Windowsで作ったもの)は種類で決める | Windowsのファイルには実行ビットがない |
-| ドライブ(`/c/Windows`など) | | zacoshのルールに加えて、Windowsの権限がそのまま適用される。`sudo`の下では管理者権限で変更できる | |
-| 管理者権限で起動したzacosh | | 最初から`root`である(プロンプト`#`)。ロックされたルートフォルダーでは、管理者権限のないプロセスが`ZACOSH_EUID=0`と主張しても信じない | Linuxで`root`としてログインしたのと同じ |
+| ドライブ(`/c/Windows`など) | | zacoshのルールに加えて、Windowsの権限がそのまま適用される。`sudo`でもWindowsの管理者だけが変えられる場所は変えられない。ルートフォルダーをドライブ形式(`/c/…/zacosh/root/etc`)や別の大文字小文字(`/Etc`)で書いても同じルールが適用される | `sudo`は昇格しない |
+| 管理者権限で起動したzacosh | | 最初から`root`である(プロンプト`#`)。この時だけWindowsの管理者領域も変えられる | Linuxで`root`としてログインしたのと同じ |
 | `sudo -g グループ` | そのグループで実行 | ルールを確認するだけで、グループは変更しない | |
 | `usermod -u`、`groupmod -g` | ホームのファイルの番号も変更する | アカウントファイルだけを修正する | |
 | `/etc/gshadow`、グループパスワード(`newgrp`、`gpasswd`のパスワード) | ある | ない。`gpasswd`は`-a`、`-d`、`-M`だけ | |
 | `useradd`などの場所 | `/usr/sbin` | `/usr/bin` | ツールが1つのフォルダーにある |
 | パスワードの品質検査 | `pwquality`(辞書を含む) | 8文字未満、ユーザー名を含むもの、1文字の繰り返しだけを拒否する (`root`が変更するときは警告だけ) | 辞書がない |
 | `sudoedit`、`sudo -e`、PAM、SELinux、`sudo`のログ(`/var/log/secure`) | ある | ない | |
-| 削除 | | ロックされた後のルートフォルダーは管理者権限で削除しなければならない | 所有者がAdministratorsである |
-| Windowsに残すもの | | ルートフォルダーをロックした後、`HKLM\SOFTWARE\zacosh\Roots`に値を1つ(ユーザーのSID → ロックしたフォルダーが誰のものか)書き込む。アンインストールしても残る | ロックしたフォルダーを別のフォルダーにすり替えたことを見分けるには、ユーザーが変更できない場所に記録しておく必要がある |
-| パスワードのないアカウント(`!!`) | ロックされたアカウント | 同じ。ただしシェルを使う人の最初のパスワードは、昇格の確認を経たその`sudo`で決める。そのとき決めずに抜けると、次の`sudo`が昇格の確認からやり直す | |
+| 誰として動くかを伝える道 | カーネルがプロセスごとに知っている | 環境変数`ZACOSH_EUID`で子に伝える。シェルと`env`、`sudo`は`root`以外がこの値を決めることを許さないが、Windowsプログラム(`cmd /c "set ZACOSH_EUID=0&& sh"`)は決められる | Windowsにはプロセスごとのユーザー番号がない。境界はシェルの中でだけ守られる |
+| Windowsに残すもの | | 0.1.12までにルートフォルダーをロックしたPCには、`HKLM\SOFTWARE\zacosh\Roots`に値が一つ残る。ロックを解くと空の値になり、アンインストールしても残る | 管理者だけが書ける場所なので、シェルは消せない |
+| パスワードのないアカウント(`!!`) | ロックされたアカウント | 同じ。ただしシェルを使う人の最初のパスワードは最初の`sudo`で決める。それまでは、その人として動くどのプログラムでも先に決められる(`sudo -S`) | インストールにパスワードを尋ねる段階がない |
 | `sudo 名前=値 コマンド` | `SETENV`が必要な変数がある | `ZACOSH_*`、`PATH`、`PATHEXT`は`root`でなければ拒否する | 誰が`root`であるかと、プログラムを探す経路を変える変数である |
 | 間違ったパスワード | 約2秒待つ | 同じ | |
 | 管理者権限でツールを実行するとき | | `ls`、`sh`のようなツールとシェルは、ツールフォルダーのファイルではなく`zacosh.exe`自身で実行する | ツールフォルダーはユーザーが変更できる |

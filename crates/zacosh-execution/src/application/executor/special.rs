@@ -88,6 +88,19 @@ impl Executor<'_> {
             self.report(line, format_args!("{command}: {file}: is a directory"));
             return Ok(FAILURE);
         }
+        // 읽을 권한이 없는 파일은 읽어 들이지 않는다 (`. /etc/shadow`).
+        if files.is_file(&found)
+            && zacosh_kernel::domain::permission::world()
+                .access(
+                    &self.state.identity(),
+                    &found,
+                    zacosh_kernel::domain::permission::Wish::Read,
+                )
+                .is_err()
+        {
+            self.report(line, format_args!("{file}: Permission denied"));
+            return Ok(FAILURE);
+        }
         let Ok(bytes) = files.read(&found) else {
             self.report(line, format_args!("{file}: No such file or directory"));
             return Ok(FAILURE);

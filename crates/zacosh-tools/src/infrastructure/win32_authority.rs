@@ -1,16 +1,14 @@
-//! `root`의 권한을 실제로 주는 도우미.
+//! 예전 판이 잠근 루트 폴더를 푸는 도우미와, 시험에서만 쓰는 `sudo` 도우미.
 //!
-//! Linux에서 `sudo`, `su`, `passwd`는 setuid 프로그램이다: 누가 부르든 `root`의 권한으로 돌면서, 부른 사람이
-//! 그 일을 해도 되는지 스스로 따진다. Windows에는 setuid가 없으므로 같은 일을 프로세스 셋이 나눠 한다.
+//! 0.1.12까지 `sudo`, `su`, `passwd`는 Windows의 승격 확인(UAC)을 거쳐 뜬 관리자 권한의 도우미에게 일을
+//! 넘겼고, 도우미는 처음 뜰 때 쉘의 루트 폴더를 관리자의 것으로 잠갔다. 0.1.14부터는 승격하지 않는다:
+//! `root`는 쉘과 Linux 프로그램 안에서만 `root`이고, 루트 폴더는 그 사용자의 보통 폴더다.
 //!
-//! - **도우미**: 로그온한 뒤 처음 `sudo`를 쓸 때 Windows의 승격 확인(UAC)을 한 번 거쳐 뜬다. 관리자 권한으로
-//!   돌면서 그 사용자에게만 열린 파이프에서 부탁을 기다린다. 부탁마다 작업자를 하나 띄운다.
-//! - **작업자**: 관리자 권한으로 도는 `sudo`(또는 `su`, `passwd`) 자신이다. 부탁한 쪽의 콘솔과 표준 입출력을
-//!   넘겨받아 암호를 묻고 규칙을 따진 뒤 명령을 실행한다.
-//! - **전달자**: 쉘이 `sudo` 대신 띄우는 보통 권한의 프로세스. 부탁을 파이프로 보내고 종료 상태를 기다린다.
+//! 남은 것은 둘이다.
 //!
-//! 도우미가 처음 뜰 때 쉘의 루트 폴더를 Windows의 접근 권한으로 잠근다: 관리자만 고칠 수 있고, 보통 권한의
-//! 프로세스는 파일마다 적힌 Linux 권한이 `root`가 아닌 사람에게 허락한 만큼만 할 수 있다.
+//! - **잠금 풀기**: 예전 판이 잠근 루트 폴더를 만나면 관리자 권한으로 한 번 떠서 주인과 접근 권한을 그
+//!   사용자에게 돌려준다 (`unlock_root`, `serve`).
+//! - **시험 모드**: 전달자 → 도우미 → 작업자의 구조는 승격 없는 시험 모드에서만 돈다 (`relay`, `accept`).
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -44,7 +42,7 @@ const READ_CONTROL: u32 = 0x0002_0000;
 static AUTHORITY: AtomicBool = AtomicBool::new(false);
 
 /// 관리자 권한으로 도는 프로세스는 시험 모드를 받지 않는다: 그 변수는 부른 쪽이 정할 수 있다.
-fn testing() -> bool {
+pub fn testing() -> bool {
     std::env::var(MODE).is_ok_and(|mode| mode == "test") && !is_elevated()
 }
 
@@ -138,7 +136,8 @@ pub fn held() -> bool {
 /// 잠근 루트 폴더에서는 승격 확인을 거친 바로 그 `sudo`만 받는다: 그러지 않으면 암호를 정하기 전에 아무
 /// 프로그램이나 먼저 정해 버릴 수 있다. 잠그지 않는 루트 폴더(시험, 실험)에서는 누구나 정한다.
 pub fn first_password_allowed() -> bool {
-    !is_elevated() || std::env::var(FIRST).is_ok_and(|value| value == "1")
+    // 승격한 도우미가 없으므로 누구나 정한다. 시험 모드에서만 도우미를 띄운 바로 그 `sudo`를 가린다.
+    !testing() || !is_elevated() || std::env::var(FIRST).is_ok_and(|value| value == "1")
 }
 
 /// 도우미를 끝낸다 (이 프로세스가 작업자일 때). 다음 `sudo`는 승격 확인을 다시 거친다.
@@ -452,19 +451,30 @@ pub fn follow(path: &str, user: u32, group: u32, mode: u32) {
 /// 모든 접근을 준다 (Windows가 사용자 폴더 안의 파일에 주는 것과 같다). 링크는 따라가지 않는다.
 fn unlock(sid: &str, root: &str) -> io::Result<()> {
     fn walk(sid: &str, path: &Path) -> io::Result<()> {
-        let found = match std::fs::symlink_metadata(path) {
-            Ok(found) => found,
+        let seems = match std::fs::symlink_metadata(path) {
+            Ok(found) => found.is_dir() && !found.file_type().is_symlink(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
+        // 디렉터리는 안을 볼 권한까지 청해 붙잡아 둔다: 붙잡은 동안에는 그 폴더를 다른 이름으로 옮기고 그
+        // 자리에 링크를 놓지 못한다. 종류는 경로가 아니라 붙잡은 것에서 다시 본다.
+        let access = READ_CONTROL | privilege::SECURITY_ACCESS | 0x80 | u32::from(seems);
+        let held = match OpenOptions::new()
+            .access_mode(access)
+            .share_mode(3)
+            .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(held) => held,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let found = held.metadata()?;
         let inherit = if found.is_dir() { "OICI" } else { "" };
         let sddl =
             format!("O:{sid}D:(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)(A;{inherit};FA;;;{sid})");
-        match secure(path, &sddl) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            other => other?,
-        }
-        if found.is_dir() && !found.file_type().is_symlink() {
+        privilege::set_security(held.as_handle(), &sddl)?;
+        if seems && found.is_dir() && !found.file_type().is_symlink() {
             for entry in std::fs::read_dir(path)? {
                 walk(sid, &entry?.path())?;
             }
@@ -531,29 +541,14 @@ pub fn serve(arguments: &[String], install_mounts: &dyn Fn()) -> u8 {
         set_variable("APPDATA", &format!(r"{profile}\AppData\Roaming"));
         set_variable("TEMP", &format!(r"{local}\Temp"));
         set_variable("TMP", &format!(r"{local}\Temp"));
-        set_variable("ZACOSH_ROOT", &format!(r"{local}\zacosh\root"));
-        if let Some(name) = values.get("--name").filter(|name| plain_name(name)) {
-            set_variable("USERNAME", name);
-        }
-        for name in ["HOME", account::VARIABLE, "ZACOSH_UMASK"] {
-            remove_variable(name);
-        }
-    }
-    // 관리자 권한으로 시작 준비를 한다: 잠긴 동안 쉘이 만들지 못한 것(자기 홈 등)이 여기서 생긴다.
-    install_mounts();
-    let root = vpath::mounts().root.clone();
-    let Some(sid) = user_sid() else {
-        return 1;
-    };
-    if root.is_empty() {
-        return 1;
-    }
-    if !testing() {
-        // 관리자 권한의 도우미가 하는 일은 이제 하나다: 예전 판이 잠근 루트 폴더를 푼다.
-        match lock_state(&sid, &root) {
+        // 관리자 권한의 도우미가 하는 일은 하나다: 예전 판이 잠근 루트 폴더를 푼다. 그 밖의 준비(홈 만들기
+        // 등)는 하지 않는다: 푼 뒤에 보통 권한의 쉘이 한다. 사용자가 고칠 수 있는 폴더에 관리자 권한으로
+        // 파일을 쓰지 않는다.
+        let root = format!(r"{local}\zacosh\root").replace('\\', "/");
+        match lock_state(sid, &root) {
             Lock::Never => return 0,
             // 잠갔던 그 폴더가 아니다: 사용자가 새로 놓은 폴더라 풀 것이 없다. 기록만 지운다.
-            Lock::Replaced => return u8::from(privilege::set_machine_note(&sid, "").is_err()),
+            Lock::Replaced => return u8::from(privilege::set_machine_note(sid, "").is_err()),
             Lock::Held => {}
         }
         // 접근 권한이 막아 둔 파일도 주인과 접근 권한을 바꾸려고 열 수 있어야 한다.
@@ -565,11 +560,19 @@ pub fn serve(arguments: &[String], install_mounts: &dyn Fn()) -> u8 {
             eprintln!("zacosh: {error}");
             return 1;
         }
-        if let Err(error) = unlock(&sid, &root) {
+        if let Err(error) = unlock(sid, &root) {
             eprintln!("zacosh: cannot unlock {root}: {error}");
             return 1;
         }
-        return u8::from(privilege::set_machine_note(&sid, "").is_err());
+        return u8::from(privilege::set_machine_note(sid, "").is_err());
+    }
+    install_mounts();
+    let root = vpath::mounts().root.clone();
+    let Some(sid) = user_sid() else {
+        return 1;
+    };
+    if root.is_empty() {
+        return 1;
     }
     let name = pipe_name(&sid, &root);
     // 관리자와 시스템, 그리고 그 사용자만 붙을 수 있다. 사용자는 읽고 쓰기만 한다.
@@ -626,10 +629,6 @@ pub fn serve(arguments: &[String], install_mounts: &dyn Fn()) -> u8 {
 
 fn set_variable(name: &str, value: &str) {
     zacosh_win32::process::set_environment(name, Some(value));
-}
-
-fn remove_variable(name: &str) {
-    zacosh_win32::process::set_environment(name, None);
 }
 
 /// 작업자가 맡은 일.

@@ -333,6 +333,17 @@ The user's decision. Up to 0.1.12 the elevated helper locked the root folder at 
 - Known and left: the unlocking side hands everything in the folder to that user. If the user placed a hard link to another file there, that file is handed over too. Windows does not allow hard links to files one cannot write, so no new rights are gained.
 - Checks: the path without elevation is covered by the automatic tests (all the `sudo` tests). The elevated unlock has no automatic test. Someone has to try it on a locked PC.
 
+## 0.1.15: checking permissions after elevation was removed
+
+The user asked for one more look at permissions before the release. These were found by an independent review that tried them in scratch root folders. With elevation gone, the rules inside the shell are the only boundary, so every way around a rule was a way to become `root` without the password.
+
+- Fixed: `env ZACOSH_EUID=0 command` ran as `root`. `env` no longer sets that variable for anyone but `root`.
+- Fixed: links and other spellings went around the rules (writing into `/etc/sudoers.d` through a link in `/tmp`, `/c/…/root/etc/shadow`, `/Etc/shadow`, `ln /etc/shadow`). The system folders and files the shell creates at startup now carry their owner and mode (before, only the path decided), the drive form and letter case are folded into one spelling, and hard links to files that are neither one's own nor readable and writable are refused.
+- Fixed: `. /etc/shadow` did not check the right to read. With a group file whose `wheel` is empty (the `setup` package) the person using the shell could not use `sudo`. A Windows user name equal to an existing account name left number 1000 without a name. A shell started with administrator rights could not set a first password.
+- Fixed: the unlocking side (administrator rights) looked at the kind by path and then went in, so a folder could be swapped for a link in between. It now holds the folder and looks at the kind on what it holds. The unlocking side now only unlocks and creates no files.
+- Known and left: Windows programs are outside the rules (they can set `ZACOSH_EUID` or change `/etc` directly). An account that has no password yet can have it set first by any program. If a package's account file already has number 1000, that account becomes the person using the shell. The differences are in `docs/tool-differences.md`.
+- Checks: the nine ways above were tried again with the fixed build and all were refused. The `sudo`, `su` and `passwd` flows were tried in a console with a new root folder. The elevated unlock still has no automatic test.
+
 ## Remaining work
 
 - Using the state table for finding the matched span in `grep -o` and `sed`.

@@ -73,7 +73,7 @@ jobs:
           FILE: ${{ steps.version.outputs.file }}
           SHA256: ${{ steps.sum.outputs.sha256 }}
         run: |
-          # 릴리스 노트는 변경 내역(CHANGELOG, 세 언어)에서 그 판의 절을 뽑아 만든다.
+          # 릴리스 노트는 변경 내역(CHANGELOG.md)에서 그 판의 절을 뽑아 만든다.
           sh .github/scripts/release-notes.sh "$VERSION" "$FILE" "$SHA256" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > notes.md
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "build/$FILE" "build/$FILE.sha256" --clobber

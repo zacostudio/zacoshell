@@ -1,7 +1,6 @@
 # Changelog
 
 What changed in each release of ZacoShell, in plain words. Newest first.
-Other languages: [한국어](CHANGELOG.ko.md), [日本語](CHANGELOG.ja.md).
 
 ## 0.1.17 (2026-12-30)
 

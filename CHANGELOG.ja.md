@@ -6,6 +6,7 @@ ZacoShell がリリースごとに何が変わったかを、わかりやすい�
 ## 0.1.17 (unreleased)
 
 - 新しいコマンド `chsh`。`chsh -s /usr/bin/zsh` を実行すると、次から ZacoShell が zsh (または選んだシェル) で開く。
+- Oh My Zsh がいつもの一行のコマンドでインストールできる。(`umask g-w,o-w` のような文字の形の `umask` が使える。)
 
 ## 0.1.16 (2026-12-30)
 

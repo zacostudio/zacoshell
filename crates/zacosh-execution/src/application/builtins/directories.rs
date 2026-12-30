@@ -282,6 +282,16 @@ pub fn dirs(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
 
 /// `umask`. Windows에는 파일 생성 마스크가 없어서 값을 기억했다가 보여 주기만 한다.
 pub fn umask(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
+    // `umask -S 모드`, `umask -p 모드`: 먼저 정하고, `-S`면 정한 것을 기호로 보여 준다.
+    if let [option, value] = arguments
+        && matches!(option.as_str(), "-S" | "-p")
+    {
+        let status = umask(context, std::slice::from_ref(value))?;
+        if status == ExitStatus::SUCCESS && option == "-S" {
+            return umask(context, std::slice::from_ref(option));
+        }
+        return Ok(status);
+    }
     let mask = context.state.umask;
     match arguments {
         [] => {
@@ -310,10 +320,23 @@ pub fn umask(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinR
                 class(0)
             );
         }
-        [value] => match u32::from_str_radix(value, 8) {
-            Ok(mask) if mask <= 0o777 => context.state.umask = mask,
-            _ => {
-                context.error("umask", format_args!("{value}: octal number out of range"));
+        [value] if value.starts_with(|first: char| first.is_ascii_digit()) => {
+            match u32::from_str_radix(value, 8) {
+                Ok(mask) if mask <= 0o777 => context.state.umask = mask,
+                _ => {
+                    context.error("umask", format_args!("{value}: octal number out of range"));
+                    return Ok(FAILURE);
+                }
+            }
+        }
+        // 기호 모드 (`g-w,o-w`, `u=rwx,go=rx`): 허락할 권한을 `chmod`처럼 고친다.
+        [value] => match symbolic_mask(value, mask) {
+            Ok(mask) => context.state.umask = mask,
+            Err((letter, what)) => {
+                context.error(
+                    "umask",
+                    format_args!("`{letter}': invalid symbolic mode {what}"),
+                );
                 return Ok(FAILURE);
             }
         },
@@ -323,6 +346,59 @@ pub fn umask(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinR
         }
     }
     Ok(ExitStatus::SUCCESS)
+}
+
+/// 기호 모드를 지금의 마스크에 적용한 새 마스크. 틀린 글자가 있으면 그 글자와 그것이 놓인 자리의 이름을 돌려준다.
+fn symbolic_mask(text: &str, mask: u32) -> Result<u32, (char, &'static str)> {
+    let mut allowed = !mask & 0o777;
+    for clause in text.split(',') {
+        let mut letters = clause.chars().peekable();
+        let mut who = 0u32;
+        while let Some(&letter) = letters.peek() {
+            who |= match letter {
+                'u' => 0o700,
+                'g' => 0o070,
+                'o' => 0o007,
+                'a' => 0o777,
+                _ => break,
+            };
+            letters.next();
+        }
+        if who == 0 {
+            who = 0o777;
+        }
+        if letters.peek().is_none() {
+            return Err((' ', "operator"));
+        }
+        while let Some(operator) = letters.next() {
+            if !matches!(operator, '+' | '-' | '=') {
+                return Err((operator, "operator"));
+            }
+            let mut bits = 0u32;
+            while let Some(&letter) = letters.peek() {
+                bits |= match letter {
+                    'r' => 0o444,
+                    'w' => 0o222,
+                    'x' => 0o111,
+                    // 지금 허락된 것을 다른 쪽에서 가져온다.
+                    'u' => ((allowed >> 6) & 7) * 0o111,
+                    'g' => ((allowed >> 3) & 7) * 0o111,
+                    'o' => (allowed & 7) * 0o111,
+                    // 마스크에는 뜻이 없는 것들: 받기만 한다.
+                    'X' | 's' | 't' => 0,
+                    '+' | '-' | '=' => break,
+                    other => return Err((other, "character")),
+                };
+                letters.next();
+            }
+            match operator {
+                '+' => allowed |= bits & who,
+                '-' => allowed &= !(bits & who),
+                _ => allowed = (allowed & !who) | (bits & who),
+            }
+        }
+    }
+    Ok(!allowed & 0o777)
 }
 
 /// `hash`. 명령 위치를 기억해 두지 않으므로 지울 것도 없다. 이름을 주면 찾을 수 있는지만 확인한다.

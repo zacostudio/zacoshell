@@ -6,6 +6,7 @@ Other languages: [한국어](CHANGELOG.ko.md), [日本語](CHANGELOG.ja.md).
 ## 0.1.17 (unreleased)
 
 - New command `chsh`. After `chsh -s /usr/bin/zsh`, ZacoShell opens with zsh (or any shell you choose) from the next start.
+- Oh My Zsh installs with its usual one-line command. (`umask g-w,o-w` and other letter forms of `umask` now work.)
 
 ## 0.1.16 (2026-12-30)
 

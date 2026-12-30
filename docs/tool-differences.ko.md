@@ -28,6 +28,7 @@ zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르�
 | 아주 긴 줄 | 메모리가 되는 데까지 | 한 줄이 2GiB를 넘으면 `Cannot allocate memory`로 끝난다 | 도구가 쉘 안에서 돌기 때문에 메모리가 바닥나면 쉘도 끝난다. `docs/tool-audit.md` 참고 |
 | 콘솔에서 입력의 끝 | Ctrl+D | Ctrl+D, 그리고 줄 맨 앞의 Ctrl+Z와 Enter | Windows 방식도 받는다 |
 | 작업 제어 (Ctrl+Z, `fg`, `bg`) | 터미널이 앞쪽 프로세스 그룹에 `SIGTSTP`을 보낸다 | 쉘이 그 명령과 그 명령이 띄운 모든 프로세스의 스레드를 멈추고, `fg`와 `bg`에서 다시 돌린다. Linux 프로그램은 Linux처럼 `SIGTSTP`(과 `SIGCONT`)을 받으므로 `vim`과 `less`는 화면을 먼저 되돌린다. 프롬프트에 친 도구는 멈출 수 있게 따로 프로세스로 돈다. 쉘 코드가 낀 파이프라인은 멈추지 않고, 키보드를 읽는 Windows 프로그램(`cmd`, `powershell`, Windows용 편집기 등)은 Ctrl+Z를 그 프로그램이 받아 가서 멈추지 않고(다른 창에서 `kill -STOP 번호`와 `kill -CONT 번호`로는 멈추고 돌릴 수 있다), 터미널을 읽는 백그라운드 작업은 멈추지 않으며(`SIGTTIN`), 콘솔의 Linux 프로그램에서 Ctrl+Z는 더는 입력의 끝이 아니다 | Windows에는 멈추는 신호도 프로세스 그룹도 없다 |
+| Microsoft Store의 자리표시 (`python`, `python3`) | 없다 | 명령을 찾을 때 없는 것으로 친다: `python3`는 `command not found`이거나 `PATH`의 다음 폴더에 있는 진짜가 돈다. `.exe`까지 적은 경로로 부르면 그대로 실행된다. 실제로 설치된 Store 앱(`winget` 등)은 그대로 찾는다 | 자리표시는 "스토어에서 설치하라"는 안내만 찍는다. Linux에서는 없는 명령이다 |
 
 ## 도구별 차이
 

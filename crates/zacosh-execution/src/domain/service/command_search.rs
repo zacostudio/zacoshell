@@ -36,8 +36,10 @@ pub fn find_command(
     let complete = extensions
         .iter()
         .any(|extension| lower.ends_with(&extension.to_ascii_lowercase()));
+    // 자리표시(Microsoft Store의 `python3` 등)는 없는 것으로 친다: 다음 폴더에서 진짜를 찾는다.
+    let real = |candidate: &String| files.is_file(candidate) && !files.is_placeholder(candidate);
     let probe = |base: String| -> Option<String> {
-        if files.is_file(&base) {
+        if real(&base) {
             return Some(base);
         }
         if complete {
@@ -46,10 +48,21 @@ pub fn find_command(
         extensions
             .iter()
             .map(|extension| format!("{base}{}", extension.to_ascii_lowercase()))
-            .find(|candidate| files.is_file(candidate))
+            .find(real)
     };
     if path::has_directory_part(name) {
-        return probe(path::resolve(directory, name));
+        // 경로로 콕 집어 부른 것은 자리표시라도 그대로 실행한다.
+        let base = path::resolve(directory, name);
+        if files.is_file(&base) {
+            return Some(base);
+        }
+        if complete {
+            return None;
+        }
+        return extensions
+            .iter()
+            .map(|extension| format!("{base}{}", extension.to_ascii_lowercase()))
+            .find(|candidate| files.is_file(candidate));
     }
     vpath::split_list(path_variable)
         .iter()

@@ -130,6 +130,10 @@ impl FileSystem for Win32FileSystem {
         Ok(entries)
     }
 
+    fn is_placeholder(&self, path: &str) -> bool {
+        zacosh_win32::io::is_store_placeholder(std::path::Path::new(&real(path)))
+    }
+
     fn modified(&self, path: &str) -> Option<std::time::SystemTime> {
         // 진짜 폴더는 한 번만 묻는다. 만들어 보여 주는 것(`/proc` 등)은 고친 시각이 없다.
         fs::metadata(real(path)).ok()?.modified().ok()

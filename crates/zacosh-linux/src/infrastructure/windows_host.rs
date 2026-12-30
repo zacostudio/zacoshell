@@ -229,7 +229,11 @@ fn existing(path: &str) -> String {
         return native;
     }
     let program = format!("{native}.exe");
-    if fs::metadata(&program).is_ok_and(|found| found.is_file()) {
+    // Microsoft Store의 자리표시(`python3` 등)는 프로그램이 아니다. 확장자 없는 이름으로는 보이지 않게 해서
+    // Linux 쉘이 `PATH`의 다음 폴더에서 진짜를 찾게 한다. `.exe`까지 적으면 그대로 실행된다.
+    if fs::metadata(&program).is_ok_and(|found| found.is_file())
+        && !zacosh_win32::io::is_store_placeholder(std::path::Path::new(&program))
+    {
         return program;
     }
     native

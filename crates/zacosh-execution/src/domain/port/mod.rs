@@ -579,6 +579,10 @@ pub struct FileInfo {
 pub trait FileSystem: Sync {
     fn is_file(&self, path: &str) -> bool;
     fn is_directory(&self, path: &str) -> bool;
+    /// 실행해도 진짜 프로그램이 돌지 않는 자리표시인가 (Microsoft Store의 `python3` 등). 명령을 찾을 때 건너뛴다.
+    fn is_placeholder(&self, _path: &str) -> bool {
+        false
+    }
     /// 고친 시각만 묻는다. [`FileSystem::info`]보다 싸야 한다: 명령을 찾을 때 `PATH`의 폴더마다 부른다.
     fn modified(&self, path: &str) -> Option<std::time::SystemTime> {
         self.info(path).and_then(|info| info.modified)

@@ -70,6 +70,65 @@ pub fn make_junction(directory: BorrowedHandle<'_>, target: &str) -> Result<(), 
     Ok(())
 }
 
+/// 앱 실행 별칭(`…\Microsoft\WindowsApps\python3.exe` 같은 것)이 가리키는 실행 파일. 별칭이 아니면 `None`.
+pub fn alias_target(path: &std::path::Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const GET_REPARSE_POINT: u32 = 0x0009_00A8;
+    const APP_EXEC_LINK: u32 = 0x8000_001B;
+    // 내용은 읽지 않는다. 재분석 지점 자체를 연다.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let mut buffer = vec![0u8; 16 * 1024];
+    let mut returned = 0u32;
+    // SAFETY: `file`은 이 호출 동안 살아 있는 핸들이다. 출력 버퍼는 적은 길이만큼 쓸 수 있고,
+    // `returned`는 쓰기 가능한 지역 변수다.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            GET_REPARSE_POINT,
+            ptr::null(),
+            0,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    let filled = buffer.get(..returned as usize)?;
+    if ok == 0 || filled.len() < 12 || filled[..4] != APP_EXEC_LINK.to_le_bytes() {
+        return None;
+    }
+    // 머리(태그, 길이, 예약) 뒤에 판 번호와, NUL로 끝나는 글 넷이 온다: 패키지, 앱, 실행 파일, 종류.
+    let units: Vec<u16> = filled[12..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    let target = units.split(|unit| *unit == 0).nth(2)?;
+    (!target.is_empty()).then(|| String::from_utf16_lossy(target))
+}
+
+/// Microsoft Store가 깔아 둔 자리표시인가: `python`, `python3`을 치면 "스토어에서 설치하라"는 안내만 찍는
+/// 프로그램이다. 진짜 프로그램이 아니므로 명령을 찾을 때 없는 것으로 친다.
+pub fn is_store_placeholder(path: &std::path::Path) -> bool {
+    let text = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\");
+    text.contains("\\microsoft\\windowsapps\\")
+        && alias_target(path).is_some_and(|target| {
+            target
+                .to_ascii_lowercase()
+                .ends_with("\\appinstallerpythonredirector.exe")
+        })
+}
+
 /// 열린 파일이나 디렉터리가 디스크에서 차지하는 바이트 수 (클러스터 단위로 잡힌 크기).
 ///
 /// 아주 작은 파일은 따로 자리를 잡지 않아 0이다.

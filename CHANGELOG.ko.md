@@ -3,7 +3,7 @@
 ZacoShell이 릴리스마다 무엇이 달라졌는지 쉬운 말로 적는다. 새 것이 위에 있다.
 다른 언어: [English](CHANGELOG.md), [日本語](CHANGELOG.ja.md).
 
-## 0.1.17 (unreleased)
+## 0.1.17 (2026-12-30)
 
 - 새 명령 `chsh`. `chsh -s /usr/bin/zsh`를 하면 다음부터 ZacoShell이 zsh(또는 고른 쉘)로 열린다.
 - Oh My Zsh가 평소의 한 줄 명령으로 설치된다. (`umask g-w,o-w` 같은 글자 꼴의 `umask`가 된다.)

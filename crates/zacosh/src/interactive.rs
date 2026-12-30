@@ -232,10 +232,17 @@ const LOGO: [&str; 6] = [
 ];
 
 /// 로고와 판 번호를 보여 준다. 터미널에서 사람이 처음 띄운 쉘일 때만이다: 쉘 안에서 다시 띄운 쉘
-/// (`SHLVL`이 1보다 크다)과 홈에 `.hushlogin`을 둔 사람(Linux에서 로그인 인사를 끄는 방법)에게는 보여 주지
+/// (`SHLVL`이 1보다 크다)과 `--no-logo`, `ZACOSH_LOGO=0`, 홈에 `.hushlogin`을 둔 사람(Linux에서 로그인 인사를 끄는 방법)에게는 보여 주지
 /// 않는다.
 fn greet(session: &Session) {
     if !session.is_terminal(1) || session.variable("SHLVL").is_some_and(|level| level != "1") {
+        return;
+    }
+    // `--no-logo`로 띄웠거나 환경에 `ZACOSH_LOGO=0`이 있다.
+    if session
+        .variable("ZACOSH_LOGO")
+        .is_some_and(|value| value == "0")
+    {
         return;
     }
     let mounts = zacosh_kernel::domain::vpath::mounts();

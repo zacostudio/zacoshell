@@ -322,6 +322,48 @@ pub fn install_mounts() {
                     text.push_str(&format!("wheel:x:10:{name}\n"));
                     let _ = std::fs::write(&group, text);
                 }
+                // 패키지(`setup`)가 깐 그룹 파일에는 `wheel`에 아무도 없다. `root`의 암호도 없으면 누구도
+                // `root`가 될 길이 없으므로, Red Hat의 설치 프로그램이 첫 사용자에게 하듯 쉘을 쓰는 사람을 넣는다.
+                let locked = std::fs::read_to_string(root.join("etc/shadow"))
+                    .ok()
+                    .and_then(|text| {
+                        text.lines().find_map(|line| {
+                            let mut fields = line.split(':');
+                            (fields.next() == Some("root")).then(|| {
+                                fields.next().is_none_or(|hash| {
+                                    hash.is_empty() || hash.starts_with(['!', '*'])
+                                })
+                            })
+                        })
+                    })
+                    .unwrap_or(true);
+                if locked
+                    && let Ok(text) = std::fs::read_to_string(&group)
+                    && let Ok(passwd) = std::fs::read_to_string(root.join("etc/passwd"))
+                    && let Some(own) = passwd.lines().find_map(|line| {
+                        let mut fields = line.split(':');
+                        let found = fields.next()?;
+                        (fields.nth(1) == Some("1000")).then(|| found.to_string())
+                    })
+                {
+                    let mut changed = false;
+                    let lines: Vec<String> = text
+                        .lines()
+                        .map(|line| {
+                            let fields: Vec<&str> = line.split(':').collect();
+                            if fields.len() == 4 && fields[2] == "10" && fields[3].trim().is_empty()
+                            {
+                                changed = true;
+                                format!("{}:{}:10:{own}", fields[0], fields[1])
+                            } else {
+                                line.to_string()
+                            }
+                        })
+                        .collect();
+                    if changed {
+                        let _ = std::fs::write(&group, lines.join("\n") + "\n");
+                    }
+                }
                 // 암호(`/etc/shadow`): 처음에는 아무도 암호가 없다 (`!!`). `passwd`나 첫 `sudo`가 정한다.
                 let shadow = root.join("etc/shadow");
                 let existing = std::fs::read_to_string(&shadow).unwrap_or_default();

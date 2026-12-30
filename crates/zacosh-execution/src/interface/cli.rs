@@ -34,6 +34,7 @@ Usage: zacosh [option] ... [script-file [argument ...]]
 Options:
   -c         read commands from the command string
   -s         read commands from standard input
+  --no-logo  do not show the logo when an interactive shell starts
   --help     show this help
   --version  show the version";
 
@@ -124,6 +125,10 @@ fn run_shell(
             }
             "--login" => files.login = true,
             "--norc" => files.no_rc = true,
+            // 시작할 때 로고를 보여 주지 않는다. 쉘을 품은 프로그램이 자기 로고를 이미 보여 줄 때 쓴다.
+            "--no-logo" => {
+                let _ = state.set("ZACOSH_LOGO", "0".to_string());
+            }
             "--noprofile" => files.no_profile = true,
             "--rcfile" | "--init-file" => {
                 rest = &rest[1..];

@@ -21,7 +21,7 @@ GitHub에서는 `v0.1.9` 같은 태그를 올리면 워크플로(`.github/workfl
 설치 파일을 두 번 누르거나 터미널에서 실행한다. 관리자 권한은 필요 없다.
 
 ```
-ZacoShell 0.1.8 setup
+ZacoShell 0.1.9 setup
 
   Install to:        C:\Users\이름\AppData\Local\Programs\zacosh
   Add to user PATH:  yes

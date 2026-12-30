@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="ZacoStudio.zacosh" version="0.1.8.0"/>
+  <assemblyIdentity type="win32" name="ZacoStudio.zacosh" version="0.1.9.0"/>
   <!-- 관리자 권한을 요구하지 않는다. 이름에 setup 같은 말이 들어간 스크립트를 돌려도 승격 창이 뜨지 않게 한다. -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

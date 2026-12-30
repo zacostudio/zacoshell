@@ -129,6 +129,7 @@ Red Hat Enterprise Linux 9와 같게 (2026-12-29에 다시 만듦).
 - [x] 라이선스 | AGPL-3.0-or-later. `LICENSE`, `THIRD-PARTY-NOTICES.md`(Rust 표준 라이브러리, `windows-sys`, musl, GNU 등에서 온 도움말 문구), `licenses/`, 모든 `Cargo.toml`에 표시. 공개할 곳은 `github.com/zacostudio/zacoshell`
 - [x] 문서 세 언어 | 모든 문서를 영어(`이름.md`), 한국어(`이름.ko.md`), 일본어(`이름.ja.md`)로 둠. 문서 맨 위에 언어를 바꾸는 줄. 원문은 한국어판이고, 고칠 때 세 판을 함께 고침
 - [x] 공개 전 정리 | 저작권 표시는 ZacoStudio. 도구 79개의 `--help`를 원래 프로그램과 견주어 고지 파일의 표를 맞춤. shadow-utils·sudo 라이선스 본문 추가. 문서의 개인 경로 지움
+- [x] GitHub 릴리스 | 저장소는 GitHub(`zacostudio/zacoshell`)만 씀. `v<판>` 태그를 올리면 워크플로가 설치 파일을 만들어 릴리스에 붙임(빌드만, 테스트는 아직). `master`와 태그는 보호됨(강제 푸시·삭제·이동 금지). 0.1.9부터 이 방식
 - [x] 진짜 설정에서 확인 | 이 컴퓨터에 설치해 "설치된 앱" 등록, 시작 메뉴, `PATH`, Windows Terminal 프로필(`wt -p ZacoShell`)을 확인하고 제거. 제거 뒤 `PATH`가 설치 전과 같음
 
 ## 기타

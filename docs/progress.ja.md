@@ -129,6 +129,7 @@ Red Hat Enterprise Linux 9 と同じに (2026-12-29 に作り直した)。
 - [x] ライセンス | AGPL-3.0-or-later。`LICENSE`、`THIRD-PARTY-NOTICES.md`(Rust 標準ライブラリ、`windows-sys`、musl、GNU などに由来するヘルプの文言)、`licenses/`、すべての`Cargo.toml`に表示。公開する場所は`github.com/zacostudio/zacoshell`
 - [x] 文書を3言語で | すべての文書を英語(`名前.md`)、韓国語(`名前.ko.md`)、日本語(`名前.ja.md`)で置く。文書の先頭に言語を切り替える行。原文は韓国語版で、直すときは3つの版を一緒に直す
 - [x] 公開前の整理 | 著作権表示はZacoStudio。79個のツールの`--help`を元のプログラムと比べ、告知ファイルの表を合わせた。shadow-utils・sudoのライセンス本文を追加。文書から個人のパスを削除
+- [x] GitHubリリース | リポジトリはGitHub(`zacostudio/zacoshell`)だけを使う。`v<バージョン>`タグをプッシュするとワークフローがインストーラーを作ってリリースに添付する(ビルドのみ、テストはまだ)。`master`とタグは保護されている(強制プッシュ・削除・移動の禁止)。0.1.9からこの方式
 - [x] 実際の設定で確認 | このコンピューターにインストールして「インストールされているアプリ」への登録、スタートメニュー、`PATH`、Windows Terminal のプロファイル(`wt -p ZacoShell`)を確認し、アンインストール。アンインストール後の`PATH`がインストール前と同じ
 
 ## その他

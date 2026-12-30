@@ -21,7 +21,7 @@ On GitHub, pushing a tag such as `v0.1.9` makes the workflow (`.github/workflows
 Double-click the setup file or run it from a terminal. Administrator rights are not needed.
 
 ```
-ZacoShell 0.1.8 setup
+ZacoShell 0.1.9 setup
 
   Install to:        C:\Users\name\AppData\Local\Programs\zacosh
   Add to user PATH:  yes

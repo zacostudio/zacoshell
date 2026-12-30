@@ -277,6 +277,7 @@ cd 'C:\'; pwd
     let output = Command::new(&shell)
         .args(["-c", script])
         .env("USERPROFILE", &profile)
+        .env("USERNAME", "me")
         .env("TEMP", &temp)
         .env("ZACOSH_ROOT", &root)
         .env_remove("HOME")
@@ -290,7 +291,8 @@ cd 'C:\'; pwd
         "/home/me\n/home/me\n/tmp\ndata\nconf\n/\n/usr/bin/sh\n/usr/bin/cat\nfile\n/usr/bin/cat\n\
          in sh: /home/me\n/tmp\n{}\\x {}\\f.txt --out={}\\etc\\o /all\n/tmp/f.txt\n\
          /usr/bin\n/usr\n/home\n/c\n",
-        windows(&profile),
+        // 홈은 Windows의 사용자 폴더가 아니라 루트 폴더 안에 있다.
+        windows(&root.join("home/me")),
         windows(&temp),
         windows(&root),
     );
@@ -335,7 +337,7 @@ fn a_user_needs_sudo_to_change_the_system() {
 echo x > /etc/f; echo "rc=$?"; mkdir /opt/d; echo "rc=$?"; touch /usr/local/f; echo "rc=$?"; cp /tmp/none /etc/; : > ~/mine && rm ~/mine && echo home ok
 : > /tmp/t && cp /tmp/t /etc/t; echo "rc=$?"; mv /tmp/t /usr/t; echo "rc=$?"; ln -s /tmp/t /etc/l; echo "rc=$?"; rm /tmp/t
 sudo id; sudo whoami; sudo sh -c 'echo "$UID $EUID $HOME $USER $LOGNAME $SUDO_USER $SUDO_UID"; echo conf > /etc/f; mkdir /opt/d'
-cat /etc/f; ls -ld / /etc /etc/f /opt/d /tmp /root /home "/home/me dir" | awk '{print $1, $3, $4, $NF}'
+cat /etc/f; ls -ld / /etc /etc/f /opt/d /tmp /root /home /home/me | awk '{print $1, $3, $4, $NF}'
 stat -c '%U:%G %u %a %n' /etc/f /tmp ~; rm /etc/f; echo "rc=$?"; rmdir /opt/d; echo "rc=$?"; echo more >> /etc/f; echo "rc=$?"
 [ -w /etc/f ] || echo "not writable"; [ -r /etc/f ] && echo readable; [ -O /etc/f ] || echo "not mine"; [ -O ~ ] && echo mine
 sudo sh -c '[ -w /etc/f ] && echo "writable as root"; rm /etc/f; rmdir /opt/d; echo "rc=$?"'
@@ -364,9 +366,9 @@ env ZACOSH_EUID=1000 sudo id -u; sudo -s echo in a shell; chmod 644 /etc/group; 
          rc=1\nrc=1\nrc=1\nhome ok\nrc=1\nrc=1\nrc=1\n\
          uid=0(root) gid=0(root) groups=0(root)\nroot\n0 0 /root root root me 1000\nconf\n\
          dr-xr-xr-x root root /\ndrwxr-xr-x root root /etc\n-rw-r--r-- root root /etc/f\n\
-         drwxr-xr-x root root /home\ndrwx------ me me dir\ndrwxr-xr-x root root /opt/d\n\
+         drwxr-xr-x root root /home\ndrwx------ me me /home/me\ndrwxr-xr-x root root /opt/d\n\
          dr-xr-x--- root root /root\ndrwxrwxrwt root root /tmp\n\
-         root:root 0 644 /etc/f\nroot:root 0 1777 /tmp\nme:me 1000 700 /home/me dir\n\
+         root:root 0 644 /etc/f\nroot:root 0 1777 /tmp\nme:me 1000 700 /home/me\n\
          rc=1\nrc=1\nrc=1\nnot writable\nreadable\nnot mine\nmine\nwritable as root\nrc=0\n\
          rc=1\nrc=2\n/root\n/root\n/root\n1000\nroot\n0\nvalue\n/root\n\
          rc=0\nrc=0\nrc=1\n    (ALL) NOPASSWD: ALL\nrc=7\n0\n0\n1000\nrc=1\nrc=1\nrc=1\nrc=1\n\
@@ -524,7 +526,7 @@ stat -c '%A %U %G %n' /etc/passwd /tmp d; sudo chmod 700 /etc; ls /etc; cat /etc
          -rw-r--r-- root root /etc/passwd\n\
          drwxrwxrwt root root /tmp\n\
          drwxrwsr-x me wheel d\n\
-         group passwd shadow skel sudoers sudoers.d \n"
+         fstab group passwd shadow skel sudoers sudoers.d \n"
     );
     assert_eq!(
         text(&output.stderr).replace("\r\n", "\n"),
@@ -650,12 +652,12 @@ sudo sh -c 'echo "this is wrong" >> /etc/sudoers.d/bob'; sudo -n true; echo "rc=
          wheel:x:10:me,carol\n\
          uid=1001(bob) gid=1001(bob) groups=1001(bob)\n\
          carol : carol wheel\n\
-         total   7\n\
+         total   8\n\
          drwx------ bob bob .\n\
          drwxr-xr-x root root ..\n\
          -rw-r--r-- bob bob .bash_logout\n\
          -rw-r--r-- bob bob .bash_profile\n\
-         -rw-r--r-- bob bob .bashrc\n\
+         -rw-r--r-- bob bob .bashrc\n-rw-r--r-- bob bob .profile\n\
          rc=1\n\
          rc=9\n\
          rc=3\n\

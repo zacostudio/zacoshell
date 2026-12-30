@@ -145,9 +145,10 @@ fn status(code: u8) -> io::Result<ExitStatus> {
 /// 쉘을 쓰는 사람의 홈(Windows 프로필)인가. 이 폴더는 계정 도구가 옮기거나 지우지 않는다.
 fn is_profile(path: &str) -> bool {
     let mounts = vpath::mounts();
-    mounts
-        .own_home_path()
-        .is_some_and(|home| home.eq_ignore_ascii_case(path.trim_end_matches('/')))
+    !mounts.home.is_empty()
+        && mounts
+            .own_home_path()
+            .is_some_and(|home| home.eq_ignore_ascii_case(path.trim_end_matches('/')))
 }
 
 /// 디렉터리와 그 안의 것을 복사하고 모두 새 주인의 것으로 한다.

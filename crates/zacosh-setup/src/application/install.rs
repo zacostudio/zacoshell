@@ -104,11 +104,14 @@ pub(crate) fn install(
     }
     register(system, &places, &folder, &shell, version)?;
     if let Some(fragment) = &fragment {
-        match write_with_folders(
-            system,
-            fragment,
-            terminal::fragment(&shell.to_string_lossy()).as_bytes(),
-        ) {
+        let icon = fragment.with_file_name(terminal::ICON_NAME);
+        match write_with_folders(system, &icon, terminal::ICON).and_then(|()| {
+            write_with_folders(
+                system,
+                fragment,
+                terminal::fragment(&shell.to_string_lossy(), &icon.to_string_lossy()).as_bytes(),
+            )
+        }) {
             Ok(()) => system.say("Added the Windows Terminal profile."),
             Err(error) => system.say(&format!(
                 "warning: could not add the Windows Terminal profile: {error}"

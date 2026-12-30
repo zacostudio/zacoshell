@@ -7,9 +7,16 @@ use windows_sys::Win32::System::Console::GetConsoleProcessList;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::ProcessStatus::{
+    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+    PROCESS_MEMORY_COUNTERS,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+};
 use windows_sys::Win32::System::SystemInformation::{
-    ComputerNameDnsHostname, GetComputerNameExW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    ComputerNameDnsHostname, GetComputerNameExW, GetTickCount64, GlobalMemoryStatusEx,
+    MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -173,6 +180,248 @@ struct VersionInfo {
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn RtlGetVersion(info: *mut VersionInfo) -> i32;
+    fn NtQuerySystemInformation(
+        class: u32,
+        buffer: *mut core::ffi::c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
+/// 메모리가 지금 어떻게 쓰이고 있는가 (바이트).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MemoryUse {
+    /// 설치된 메모리와, 그 가운데 프로그램이 새로 쓸 수 있는 것.
+    pub total: u64,
+    pub available: u64,
+    /// 파일 캐시로 쓰이는 것.
+    pub cached: u64,
+    /// 잡아 둘 수 있는 한도(메모리와 페이지 파일의 합)와 지금 잡혀 있는 것.
+    pub commit_limit: u64,
+    pub committed: u64,
+    /// 페이지 파일의 크기와 그 가운데 쓰고 있는 것.
+    pub swap_total: u64,
+    pub swap_used: u64,
+}
+
+pub fn memory_use() -> MemoryUse {
+    // SAFETY: PERFORMANCE_INFORMATION은 정수로만 이루어져 0으로 채운 값이 유효하다.
+    let mut info: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    info.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: `info`는 적은 크기만큼 쓸 수 있는, 이 호출 동안 살아 있는 구조체다.
+    if unsafe { K32GetPerformanceInfo(&mut info, info.cb) } == 0 {
+        return MemoryUse::default();
+    }
+    let page = info.PageSize as u64;
+    // `SystemPageFileInformation`(18): 페이지 파일마다 다음 것까지의 거리, 크기, 쓰는 양(쪽 수)이 이어진다.
+    let (mut swap_total, mut swap_used) = (0u64, 0u64);
+    if let Some((buffer, length)) = system_information(18, 512) {
+        let mut at = 0usize;
+        while at + 16 <= length {
+            swap_total += field(&buffer, at + 4, 4) * page;
+            swap_used += field(&buffer, at + 8, 4) * page;
+            let next = field(&buffer, at, 4) as usize;
+            if next == 0 {
+                break;
+            }
+            at += next;
+        }
+    }
+    MemoryUse {
+        swap_total,
+        swap_used,
+        total: info.PhysicalTotal as u64 * page,
+        available: info.PhysicalAvailable as u64 * page,
+        cached: info.SystemCache as u64 * page,
+        commit_limit: info.CommitLimit as u64 * page,
+        committed: info.CommitTotal as u64 * page,
+    }
+}
+
+/// 컴퓨터가 켜진 뒤로 흐른 시간 (밀리초).
+pub fn up_time() -> u64 {
+    // SAFETY: 인자가 없고 실패하지 않는다.
+    unsafe { GetTickCount64() }
+}
+
+/// CPU 하나가 켜진 뒤로 쓴 시간 (100나노초).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessorTimes {
+    pub idle: u64,
+    /// 커널에서 쓴 시간. 쉰 시간은 넣지 않는다.
+    pub kernel: u64,
+    pub user: u64,
+}
+
+/// `NtQuerySystemInformation`이 채운 버퍼에서 `at`번째 바이트부터 `size`바이트의 수를 읽는다.
+/// 버퍼를 벗어나면 0이다.
+fn field(words: &[u64], at: usize, size: usize) -> u64 {
+    (0..size).fold(0, |value, index| {
+        let byte = at + index;
+        let part = words
+            .get(byte / 8)
+            .map_or(0, |word| (word >> (byte % 8 * 8)) & 0xff);
+        value | (part << (index * 8))
+    })
+}
+
+/// `STATUS_INFO_LENGTH_MISMATCH`: 버퍼가 작다.
+const TOO_SMALL: i32 = 0xC000_0004_u32 as i32;
+
+/// 시스템 정보 `class`를 8바이트 단위로 맞춘 버퍼에 받는다: (버퍼, 채워진 바이트 수).
+fn system_information(class: u32, mut words: usize) -> Option<(Vec<u64>, usize)> {
+    for _ in 0..8 {
+        let mut buffer = vec![0u64; words];
+        let mut returned = 0u32;
+        // SAFETY: `buffer`는 넘긴 바이트 수만큼 쓸 수 있고 `returned`는 쓰기 가능한 지역 변수다.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                class,
+                buffer.as_mut_ptr().cast(),
+                (words * 8) as u32,
+                &mut returned,
+            )
+        };
+        if status >= 0 {
+            return Some((buffer, (returned as usize).min(words * 8)));
+        }
+        if status != TOO_SMALL {
+            return None;
+        }
+        // 그 사이에 프로세스가 늘 수 있으므로 넉넉히 늘린다.
+        words = (returned as usize / 8 + 1).max(words) * 2;
+    }
+    None
+}
+
+/// CPU마다 쓴 시간. 알 수 없으면 비어 있다.
+pub fn processor_times() -> Vec<ProcessorTimes> {
+    // `SystemProcessorPerformanceInformation`(8): CPU마다 48바이트(쉰 시간, 커널, 사용자, …)다.
+    let Some((buffer, length)) = system_information(8, 6 * 256) else {
+        return Vec::new();
+    };
+    (0..length / 48)
+        .map(|index| {
+            let idle = field(&buffer, index * 48, 8);
+            ProcessorTimes {
+                idle,
+                // 커널 시간에는 쉰 시간이 들어 있다.
+                kernel: field(&buffer, index * 48 + 8, 8).saturating_sub(idle),
+                user: field(&buffer, index * 48 + 16, 8),
+            }
+        })
+        .collect()
+}
+
+/// 돌고 있는 프로세스 하나가 쓰는 것. 프로세스를 열지 않고 알 수 있는 것들이다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessUse {
+    pub id: u32,
+    pub parent: u32,
+    /// 실행 파일의 이름 (`notepad.exe`). 이름 없는 것(쉬는 프로세스)은 비어 있다.
+    pub name: String,
+    pub threads: u32,
+    /// 시작한 때 (1970년부터, 100나노초).
+    pub started: u64,
+    /// 쓴 CPU 시간 (100나노초).
+    pub user: u64,
+    pub kernel: u64,
+    /// 메모리에 올라 있는 크기와 주소 공간의 크기 (바이트).
+    pub resident: u64,
+    pub virtual_size: u64,
+    pub priority: i32,
+}
+
+/// 지금 돌고 있는 모든 프로세스. 알 수 없으면 비어 있다.
+pub fn process_use() -> Vec<ProcessUse> {
+    // `SystemProcessInformation`(5): 프로세스마다 `SYSTEM_PROCESS_INFORMATION`과 그 스레드들이 이어진다.
+    let Some((buffer, length)) = system_information(5, 1 << 16) else {
+        return Vec::new();
+    };
+    let base = buffer.as_ptr() as usize;
+    let mut found = Vec::new();
+    let mut at = 0usize;
+    while at + 0x100 <= length {
+        let next = field(&buffer, at, 4) as usize;
+        // 이름은 같은 버퍼 안의 UTF-16 글이다: 길이(바이트)는 0x38, 주소는 0x40에 있다.
+        let name_length = field(&buffer, at + 0x38, 2) as usize;
+        let name_at = (field(&buffer, at + 0x40, 8) as usize).wrapping_sub(base);
+        let name = if name_length > 0 && name_at.saturating_add(name_length) <= length {
+            let units: Vec<u16> = (0..name_length / 2)
+                .map(|index| field(&buffer, name_at + index * 2, 2) as u16)
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            String::new()
+        };
+        found.push(ProcessUse {
+            id: field(&buffer, at + 0x50, 8) as u32,
+            parent: field(&buffer, at + 0x58, 8) as u32,
+            name,
+            threads: field(&buffer, at + 0x04, 4) as u32,
+            started: field(&buffer, at + 0x20, 8).saturating_sub(EPOCH_GAP),
+            user: field(&buffer, at + 0x28, 8),
+            kernel: field(&buffer, at + 0x30, 8),
+            resident: field(&buffer, at + 0x90, 8),
+            virtual_size: field(&buffer, at + 0x78, 8),
+            priority: field(&buffer, at + 0x48, 4) as i32,
+        });
+        if next == 0 {
+            break;
+        }
+        at += next;
+    }
+    found
+}
+
+/// 첫 CPU의 이름(`Intel(R) Core(TM) …`)과 빠르기(MHz). 알 수 없으면 빈 글과 0이다.
+pub fn processor_model() -> (String, u32) {
+    let key: Vec<u16> = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let value = |name: &str| -> Vec<u16> { name.encode_utf16().chain([0]).collect() };
+    let mut text = [0u16; 128];
+    let mut size = size_of_val(&text) as u32;
+    let name = value("ProcessorNameString");
+    // SAFETY: 키와 이름은 0으로 끝나는 살아 있는 글이고, `text`는 `size`바이트만큼 쓸 수 있다.
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            text.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    let model = if code == 0 {
+        let units = &text[..(size as usize / 2).min(text.len())];
+        let end = units
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(units.len());
+        String::from_utf16_lossy(&units[..end]).trim().to_string()
+    } else {
+        String::new()
+    };
+    let mut speed = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let name = value("~MHz");
+    // SAFETY: 위와 같고, `speed`는 `size`바이트만큼 쓸 수 있는 지역 변수다.
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut speed).cast(),
+            &mut size,
+        )
+    };
+    (model, if code == 0 { speed } else { 0 })
 }
 
 /// Windows의 판: (큰 번호, 작은 번호, 빌드 번호). `GetVersionEx`와 달리 호환성 설정에 속지 않는다.
@@ -213,5 +462,38 @@ mod tests {
         assert!(!host_name().unwrap_or_default().is_empty());
         assert!(os_version().0 >= 10);
         assert!(total_memory() > 0);
+    }
+
+    #[test]
+    fn the_computer_reports_its_use() {
+        let memory = memory_use();
+        assert!(memory.total > 0 && memory.available > 0 && memory.available <= memory.total);
+        assert!(memory.commit_limit >= memory.total && memory.swap_used <= memory.swap_total);
+        assert!(up_time() > 0);
+        let processors = processor_times();
+        assert_eq!(
+            processors.len(),
+            std::thread::available_parallelism().map_or(1, usize::from)
+        );
+        assert!(processors.iter().all(|times| times.idle > 0));
+        let (model, speed) = processor_model();
+        assert!(!model.is_empty() && speed > 0);
+    }
+
+    #[test]
+    fn every_process_is_listed_with_its_use() {
+        let all = process_use();
+        let me = all
+            .iter()
+            .find(|process| process.id == std::process::id())
+            .expect("this process");
+        assert!(me.name.to_lowercase().ends_with(".exe"));
+        assert!(me.threads >= 1 && me.resident > 0 && me.virtual_size > me.resident);
+        assert!(me.started / 10_000_000 > 1_600_000_000);
+        assert!(all.iter().any(|process| process.id == me.parent));
+        // 프로세스를 여는 쪽과 같은 답이다.
+        let detail = process_detail(me.id).expect("details");
+        assert_eq!(detail.started, (me.started / 10_000_000) as i64);
+        assert!(all.len() > 10);
     }
 }

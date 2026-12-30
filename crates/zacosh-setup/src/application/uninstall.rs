@@ -79,6 +79,10 @@ pub(crate) fn uninstall(
         && system.exists(fragment)
     {
         remove(system, fragment, &mut left);
+        let icon = fragment.with_file_name(crate::domain::terminal::ICON_NAME);
+        if system.exists(&icon) {
+            remove(system, &icon, &mut left);
+        }
         if let Some(parent) = fragment.parent() {
             let _ = system.remove_empty_folder(parent);
         }

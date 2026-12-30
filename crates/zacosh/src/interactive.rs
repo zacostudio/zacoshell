@@ -127,6 +127,17 @@ pub fn run(mut session: Session) -> ExitStatus {
     terminal.enable_virtual_terminal();
     win32_terminal::accept_interrupts();
 
+    // 터미널과 시작 메뉴는 쉘을 Windows의 사용자 폴더에서 띄운다. 홈이 그곳이 아니면 홈에서 시작한다.
+    if let (Some(here), Ok(profile)) = (session.variable("PWD"), std::env::var("USERPROFILE")) {
+        let profile = zacosh_kernel::domain::vpath::mounts().to_virtual(&profile);
+        let elsewhere = session
+            .variable("HOME")
+            .is_some_and(|home| !home.is_empty() && !home.eq_ignore_ascii_case(&here));
+        if here.eq_ignore_ascii_case(&profile) && elsewhere {
+            let _ = session.feed("cd");
+        }
+    }
+
     if let Some(limit) = number(&session, "HISTSIZE") {
         HISTORY.lock().set_limit(limit);
     }

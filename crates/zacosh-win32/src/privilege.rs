@@ -44,7 +44,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE,
-    QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_NO_CONSOLE, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -278,9 +278,27 @@ pub fn system_libraries_only() {
 
 /// 이 프로세스를 띄운 사용자의 SID를 글자로 (`S-1-5-21-…`).
 pub fn user_sid() -> Option<String> {
+    // SAFETY: 인자가 없고, 언제나 유효한 의사 핸들을 준다.
+    token_user(unsafe { GetCurrentProcess() })
+}
+
+/// 프로세스 `id`를 띄운 사용자의 SID. 그 프로세스를 열 수 없으면(다른 사용자의 것) `None`이다.
+pub fn process_user_sid(id: u32) -> Option<String> {
+    // SAFETY: 인자는 값뿐이고 실패하면 널을 돌려준다.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: 호출이 성공했으므로 이 프로세스가 새로 소유한 유효한 핸들이다.
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    token_user(process.as_raw_handle())
+}
+
+/// 유효한 프로세스 핸들 `process`의 토큰에 적힌 사용자의 SID.
+fn token_user(process: HANDLE) -> Option<String> {
     let mut token: HANDLE = ptr::null_mut();
-    // SAFETY: `GetCurrentProcess`는 유효한 의사 핸들을 주고 `token`은 쓰기 가능한 지역 변수다.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+    // SAFETY: `process`는 부르는 쪽이 준 유효한 핸들이고 `token`은 쓰기 가능한 지역 변수다.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
         return None;
     }
     // SAFETY: 호출이 성공했으므로 이 프로세스가 새로 소유한 유효한 핸들이다.
@@ -539,6 +557,14 @@ pub fn owned_by_administrators(file: BorrowedHandle<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_process_belongs_to_the_user() {
+        assert_eq!(process_user_sid(std::process::id()), user_sid());
+        assert!(user_sid().is_some_and(|sid| is_sid(&sid)));
+        // 4번은 커널이다. 열 수 없거나, 열려도 다른 사용자(SYSTEM)의 것이다.
+        assert_ne!(process_user_sid(4), user_sid());
+    }
 
     #[test]
     fn sids_are_recognised_and_the_own_profile_is_found() {

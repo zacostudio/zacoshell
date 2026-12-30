@@ -103,6 +103,10 @@ pub struct Kernel {
     pub(crate) directory: String,
     /// 실행 파일의 경로 (`/proc/self/exe`).
     pub(crate) executable: String,
+    /// 프로그램이 정한 터미널 설정 (커널의 `termios` 36바이트 그대로).
+    pub(crate) terminal: [u8; 36],
+    /// 방금 알아본 컴퓨터의 상태와 그때 (`/proc`).
+    pub(crate) machine: Option<(u64, Arc<crate::domain::port::Machine>)>,
     /// `brk`로 늘리는 힙: 시작과 지금의 끝.
     pub(crate) heap: (u64, u64),
     /// 새 `mmap`은 이 주소 아래에 놓는다 (스택 아래).
@@ -210,6 +214,8 @@ impl Kernel {
             files,
             directory,
             executable: String::new(),
+            machine: None,
+            terminal: super::files::default_terminal(),
             heap: (0, 0),
             map_ceiling,
             process,
@@ -401,8 +407,18 @@ impl SystemCalls for Shared {
                 outcome = finish(&mut kernel);
             }
             if trace {
+                // 경로를 받는 시스템 콜은 그 경로도 적는다.
+                let path = match number {
+                    2 | 4 | 6 | 21 | 59 | 80 | 89 | 137 => Some(a[0]),
+                    257 | 262 | 267 | 269 | 332 | 439 => Some(a[1]),
+                    _ => None,
+                };
+                let path = path
+                    .and_then(|address| kernel.read_text(address).ok())
+                    .map(|path| format!(" {path:?}"))
+                    .unwrap_or_default();
                 eprintln!(
-                    "[linux {}] {number}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}) = {}",
+                    "[linux {}] {number}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}){path} = {}",
                     thread.id(),
                     a[0],
                     a[1],
@@ -580,12 +596,18 @@ impl Kernel {
             137 => {
                 let path = self.read_text(a[0])?;
                 let path = self.resolve(HERE, &path)?;
-                self.host.status(&path, true)?;
-                self.file_system(a[1])
+                self.status_of(&path, true)?;
+                self.file_system(&path, a[1])
             }
             138 => {
-                self.descriptor(a[0])?;
-                self.file_system(a[1])
+                let path = {
+                    let opened = self.descriptor(a[0])?.opened.clone();
+                    let opened = opened
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    opened.path.clone()
+                };
+                self.file_system(&path, a[1])
             }
             157 => self.process_control(a[0], a[1]),
             // setrlimit, sched_setaffinity: 받아 주기만 한다.
@@ -807,15 +829,29 @@ impl Kernel {
         }
     }
 
-    /// `statfs`: 파일 시스템의 크기. 넉넉한 ext4처럼 답한다.
-    fn file_system(&mut self, address: u64) -> Outcome {
+    /// `statfs`: `path`가 있는 파일 시스템의 크기. 종류는 ext4라고 답하고, 크기를 알 수 없으면 넉넉하다고 한다.
+    fn file_system(&mut self, path: &str, address: u64) -> Outcome {
         let mut bytes = [0u8; 120];
+        let (kind, total, free, available) = if super::procfs::covers(path) {
+            (0x9fa0, 0, 0, 0)
+        } else {
+            let space = path
+                .starts_with('/')
+                .then(|| self.host.space(path))
+                .flatten();
+            match space {
+                Some((total, free, available)) => {
+                    (0xEF53, total / 4096, free / 4096, available / 4096)
+                }
+                None => (0xEF53, 1 << 28, 1 << 27, 1 << 27),
+            }
+        };
         let fields: [(usize, u64); 8] = [
-            (0, 0xEF53),
+            (0, kind),
             (8, 4096),
-            (16, 1 << 28),
-            (24, 1 << 27),
-            (32, 1 << 27),
+            (16, total),
+            (24, free),
+            (32, available),
             (40, 1 << 24),
             (48, 1 << 23),
             (64, 255),

@@ -168,8 +168,7 @@ impl Accounts {
                 shell: "/bin/bash".to_string(),
             });
         }
-        // 쉘을 쓰는 사람의 홈은 언제나 Windows 프로필이다. 계정 파일에 다른 곳이 적혀 있어도 그렇다
-        // (Windows의 사용자 이름과 프로필 폴더의 이름은 다를 수 있다).
+        // 쉘을 쓰는 사람의 홈은 배치가 정한 곳이다. 계정 파일에 다른 곳이 적혀 있어도 그렇다.
         if let Some(home) = mounts.own_home_path()
             && let Some(own) = self.users.iter_mut().find(|user| user.id == USER)
         {

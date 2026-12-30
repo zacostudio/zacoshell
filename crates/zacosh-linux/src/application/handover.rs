@@ -136,6 +136,11 @@ impl Handover {
                     out.number(u64::from(*kind));
                     out.number(*state);
                 }
+                Passed::Made { path, position } => {
+                    out.number(6);
+                    out.text(path);
+                    out.number(*position);
+                }
                 Passed::Socket {
                     handle,
                     domain,
@@ -242,6 +247,10 @@ impl Handover {
                 4 => Passed::Device {
                     kind: input.number()? as u8,
                     state: input.number()?,
+                },
+                6 => Passed::Made {
+                    path: input.text()?,
+                    position: input.number()?,
                 },
                 5 => Passed::Socket {
                     handle: input.number()?,

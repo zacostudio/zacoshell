@@ -316,10 +316,60 @@ pub fn readable_now(handle: BorrowedHandle<'_>) -> bool {
             // 실패는 쓰는 쪽이 닫혔다는 뜻이다: 읽으면 바로 끝(0)을 본다.
             ok == 0 || available > 0
         }
-        FILE_TYPE_CHAR => {
+        FILE_TYPE_CHAR => console_readable(raw).unwrap_or_else(|| {
             // SAFETY: 기다리지 않고(0밀리초) 신호 상태만 본다.
             unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(raw, 0) == 0 }
-        }
+        }),
         _ => true,
+    }
+}
+
+/// 콘솔 입력이면, 읽을 글자가 와 있는가. 콘솔이 아니면 `None`이다.
+///
+/// 콘솔의 입력 줄에는 글자가 되지 않는 사건(창 크기가 바뀜, 초점이 옮겨짐, 키에서 손을 뗌)도 쌓인다.
+/// 그런 것만 있을 때 읽으면 글자가 올 때까지 멈추므로, 앞에 쌓인 그런 사건은 버리고 "아직 없다"고 답한다.
+fn console_readable(raw: std::os::windows::io::RawHandle) -> Option<bool> {
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, INPUT_RECORD, KEY_EVENT, PeekConsoleInputW, ReadConsoleInputW,
+    };
+    let mut mode = 0u32;
+    // SAFETY: `raw`는 부르는 쪽이 빌려 준 유효한 핸들이고 `mode`는 쓰기 가능한 지역 변수다.
+    if unsafe { GetConsoleMode(raw, &mut mode) } == 0 {
+        return None;
+    }
+    // SAFETY: INPUT_RECORD는 정수로만 이루어져 0으로 채운 값이 유효하다.
+    let mut records: [INPUT_RECORD; 64] = unsafe { std::mem::zeroed() };
+    loop {
+        let mut count = 0u32;
+        // SAFETY: `records`는 넘긴 개수만큼 쓸 수 있고 `count`는 쓰기 가능한 지역 변수다.
+        let ok = unsafe {
+            PeekConsoleInputW(raw, records.as_mut_ptr(), records.len() as u32, &mut count)
+        };
+        if ok == 0 {
+            return None;
+        }
+        if count == 0 {
+            return Some(false);
+        }
+        let types = records[..count as usize].iter().any(|record| {
+            if u32::from(record.EventType) != KEY_EVENT {
+                return false;
+            }
+            // SAFETY: 종류가 키 사건이므로 공용체의 이 갈래가 채워져 있다.
+            let key = unsafe { record.Event.KeyEvent };
+            // SAFETY: 글자 공용체는 어느 갈래로 읽어도 유효한 정수다.
+            let character = unsafe { key.uChar.UnicodeChar };
+            // Alt로 숫자를 눌러 넣은 글자는 Alt에서 손을 뗄 때 온다.
+            character != 0 && (key.bKeyDown != 0 || key.wVirtualKeyCode == 0x12)
+        });
+        if types {
+            return Some(true);
+        }
+        // 글자가 되지 않는 것들뿐이다. 꺼내 버리고 그 뒤를 다시 본다.
+        let mut taken = 0u32;
+        // SAFETY: 위와 같다. 방금 본 만큼만 꺼낸다.
+        if unsafe { ReadConsoleInputW(raw, records.as_mut_ptr(), count, &mut taken) } == 0 {
+            return Some(false);
+        }
     }
 }

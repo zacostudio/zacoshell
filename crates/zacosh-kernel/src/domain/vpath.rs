@@ -19,7 +19,8 @@ use std::sync::OnceLock;
 /// 빈 값은 그 뿌리가 없다는 뜻이다.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Mounts {
-    /// `/home`.
+    /// `/home`이 가리키는 Windows 폴더 (`C:/Users`). 루트 폴더가 있으면 비워 둔다: 그때 `/home`은 루트 폴더
+    /// 안에 있고, 쉘이 만드는 파일이 Windows의 사용자 폴더에 섞이지 않는다.
     pub home: String,
     /// `/tmp`.
     pub temp: String,
@@ -32,7 +33,7 @@ pub struct Mounts {
     pub tool_names: Vec<String>,
     /// 쉘을 쓰는 사람의 이름 (번호 1000인 사용자). 비어 있으면 `user`다.
     pub user: String,
-    /// 그 사람의 홈이 `/home` 아래에서 가진 이름. Windows 프로필 폴더의 이름이라 사용자 이름과 다를 수 있다.
+    /// 그 사람의 홈이 `/home` 아래에서 가진 이름.
     pub own_home: String,
 }
 
@@ -254,7 +255,24 @@ impl Mounts {
                 if rest == ["null"] {
                     return "NUL".to_string();
                 }
-                return path;
+                // `/dev` 자체와 그 안의 폴더(`/dev/shm`)는 루트 폴더 안에 있다. 그래야 거기로 옮겨 가서도
+                // 프로그램을 띄울 수 있다.
+                let device = rest.first().is_some_and(|name| {
+                    matches!(
+                        *name,
+                        "tty"
+                            | "stdin"
+                            | "stdout"
+                            | "stderr"
+                            | "zero"
+                            | "urandom"
+                            | "random"
+                            | "fd"
+                    )
+                });
+                if device || self.root.is_empty() {
+                    return path;
+                }
             }
             _ => {}
         }
@@ -433,6 +451,16 @@ impl Mounts {
             .map(|(name, value)| {
                 let value = if name.eq_ignore_ascii_case("PATH") {
                     self.list_to_windows(value)
+                } else if name == "HOME"
+                    && self.home.is_empty()
+                    && self.own_home_path().as_deref() == Some(value.trim_end_matches('/'))
+                    && let Some((_, profile)) = environment
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("USERPROFILE"))
+                {
+                    // 쉘의 홈은 루트 폴더 안에 있다. Windows 프로그램(git 등)은 자기 설정을 Windows의 사용자
+                    // 폴더에서 찾아야 하므로, 홈으로 그 폴더를 알려 준다.
+                    profile.replace('/', "\\")
                 } else if name == "HOME" || convert_values {
                     self.path_argument(value).unwrap_or_else(|| value.clone())
                 } else {
@@ -454,7 +482,7 @@ impl Mounts {
             // 드라이브는 그 아래의 이름까지 있어야 경로로 본다. `/c`는 `cmd /c`의 옵션일 수 있다.
             name if name.len() == 1 && name.as_bytes()[0].is_ascii_alphabetic() => more,
             "mnt" => more,
-            "home" => !self.home.is_empty(),
+            "home" | "root" => !self.home.is_empty() || !self.root.is_empty(),
             "tmp" => !self.temp.is_empty(),
             "bin" | "usr" => !self.tools.is_empty() && more,
             "etc" | "opt" | "var" => !self.root.is_empty(),

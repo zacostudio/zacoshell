@@ -319,10 +319,26 @@ impl ShellState {
                 state.passthrough.push((name, value));
             }
         }
-        if state.get("HOME").is_none()
-            && let Some(profile) = state.get("USERPROFILE")
+        // 홈: 루트 폴더가 있으면 그 안의 `/home/<이름>`이다. 물려받은 `HOME`이 없거나 Windows의 사용자 폴더를
+        // 가리킬 때 그렇게 정한다 (다른 곳을 가리키면 일부러 정한 것이므로 그대로 둔다).
+        let mounts = vpath::mounts();
+        let profile = state
+            .get("USERPROFILE")
+            .map(|profile| path::resolve(&state.directory, profile));
+        let own = mounts
+            .own_home_path()
+            .filter(|_| mounts.home.is_empty() && !mounts.root.is_empty());
+        let inherited = state
+            .get("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| path::resolve(&state.directory, home));
+        let at_profile = match (&inherited, &profile) {
+            (Some(home), Some(profile)) => home.eq_ignore_ascii_case(profile),
+            _ => false,
+        };
+        if (inherited.is_none() || at_profile)
+            && let Some(home) = own.or(profile)
         {
-            let home = path::resolve(&state.directory, profile);
             state.insert_exported("HOME", home);
         }
         // Windows 꼴로 물려받은 경로는 가상 경로로 바꾼다.
@@ -344,6 +360,13 @@ impl ShellState {
             .unwrap_or(0)
             .saturating_add(1);
         state.insert_exported("SHLVL", level.to_string());
+        // 터미널의 종류. Windows는 알려 주지 않는다. Windows의 콘솔과 터미널은 xterm의 제어 순서와
+        // 256색, 24비트 색을 알아듣는다. 정해 두지 않으면 프로그램들이 색을 쓰지 않거나 시작하지 못한다.
+        for (name, value) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")] {
+            if state.get(name).is_none_or(str::is_empty) {
+                state.insert_exported(name, value.to_string());
+            }
+        }
         // 스크립트가 쉘과 운영 체제를 알아보는 변수들. 값을 정한 이유는 계획 문서에 있다.
         let host = state.get("COMPUTERNAME").unwrap_or("localhost").to_string();
         for (name, value) in [

@@ -8,9 +8,10 @@ use zacosh_kernel::domain::permission;
 use super::devices::Device;
 use super::kernel::{Descriptor, FileLocks, Kernel, Opened, Outcome};
 use super::process::Watch;
+use super::procfs::{self, Node};
 use super::signals::{Info, SIGPIPE, Woke};
 use crate::domain::errno::Errno;
-use crate::domain::port::{Kind, Open, Status, Whence};
+use crate::domain::port::{File, Kind, Open, Status, Whence};
 
 /// `AT_FDCWD`.
 const HERE: u64 = -100i64 as u64;
@@ -26,6 +27,25 @@ const FLOCK_AT: u64 = 1 << 62;
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// `.`과 `..`, 겹친 `/`를 정리한 절대 경로.
+/// `termios`의 `c_lflag` 비트: Ctrl+C를 신호로, 줄 단위 입력, 메아리.
+const ISIG: u32 = 0x1;
+const ICANON: u32 = 0x2;
+const ECHO: u32 = 0x8;
+
+/// 보통의 터미널 설정 (`stty sane`): 줄 단위 입력과 메아리가 켜져 있다.
+pub(crate) fn default_terminal() -> [u8; 36] {
+    let mut bytes = [0u8; 36];
+    bytes[0..4].copy_from_slice(&0x6d02u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&0x5u32.to_le_bytes());
+    bytes[8..12].copy_from_slice(&0xbfu32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&0x8a3bu32.to_le_bytes());
+    // 특수 글자들: Ctrl+C, Ctrl+\, 지우기, Ctrl+U, Ctrl+D, 그리고 한 글자씩 읽기(VMIN).
+    for (index, value) in [(0, 3), (1, 0x1c), (2, 0x7f), (3, 0x15), (4, 4), (6, 1)] {
+        bytes[17 + index] = value;
+    }
+    bytes
+}
+
 pub(crate) fn normalize(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
@@ -170,23 +190,40 @@ impl Kernel {
         Ok(normalize(&format!("{base}/{path}")))
     }
 
-    fn status_of(&mut self, path: &str, follow: bool) -> Result<Status, Errno> {
+    pub(crate) fn status_of(&mut self, path: &str, follow: bool) -> Result<Status, Errno> {
         if Device::at(path, || 0).is_some() {
             return Ok(Device::status());
         }
-        if path == "/proc/self/exe" && !follow {
-            return Ok(Status {
-                kind: Kind::Link,
-                permissions: 0o777,
-                ..Device::status()
-            });
+        if procfs::covers(path) {
+            return match self.made(path)? {
+                Node::Link(target) if follow => {
+                    if procfs::covers(&target) {
+                        self.status_of(&target, true)
+                    } else {
+                        self.host.status(&target, true)
+                    }
+                }
+                Node::Link(_) => Ok(procfs::status(Kind::Link)),
+                Node::Directory(_) => Ok(procfs::status(Kind::Directory)),
+                Node::Text(_) => Ok(procfs::status(Kind::Regular)),
+            };
         }
-        let path = if path == "/proc/self/exe" {
-            self.executable.clone()
-        } else {
-            path.to_string()
-        };
-        self.host.status(&path, follow)
+        self.host.status(path, follow)
+    }
+
+    /// `/proc` 안의 링크를 끝까지 따라간 경로. 그 밖의 경로는 그대로다.
+    fn through_made(&mut self, path: String) -> Result<String, Errno> {
+        let mut path = path;
+        for _ in 0..8 {
+            if !procfs::covers(&path) {
+                break;
+            }
+            match self.made(&path)? {
+                Node::Link(target) => path = target,
+                _ => break,
+            }
+        }
+        Ok(path)
     }
 
     pub(crate) fn open(
@@ -198,6 +235,7 @@ impl Kernel {
     ) -> Outcome {
         let path = self.read_text(path)?;
         let path = self.resolve(directory, &path)?;
+        let path = self.through_made(path)?;
         let options = Open {
             read: flags & 3 != 1,
             write: flags & 3 != 0,
@@ -214,7 +252,11 @@ impl Kernel {
         };
         let device = Device::at(&path, || seed);
         let mut made = false;
-        if device.is_none() && !path.starts_with("/proc/") {
+        let synthetic = procfs::covers(&path);
+        if synthetic && (options.write || options.create || options.truncate) {
+            return Err(Errno::EACCES);
+        }
+        if device.is_none() && !synthetic {
             let exists = self.host.status(&path, true).is_ok();
             let allowed = if exists {
                 (!options.read || self.may(Wish::Read, &path))
@@ -229,11 +271,14 @@ impl Kernel {
             }
             made = !exists && options.create;
         }
-        let file = match device {
+        let file: Box<dyn File + Send> = match device {
             Some(device) => Box::new(device),
-            None if path == "/proc/self/exe" => {
-                let executable = self.executable.clone();
-                self.host.open(&executable, options, 0)?
+            None if synthetic => {
+                let mut file = self.open_made(&path, 0)?;
+                if options.directory && file.status()?.kind != Kind::Directory {
+                    return Err(Errno::ENOTDIR);
+                }
+                Box::new(file)
             }
             None => self
                 .host
@@ -610,11 +655,47 @@ impl Kernel {
             {
                 return Err(Errno::EAGAIN);
             }
+            // 줄 단위가 아닌 터미널에서 "한 글자도 기다리지 않는다"(VMIN 0)고 해 두었으면, 온 것이 없을 때
+            // VTIME(10분의 1초)만큼만 기다리고 0을 돌려준다.
+            let local = u32::from_le_bytes([
+                self.terminal[12],
+                self.terminal[13],
+                self.terminal[14],
+                self.terminal[15],
+            ]);
+            let limit = (local & ICANON == 0 && self.terminal[17 + 6] == 0)
+                .then(|| std::time::Duration::from_millis(u64::from(self.terminal[17 + 5]) * 100));
+            let limit = match opened.try_lock() {
+                Ok(mut file) if file.file.is_terminal() => {
+                    if limit == Some(std::time::Duration::ZERO) && !file.file.ready().read {
+                        return Ok(0);
+                    }
+                    limit
+                }
+                _ => None,
+            };
             // 터미널이나 파이프에서 읽기: 올 때까지 멈춰 있는 동안 다른 스레드를 막지 않는다.
             let length = (length as usize).min(CHUNK);
             let wake = Arc::clone(&self.current);
             return self.block(Box::new(move || {
                 let mut buffer = vec![0; length];
+                if let Some(limit) = limit {
+                    let until = std::time::Instant::now() + limit;
+                    let ready = || {
+                        opened
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .file
+                            .ready()
+                            .read
+                    };
+                    while !ready() {
+                        if std::time::Instant::now() >= until {
+                            return Box::new(|_: &mut Kernel| Ok(0));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
                 // 신호가 오면 이 읽기를 그만두게 한다. 그러면 읽은 것 없이 끝난다.
                 let result = wake
                     .io(|| {
@@ -904,7 +985,11 @@ impl Kernel {
 
     /// 파일의 주인과 그룹을 정하고 권한을 입힌다: 파일에 적힌 것, 없으면 경로로 정한 것.
     /// 경로가 없는 것(파이프, 소켓)은 지금 사용자의 것이다.
-    fn owned(&self, mut status: Status, path: &str) -> (Status, Owner) {
+    fn owned(&mut self, mut status: Status, path: &str) -> (Status, Owner) {
+        if procfs::covers(path) && status.device == procfs::status(Kind::Regular).device {
+            let user = self.made_owner(path);
+            return (status, (user, user));
+        }
         if !path.starts_with('/') {
             let who = self.who();
             return (status, (who.user, who.group));
@@ -958,7 +1043,10 @@ impl Kernel {
         }
         let path = self.resolve(directory, &text)?;
         // 지나갈 수 없는 디렉터리 안의 것은 있는지도 알 수 없다.
-        if self.user != account::ROOT && permission::world().reach(&self.who(), &path).is_err() {
+        if !procfs::covers(&path)
+            && self.user != account::ROOT
+            && permission::world().reach(&self.who(), &path).is_err()
+        {
             return Err(Errno::EACCES);
         }
         let status = self.status_of(&path, flags & 0x100 == 0)?;
@@ -1049,6 +1137,14 @@ impl Kernel {
         let path = self.read_text(path)?;
         let path = self.resolve(directory, &path)?;
         self.status_of(&path, true)?;
+        if procfs::covers(&path) {
+            // 읽기만 하는 곳이다.
+            return if mode & 2 != 0 {
+                Err(Errno::EACCES)
+            } else {
+                Ok(0)
+            };
+        }
         // 실행 권한은 파일에 권한이 적혀 있을 때만 따진다. 적히지 않은 파일은 Windows처럼 실행할 수 있다고 본다.
         let exact = permission::world()
             .facts(&path)
@@ -1138,8 +1234,11 @@ impl Kernel {
     ) -> Outcome {
         let path = self.read_text(path)?;
         let path = self.resolve(directory, &path)?;
-        let target = if path == "/proc/self/exe" {
-            self.executable.clone()
+        let target = if procfs::covers(&path) {
+            match self.made(&path)? {
+                Node::Link(target) => target,
+                _ => return Err(Errno::EINVAL),
+            }
         } else {
             self.host.read_link(&path)?
         };
@@ -1244,7 +1343,8 @@ impl Kernel {
     pub(crate) fn change_directory(&mut self, path: u64) -> Outcome {
         let path = self.read_text(path)?;
         let path = self.resolve(HERE, &path)?;
-        if self.host.status(&path, true)?.kind != Kind::Directory {
+        let path = self.through_made(path)?;
+        if self.status_of(&path, true)?.kind != Kind::Directory {
             return Err(Errno::ENOTDIR);
         }
         self.directory = path;
@@ -1329,22 +1429,45 @@ impl Kernel {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (opened.file.is_terminal(), opened.file.terminal_size())
         };
+        let style = opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .file
+            .terminal_style();
         if !terminal {
             return Err(Errno::ENOTTY);
         }
         match request {
-            // TCGETS: 보통의 터미널 설정.
+            // TCGETS: 프로그램이 정해 둔 설정. 입력을 받는 방식은 터미널의 지금 상태를 따른다
+            // (다른 프로그램이 바꿔 두었을 수 있다).
             0x5401 => {
-                let mut bytes = [0u8; 36];
-                bytes[0..4].copy_from_slice(&0x6d02u32.to_le_bytes());
-                bytes[4..8].copy_from_slice(&0x5u32.to_le_bytes());
-                bytes[8..12].copy_from_slice(&0xbfu32.to_le_bytes());
-                bytes[12..16].copy_from_slice(&0x8a3bu32.to_le_bytes());
+                let mut bytes = self.terminal;
+                if let Some((line, echo, signals)) = style {
+                    let mut local =
+                        u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+                    for (bit, on) in [(ISIG, signals), (ICANON, line), (ECHO, echo && line)] {
+                        local = local & !bit | if on { bit } else { 0 };
+                    }
+                    bytes[12..16].copy_from_slice(&local.to_le_bytes());
+                }
                 self.write_bytes(address, &bytes)?;
                 Ok(0)
             }
             // TCSETS, TCSETSW, TCSETSF
-            0x5402..=0x5404 => Ok(0),
+            0x5402..=0x5404 => {
+                let bytes: [u8; 36] = self
+                    .read_bytes(address, 36)?
+                    .try_into()
+                    .map_err(|_| Errno::EFAULT)?;
+                self.terminal = bytes;
+                let local = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+                opened
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .file
+                    .set_terminal_style(local & ICANON != 0, local & ECHO != 0, local & ISIG != 0);
+                Ok(0)
+            }
             // TIOCGPGRP
             0x540F => {
                 self.write_bytes(address, &self.process.to_le_bytes())?;

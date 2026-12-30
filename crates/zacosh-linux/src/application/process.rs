@@ -415,6 +415,9 @@ impl Kernel {
             .map(|passed| {
                 let file: Box<dyn File + Send> = match &passed.passed {
                     Passed::Device { kind, state } => Box::new(Device::revive(*kind, *state)?),
+                    Passed::Made { path, position } => {
+                        Box::new(self.open_made(path, *position).ok()?)
+                    }
                     socket @ Passed::Socket { .. } => {
                         let socket = self.host.adopt_socket(socket).ok()?;
                         let opened = super::sockets::opened(&socket, passed.flags);

@@ -206,6 +206,11 @@ pub enum Passed {
         kind: u8,
         state: u64,
     },
+    /// 번역 계층이 만들어 보여 주는 파일 (`/proc/meminfo` 등)과 읽던 자리. 자식은 새로 만들어 연다.
+    Made {
+        path: String,
+        position: u64,
+    },
     /// 소켓. `domain`, `kind`, `protocol`은 Linux의 번호다.
     Socket {
         handle: u64,
@@ -343,6 +348,52 @@ pub enum Outside {
     HangUp,
 }
 
+/// 돌고 있는 프로세스 하나 (`/proc/<번호>`). 시간은 100분의 1초, 크기는 바이트다.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Running {
+    pub id: u32,
+    pub parent: u32,
+    /// 실행 파일의 이름.
+    pub name: String,
+    /// 실행 파일의 경로 (Linux식). 모르면 이름이다.
+    pub command: String,
+    pub threads: u32,
+    /// 누구의 것인가 (Linux의 사용자 번호).
+    pub user: u32,
+    /// 컴퓨터가 켜지고 얼마 뒤에 시작했는가.
+    pub started: u64,
+    pub user_time: u64,
+    pub kernel_time: u64,
+    pub resident: u64,
+    pub size: u64,
+}
+
+/// 컴퓨터가 지금 어떻게 쓰이고 있는가 (`/proc`에 보여 줄 것). 크기는 바이트다.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Machine {
+    pub memory_total: u64,
+    pub memory_available: u64,
+    pub memory_cached: u64,
+    pub swap_total: u64,
+    pub swap_free: u64,
+    /// 켜진 뒤로 흐른 시간 (100분의 1초).
+    pub up: u64,
+    /// CPU마다 쓴 시간: (사용자, 커널, 쉼). 100분의 1초다.
+    pub processors: Vec<(u64, u64, u64)>,
+    /// CPU의 이름과 빠르기(MHz).
+    pub model: String,
+    pub speed: u32,
+    pub processes: Vec<Running>,
+}
+
+/// 붙어 있는 파일 시스템 하나 (`/proc/mounts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    pub device: String,
+    pub point: String,
+    pub kind: String,
+}
+
 /// 디렉터리의 한 항목.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -381,6 +432,12 @@ pub trait File {
     }
     /// 터미널이면 (줄 수, 칸 수).
     fn terminal_size(&self) -> Option<(u16, u16)>;
+    /// 터미널이면 입력을 받는 방식: (줄 단위로 받는가, 메아리를 보여 주는가, Ctrl+C를 신호로 받는가).
+    fn terminal_style(&self) -> Option<(bool, bool, bool)> {
+        None
+    }
+    /// 터미널이 입력을 받는 방식을 바꾼다. 터미널이 아니면 아무 일도 하지 않는다.
+    fn set_terminal_style(&mut self, _line: bool, _echo: bool, _signals: bool) {}
     /// 디렉터리면 그 안의 항목들 (`.`과 `..` 포함).
     fn entries(&mut self) -> Result<Vec<Entry>, Errno>;
     fn truncate(&mut self, length: u64) -> Result<(), Errno>;
@@ -485,6 +542,18 @@ pub trait Host {
     }
     /// 소켓을 기다리는 길.
     fn waiter(&self) -> Option<std::sync::Arc<dyn Waiter>> {
+        None
+    }
+    /// 컴퓨터의 지금 상태. 알 수 없는 것은 0이거나 비어 있다.
+    fn machine(&mut self) -> Machine {
+        Machine::default()
+    }
+    /// 붙어 있는 파일 시스템들.
+    fn mounts(&mut self) -> Vec<Mount> {
+        Vec::new()
+    }
+    /// `path`가 있는 파일 시스템의 크기: (전체, 빈 것, 이 사용자가 쓸 수 있는 것). 바이트다.
+    fn space(&mut self, _path: &str) -> Option<(u64, u64, u64)> {
         None
     }
     /// Linux식 경로가 가리키는 파일이 있는가, 있다면 무엇으로 시작하는가 (앞의 몇 바이트).

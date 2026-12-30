@@ -12,12 +12,13 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Console::{
     CONSOLE_READCONSOLE_CONTROL, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
-    ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-    ENABLE_WINDOW_INPUT, ENABLE_WRAP_AT_EOL_OUTPUT, GetConsoleCP, GetConsoleMode,
-    GetConsoleOutputCP, GetConsoleProcessList, GetConsoleScreenBufferInfo, GetConsoleWindow,
-    INPUT_RECORD, KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED,
-    RIGHT_CTRL_PRESSED, ReadConsoleInputW, ReadConsoleW, SHIFT_PRESSED, SetConsoleCP,
-    SetConsoleMode, SetConsoleOutputCP, WINDOW_BUFFER_SIZE_EVENT, WriteConsoleW,
+    ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT, ENABLE_WRAP_AT_EOL_OUTPUT,
+    GetConsoleCP, GetConsoleMode, GetConsoleOutputCP, GetConsoleProcessList,
+    GetConsoleScreenBufferInfo, GetConsoleWindow, INPUT_RECORD, KEY_EVENT, LEFT_ALT_PRESSED,
+    LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW, ReadConsoleW,
+    SHIFT_PRESSED, SetConsoleCP, SetConsoleMode, SetConsoleOutputCP, WINDOW_BUFFER_SIZE_EVENT,
+    WriteConsoleW,
 };
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -286,6 +287,50 @@ impl Console {
     pub fn restore(&self, saved: SavedModes) -> Result<(), Win32Error> {
         Self::set_mode(self.input.as_raw_handle(), saved.input)?;
         Self::set_mode(self.output.as_raw_handle(), saved.output)
+    }
+
+    /// 입력을 받는 방식: (줄 단위로 받는가, 친 것을 메아리로 보여 주는가, Ctrl+C를 신호로 받는가).
+    pub fn input_style(&self) -> Result<(bool, bool, bool), Win32Error> {
+        let mode = Self::mode(self.input.as_raw_handle())?;
+        Ok((
+            mode & ENABLE_LINE_INPUT != 0,
+            mode & ENABLE_ECHO_INPUT != 0,
+            mode & ENABLE_PROCESSED_INPUT != 0,
+        ))
+    }
+
+    /// 입력을 받는 방식을 바꾸고 바꾸기 전의 모드를 돌려준다 ([`Console::set_input_mode`]로 되돌린다).
+    /// 줄 단위가 아니면 화살표 같은 키가 가상 터미널 순서(`ESC [ A`)로 온다. 유닉스의 터미널이 그렇다.
+    pub fn set_input_style(
+        &self,
+        line: bool,
+        echo: bool,
+        signals: bool,
+    ) -> Result<u32, Win32Error> {
+        let saved = Self::mode(self.input.as_raw_handle())?;
+        let mut mode = saved
+            & !(ENABLE_LINE_INPUT
+                | ENABLE_ECHO_INPUT
+                | ENABLE_PROCESSED_INPUT
+                | ENABLE_VIRTUAL_TERMINAL_INPUT);
+        if line {
+            mode |= ENABLE_LINE_INPUT;
+            // 메아리는 줄 단위 입력에서만 켤 수 있다.
+            if echo {
+                mode |= ENABLE_ECHO_INPUT;
+            }
+        } else {
+            mode |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+        }
+        if signals {
+            mode |= ENABLE_PROCESSED_INPUT;
+        }
+        Self::set_mode(self.input.as_raw_handle(), mode)?;
+        Ok(saved)
+    }
+
+    pub fn set_input_mode(&self, mode: u32) -> Result<(), Win32Error> {
+        Self::set_mode(self.input.as_raw_handle(), mode)
     }
 
     /// 출력이 가상 터미널 순서를 해석하게만 한다 (명령의 색 출력 등). 입력 모드는 건드리지 않는다.

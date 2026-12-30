@@ -156,7 +156,7 @@ pub fn install_mounts() {
         }
     };
     let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    let home = variable("USERPROFILE")
+    let profiles = variable("USERPROFILE")
         .and_then(|profile| Some(plain(Path::new(&profile).parent()?)))
         .unwrap_or_default();
     // 환경 변수가 없으면 Windows는 엉뚱한 폴더(Windows 폴더)를 임시 폴더로 준다. 그때는 `/tmp`를 잇지 않는다.
@@ -172,7 +172,7 @@ pub fn install_mounts() {
         .map(|name| name.to_string_lossy().replace(' ', "_"))
         .filter(|name| !name.is_empty() && !name.contains([':', '\n']))
         .unwrap_or_else(|| "user".to_string());
-    let own_home = variable("USERPROFILE")
+    let profile_name = variable("USERPROFILE")
         .and_then(|profile| {
             let name = Path::new(&profile).file_name()?;
             Some(name.to_string_lossy().into_owned())
@@ -212,7 +212,7 @@ pub fn install_mounts() {
                 }
             }
             // `root`의 홈과 `/var/tmp`. 전에 만든 루트 폴더에는 없을 수 있다.
-            for name in ["root", "var/tmp"] {
+            for name in ["dev", "root", "var/tmp"] {
                 if root.join("var").is_dir() && !root.join(name).is_dir() {
                     let _ = std::fs::create_dir_all(root.join(name));
                 }
@@ -240,7 +240,7 @@ pub fn install_mounts() {
                 ensure(
                     "etc/passwd",
                     "root:x:0:0:root:/root:/bin/bash\n",
-                    format!("{name}:x:1000:1000:{name}:/home/{own_home}:/bin/bash\n"),
+                    format!("{name}:x:1000:1000:{name}:/home/{name}:/bin/bash\n"),
                 );
                 ensure("etc/group", "root:x:0:\n", format!("{name}:x:1000:\n"));
                 // 사용자는 `wheel`에 든다 (`sudo`를 쓸 수 있는 그룹).
@@ -292,6 +292,31 @@ pub fn install_mounts() {
                     }
                     let _ = std::fs::write(&shadow, text + &added);
                 }
+                // 붙어 있는 파일 시스템의 목록. 디스크를 보여 주는 Linux 프로그램(`btop` 등)이 읽는다.
+                let fstab = root.join("etc/fstab");
+                if !fstab.exists() {
+                    let letter = |path: &Path| {
+                        path.to_string_lossy()
+                            .trim_start_matches(r"\\?\")
+                            .chars()
+                            .next()
+                            .filter(char::is_ascii_alphabetic)
+                            .map(|letter| letter.to_ascii_uppercase())
+                    };
+                    let mut text = String::from("# /etc/fstab\n");
+                    if let Some(letter) = letter(root) {
+                        text.push_str(&format!("{letter}: / ntfs defaults 0 0\n"));
+                    }
+                    for drive in
+                        ('C'..='Z').filter(|drive| Path::new(&format!("{drive}:/")).is_dir())
+                    {
+                        text.push_str(&format!(
+                            "{drive}: /{} ntfs defaults 0 0\n",
+                            drive.to_ascii_lowercase()
+                        ));
+                    }
+                    let _ = std::fs::write(&fstab, text);
+                }
                 // `sudo`의 규칙. RHEL이 까는 것과 같은 내용이다.
                 let sudoers = root.join("etc/sudoers");
                 if !sudoers.exists() {
@@ -314,6 +339,59 @@ pub fn install_mounts() {
         })
         .map(|root| plain(&root))
         .unwrap_or_default();
+    // 쉘을 쓰는 사람의 이름은 계정 파일에 적힌 것이 맞다 (환경이 달라져도 그대로다).
+    let own_home = if root.is_empty() {
+        profile_name
+    } else {
+        let passwd = Path::new(&root).join("etc/passwd");
+        let text = std::fs::read_to_string(&passwd).unwrap_or_default();
+        let name = text
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split(':');
+                let found = fields.next()?;
+                (fields.nth(1) == Some("1000")).then(|| found.to_string())
+            })
+            .unwrap_or_else(|| user.clone());
+        // 홈은 루트 폴더 안의 `/home/<이름>`이다. 전에 만든 계정 파일에는 Windows의 사용자 폴더가 적혀 있을 수
+        // 있다. Linux 프로그램이 그 파일을 읽으므로 고쳐 둔다.
+        let wanted = format!("/home/{name}");
+        let fixed: Vec<String> = text
+            .lines()
+            .map(|line| {
+                let mut fields: Vec<&str> = line.split(':').collect();
+                if fields.len() >= 7 && fields[2] == "1000" && fields[5] != wanted {
+                    fields[5] = &wanted;
+                    fields.join(":")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        if !text.is_empty() && fixed.iter().map(String::as_str).ne(text.lines()) {
+            let _ = std::fs::write(&passwd, fixed.join("\n") + "\n");
+        }
+        // 두 홈(`/root`와 자기 홈)에 시작 파일이 하나도 없으면 `/etc/skel`의 것을 넣어 준다.
+        for home in [
+            Path::new(&root).join("root"),
+            Path::new(&root).join("home").join(&name),
+        ] {
+            let _ = std::fs::create_dir_all(&home);
+            let has = |file: &str| home.join(file).exists();
+            if home.is_dir() && !has(".bashrc") && !has(".bash_profile") && !has(".profile") {
+                for (file, text) in SKELETON {
+                    let _ = std::fs::write(home.join(file), text);
+                }
+            }
+        }
+        name
+    };
+    // 루트 폴더가 있으면 `/home`은 그 안에 있다. 없을 때만 Windows의 사용자 폴더들(`C:/Users`)이다.
+    let home = if root.is_empty() {
+        profiles
+    } else {
+        String::new()
+    };
     vpath::install(Mounts {
         home,
         temp,
@@ -334,6 +412,10 @@ pub fn install_mounts() {
 /// `/etc/skel`에 까는 파일들. RHEL의 `bash` 패키지가 까는 것과 같다.
 const SKELETON: &[(&str, &str)] = &[
     (".bash_logout", "# ~/.bash_logout\n\n"),
+    (
+        ".profile",
+        "# ~/.profile\n\n# Read by login shells that are not bash, and by bash when there is no\n# ~/.bash_profile.\n\nif [ -n \"$BASH_VERSION\" ] && [ -f \"$HOME/.bashrc\" ]; then\n\t. \"$HOME/.bashrc\"\nfi\n",
+    ),
     (
         ".bash_profile",
         "# .bash_profile\n\n# Get the aliases and functions\nif [ -f ~/.bashrc ]; then\n\t. ~/.bashrc\nfi\n\n# User specific environment and startup programs\n",

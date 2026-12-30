@@ -22,12 +22,18 @@ fn quoted(text: &str) -> String {
     out
 }
 
-/// `shell`(설치한 `zacosh.exe`의 경로)을 띄우는 프로필 하나가 든 조각 파일의 내용.
-pub fn fragment(shell: &str) -> String {
+/// 프로필 목록에 보이는 아이콘. 실행 파일에 든 것과 같다. 조각 파일 옆에 [`ICON_NAME`]으로 놓는다.
+pub const ICON: &[u8] = include_bytes!("../../../zacosh/zacosh.ico");
+pub const ICON_NAME: &str = "zacosh.ico";
+
+/// `shell`(설치한 `zacosh.exe`의 경로)을 띄우는 프로필 하나가 든 조각 파일의 내용. `icon`은 아이콘 파일의
+/// 경로다.
+pub fn fragment(shell: &str, icon: &str) -> String {
     format!(
-        "{{\n  \"profiles\": [\n    {{\n      \"guid\": {},\n      \"name\": \"ZacoShell\",\n      \"commandline\": {},\n      \"startingDirectory\": \"%USERPROFILE%\"\n    }}\n  ]\n}}\n",
+        "{{\n  \"profiles\": [\n    {{\n      \"guid\": {},\n      \"name\": \"ZacoShell\",\n      \"commandline\": {},\n      \"icon\": {},\n      \"startingDirectory\": \"%USERPROFILE%\"\n    }}\n  ]\n}}\n",
         quoted(PROFILE),
         quoted(&format!("\"{shell}\"")),
+        quoted(icon),
     )
 }
 
@@ -37,7 +43,9 @@ mod tests {
 
     #[test]
     fn the_path_is_escaped() {
-        let text = fragment("C:\\Users\\한 글\\zacosh.exe");
+        let text = fragment("C:\\Users\\한 글\\zacosh.exe", "C:\\x\\zacosh.ico");
+        assert!(text.contains(r#""icon": "C:\\x\\zacosh.ico","#), "{text}");
+        assert!(ICON.starts_with(&[0, 0, 1, 0]));
         assert!(
             text.contains(r#""commandline": "\"C:\\Users\\한 글\\zacosh.exe\"","#),
             "{text}"

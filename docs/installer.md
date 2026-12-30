@@ -14,6 +14,8 @@ It does what `cargo dist` does (`build/zacosh.exe`, `build/bin/`) and creates th
 
 The setup file is a copy of `zacosh.exe` under a different name. When `zacosh.exe` has `setup` in its own name, it runs as the setup program instead of the shell. The only thing to install is `zacosh.exe` (the tool names are hard links to the same file), and `zacosh.exe` can do that job itself, so no separate bundling or compression tool is needed. It still recognizes itself when a download changes the name to something like `zacosh-0.1.0-setup (1).exe`.
 
+On GitHub, pushing a tag such as `v0.1.9` makes the workflow (`.github/workflows/release.yml`) build the setup file with the same command and attach it, with a SHA-256 file, to that tag's release. It fails if the tag and the version in `Cargo.toml` differ. For now it only builds; it does not run the tests.
+
 ## Installing
 
 Double-click the setup file or run it from a terminal. Administrator rights are not needed.

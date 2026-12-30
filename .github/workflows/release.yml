@@ -1,0 +1,81 @@
+# 태그(v0.1.9 등)가 올라오면 설치 파일을 만들어 그 태그의 릴리스에 붙인다.
+# 손으로 돌리면(workflow_dispatch) 만들기만 하고, 결과는 실행 기록의 아티팩트로 남긴다.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # 판은 rust-toolchain.toml에 적힌 것을 쓴다.
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      - name: Read the version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "file=zacosh-$version-setup.exe" >> "$GITHUB_OUTPUT"
+          # 태그와 Cargo.toml의 판이 다르면 잘못 붙인 태그다.
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+      - name: Build the installer
+        run: cargo installer
+
+      - name: Checksum
+        id: sum
+        working-directory: build
+        run: |
+          sha256sum "${{ steps.version.outputs.file }}" | tee "${{ steps.version.outputs.file }}.sha256"
+          echo "sha256=$(cut -d' ' -f1 "${{ steps.version.outputs.file }}.sha256")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.file }}
+          path: |
+            build/${{ steps.version.outputs.file }}
+            build/${{ steps.version.outputs.file }}.sha256
+          if-no-files-found: error
+
+      # 릴리스가 이미 있으면 파일만 바꿔 붙이고, 없으면 만든다.
+      - name: Attach to the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          FILE: ${{ steps.version.outputs.file }}
+          SHA256: ${{ steps.sum.outputs.sha256 }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "build/$FILE" "build/$FILE.sha256" --clobber
+          else
+            {
+              echo "Download \`$FILE\` and run it. It installs into your user folder; administrator rights are not needed. To remove it, run \`zacosh --uninstall\`."
+              echo
+              echo "- Windows 10 or 11, x86-64."
+              echo "- The file is not code-signed, so Windows may show an \"unknown publisher\" (SmartScreen) warning."
+              echo "- SHA-256: \`$SHA256\`"
+              echo
+              echo "Details: [docs/installer.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/installer.md)"
+            } > notes.md
+            gh release create "$GITHUB_REF_NAME" "build/$FILE" "build/$FILE.sha256" \
+              --verify-tag --title "ZacoShell $VERSION" --notes-file notes.md
+          fi

@@ -113,9 +113,9 @@ The same as Red Hat Enterprise Linux 9 (rebuilt on 2026-12-29).
 - [x] Owner, group and permissions for each file | Written in NTFS extended attributes (`$LXUID` and others). `chown`, `chgrp`, `chmod`, `umask`, the sticky bit, setgid directories. The shell, the tools and Linux programs check by the same rules
 - [x] Accounts | `/etc/passwd`, `group`, `shadow`. `useradd`, `usermod`, `userdel`, `groupadd`, `groupmod`, `groupdel`, `gpasswd`, `passwd`, `su`, `getent`, `groups`
 - [x] `sudo` | Password (SHA-512, `/etc/shadow`), `/etc/sudoers` and `sudoers.d` (aliases, `NOPASSWD`, `Defaults`), remembered for 5 minutes, `env_reset` and `secure_path`, `-l` `-k` `-v` `-n` `-S` `-u` `-g` `-i` `-s` `-E`, `visudo`
-- [x] Real `root` privilege | One Windows elevation prompt (UAC) at the first `sudo` after logon → a helper stays and runs later `sudo` calls with administrator privilege. No service
-- [x] Locking the system folders | When the helper first starts, it makes Administrators the owner of the root folder and writes, for each file, Windows access rights that match its Linux permissions
-- [ ] Trying the flow that goes through elevation by hand | Automatic tests go only as far as a test mode without elevation. The UAC window and the folder locking need a person to try them once
+- [x] `root` rights | No Windows elevation prompt (UAC) from 0.1.13. `sudo` checks only the password and `sudoers`; `root` is `root` only inside the shell and Linux programs
+- [x] Unlocking a root folder locked earlier | A root folder that `sudo` locked up to 0.1.12 is unlocked with one elevation when the shell starts, and the home is created. No prompt after that
+- [ ] Trying the unlock by hand | It needs elevation, so there is no automatic test. Someone has to try it once on a locked PC
 - [x] `dnf` and `yum` groups | `group list`, `info`, `install`, `remove`, `mark`, old names such as `groupinstall`, `install @group`. Installing and removing are for `root` only (`rpm` too)
 - [x] Linux programs | Run as the same user as the shell (`getuid`, owner, permission bits, the `chown` and `chmod` system calls)
 - [x] Security and performance review | Including an independent review. Fixed 3 critical issues (claiming `root` with the value `00`, swapping the executable, swapping the root folder) and 10 others. Read-side speed was brought back to what it was before the permission work. The results and the remaining limits are in `docs/tool-audit.md`

@@ -9,6 +9,7 @@ ZacoShell(명령 이름 `zacosh`)은 Windows에서 도는 bash 호환 쉘이다.
 - 빌드: `cargo dist`. 결과는 `build/zacosh.exe`다.
 - 설치: `cargo installer`가 만든 `build/zacosh-<판>-setup.exe`를 실행한다. `PATH`, Windows Terminal 프로필, 시작 메뉴 바로 가기가 생긴다. 제거는 `zacosh --uninstall`. 자세한 것은 [installer.md](installer.ko.md).
 - 대화형으로 쓰기: 터미널에서 `zacosh`. 시작할 때 `~/.bashrc`를 읽는다(`-l`이면 `~/.bash_profile`, `~/.bash_login`, `~/.profile` 가운데 처음 있는 것).
+- 터미널에서 처음 띄운 대화형 쉘은 로고와 판 번호, 지금 시각을 보여 준다. 쉘 안에서 다시 띄운 쉘과 `-c`, 스크립트 실행에서는 보여 주지 않는다. 끄려면 홈에 빈 파일 `.hushlogin`을 만든다(`touch ~/.hushlogin`). `NO_COLOR`가 있으면 색 없이 보여 준다.
 - 스크립트 실행: `zacosh script.sh 인자…`, `zacosh -c '명령'`, 또는 표준 입력으로.
 - 옵션: `-c`, `-i`, `-l`/`--login`, `-s`, `--norc`, `--noprofile`, `--rcfile 파일`, `--version`, 그리고 `set`의 옵션(`-e`, `-u`, `-x`, `-o 이름` 등).
 

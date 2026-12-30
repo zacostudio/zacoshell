@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use zacosh_kernel::domain::{account, permission, vpath};
+use zacosh_kernel::domain::{account, vpath};
 use zacosh_win32::privilege;
 
 /// 이 프로그램들만 도우미가 관리자 권한으로 실행해 준다.
@@ -91,7 +91,8 @@ enum Lock {
 }
 
 fn lock_state(sid: &str, root: &str) -> Lock {
-    let Some(noted) = privilege::machine_note(sid) else {
+    // 빈 기록: 잠갔다가 풀었다.
+    let Some(noted) = privilege::machine_note(sid).filter(|noted| !noted.is_empty()) else {
         return Lock::Never;
     };
     match open_folder(root).ok().as_ref().and_then(identity) {
@@ -102,6 +103,9 @@ fn lock_state(sid: &str, root: &str) -> Lock {
 
 /// 이 쉘의 루트 폴더를 잠근 적이 있는가. 한 번 보고 기억한다.
 pub fn protected() -> bool {
+    if UNLOCKED.load(Ordering::Relaxed) {
+        return false;
+    }
     static PROTECTED: OnceLock<bool> = OnceLock::new();
     *PROTECTED.get_or_init(|| {
         let root = &vpath::mounts().root;
@@ -155,8 +159,8 @@ pub fn needed() -> bool {
     if testing() {
         return true;
     }
-    let root = &vpath::mounts().root;
-    !is_elevated() && !root.is_empty() && default_root(root)
+    // 예전 판이 잠근 루트 폴더에서만이다: 전달자가 먼저 풀게 한다.
+    !is_elevated() && protected()
 }
 
 /// 쉘을 쓰는 Windows 사용자의 SID.
@@ -357,38 +361,7 @@ pub fn relay(program: &str, arguments: &[String]) -> u8 {
     let mut pipe = match connect() {
         Ok(pipe) => pipe,
         Err(_) if testing() => return fail("the test helper is not running"),
-        Err(_) => {
-            let helper = match start_helper(&sid, &root) {
-                Ok(helper) => helper,
-                // 1223: 사용자가 승격을 거절했다.
-                Err(error) if error.raw_os_error() == Some(1223) => {
-                    return fail("administrator rights were refused at the Windows prompt");
-                }
-                Err(error) => return fail(&format!("cannot start the helper: {error}")),
-            };
-            // 도우미는 처음 뜰 때 루트 폴더를 잠그느라 시간이 걸릴 수 있다.
-            let started = Instant::now();
-            let mut told = false;
-            loop {
-                match connect() {
-                    Ok(pipe) => break pipe,
-                    // 231: 파이프는 있는데 다른 부탁을 받는 중이다. 곧 다음 자리가 난다.
-                    Err(error) if error.raw_os_error() == Some(231) => {}
-                    Err(_) if helper.exited().is_some() => {
-                        return fail("the helper stopped before it was ready");
-                    }
-                    Err(_) if started.elapsed() > Duration::from_secs(1800) => {
-                        return fail("the helper did not become ready");
-                    }
-                    Err(_) => {}
-                }
-                if !told && started.elapsed() > Duration::from_secs(3) {
-                    eprintln!("{program}: protecting the system folders (only the first time)...");
-                    told = true;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
+        Err(_) => return fail("the helper is not running"),
     };
     // 그 이름을 먼저 차지하고 도우미인 척하는 프로그램에게 암호를 넘기지 않는다: 진짜는 관리자가 만든 것이다.
     if !testing() && !privilege::owned_by_administrators(pipe.as_handle()) {
@@ -475,53 +448,58 @@ pub fn follow(path: &str, user: u32, group: u32, mode: u32) {
     let _ = secure(&path, &descriptor(&sid, user, group, mode, directory));
 }
 
-/// 루트 폴더와 그 안의 모든 것을 잠근다: 주인을 관리자로 바꾸고, 하나하나에 그 Linux 권한에 맞는 접근 권한을
-/// 적는다. 링크는 따라가지 않는다.
-///
-/// 위에서 아래로 한다: 디렉터리를 먼저 잠가야 그 안의 것을 잠그는 동안 사용자가 지우고 다시 만들거나 링크로
-/// 바꿔 놓지 못한다. 하나라도 못 잠그면 오류다 (그러면 잠갔다고 적지 않는다).
-fn lock(sid: &str, root: &str) -> io::Result<()> {
-    fn walk(sid: &str, path: &Path, shown: &str, top: bool) -> io::Result<()> {
+/// 예전 판(0.1.12까지)이 잠근 루트 폴더를 푼다: 그 안의 모든 것의 주인을 다시 그 사용자로 하고 사용자에게
+/// 모든 접근을 준다 (Windows가 사용자 폴더 안의 파일에 주는 것과 같다). 링크는 따라가지 않는다.
+fn unlock(sid: &str, root: &str) -> io::Result<()> {
+    fn walk(sid: &str, path: &Path) -> io::Result<()> {
         let found = match std::fs::symlink_metadata(path) {
             Ok(found) => found,
-            // 그사이 없어진 것은 잠글 것이 없다.
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        let world = permission::world();
-        let facts = if top {
-            world.facts("/")
-        } else {
-            world.link_facts(shown)
-        };
-        let (user, group, mode) = facts.map_or((account::ROOT, account::ROOT, 0o755), |facts| {
-            (facts.user, facts.group, facts.mode)
-        });
-        match secure(path, &descriptor(sid, user, group, mode, found.is_dir())) {
+        let inherit = if found.is_dir() { "OICI" } else { "" };
+        let sddl =
+            format!("O:{sid}D:(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)(A;{inherit};FA;;;{sid})");
+        match secure(path, &sddl) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             other => other?,
         }
         if found.is_dir() && !found.file_type().is_symlink() {
-            // 잠근 뒤에 다시 본다: 잠그기 직전에 링크로 바꿔 놓았으면 들어가지 않는다.
-            let again = std::fs::symlink_metadata(path)?;
-            if !again.is_dir() || again.file_type().is_symlink() {
-                return Ok(());
-            }
             for entry in std::fs::read_dir(path)? {
-                let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let shown = format!(
-                    "{}/{}",
-                    shown.trim_end_matches('/'),
-                    vpath::shown_name(&name)
-                );
-                walk(sid, &entry.path(), &shown, false)?;
+                walk(sid, &entry?.path())?;
             }
         }
         Ok(())
     }
-    walk(sid, &long(root), "/", true)
+    walk(sid, &long(root))
 }
+
+/// 예전 판이 잠근 루트 폴더를 풀어 달라고 한다. 관리자 권한이 있어야 풀 수 있어 Windows가 사용자에게 한 번
+/// 확인한다. 풀고 나면 다시는 확인이 없다: `sudo`는 이제 쉘 안에서만 `root`가 된다.
+pub fn unlock_root() -> io::Result<()> {
+    let root = vpath::mounts().root.clone();
+    let Some(sid) = privilege::user_sid() else {
+        return Err(io::Error::other("cannot tell which Windows user this is"));
+    };
+    // 예전 판의 도우미가 돌고 있으면 끝낸다.
+    stop();
+    let helper = start_helper(&sid, &root)?;
+    let started = Instant::now();
+    while helper.exited().is_none() {
+        if started.elapsed() > Duration::from_secs(1800) {
+            return Err(io::Error::other("unlocking did not finish"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if lock_state(&sid, &root) != Lock::Never {
+        return Err(io::Error::other("the folders are still locked"));
+    }
+    UNLOCKED.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// 이 프로세스가 루트 폴더를 풀게 했다.
+static UNLOCKED: AtomicBool = AtomicBool::new(false);
 
 /// 도우미: 부탁을 기다리다가 부탁마다 작업자를 띄운다. 로그오프할 때까지 돈다.
 pub fn serve(arguments: &[String], install_mounts: &dyn Fn()) -> u8 {
@@ -561,6 +539,7 @@ pub fn serve(arguments: &[String], install_mounts: &dyn Fn()) -> u8 {
             remove_variable(name);
         }
     }
+    // 관리자 권한으로 시작 준비를 한다: 잠긴 동안 쉘이 만들지 못한 것(자기 홈 등)이 여기서 생긴다.
     install_mounts();
     let root = vpath::mounts().root.clone();
     let Some(sid) = user_sid() else {
@@ -569,10 +548,14 @@ pub fn serve(arguments: &[String], install_mounts: &dyn Fn()) -> u8 {
     if root.is_empty() {
         return 1;
     }
-    // 루트 폴더를 붙잡아 둔다: 도우미가 도는 동안은 그 폴더도 그 위의 폴더도 다른 이름으로 옮기지 못한다.
-    let held_root = if testing() {
-        None
-    } else {
+    if !testing() {
+        // 관리자 권한의 도우미가 하는 일은 이제 하나다: 예전 판이 잠근 루트 폴더를 푼다.
+        match lock_state(&sid, &root) {
+            Lock::Never => return 0,
+            // 잠갔던 그 폴더가 아니다: 사용자가 새로 놓은 폴더라 풀 것이 없다. 기록만 지운다.
+            Lock::Replaced => return u8::from(privilege::set_machine_note(&sid, "").is_err()),
+            Lock::Held => {}
+        }
         // 접근 권한이 막아 둔 파일도 주인과 접근 권한을 바꾸려고 열 수 있어야 한다.
         if let Err(error) = privilege::enable_privileges(&[
             "SeTakeOwnershipPrivilege",
@@ -582,38 +565,12 @@ pub fn serve(arguments: &[String], install_mounts: &dyn Fn()) -> u8 {
             eprintln!("zacosh: {error}");
             return 1;
         }
-        let Ok(folder) = OpenOptions::new()
-            .access_mode(READ_CONTROL | 0x80)
-            .share_mode(3)
-            .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
-            .open(long(&root))
-        else {
+        if let Err(error) = unlock(&sid, &root) {
+            eprintln!("zacosh: cannot unlock {root}: {error}");
             return 1;
-        };
-        let Some(now) = identity(&folder) else {
-            return 1;
-        };
-        match lock_state(&sid, &root) {
-            Lock::Held => {}
-            Lock::Replaced => {
-                eprintln!(
-                    "zacosh: {root} is not the folder that was protected earlier; refusing to trust it"
-                );
-                return 1;
-            }
-            Lock::Never => {
-                if let Err(error) = lock(&sid, &root) {
-                    eprintln!("zacosh: cannot protect {root}: {error}");
-                    return 1;
-                }
-                if privilege::set_machine_note(&sid, &now).is_err() {
-                    return 1;
-                }
-            }
         }
-        Some(folder)
-    };
-    let _held_root = held_root;
+        return u8::from(privilege::set_machine_note(&sid, "").is_err());
+    }
     let name = pipe_name(&sid, &root);
     // 관리자와 시스템, 그리고 그 사용자만 붙을 수 있다. 사용자는 읽고 쓰기만 한다.
     // (시험에서는 도우미가 그 사용자 자신이라 다음 연결 자리를 만들 권한까지 있어야 한다.)

@@ -9,6 +9,7 @@ ZacoShell(コマンド名 `zacosh`)は Windows で動く bash 互換シェルで
 - ビルド: `cargo dist`。結果は `build/zacosh.exe` である。
 - インストール: `cargo installer` が作った `build/zacosh-<バージョン>-setup.exe` を実行する。`PATH`、Windows Terminal のプロファイル、スタートメニューのショートカットができる。アンインストールは `zacosh --uninstall`。詳しくは [installer.md](installer.ja.md)。
 - 対話的に使う: ターミナルで `zacosh`。起動時に `~/.bashrc` を読む(`-l` なら `~/.bash_profile`、`~/.bash_login`、`~/.profile` のうち最初にあるもの)。
+- ターミナルで最初に起動した対話シェルは、ロゴと版番号、現在の時刻を表示する。シェルの中から起動したシェル、`-c`、スクリプトの実行では表示しない。消すにはホームに空のファイル `.hushlogin` を作る(`touch ~/.hushlogin`)。`NO_COLOR` があれば色なしで表示する。
 - スクリプトの実行: `zacosh script.sh 引数…`、`zacosh -c 'コマンド'`、または標準入力から。
 - オプション: `-c`、`-i`、`-l`/`--login`、`-s`、`--norc`、`--noprofile`、`--rcfile ファイル`、`--version`、そして `set` のオプション(`-e`、`-u`、`-x`、`-o 名前` など)。
 

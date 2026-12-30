@@ -113,9 +113,9 @@ Red Hat Enterprise Linux 9와 같게 (2026-12-29에 다시 만듦).
 - [x] 파일마다 소유자·그룹·권한 | NTFS 확장 속성(`$LXUID` 등)에 적음. `chown`·`chgrp`·`chmod`, `umask`, 끈적 비트, setgid 디렉터리. 쉘·도구·Linux 프로그램이 같은 규칙으로 검사
 - [x] 계정 | `/etc/passwd`·`group`·`shadow`. `useradd`·`usermod`·`userdel`·`groupadd`·`groupmod`·`groupdel`·`gpasswd`·`passwd`·`su`·`getent`·`groups`
 - [x] `sudo` | 암호(SHA-512, `/etc/shadow`), `/etc/sudoers`와 `sudoers.d`(별칭, `NOPASSWD`, `Defaults`), 5분 기억, `env_reset`·`secure_path`, `-l` `-k` `-v` `-n` `-S` `-u` `-g` `-i` `-s` `-E`, `visudo`
-- [x] 진짜 `root` 권한 | 로그온 뒤 첫 `sudo`에서 Windows 승격 확인(UAC) 한 번 → 도우미가 남아 그 뒤의 `sudo`를 관리자 권한으로 실행. 서비스 없음
-- [x] 시스템 폴더 잠그기 | 도우미가 처음 뜰 때 루트 폴더의 주인을 Administrators로, 파일마다 Linux 권한에 맞는 Windows 접근 권한을 적음
-- [ ] 승격을 거치는 흐름 직접 해 보기 | 자동 시험은 승격 없는 시험 모드까지. UAC 창과 폴더 잠그기는 사람이 한 번 해 봐야 함
+- [x] `root` 권한 | 0.1.13부터 Windows 승격 확인(UAC) 없음. `sudo`는 암호와 `sudoers`만 따지고 `root`는 쉘과 Linux 프로그램 안에서만 `root`
+- [x] 예전에 잠근 루트 폴더 풀기 | 0.1.12까지 `sudo`가 잠근 루트 폴더는 쉘을 켤 때 한 번 승격해 풀고 홈을 만듦. 그 뒤로는 확인 창 없음
+- [ ] 잠금 풀기 직접 해 보기 | 승격이 필요한 흐름이라 자동 시험이 없음. 잠긴 PC에서 사람이 한 번 해 봐야 함
 - [x] `dnf`·`yum` 그룹 | `group list`·`info`·`install`·`remove`·`mark`, `groupinstall` 등 옛 이름, `install @그룹`. 설치와 삭제는 `root`만(`rpm`도)
 - [x] Linux 프로그램 | 쉘과 같은 사용자로 돎(`getuid`, 소유자, 권한 비트, `chown`·`chmod` 시스템 콜)
 - [x] 보안·성능 점검 | 독립 검토 포함. 치명적 3건(값이 `00`인 `root` 주장, 실행 파일 바꿔치기, 루트 폴더 바꿔치기)과 그 밖의 10건을 고침. 읽는 쪽 속도는 권한 작업 전과 같게 되돌림. 결과와 남은 한계는 `docs/tool-audit.md`

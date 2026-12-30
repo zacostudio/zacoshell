@@ -77,6 +77,17 @@ pub fn run_for_authority(arguments: &[String]) -> Option<u8> {
                 return Some(1);
             }
             install_mounts();
+            // 예전 판이 잠근 루트 폴더: 먼저 풀고(Windows가 한 번 확인한다) 보통 권한으로 그 일을 한다.
+            if authority::protected() && !authority::is_elevated() {
+                if !unlock_root() {
+                    return Some(1);
+                }
+                let environment: Vec<(String, String)> = std::env::vars().collect();
+                return Some(
+                    tools::run_named(program, &arguments[2..], &environment)
+                        .map_or(1, |status| status.code()),
+                );
+            }
             Some(authority::relay(program, &arguments[2..]))
         }
         Some("--sudo-helper") => Some(authority::serve(&arguments[1..], &install_mounts)),
@@ -91,6 +102,28 @@ pub fn run_for_authority(arguments: &[String]) -> Option<u8> {
             Some(job.finish(status))
         }
         _ => None,
+    }
+}
+
+/// 예전 판(0.1.12까지)이 `sudo`를 위해 잠근 루트 폴더를 푼다. Windows가 사용자에게 한 번 확인한다.
+/// 풀었으면 참이다. 잠긴 동안 만들지 못한 홈은 푸는 쪽(관리자 권한)이 만들어 준다.
+pub fn unlock_root() -> bool {
+    use zacosh_tools::infrastructure::win32_authority as authority;
+    eprintln!(
+        "zacosh: an earlier version locked the system folders for sudo; unlocking them needs \
+         administrator rights this one time"
+    );
+    match authority::unlock_root() {
+        Ok(()) => true,
+        // 1223: 사용자가 승격을 거절했다.
+        Err(error) if error.raw_os_error() == Some(1223) => {
+            eprintln!("zacosh: administrator rights were refused; the folders stay locked");
+            false
+        }
+        Err(error) => {
+            eprintln!("zacosh: cannot unlock the system folders: {error}");
+            false
+        }
     }
 }
 

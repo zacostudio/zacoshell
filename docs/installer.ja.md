@@ -21,7 +21,7 @@ GitHubでは、`v0.1.9`のようなタグをプッシュすると、ワークフ
 インストーラーをダブルクリックするか、ターミナルで実行する。管理者権限は要らない。
 
 ```
-ZacoShell 0.1.12 setup
+ZacoShell 0.1.13 setup
 
   Install to:        C:\Users\名前\AppData\Local\Programs\zacosh
   Add to user PATH:  yes

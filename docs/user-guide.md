@@ -9,6 +9,7 @@ ZacoShell (command name `zacosh`) is a bash-compatible shell that runs on Window
 - Build: `cargo dist`. The result is `build/zacosh.exe`.
 - Install: run `build/zacosh-<version>-setup.exe`, which `cargo installer` creates. It sets up `PATH`, a Windows Terminal profile and a Start menu shortcut. To uninstall, run `zacosh --uninstall`. For details, see [installer.md](installer.md).
 - Interactive use: run `zacosh` in a terminal. At startup it reads `~/.bashrc` (with `-l`, the first one that exists of `~/.bash_profile`, `~/.bash_login` and `~/.profile`).
+- The first interactive shell started in a terminal shows a logo, the version and the current time. A shell started inside the shell, `-c` and scripts do not show it. To turn it off, create an empty `.hushlogin` in the home (`touch ~/.hushlogin`). With `NO_COLOR` set it is shown without colour.
 - Running a script: `zacosh script.sh args…`, `zacosh -c 'command'`, or through standard input.
 - Options: `-c`, `-i`, `-l`/`--login`, `-s`, `--norc`, `--noprofile`, `--rcfile file`, `--version`, and the options of `set` (`-e`, `-u`, `-x`, `-o name` and so on).
 

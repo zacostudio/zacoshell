@@ -382,13 +382,13 @@ Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/et
 
 | 무엇 | Linux (RHEL 9) | zacosh | 까닭 |
 |---|---|---|---|
-| `root`가 되는 길 | `sudo`가 setuid 프로그램이다 | 로그온한 뒤 처음 `sudo`(또는 `su`, `passwd`)를 쓸 때 Windows가 승격 확인 창(UAC)을 한 번 띄운다. 그때 뜬 도우미가 로그오프할 때까지 남아 그 뒤의 `sudo`를 받는다. 창에서 거절하면 `sudo: administrator rights were refused at the Windows prompt` | Windows에는 setuid가 없다. 서비스를 깔지 않으려고(설치에 관리자 권한이 필요 없게) 도우미를 그때 띄운다 |
+| `root`가 되는 길 | `sudo`가 setuid 프로그램이다 | `sudo`(또는 `su`, `passwd`)는 암호와 `/etc/sudoers`의 규칙만 따진다. Windows의 승격 확인 창(UAC)은 뜨지 않고, `root`는 zacosh와 Linux 프로그램 안에서만 `root`다. `sudo`로도 Windows의 관리자만 고치는 곳(`C:\Program Files` 등)은 고치지 못한다 | Windows에는 setuid가 없다. 0.1.12까지는 승격한 도우미로 진짜 관리자 권한을 얻었으나, `sudo`마다 Windows의 확인을 거치는 것이 Linux답지 않아 0.1.13에서 뺐다 |
 | 처음 암호 | 설치할 때 정한다 | 암호가 없는 계정(`/etc/shadow`의 `!!`)으로 처음 `sudo`를 쓰면 그 자리에서 새 암호를 두 번 받는다 | 설치 과정에 암호를 묻는 단계가 없다. Windows 계정의 암호는 쓰지 않는다 |
-| 사용자 사이의 경계 | 커널이 계정마다 가른다 | `root`와 그 밖의 계정 사이만 Windows가 지킨다. `useradd`로 만든 계정들과 쉘을 쓰는 사람은 Windows에서는 한 사람이므로, 서로의 파일은 zacosh와 Linux 프로그램 안에서만 막힌다(탐색기나 Windows 프로그램은 고칠 수 있다) | Windows 계정을 만들지 않는다 |
-| `sudo -u 다른사람` | 그 사람의 권한으로 내려간다 | 그 사람으로 보이고 zacosh의 검사도 그 사람 기준이지만, 프로세스는 Windows의 관리자 권한을 가진 채다 | 위와 같다 |
-| 시스템 폴더 지키기 | 커널 | 도우미가 처음 뜰 때 루트 폴더(`%LOCALAPPDATA%\zacosh\root`)의 주인을 Administrators로 바꾸고, 파일마다 "그 Linux 권한이 `root` 아닌 사람에게 허락한 만큼"을 Windows 접근 권한으로 적는다. 그 뒤로는 탐색기와 Windows 프로그램도 `/etc`, `/usr`를 고치지 못하고 `/etc/shadow`를 읽지 못한다. 처음 한 번은 파일 수만큼 시간이 걸린다(`protecting the system folders (only the first time)...`) | |
-| 도우미가 뜨기 전 | | 루트 폴더가 아직 잠기지 않았다. zacosh와 Linux 프로그램은 규칙대로 막지만 Windows 프로그램은 고칠 수 있다 | 설치가 관리자 권한을 쓰지 않는다 |
-| `ZACOSH_ROOT`로 정한 다른 루트 폴더 | | 잠그지 않고 승격도 하지 않는다. `sudo`는 암호와 규칙을 그대로 따지지만 `root`는 zacosh 안에서만 `root`다 | 시험과 실험용이다. 아무 폴더의 주인을 바꾸지 않는다 |
+| 사용자 사이의 경계 | 커널이 계정마다 가른다 | Windows에서는 `root`도, `useradd`로 만든 계정들도, 쉘을 쓰는 사람도 한 사람이다. 서로의 파일은 zacosh와 Linux 프로그램 안에서만 막힌다(탐색기나 Windows 프로그램은 고칠 수 있다) | Windows 계정을 만들지 않고 승격도 하지 않는다 |
+| `sudo -u 다른사람` | 그 사람의 권한으로 내려간다 | 그 사람으로 보이고 zacosh의 검사도 그 사람 기준이다. 프로세스의 Windows 권한은 그대로다 | 위와 같다 |
+| 시스템 폴더 지키기 | 커널 | zacosh와 Linux 프로그램이 규칙대로 막는다(`/etc`, `/usr`는 `root`만 고친다). 탐색기와 Windows 프로그램은 루트 폴더(`%LOCALAPPDATA%\zacosh\root`)를 고칠 수 있고 `/etc/shadow`도 읽을 수 있다 | 루트 폴더는 그 사용자의 보통 폴더다 |
+| 0.1.12까지 잠가 둔 루트 폴더 | | 예전 판은 처음 `sudo`를 쓸 때 루트 폴더의 주인을 Administrators로 바꿔 잠갔다. 그런 폴더를 만나면 쉘을 켤 때(또는 `sudo`를 쓸 때) 잠금을 푼다. 이때만 Windows의 승격 확인 창이 한 번 뜬다(`an earlier version locked the system folders for sudo; ...`). 풀고 나면 다시 뜨지 않는다 | 잠긴 폴더에서는 쉘이 홈(`/home/이름`)을 만들지 못했다 |
+| `ZACOSH_ROOT`로 정한 다른 루트 폴더 | | 기본 루트 폴더와 똑같이 동작한다 | |
 | 홈 | `/home/이름` | 같다. 쉘을 쓰는 사람의 홈도 `useradd`로 만든 계정의 홈처럼 루트 폴더 안 `home/이름`에 있는 보통 폴더다. Windows 사용자 폴더는 `/c/Users/이름`으로 보이고, Windows 프로그램에는 그 폴더를 `HOME`으로 알린다 | 쉘과 Linux 프로그램이 홈에 만드는 파일이 Windows 사용자 폴더에 쌓이지 않는다 |
 | `sudo`가 남기는 환경 | `env_keep`에 든 것만 | 거기에 더해 Windows가 필요로 하는 변수(`SystemRoot`, `TEMP`, `USERPROFILE`, `USERNAME`, `LOCALAPPDATA` 등)와 `ZACOSH_*`를 늘 남긴다 | 없으면 Windows 프로그램과 zacosh가 돌지 못한다 |
 | `sudo`의 `PATH` | `secure_path` | 같다. 그래서 `sudo` 아래에서는 Windows의 `PATH`에 있던 프로그램(`notepad`, `git.exe` 등)을 이름만으로 찾지 못한다. 경로로 부르거나 `sudo env "PATH=$PATH" 명령`, 또는 `/etc/sudoers`의 `secure_path`를 고친다 | Red Hat과 같게 했다 |

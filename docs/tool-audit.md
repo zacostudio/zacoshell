@@ -324,6 +324,15 @@ Left as it is: a program that asks about `/proc` or the network for the first ti
 
 Speed (release build, about 200 processes): reading all 792 process files in `/proc` takes 68 ms (0.1.11 took 37 ms for 768; it grew by what gathering command lines and the network costs), a read that takes a new snapshot 12 ms, and an ordinary file read 0.9 ms as before. For the shell tools `cat /proc/meminfo` takes 2 ms and `ls -l /proc` 46 ms.
 
+## 0.1.13: the Windows elevation prompt removed from `sudo`
+
+The user's decision. Up to 0.1.12 the elevated helper locked the root folder at the first `sudo` by giving it to Administrators. In a locked folder the shell, with ordinary rights, could not create `/home/name`, so every start printed `cd: /home/name: No such file or directory` (moving the home into the root folder in 0.1.11 missed the locked case).
+
+- What changed: `sudo`, `su` and `passwd` do not elevate. `root` is `root` only inside the shell and Linux programs. Explorer and Windows programs can change `/etc` and read `/etc/shadow`. What was gained and lost is in `docs/tool-differences.md`.
+- Unlocking a locked folder: it needs administrator rights, so only then does the elevation prompt appear, once. The unlocking side does not follow links, and finds the root folder from the Windows settings, not from what the caller says. Afterwards the machine-wide note is emptied.
+- Known and left: the unlocking side hands everything in the folder to that user. If the user placed a hard link to another file there, that file is handed over too. Windows does not allow hard links to files one cannot write, so no new rights are gained.
+- Checks: the path without elevation is covered by the automatic tests (all the `sudo` tests). The elevated unlock has no automatic test. Someone has to try it on a locked PC.
+
 ## Remaining work
 
 - Using the state table for finding the matched span in `grep -o` and `sed`.

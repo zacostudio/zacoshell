@@ -382,13 +382,13 @@ Red Hat Enterprise Linux 9と同じになるように作った。アカウント
 
 | 対象 | Linux (RHEL 9) | zacosh | 理由 |
 |---|---|---|---|
-| `root`になる方法 | `sudo`がsetuidプログラムである | ログオンした後、初めて`sudo`(または`su`、`passwd`)を使うときに、Windowsが昇格の確認ウィンドウ(UAC)を1回表示する。そのとき起動したヘルパーがログオフするまで残り、その後の`sudo`を受け付ける。ウィンドウで拒否すると`sudo: administrator rights were refused at the Windows prompt` | Windowsにはsetuidがない。サービスをインストールしないために(インストールに管理者権限が不要になるように)ヘルパーをそのときに起動する |
+| `root` になる道 | `sudo` は setuid プログラムである | `sudo`(または `su`、`passwd`)はパスワードと `/etc/sudoers` の規則だけを確かめる。Windows の昇格確認(UAC)は出ず、`root` は zacosh と Linux プログラムの中でだけ `root` である。`sudo` でも Windows の管理者だけが変えられる場所(`C:\Program Files` など)は変えられない | Windows には setuid がない。0.1.12 までは昇格したヘルパーで本物の管理者権限を得ていたが、`sudo` のたびに Windows の確認を通るのは Linux らしくないので 0.1.13 で外した |
 | 最初のパスワード | インストール時に決める | パスワードのないアカウント(`/etc/shadow`の`!!`)で初めて`sudo`を使うと、その場で新しいパスワードを2回入力させる | インストールの過程にパスワードを尋ねる段階がない。Windowsアカウントのパスワードは使わない |
-| ユーザー間の境界 | カーネルがアカウントごとに分ける | `root`とそれ以外のアカウントの間だけをWindowsが守る。`useradd`で作ったアカウントとシェルを使う人はWindowsでは1人であるため、互いのファイルはzacoshとLinuxプログラムの中でだけ保護される(エクスプローラーやWindowsプログラムは変更できる) | Windowsアカウントを作らない |
-| `sudo -u 他のユーザー` | その人の権限に下がる | その人として見え、zacoshの検査もその人が基準になるが、プロセスはWindowsの管理者権限を持ったままである | 上と同じ |
-| システムフォルダーの保護 | カーネル | ヘルパーが初めて起動するときに、ルートフォルダー(`%LOCALAPPDATA%\zacosh\root`)の所有者をAdministratorsに変更し、ファイルごとに「そのLinux権限が`root`でない人に許可した分」をWindowsのアクセス権限として書き込む。それ以降はエクスプローラーとWindowsプログラムも`/etc`、`/usr`を変更できず、`/etc/shadow`を読めない。最初の1回はファイル数に応じた時間がかかる(`protecting the system folders (only the first time)...`) | |
-| ヘルパーが起動する前 | | ルートフォルダーがまだロックされていない。zacoshとLinuxプログラムはルールどおりに防ぐが、Windowsプログラムは変更できる | インストールが管理者権限を使わない |
-| `ZACOSH_ROOT`で指定した別のルートフォルダー | | ロックせず、昇格もしない。`sudo`はパスワードとルールをそのまま確認するが、`root`はzacoshの中でだけ`root`である | テストと実験用である。任意のフォルダーの所有者を変更することはない |
+| ユーザー間の境界 | カーネルがアカウントごとに分ける | Windows から見ると `root` も、`useradd` で作ったアカウントも、シェルを使う人も一人である。互いのファイルは zacosh と Linux プログラムの中でだけ守られる(エクスプローラーや Windows プログラムは変えられる) | Windows アカウントを作らず、昇格もしない |
+| `sudo -u 他の人` | その人の権限に下がる | その人として見え、zacosh の検査もその人が基準である。プロセスの Windows 権限はそのままである | 上と同じ |
+| システムフォルダーを守る | カーネル | zacosh と Linux プログラムが規則どおりに止める(`/etc`、`/usr` は `root` だけが変える)。エクスプローラーと Windows プログラムはルートフォルダー(`%LOCALAPPDATA%\zacosh\root`)を変えられ、`/etc/shadow` も読める | ルートフォルダーはそのユーザーの普通のフォルダーである |
+| 0.1.12 までがロックしたルートフォルダー | | 以前の版は最初の `sudo` でルートフォルダーの所有者を Administrators に変えてロックした。そのようなフォルダーに出会うと、シェルの起動時(または `sudo` の時)にロックを解く。この時だけ Windows の昇格確認が一度出る(`an earlier version locked the system folders for sudo; ...`)。解いた後は二度と出ない | ロックされたフォルダーではシェルがホーム(`/home/名前`)を作れなかった |
+| `ZACOSH_ROOT` で決めた別のルートフォルダー | | 既定のルートフォルダーと同じに動く | |
 | ホーム | `/home/名前` | 同じ。シェルを使う人のホームも、`useradd`で作ったアカウントのホームと同じく、ルートフォルダーの中の`home/名前`にある普通のフォルダーである。Windowsのユーザーフォルダーは`/c/Users/名前`として見え、Windowsプログラムにはそのフォルダーを`HOME`として知らせる | シェルとLinuxプログラムがホームに作るファイルがWindowsのユーザーフォルダーにたまらない |
 | `sudo`が残す環境 | `env_keep`に含まれるものだけ | それに加えて、Windowsが必要とする変数(`SystemRoot`、`TEMP`、`USERPROFILE`、`USERNAME`、`LOCALAPPDATA`など)と`ZACOSH_*`を常に残す | なければWindowsプログラムとzacoshが動かない |
 | `sudo`の`PATH` | `secure_path` | 同じ。そのため`sudo`の下では、Windowsの`PATH`にあったプログラム(`notepad`、`git.exe`など)を名前だけでは見つけられない。パスで呼ぶか、`sudo env "PATH=$PATH" コマンド`、または`/etc/sudoers`の`secure_path`を修正する | Red Hatと同じにした |

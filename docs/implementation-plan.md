@@ -346,9 +346,9 @@ The user's request: `sudo` must work, and permissions follow Red Hat Linux as it
 - Owner, group and permissions are written per file in the NTFS extended attributes `$LXUID`, `$LXGID` and `$LXMOD` (the same names and format as WSL). For a file where they are not written, they are determined by the path.
 - Accounts are in `/etc/passwd`, `/etc/group` and `/etc/shadow`, and rules are in `/etc/sudoers` (the default file of RHEL 9 as it is) and `/etc/sudoers.d`. The person using the shell is number 1000, in the `wheel` group.
 - Passwords are SHA-512 crypt. The password is set on first use.
-- `sudo`, `su` and `passwd` behave like setuid programs: forwarder (normal rights) → helper (administrator rights, one UAC prompt per logon) → worker (`sudo` itself with administrator rights). The worker takes over the console and the standard I/O handles of the caller. The code is `infrastructure/win32_authority.rs` in `zacosh-tools`, and the Win32 calls are `privilege.rs` in `zacosh-win32`.
-- When the helper first starts, it locks the default root folder (owner Administrators, access rights per file). The mark of "locked" is the owner of the root folder. In a locked root folder, administrator rights are required to be `root`.
-- A root folder set with `ZACOSH_ROOT` is not locked and does not elevate (for testing).
+- `sudo`, `su` and `passwd` check the password and the rules, then become `root` only inside the shell. On 2026-12-30 (0.1.13) the UAC helper was removed at the user's request: before that the structure was forwarder (ordinary rights) → helper (administrator rights, one UAC prompt per logon) → worker. That structure remains only in test mode. The code is in `infrastructure/win32_authority.rs` of `zacosh-tools`, the Win32 calls in `privilege.rs` of `zacosh-win32`.
+- The root folder is not locked. A root folder locked up to 0.1.12 is unlocked with one elevation when the shell starts (owner back to that user, full access). What prompted this: in a locked folder the shell could not create the home.
+- A root folder set with `ZACOSH_ROOT` behaves exactly like the default root folder.
 - `sudo` follows `env_reset` and `secure_path`. Only the variables that Windows needs are always kept.
 - The home of the person using the shell is inside the root folder, like the homes of other accounts (changed on 2026-12-30; before that it was the Windows profile).
 - Installing and removing with `dnf`, `yum` and `rpm` is done only by `root`. Groups are read from the repository's `comps.xml`.

@@ -113,9 +113,9 @@ Red Hat Enterprise Linux 9 と同じに (2026-12-29 に作り直した)。
 - [x] ファイルごとの所有者・グループ・権限 | NTFS 拡張属性(`$LXUID`など)に書く。`chown`・`chgrp`・`chmod`、`umask`、スティッキービット、setgid ディレクトリ。シェル・ツール・Linux プログラムが同じ規則で検査
 - [x] アカウント | `/etc/passwd`・`group`・`shadow`。`useradd`・`usermod`・`userdel`・`groupadd`・`groupmod`・`groupdel`・`gpasswd`・`passwd`・`su`・`getent`・`groups`
 - [x] `sudo` | パスワード(SHA-512、`/etc/shadow`)、`/etc/sudoers`と`sudoers.d`(エイリアス、`NOPASSWD`、`Defaults`)、5分間の記憶、`env_reset`・`secure_path`、`-l` `-k` `-v` `-n` `-S` `-u` `-g` `-i` `-s` `-E`、`visudo`
-- [x] 本物の `root` 権限 | ログオン後の最初の`sudo`で Windows の昇格確認(UAC)を1回 → ヘルパーが残り、その後の`sudo`を管理者権限で実行。サービスなし
-- [x] システムフォルダーのロック | ヘルパーが最初に起動するとき、ルートフォルダーの所有者を Administrators にし、ファイルごとに Linux の権限に合う Windows のアクセス権を書く
-- [ ] 昇格を通る流れを実際に試す | 自動テストは昇格なしのテストモードまで。UAC のウィンドウとフォルダーのロックは人が一度試す必要がある
+- [x] `root` 権限 | 0.1.13 から Windows の昇格確認(UAC)なし。`sudo` はパスワードと `sudoers` だけを確かめ、`root` はシェルと Linux プログラムの中でだけ `root`
+- [x] 以前ロックしたルートフォルダーを解く | 0.1.12 までに `sudo` がロックしたルートフォルダーは、シェルの起動時に一度昇格して解き、ホームを作る。その後は確認なし
+- [ ] ロック解除を手で試す | 昇格が要る流れなので自動テストがない。ロックされた PC で人が一度試す必要がある
 - [x] `dnf`・`yum` のグループ | `group list`・`info`・`install`・`remove`・`mark`、`groupinstall`などの古い名前、`install @グループ`。インストールと削除は`root`だけ(`rpm`も)
 - [x] Linux プログラム | シェルと同じユーザーで動く(`getuid`、所有者、権限ビット、`chown`・`chmod`システムコール)
 - [x] セキュリティ・性能の点検 | 独立したレビューを含む。致命的なもの3件(値が`00`の`root`の主張、実行ファイルのすり替え、ルートフォルダーのすり替え)とその他の10件を直した。読み取り側の速度は権限の作業前と同じに戻した。結果と残った限界は`docs/tool-audit.md`

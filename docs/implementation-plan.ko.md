@@ -346,9 +346,9 @@ Rust 1.101.0이 이미 설치되어 있어 바로 착수할 수 있는 상태다
 - 소유자·그룹·권한은 파일마다 NTFS 확장 속성 `$LXUID`·`$LXGID`·`$LXMOD`에 적는다(WSL과 같은 이름과 형식). 적히지 않은 파일은 경로로 정한다.
 - 계정은 `/etc/passwd`·`/etc/group`·`/etc/shadow`, 규칙은 `/etc/sudoers`(RHEL 9의 기본 파일 그대로)와 `/etc/sudoers.d`. 쉘을 쓰는 사람은 번호 1000, `wheel` 그룹.
 - 암호는 SHA-512 crypt. 처음 쓸 때 정하게 한다.
-- `sudo`·`su`·`passwd`는 setuid 프로그램처럼 군다: 전달자(보통 권한) → 도우미(관리자 권한, 로그온마다 UAC 한 번) → 작업자(관리자 권한의 `sudo` 자신). 작업자가 부른 쪽의 콘솔과 표준 입출력 핸들을 넘겨받는다. 코드는 `zacosh-tools`의 `infrastructure/win32_authority.rs`, Win32 호출은 `zacosh-win32`의 `privilege.rs`.
-- 도우미가 처음 뜰 때 기본 루트 폴더를 잠근다(주인 Administrators, 파일마다 접근 권한). "잠겼다"는 표시는 루트 폴더의 주인이다. 잠긴 루트 폴더에서는 관리자 권한이 있어야 `root`다.
-- `ZACOSH_ROOT`로 정한 루트 폴더는 잠그지 않고 승격하지 않는다(시험용).
+- `sudo`·`su`·`passwd`는 암호와 규칙을 따진 뒤 쉘 안에서만 `root`가 된다. 2026-12-30(0.1.13)에 사용자의 요청으로 UAC 도우미를 뺐다: 그 전에는 전달자(보통 권한) → 도우미(관리자 권한, 로그온마다 UAC 한 번) → 작업자의 구조였다. 그 구조는 시험 모드에만 남아 있다. 코드는 `zacosh-tools`의 `infrastructure/win32_authority.rs`, Win32 호출은 `zacosh-win32`의 `privilege.rs`.
+- 루트 폴더를 잠그지 않는다. 0.1.12까지 잠근 루트 폴더는 쉘을 켤 때 한 번 승격해 푼다(주인을 그 사용자로, 접근 권한을 모두 허용으로). 잠긴 폴더에서는 쉘이 홈을 만들지 못한 것이 계기였다.
+- `ZACOSH_ROOT`로 정한 루트 폴더도 기본 루트 폴더와 똑같이 동작한다.
 - `sudo`는 `env_reset`과 `secure_path`를 따른다. Windows가 필요로 하는 변수만 늘 남긴다.
 - 쉘을 쓰는 사람의 홈도 다른 계정의 홈처럼 루트 폴더 안이다(2026-12-30에 변경. 그 전에는 Windows 프로필이었다).
 - `dnf`·`yum`·`rpm`의 설치와 삭제는 `root`만 한다. 그룹은 저장소의 `comps.xml`을 읽는다.

@@ -17,7 +17,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 판은 rust-toolchain.toml에 적힌 것을 쓴다.
       - name: Install the Rust toolchain
@@ -47,7 +47,7 @@ jobs:
           sha256sum "${{ steps.version.outputs.file }}" | tee "${{ steps.version.outputs.file }}.sha256"
           echo "sha256=$(cut -d' ' -f1 "${{ steps.version.outputs.file }}.sha256")" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.version.outputs.file }}
           path: |

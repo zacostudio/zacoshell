@@ -336,6 +336,12 @@ fn current(context: &ToolContext<'_>, name: &str) -> State {
     }
 }
 
+/// 서비스의 기록을 봐도 되는가. Red Hat처럼 `root`와 `wheel`에 든 사람만 본다.
+fn reads_logs(context: &ToolContext<'_>) -> bool {
+    let who = unix::identity(context);
+    who.user == account::ROOT || who.group == account::WHEEL || who.groups.contains(&account::WHEEL)
+}
+
 fn is_root(context: &ToolContext<'_>) -> bool {
     unix::current(context) == account::ROOT
 }
@@ -966,14 +972,15 @@ fn enabled_state(context: &ToolContext<'_>, loaded: &Loaded) -> &'static str {
     }
 }
 
-/// 켜 둔 서비스들의 이름.
+/// 로그인할 때 띄울 서비스들의 이름: 보통의 부팅 목표(`multi-user.target`)에 켜 둔 것.
+///
+/// 다른 목표에 딸린 것(`getty.target`의 로그인 화면, `sysinit.target`의 부팅 준비 등)은 띄우지 않는다.
+/// 패키지가 켜 둔 그런 유닛은 진짜 컴퓨터의 부팅에나 뜻이 있다.
 fn enabled_units(context: &ToolContext<'_>) -> Vec<String> {
+    const TARGETS: [&str; 3] = ["multi-user.target", "default.target", "graphical.target"];
     let mut units = Vec::new();
-    for folder in context.files.read_directory(ENABLED).unwrap_or_default() {
-        if !folder.name.ends_with(".wants") {
-            continue;
-        }
-        let path = format!("{ENABLED}/{}", folder.name);
+    for target in TARGETS {
+        let path = format!("{ENABLED}/{target}.wants");
         for entry in context.files.read_directory(&path).unwrap_or_default() {
             if entry.name.ends_with(".service") && !units.contains(&entry.name) {
                 units.push(entry.name);
@@ -1344,7 +1351,11 @@ fn status(context: &mut ToolContext<'_>, name: &str, lines: usize) -> io::Result
             )?;
         }
     }
-    let tail = log_tail(context, name, lines);
+    let tail = if reads_logs(context) {
+        log_tail(context, name, lines)
+    } else {
+        Vec::new()
+    };
     if !tail.is_empty() {
         writeln!(context.stdout)?;
         for line in tail {
@@ -1910,6 +1921,19 @@ fn run_journal(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Resul
     } else {
         units
     };
+    if !reads_logs(context) {
+        // journalctl이 권한 없는 사람에게 하는 말.
+        if !parsed.has("quiet") {
+            writeln!(
+                context.stderr,
+                "Hint: You are currently not seeing messages from other users and the system.\n      \
+             Users in groups 'adm', 'systemd-journal', 'wheel' can see all messages.\n      \
+             Pass -q to turn off this notice."
+            )?;
+        }
+        writeln!(context.stdout, "-- No entries --")?;
+        return Ok(ExitStatus::SUCCESS);
+    }
     let follow = parsed.has("follow");
     // `-e`와 `-f`는 끝의 몇 줄만 보여 준다.
     let limit = match parsed.options.iter().rev().find(|(key, _)| *key == "lines") {

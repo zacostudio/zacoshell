@@ -254,6 +254,8 @@ fn valid_name(name: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.' | '\\' | '@'))
         && !name.contains('\\')
+        // 인스턴스 이름(`%i`)은 경로에 들어간다.
+        && !name.contains("..")
 }
 
 fn state_path(name: &str) -> String {
@@ -361,8 +363,14 @@ struct Service {
 }
 
 impl Service {
-    fn new(context: &ToolContext<'_>, loaded: Loaded) -> Self {
+    /// `User=`에 적힌 계정이 없으면 `None`이다 (systemd의 `217/USER`).
+    fn new(context: &ToolContext<'_>, loaded: Loaded) -> Option<Self> {
         let Loaded { name, unit, .. } = loaded;
+        if let Some(user) = unit.user.as_deref()
+            && account::accounts().find_user(user).is_none()
+        {
+            return None;
+        }
         let mut environment = context.environment.to_vec();
         let mut set = |name: &str, value: &str| {
             environment.retain(|(other, _)| other != name);
@@ -400,12 +408,12 @@ impl Service {
             Some(directory) => directory.to_string(),
             None => "/".to_string(),
         };
-        Self {
+        Some(Self {
             name,
             unit,
             environment,
             directory,
-        }
+        })
     }
 
     /// 명령 하나를 실행하고 종료 상태를 돌려준다. 실패해도 되는 명령(`-`)의 실패는 0으로 친다.
@@ -499,12 +507,15 @@ impl Service {
             return 0;
         };
         for _ in 0..50 {
+            let others = self.others(context);
+            // 지난번에 남은 파일의 번호일 수 있다. 이 서비스의 프로세스일 때만 믿는다.
             if let Some(id) = accounts::read(context.all_files, path)
                 .and_then(|text| text.trim().parse::<u32>().ok())
+                && others.contains(&id)
             {
                 return id;
             }
-            if self.others(context).is_empty() {
+            if others.is_empty() {
                 break;
             }
             context.clock.sleep(Duration::from_millis(100));
@@ -527,7 +538,26 @@ fn supervise(context: &mut ToolContext<'_>, name: &str) -> io::Result<ExitStatus
     if !context.machine.service_join(name) {
         return Ok(FAILURE);
     }
-    let service = Service::new(context, loaded);
+    let Some(service) = Service::new(context, loaded) else {
+        let stamp = now(context);
+        write_state(
+            context,
+            name,
+            &State {
+                active: "failed".to_string(),
+                sub: "failed".to_string(),
+                since: stamp,
+                result: "exit-code".to_string(),
+                code: 217,
+                ..State::default()
+            },
+        );
+        let _ = writeln!(
+            context.stdout,
+            "{name}: Failed to determine user credentials: No such process\n{name}: Failed at step USER spawning: No such process"
+        );
+        return Ok(FAILURE);
+    };
     let note = |context: &ToolContext<'_>, active: &str, sub: &str, change: &dyn Fn(&mut State)| {
         let mut state = read_state(context, name).unwrap_or_default();
         state.active = active.to_string();
@@ -760,12 +790,34 @@ fn start(context: &mut ToolContext<'_>, name: &str, block: bool) -> io::Result<E
     if !is_root(context) {
         return Ok(denied(context, "start", name));
     }
+    // 끝나는 중인 감독(기록은 이미 죽었다고 적혔다)이 있으면 마저 끝나기를 잠깐 기다린다.
+    for _ in 0..30 {
+        let finishing = context.machine.service_group(name).is_some()
+            && read_state(context, name)
+                .is_some_and(|state| matches!(state.active.as_str(), "inactive" | "failed"));
+        if !finishing {
+            break;
+        }
+        context.clock.sleep(Duration::from_millis(100));
+    }
     let state = current(context, name);
     if state.active == "active" || state.active == "activating" {
         return Ok(ExitStatus::SUCCESS);
     }
     accounts::make_directories(context.all_files, STATE);
     accounts::make_directories(context.all_files, LOGS);
+    // 기록이 끝없이 자라지 않게, 커지면 지난 것 하나만 남기고 새로 시작한다.
+    const LOG_LIMIT: u64 = 8 << 20;
+    let log = log_path(name);
+    if context
+        .all_files
+        .metadata(&log)
+        .is_ok_and(|data| data.size > LOG_LIMIT)
+    {
+        let old = format!("{log}.1");
+        let _ = context.all_files.remove_file(&old);
+        let _ = context.all_files.rename(&log, &old);
+    }
     let _ = context.all_files.remove_file(&want_path(name));
     let _ = context.all_files.remove_file(&state_path(name));
     let spawned = context.machine.spawn_detached(
@@ -851,9 +903,10 @@ fn stop(context: &mut ToolContext<'_>, name: &str) -> io::Result<ExitStatus> {
         // 프로세스 없이 켜져 있던 것(`RemainAfterExit=yes`)과 실패한 것은 기록만 고친다.
         let state = current(context, name);
         if state.active == "active" {
-            let service = Service::new(context, loaded);
-            for command in &service.unit.stop {
-                let _ = service.run(context, command, 0);
+            if let Some(service) = Service::new(context, loaded) {
+                for command in &service.unit.stop {
+                    let _ = service.run(context, command, 0);
+                }
             }
             write_state(
                 context,
@@ -872,7 +925,15 @@ fn stop(context: &mut ToolContext<'_>, name: &str) -> io::Result<ExitStatus> {
     let main = main_process(context, name, &members);
     let timeout = loaded.unit.stop_timeout.min(Duration::from_secs(90));
     let signal = loaded.unit.kill_signal;
-    let service = Service::new(context, loaded);
+    let stop_commands =
+        Service::new(context, loaded).filter(|service| !service.unit.stop.is_empty());
+    let Some(service) = stop_commands else {
+        // 신호를 받지 못하는 프로그램(Windows 프로그램)은 바로 끝낸다.
+        if main != 0 && !context.machine.signal(main, signal) {
+            let _ = context.machine.terminate(main);
+        }
+        return finish_stop(context, name, timeout);
+    };
     if service.unit.stop.is_empty() {
         // 신호를 받지 못하는 프로그램(Windows 프로그램)은 바로 끝낸다.
         if main != 0 && !context.machine.signal(main, signal) {
@@ -883,6 +944,15 @@ fn stop(context: &mut ToolContext<'_>, name: &str) -> io::Result<ExitStatus> {
             let _ = service.run(context, command, main);
         }
     }
+    finish_stop(context, name, timeout)
+}
+
+/// 서비스가 끝나기를 `timeout`까지 기다리고, 남아 있으면 묶음을 통째로 끝낸다.
+fn finish_stop(
+    context: &mut ToolContext<'_>,
+    name: &str,
+    timeout: Duration,
+) -> io::Result<ExitStatus> {
     let mut waited = Duration::ZERO;
     while context.machine.service_group(name).is_some() && waited < timeout {
         context.clock.sleep(Duration::from_millis(100));
@@ -927,7 +997,9 @@ fn reload(context: &mut ToolContext<'_>, name: &str) -> io::Result<ExitStatus> {
         return Ok(FAILURE);
     }
     let main = main_process(context, name, &members);
-    let service = Service::new(context, loaded);
+    let Some(service) = Service::new(context, loaded) else {
+        return Ok(failed_job(context, name));
+    };
     for command in &service.unit.reload {
         if service.run(context, command, main) != 0 {
             return Ok(failed_job(context, name));
@@ -958,14 +1030,19 @@ fn links(loaded: &Loaded) -> Vec<String> {
     links
 }
 
+/// `link`가 이 유닛을 켜면서 놓은 것인가: 유닛 파일 자신이 아니고, 내용이 그 유닛 파일과 같다
+/// (심볼릭 링크, 하드 링크, 복사본 모두). 같은 이름의 다른 유닛 파일은 건드리지 않는다.
+fn is_own_link(context: &ToolContext<'_>, loaded: &Loaded, link: &str) -> bool {
+    link != loaded.path
+        && context.files.link_metadata(link).is_ok()
+        && accounts::read(context.files, link) == accounts::read(context.files, &loaded.path)
+}
+
 fn enabled_state(context: &ToolContext<'_>, loaded: &Loaded) -> &'static str {
     let links = links(loaded);
     if links.is_empty() {
         "static"
-    } else if links
-        .iter()
-        .any(|link| context.files.link_metadata(link).is_ok())
-    {
+    } else if links.iter().any(|link| is_own_link(context, loaded, link)) {
         "enabled"
     } else {
         "disabled"
@@ -1005,11 +1082,15 @@ fn arrange_boot(context: &mut ToolContext<'_>) {
                 return;
             }
             let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            if accounts::write(context.all_files, BOOT_TOKEN, &format!("{token}\n")).is_err() {
+            // `root`만 읽는다: 이 표를 아는 것이 서비스를 `root`로 띄워도 된다는 증거다. 빈 파일의 권한을
+            // 먼저 줄이고 나서 적는다.
+            if accounts::write(context.all_files, BOOT_TOKEN, "").is_err()
+                || permission::world().set_mode(BOOT_TOKEN, 0o600).is_err()
+                || accounts::write(context.all_files, BOOT_TOKEN, &format!("{token}\n")).is_err()
+            {
+                let _ = context.all_files.remove_file(BOOT_TOKEN);
                 return;
             }
-            // `root`만 읽는다: 이 표를 아는 것이 서비스를 `root`로 띄워도 된다는 증거다.
-            let _ = permission::world().set_mode(BOOT_TOKEN, 0o600);
             token
         }
     };
@@ -1085,7 +1166,7 @@ fn disable(context: &mut ToolContext<'_>, name: &str, quiet: bool) -> io::Result
         return Ok(denied(context, "disable", name));
     }
     for link in links(&loaded) {
-        if context.files.link_metadata(&link).is_err() {
+        if !is_own_link(context, &loaded, &link) {
             continue;
         }
         match context.files.remove_file(&link) {
@@ -1586,6 +1667,13 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         None => ("list-units", &[][..]),
     };
     let names: Vec<String> = units.iter().map(|unit| full_name(unit)).collect();
+    if let Some(bad) = names.iter().find(|name| !valid_name(name)) {
+        say(
+            context,
+            format_args!("Failed to {command} {bad}: Unit name {bad} is not valid."),
+        );
+        return Ok(FAILURE);
+    }
     let need_unit = |context: &mut ToolContext<'_>| {
         if names.is_empty() {
             say(context, format_args!("Too few arguments."));
@@ -1962,6 +2050,13 @@ fn run_journal(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Resul
         sizes.push((path.clone(), size));
         let mut lines: Vec<String> = match limit {
             Some(count) => log_tail(context, unit, count),
+            None if !parsed.has("reverse") => {
+                // 통째로 볼 때는 메모리에 올리지 않고 흘려보낸다.
+                if let Ok(mut file) = context.all_files.open(&path) {
+                    shown += usize::from(io::copy(&mut file, context.stdout)? > 0);
+                }
+                continue;
+            }
             None => accounts::read(context.all_files, &path)
                 .unwrap_or_default()
                 .lines()

@@ -11,7 +11,7 @@ ZacoShell(명령 이름 `zacosh`)은 Windows에서 도는 bash 호환 쉘이다.
 - 대화형으로 쓰기: 터미널에서 `zacosh`. 시작할 때 `~/.bashrc`를 읽는다(`-l`이면 `~/.bash_profile`, `~/.bash_login`, `~/.profile` 가운데 처음 있는 것).
 - 터미널에서 처음 띄운 대화형 쉘은 로고와 판 번호, 지금 시각을 보여 준다. 쉘 안에서 다시 띄운 쉘과 `-c`, 스크립트 실행에서는 보여 주지 않는다. 끄는 방법은 셋이다: `zacosh --no-logo`로 띄우거나(쉘을 품은 터미널 프로그램이 자기 로고를 이미 보여 줄 때), 환경 변수 `ZACOSH_LOGO=0`을 주거나, 홈에 빈 파일 `.hushlogin`을 만든다(`touch ~/.hushlogin`). `NO_COLOR`가 있으면 색 없이 보여 준다.
 - 스크립트 실행: `zacosh script.sh 인자…`, `zacosh -c '명령'`, 또는 표준 입력으로.
-- 옵션: `-c`, `-i`, `-l`/`--login`, `-s`, `--norc`, `--noprofile`, `--rcfile 파일`, `--init-command 줄`(시작 파일을 읽은 뒤 첫 프롬프트 전에 그 명령 줄을 한 번 실행하고 프롬프트에 남는다. 프롬프트에서 친 것처럼 읽는다), `--version`, 그리고 `set`의 옵션(`-e`, `-u`, `-x`, `-o 이름` 등).
+- 옵션: `-c`, `-i`, `-l`/`--login`, `-s`, `--norc`, `--noprofile`, `--rcfile 파일`, `--init-command 줄`(시작 파일을 읽은 뒤 첫 프롬프트 전에 그 명령 줄을 한 번 실행하고 프롬프트에 남는다. 프롬프트에서 친 것처럼 읽는다. 대화형 쉘에서만 뜻이 있고 `-c`나 스크립트와 함께 주면 무시한다), `--version`, 그리고 `set`의 옵션(`-e`, `-u`, `-x`, `-o 이름` 등).
 
 Windows Terminal의 프로필에 명령줄로 `C:\…\build\zacosh.exe -l`을 넣으면 기본 쉘로 쓸 수 있다.
 

@@ -43,10 +43,13 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         .map(str::to_lowercase)
         .collect();
     let is_file = |context: &ToolContext<'_>, shown: &str| {
+        let path = resolve(context.directory, shown);
         context
             .files
-            .metadata(&resolve(context.directory, shown))
+            .metadata(&path)
             .is_ok_and(|metadata| !metadata.is_directory())
+            // 쉘이 명령을 찾을 때처럼 Microsoft Store의 자리표시는 없는 것으로 친다.
+            && !context.files.is_placeholder(&path)
     };
     // 이름 그대로(확장자가 실행할 수 있는 것일 때)와, 확장자를 붙인 이름들.
     let candidates = |name: &str| -> Vec<String> {

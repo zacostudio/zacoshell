@@ -879,6 +879,8 @@ fn gather(
 
 /// 명령줄에 직접 준 패키지 파일들이 속한 저장소의 이름 (dnf와 같다).
 const COMMAND_LINE: &str = "@commandline";
+/// 직접 준 패키지 파일을 가리키는 이름의 앞머리 (`@commandline:경로`).
+const LOCAL: &str = "@commandline:";
 
 /// "예"라고 답했는가.
 fn agreed(context: &mut ToolContext<'_>, parsed: &Parsed) -> io::Result<bool> {
@@ -919,10 +921,19 @@ fn transaction(
     // 패키지 파일을 직접 준 것(`dnf install ./파일.rpm`): 그 파일을 `@commandline`이라는 저장소의 패키지로
     // 넣는다. 그 패키지가 필요로 하는 것은 다른 저장소에서 찾는다.
     let mut names = names.to_vec();
-    if !upgrade {
+    {
         for name in &mut names {
             if !name.ends_with(".rpm") {
                 continue;
+            }
+            if name.contains("://") {
+                fail(
+                    context,
+                    format_args!(
+                        "{name}: package URLs are not supported; download the file and give its path"
+                    ),
+                );
+                return Ok(FAILURE);
             }
             let path = context.resolve(name);
             let read = context.files.open(&path).and_then(|mut file| {
@@ -972,7 +983,16 @@ fn transaction(
                 Capability::exactly(&package.name, evr.clone()),
                 Capability::named(&marker),
             ];
-            provides.extend(package.provides.iter().map(|name| Capability::named(name)));
+            let versions = |list: &[(u64, String)], index: usize| {
+                list.get(index)
+                    .map_or((0, String::new()), |(flags, version)| {
+                        (*flags, version.clone())
+                    })
+            };
+            provides.extend(package.provides.iter().enumerate().map(|(index, name)| {
+                let (flags, version) = versions(&package.provide_versions, index);
+                Capability::from_header(name, flags, &version)
+            }));
             packages.push(Available {
                 name: package.name.clone(),
                 evr,
@@ -986,7 +1006,11 @@ fn transaction(
                 requires: package
                     .requires
                     .iter()
-                    .map(|name| Capability::named(name))
+                    .enumerate()
+                    .map(|(index, name)| {
+                        let (flags, version) = versions(&package.require_versions, index);
+                        Capability::from_header(name, flags, &version)
+                    })
                     .collect(),
                 files: package.files.iter().map(|file| file.path.clone()).collect(),
                 repository: number,
@@ -1007,6 +1031,8 @@ fn transaction(
     // 달라고 한 이름들: 무늬는 풀고, `upgrade`에 이름이 없으면 설치된 것 전부다.
     let mut wanted: Vec<String> = Vec::new();
     if upgrade {
+        // 직접 준 패키지 파일은 그대로 고른다.
+        wanted.extend(names.iter().filter(|name| name.starts_with(LOCAL)).cloned());
         for found in &installed {
             let package = &found.package;
             if !names.is_empty()
@@ -1028,10 +1054,7 @@ fn transaction(
     } else {
         for name in names {
             // `@그룹`과 `@^환경 그룹`은 그 그룹의 패키지들이다.
-            if let Some(spec) = name
-                .strip_prefix('@')
-                .filter(|_| !name.starts_with(COMMAND_LINE))
-            {
+            if let Some(spec) = name.strip_prefix('@').filter(|_| !name.starts_with(LOCAL)) {
                 let known = match &known_groups {
                     Some(known) => known,
                     None => known_groups.insert(load_groups(context, &mut repositories, parsed)?),
@@ -1077,7 +1100,7 @@ fn transaction(
                 }
                 continue;
             }
-            if name.starts_with(COMMAND_LINE) {
+            if name.starts_with(LOCAL) {
                 wanted.push(name.clone());
             } else if is_pattern(name) {
                 let before = wanted.len();
@@ -1231,6 +1254,21 @@ fn transaction(
             "Complete!\nThe downloaded packages were saved in cache until the next successful transaction."
         )?;
         return Ok(ExitStatus::SUCCESS);
+    }
+    // 직접 준 파일은 저장소의 키로 확인하지 않았다. `rpm -i`가 하듯 확인한다: 틀린 서명이면 설치하지 않고,
+    // 키가 없으면 경고만 하고, 서명이 없으면 그대로 둔다.
+    if !parsed.has("nogpgcheck") {
+        let given: Vec<String> = plan
+            .install
+            .iter()
+            .zip(&paths)
+            .filter(|((index, _), _)| repositories[packages[*index].repository].id == COMMAND_LINE)
+            .map(|(_, path)| path.clone())
+            .collect();
+        if !given.is_empty() && !rpm::local_signatures_hold(context, &given) {
+            fail(context, format_args!("GPG check FAILED"));
+            return Ok(FAILURE);
+        }
     }
     writeln!(context.stdout, "Running transaction")?;
     let noscripts = parsed.has("noscripts");

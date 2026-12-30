@@ -86,6 +86,11 @@ pub trait Files: Sync {
         Vec::new()
     }
     /// 처음 `offset` 바이트를 건너뛰고 읽게 연다 (`tail -f`).
+    /// 진짜 프로그램이 아닌 자리표시인가 (Microsoft Store의 `python.exe` 등). 명령을 찾을 때 건너뛴다.
+    fn is_placeholder(&self, _path: &str) -> bool {
+        false
+    }
+
     fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read>> {
         let mut file = self.open(path)?;
         io::copy(&mut file.as_mut().take(offset), &mut io::sink())?;

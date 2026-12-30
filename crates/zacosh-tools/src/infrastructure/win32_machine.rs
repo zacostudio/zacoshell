@@ -30,7 +30,8 @@ fn group_name(name: &str) -> String {
             other => other,
         })
         .collect();
-    format!("Local\\zacosh-unit-{hash:016x}-{name}")
+    // `Global\\`: 로그인 세션이 달라도(원격 데스크톱, ssh) 같은 서비스는 같은 묶음으로 보인다.
+    format!("Global\\zacosh-unit-{hash:016x}-{name}")
 }
 
 /// 로그인할 때 실행할 것을 적는 곳.
@@ -224,9 +225,15 @@ impl Machine for Win32Machine {
         }
         match command {
             Some(arguments) => {
-                // 콘솔 창이 번쩍이지 않게 창 없는 콘솔 호스트에 맡긴다.
+                // 콘솔 창이 번쩍이지 않게 창 없는 콘솔 호스트에 맡긴다. 이름만 적으면 찾는 길에 따라 다른
+                // 프로그램이 뜰 수 있으므로 전체 경로를 적는다.
+                let conhost = format!(
+                    "{}\\System32\\conhost.exe",
+                    std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string())
+                );
                 let mut line = format!(
-                    "conhost.exe --headless {}",
+                    "{} --headless {}",
+                    quoted(&conhost),
                     quoted(&tool_program("systemctl")?.to_string_lossy())
                 );
                 for argument in arguments {

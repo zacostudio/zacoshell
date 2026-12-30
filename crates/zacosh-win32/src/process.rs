@@ -22,13 +22,14 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-    GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, INFINITE,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, OpenProcessToken,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, PROCESS_VM_READ, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess,
+    GetProcessTimes, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    OpenProcess, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 
 use crate::error::Win32Error;
@@ -571,7 +572,8 @@ fn create(request: &SpawnRequest<'_>, console: Option<HANDLE>) -> Result<Child, 
         flags |= CREATE_NEW_PROCESS_GROUP;
     }
     if request.windowless {
-        flags |= CREATE_NO_WINDOW;
+        // 부른 쪽이 닫히면 함께 끝나는 묶음(ssh 세션, 일부 터미널) 안에 있어도 남도록 묶음에서 벗어난다.
+        flags |= CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB;
     }
     // Job Object에 넣기 전에 자식이 자손을 만들지 못하게, 멈춘 채로 만들어 넣은 뒤에 깨운다.
     if request.job.is_some() {
@@ -588,7 +590,7 @@ fn create(request: &SpawnRequest<'_>, console: Option<HANDLE>) -> Result<Child, 
     // SAFETY: 모든 문자열은 이 호출 동안 살아 있는 NUL 종료 UTF-16 버퍼이고, 명령줄 버퍼는
     // 쓰기 가능하다. 환경 블록은 이중 NUL로 끝난다. `startup`은 `cb`에 적은 크기만큼 유효하고,
     // 속성 목록과 그 핸들들은 `attribute`와 `stdio`가 호출 뒤까지 붙들고 있다.
-    let ok = unsafe {
+    let mut create = |flags: u32| unsafe {
         CreateProcessW(
             application.as_ptr(),
             command_line.as_mut_ptr(),
@@ -602,6 +604,11 @@ fn create(request: &SpawnRequest<'_>, console: Option<HANDLE>) -> Result<Child, 
             &mut info,
         )
     };
+    let mut ok = create(flags);
+    // 묶음이 벗어나기를 허락하지 않으면(접근 거부) 묶음 안에 둔 채로 만든다.
+    if ok == 0 && flags & CREATE_BREAKAWAY_FROM_JOB != 0 {
+        ok = create(flags & !CREATE_BREAKAWAY_FROM_JOB);
+    }
     if ok == 0 {
         return Err(Win32Error::last());
     }

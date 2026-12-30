@@ -414,7 +414,7 @@ pub fn time_span(text: &str) -> Option<Duration> {
             "d" | "day" | "days" => 86400.0,
             _ => return None,
         };
-        total += Duration::try_from_secs_f64(number * scale).ok()?;
+        total = total.checked_add(Duration::try_from_secs_f64(number * scale).ok()?)?;
         rest = rest[letters..].trim_start();
     }
     Some(total)

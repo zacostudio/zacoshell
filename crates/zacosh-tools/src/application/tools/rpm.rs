@@ -595,6 +595,19 @@ fn trusted_keys(context: &ToolContext<'_>) -> Vec<openpgp::PublicKey> {
     keys
 }
 
+/// `dnf`에 직접 준 패키지 파일들의 서명을 `rpm -i`처럼 확인한다. 하나라도 틀리면 거짓이다.
+pub(crate) fn local_signatures_hold(context: &mut ToolContext<'_>, paths: &[String]) -> bool {
+    let keys = trusted_keys(context);
+    let mut good = true;
+    for path in paths {
+        match read_candidate(context, path) {
+            Some(candidate) => good &= signature_holds(context, &candidate, &keys),
+            None => good = false,
+        }
+    }
+    good
+}
+
 /// 패키지의 서명이 맞는가. rpm처럼 한다: 틀린 서명이면 설치하지 않고, 키가 없으면 경고만 하고,
 /// 서명이 없는 패키지는 요약값만 확인하고 설치한다.
 fn signature_holds(

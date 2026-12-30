@@ -234,6 +234,10 @@ pub struct Package {
     pub files: Vec<File>,
     pub requires: Vec<String>,
     pub provides: Vec<String>,
+    /// `requires`와 나란한 판 조건: (비교 깃발, 판). 조건이 없으면 깃발이 0이다.
+    pub require_versions: Vec<(u64, String)>,
+    /// `provides`와 나란한 판 조건.
+    pub provide_versions: Vec<(u64, String)>,
     pub scripts: Scripts,
     /// 내용을 누른 방식 (`zstd`, `xz`, `gzip`).
     pub compressor: String,
@@ -333,6 +337,16 @@ impl Package {
             files,
             requires: header.texts(1049),
             provides: header.texts(1047),
+            require_versions: header
+                .numbers(1048)
+                .into_iter()
+                .zip(header.texts(1050))
+                .collect(),
+            provide_versions: header
+                .numbers(1112)
+                .into_iter()
+                .zip(header.texts(1113))
+                .collect(),
             scripts: Scripts {
                 before_install: header.text(1023),
                 after_install: header.text(1024),

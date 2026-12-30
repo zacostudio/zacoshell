@@ -12,6 +12,7 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - A service keeps running after you close the terminal. An enabled service starts when you log in to Windows.
 - Your own service can be a Linux program, a shell script or a Windows program: put a unit file in `/etc/systemd/system`.
 - nginx now serves pages (it needed a few things from the Linux side that were missing).
+- `dnf install ./package.rpm` checks the package's signature the way `rpm -i` does, and `which` no longer shows the Store placeholder either.
 - After Ctrl+C on a line with several commands, `$?` is 130 as in bash (it was 1).
 
 ## 0.1.20 (2026-12-30)

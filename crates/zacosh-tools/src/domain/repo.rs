@@ -145,6 +145,32 @@ impl Capability {
         }
     }
 
+    /// 패키지 머리에 적힌 의존성: 이름, 비교 깃발(`RPMSENSE_LESS` 2, `GREATER` 4, `EQUAL` 8), 판.
+    pub fn from_header(name: &str, flags: u64, version: &str) -> Self {
+        let relation = match flags & 0xE {
+            2 => Some(Relation::Less),
+            10 => Some(Relation::LessEqual),
+            8 => Some(Relation::Equal),
+            12 => Some(Relation::GreaterEqual),
+            4 => Some(Relation::Greater),
+            _ => None,
+        };
+        // `rpmlib(…)`은 rpm 자신의 기능이고, 괄호로 시작하는 것은 조건부 의존성이다. 이름으로만 다룬다.
+        match relation {
+            Some(relation)
+                if !version.is_empty()
+                    && !name.starts_with("rpmlib(")
+                    && !name.starts_with('(') =>
+            {
+                Self {
+                    name: name.to_string(),
+                    relation: Some((relation, Evr::parse(version))),
+                }
+            }
+            _ => Self::named(name),
+        }
+    }
+
     /// `provided`가 이 요구를 채우는가.
     pub fn satisfied_by(&self, provided: &Self) -> bool {
         if self.name != provided.name {

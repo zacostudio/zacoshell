@@ -123,7 +123,7 @@ Red Hat Enterprise Linux 9와 같게 (2026-12-29에 다시 만듦).
 - [ ] 잠금 풀기 직접 해 보기 | 승격이 필요한 흐름이라 자동 시험이 없음. 잠긴 PC에서 사람이 한 번 해 봐야 함
 - [x] `dnf`·`yum` 그룹 | `group list`·`info`·`install`·`remove`·`mark`, `groupinstall` 등 옛 이름, `install @그룹`. 설치와 삭제는 `root`만(`rpm`도)
 - [x] `dnf install ./파일.rpm` | 내려받은 패키지 파일을 어느 폴더에서든(Windows 폴더 포함) 설치하고, 필요한 것은 저장소에서 가져옴
-- [x] 서비스 | `systemctl`·`service`·`journalctl`. systemd의 유닛 파일을 그대로 읽고, 서비스마다 감독 프로세스와 이름 붙은 Job Object. `Restart=`, `Type=forking`(`PIDFile`), `oneshot`, `enable`(로그인할 때 뜸). nginx를 `dnf`로 깔아 띄우고 페이지를 받는 것까지 확인
+- [x] 서비스 | `systemctl`·`service`·`journalctl`. systemd의 유닛 파일을 그대로 읽고, 서비스마다 감독 프로세스와 이름 붙은 Job Object. `Restart=`, `Type=forking`(`PIDFile`), `oneshot`, `enable`(로그인할 때 뜸). nginx를 `dnf`로 깔아 띄우고 페이지를 받는 것까지 확인. 독립 검토에서 나온 것을 고침(`docs/tool-audit.md`의 0.1.21)
 - [ ] 서비스에서 남은 것 | 소켓·타이머·타깃 유닛, `After=` 순서, 쉘 스크립트 서비스의 `trap`, 프로세스 사이 fd 전달(`sendmsg`의 `SCM_RIGHTS`)
 - [x] Linux 프로그램 | 쉘과 같은 사용자로 돎(`getuid`, 소유자, 권한 비트, `chown`·`chmod` 시스템 콜)
 - [x] 보안·성능 점검 | 독립 검토 포함. 치명적 3건(값이 `00`인 `root` 주장, 실행 파일 바꿔치기, 루트 폴더 바꿔치기)과 그 밖의 10건을 고침. 읽는 쪽 속도는 권한 작업 전과 같게 되돌림. 결과와 남은 한계는 `docs/tool-audit.md`

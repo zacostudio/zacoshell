@@ -600,6 +600,8 @@ impl<'e> Executor<'e> {
 
     /// 프로그램을 실행한다. 마지막 명령의 종료 상태를 돌려주고 `$?`에도 남긴다.
     pub fn run_program(&mut self, program: &Program) -> Exec {
+        // 앞의 줄에서 쓰이지 않고 남은 표시가 이 줄의 종료 상태를 바꾸지 않게 한다.
+        self.state.line_interrupted = false;
         let mut status = ExitStatus::SUCCESS;
         let mut skipping = false;
         for item in &program.items {

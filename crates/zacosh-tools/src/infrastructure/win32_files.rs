@@ -256,6 +256,10 @@ impl Files for Win32Files {
         Ok(allocated)
     }
 
+    fn is_placeholder(&self, path: &str) -> bool {
+        zacosh_win32::io::is_store_placeholder(std::path::Path::new(&real(path)))
+    }
+
     fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read>> {
         if zacosh_kernel::domain::procfs::covers(path) {
             let mut file = self.open(path)?;

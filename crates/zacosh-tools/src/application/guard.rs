@@ -101,6 +101,10 @@ impl Files for Guarded<'_> {
         self.inner.volumes()
     }
 
+    fn is_placeholder(&self, path: &str) -> bool {
+        self.inner.is_placeholder(path)
+    }
+
     fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read>> {
         self.read(path)?;
         self.inner.open_from(path, offset)

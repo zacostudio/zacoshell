@@ -24,13 +24,26 @@ pub struct Win32ProcessLauncher;
 
 struct Win32Process(Child);
 
+impl Win32Process {
+    /// 끝난 프로그램이 가상 콘솔에서 돌았으면, 남은 출력을 다 옮기고 터미널을 거둔다.
+    fn ended(&self) {
+        zacosh_win32::pty::finish(self.0.id());
+    }
+}
+
 impl Process for Win32Process {
     fn wait(&mut self) -> io::Result<u32> {
-        Ok(self.0.wait()?)
+        let code = self.0.wait();
+        self.ended();
+        Ok(code?)
     }
 
     fn try_wait(&mut self, timeout: Duration) -> io::Result<Option<u32>> {
-        Ok(self.0.wait_for(timeout)?)
+        let code = self.0.wait_for(timeout)?;
+        if code.is_some() {
+            self.ended();
+        }
+        Ok(code)
     }
 
     fn id(&self) -> u32 {
@@ -150,6 +163,8 @@ impl ProcessLauncher for Win32ProcessLauncher {
         const SIGCONT: u8 = 18;
         zacosh_win32::jobstate::continue_tree(process_id);
         let _ = self.signal(process_id, SIGCONT);
+        // 화면 전체를 쓰던 프로그램은 화면을 다시 그려야 한다.
+        zacosh_win32::pty::redraw(process_id);
     }
 
     fn set_foreground(&self, process_id: Option<u32>) {
@@ -161,6 +176,11 @@ impl ProcessLauncher for Win32ProcessLauncher {
             group: process_id.unwrap_or(own),
             shell: own,
         });
+        // 가상 콘솔에서 도는 프로그램이면 글쇠를 그쪽으로 돌린다. 앞쪽이 쉘로 돌아오면 거둔다.
+        match process_id {
+            Some(process_id) => drop(zacosh_win32::pty::attach(process_id)),
+            None => zacosh_win32::pty::release(),
+        }
     }
 
     fn terminal_modes(&self) -> Option<(u32, u32)> {
@@ -226,10 +246,21 @@ impl ProcessLauncher for Win32ProcessLauncher {
             }
         }
         let [stdin, stdout, stderr] = handles;
+        let terminal = request.terminal && zacosh_win32::pty::wraps(Path::new(&application));
         let group = request
             .group
             .as_ref()
             .and_then(|group| group.as_any().downcast_ref::<Win32ProcessGroup>());
+        let spawn = |request: &SpawnRequest<'_>| {
+            if terminal {
+                const SIGTSTP: u8 = 20;
+                // 멈춤 글쇠는 쉘이 받는다. 받으면 프로그램과 그것이 띄운 것들을 멈춘다.
+                let stop = |process_id| zacosh_win32::jobstate::stop_tree(process_id, SIGTSTP);
+                zacosh_win32::pty::spawn(request, Box::new(stop))
+            } else {
+                spawn(request)
+            }
+        };
         let child = spawn(&SpawnRequest {
             application: Path::new(&application),
             command_line: &command_line,

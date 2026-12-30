@@ -119,6 +119,30 @@ impl Drop for JobFinisher {
 }
 
 /// 자식의 Windows 종료 코드를 쉘의 종료 상태로 바꾼다.
+/// 이 프로그램에게는 글쇠를 예전처럼 직접 받게 둘 것인가 (`ZACOSH_NO_PTY`).
+///
+/// 값이 `1`이나 `*`이면 모든 프로그램이고, 아니면 빈칸·쉼표·쌍점으로 나눈 프로그램 이름들이다. Ctrl+Z를
+/// 제 일(되돌리기, 입력의 끝)에 쓰는 프로그램을 여기에 적는다.
+fn keeps_the_keys(request: &ProcessRequest) -> bool {
+    let Some((_, listed)) = request
+        .environment
+        .iter()
+        .find(|(name, _)| name == "ZACOSH_NO_PTY")
+    else {
+        return false;
+    };
+    let program = request.program.replace('\\', "/").to_ascii_lowercase();
+    let file = program.rsplit('/').next().unwrap_or(&program);
+    let stem = file.strip_suffix(".exe").unwrap_or(file);
+    listed
+        .split([' ', ',', ':'])
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| {
+            let entry = entry.to_ascii_lowercase();
+            matches!(entry.as_str(), "1" | "*") || entry == file || entry == stem
+        })
+}
+
 fn exit_status_of(code: u32) -> ExitStatus {
     if let Some(signal) = exit_status::signal_of(code) {
         // 신호로 죽었다: Ctrl+C로 끝난 Windows 프로그램(SIGINT로 친다)이거나, 신호로 죽은 Linux 프로그램이다.
@@ -2252,14 +2276,15 @@ impl<'e> Executor<'e> {
             environment: self.state.environment(),
             directory: self.state.directory().to_string(),
             group: None,
+            terminal: false,
         };
-        self.launch(&request, &arguments.join(" "), None, &arguments[0], line)
+        self.launch(request, &arguments.join(" "), None, &arguments[0], line)
     }
 
     /// 프로그램을 띄우고 끝나기를 기다린다. 대화형 쉘의 앞쪽이면 Ctrl+Z로 멈출 수 있다.
     fn launch(
         &mut self,
-        request: &ProcessRequest,
+        mut request: ProcessRequest,
         command: &str,
         report: Option<mpsc::Sender<u32>>,
         name: &str,
@@ -2270,7 +2295,14 @@ impl<'e> Executor<'e> {
         let modes = front.as_ref().and_then(|_| launcher.terminal_modes());
         // 자식은 쉘의 fd 0, 1, 2만 물려받는다.
         let stdio = [0, 1, 2].map(|fd| self.state.descriptors.get(fd));
-        let mut process = match launcher.spawn(request, stdio) {
+        // 터미널을 통째로 내주는 것은 앞쪽에서, 표준 입출력이 모두 터미널일 때만이다.
+        request.terminal = request.terminal
+            && front.is_some()
+            && stdio
+                .iter()
+                .all(|stream| stream.is_some_and(|stream| stream.is_terminal()))
+            && !keeps_the_keys(&request);
+        let mut process = match launcher.spawn(&request, stdio) {
             Ok(process) => process,
             Err(error) => {
                 self.report(line, format_args!("{name}: {error}"));
@@ -2584,6 +2616,7 @@ impl<'e> Executor<'e> {
             },
             directory: directory.clone(),
             group: group.clone(),
+            terminal: !own,
         };
         let request = match classify(&file, &prefix, &pathext) {
             Launch::Native if path::is_own_program(&file) => {
@@ -2694,7 +2727,7 @@ impl<'e> Executor<'e> {
         };
 
         let command = arguments.join(" ");
-        self.launch(&request, &command, report, &arguments[0], line)
+        self.launch(request, &command, report, &arguments[0], line)
     }
 
     /// 자식이 Ctrl+C로 끝났다. 같은 콘솔에 있는 쉘도 Ctrl+C를 받았을 것이다.

@@ -432,17 +432,19 @@ struct HandleListAttribute {
 }
 
 impl HandleListAttribute {
-    fn new(handles: Vec<HANDLE>) -> Result<Self, Win32Error> {
+    /// `handles`는 자식이 물려받을 핸들(없으면 목록을 넣지 않는다), `console`은 자식을 붙일 가상 콘솔이다.
+    fn new(handles: Vec<HANDLE>, console: Option<HANDLE>) -> Result<Self, Win32Error> {
+        let count = u32::from(!handles.is_empty()) + u32::from(console.is_some());
         let mut size = 0usize;
         // SAFETY: 목록 포인터가 null이면 필요한 크기만 `size`에 적는다고 문서에 정해져 있다.
-        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size) };
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut size) };
         if size == 0 {
             return Err(Win32Error::last());
         }
         let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
         let list: LPPROC_THREAD_ATTRIBUTE_LIST = storage.as_mut_ptr().cast();
         // SAFETY: `storage`는 방금 받은 `size` 바이트 이상이고 포인터 정렬을 만족한다.
-        if unsafe { InitializeProcThreadAttributeList(list, 1, 0, &mut size) } == 0 {
+        if unsafe { InitializeProcThreadAttributeList(list, count, 0, &mut size) } == 0 {
             return Err(Win32Error::last());
         }
         // 여기부터는 `Drop`이 목록을 지운다.
@@ -450,21 +452,41 @@ impl HandleListAttribute {
             storage,
             _handles: handles,
         };
-        // SAFETY: `list`는 초기화된 속성 목록이다. 핸들 배열은 `attribute`가 소유하므로
-        // 목록보다 오래 살고, 넘긴 크기는 그 배열의 바이트 수와 같다.
-        let ok = unsafe {
-            UpdateProcThreadAttribute(
-                list,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                attribute._handles.as_ptr().cast(),
-                size_of_val(attribute._handles.as_slice()),
-                ptr::null_mut(),
-                ptr::null(),
-            )
-        };
-        if ok == 0 {
-            return Err(Win32Error::last());
+        if !attribute._handles.is_empty() {
+            // SAFETY: `list`는 초기화된 속성 목록이다. 핸들 배열은 `attribute`가 소유하므로
+            // 목록보다 오래 살고, 넘긴 크기는 그 배열의 바이트 수와 같다.
+            let ok = unsafe {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    attribute._handles.as_ptr().cast(),
+                    size_of_val(attribute._handles.as_slice()),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            };
+            if ok == 0 {
+                return Err(Win32Error::last());
+            }
+        }
+        if let Some(console) = console {
+            // SAFETY: `list`는 초기화된 속성 목록이다. 이 속성의 값은 가상 콘솔의 핸들 그 자체이고(가리키는
+            // 포인터가 아니다), 부른 쪽이 자식을 만들 때까지 열어 둔다.
+            let ok = unsafe {
+                UpdateProcThreadAttribute(
+                    list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                    console.cast_const(),
+                    size_of::<HANDLE>(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            };
+            if ok == 0 {
+                return Err(Win32Error::last());
+            }
         }
         Ok(attribute)
     }
@@ -481,8 +503,24 @@ impl Drop for HandleListAttribute {
     }
 }
 
+/// 자식을 가상 콘솔에 붙이는 속성의 번호.
+const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+
 /// 자식 프로세스를 만든다. 끝나기를 기다리지 않는다.
 pub fn spawn(request: &SpawnRequest<'_>) -> Result<Child, Win32Error> {
+    create(request, None)
+}
+
+/// 자식을 가상 콘솔 `console`에 붙여 만든다. 표준 입출력은 그 콘솔의 것이 된다 (`request`의 것은 쓰지
+/// 않는다).
+pub(crate) fn spawn_attached(
+    request: &SpawnRequest<'_>,
+    console: HANDLE,
+) -> Result<Child, Win32Error> {
+    create(request, Some(console))
+}
+
+fn create(request: &SpawnRequest<'_>, console: Option<HANDLE>) -> Result<Child, Win32Error> {
     let application = to_wide_null(request.application.as_os_str()).map_err(invalid_parameter)?;
     let mut command_line =
         to_wide_null(OsStr::new(request.command_line)).map_err(invalid_parameter)?;
@@ -492,11 +530,15 @@ pub fn spawn(request: &SpawnRequest<'_>) -> Result<Child, Win32Error> {
     // 자식에게 넘길 핸들만 상속 가능한 사본으로 만든다. 사본은 이 함수가 끝나면 닫힌다.
     let duplicate =
         |handle: Option<BorrowedHandle<'_>>| handle.map(duplicate_inheritable).transpose();
-    let stdio = [
-        duplicate(request.stdin)?,
-        duplicate(request.stdout)?,
-        duplicate(request.stderr)?,
-    ];
+    let stdio = match console {
+        // 가상 콘솔에 붙는 자식은 표준 입출력을 넘겨받지 않는다. 그래야 그 콘솔의 것을 새로 얻는다.
+        Some(_) => [None, None, None],
+        None => [
+            duplicate(request.stdin)?,
+            duplicate(request.stdout)?,
+            duplicate(request.stderr)?,
+        ],
+    };
     let raw = |handle: &Option<OwnedHandle>| -> HANDLE {
         handle
             .as_ref()
@@ -509,15 +551,18 @@ pub fn spawn(request: &SpawnRequest<'_>) -> Result<Child, Win32Error> {
 
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    if console.is_none() {
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    }
     startup.StartupInfo.hStdInput = raw(&stdio[0]);
     startup.StartupInfo.hStdOutput = raw(&stdio[1]);
     startup.StartupInfo.hStdError = raw(&stdio[2]);
 
-    let mut attribute = if inherited.is_empty() {
+    let inherits = !inherited.is_empty();
+    let mut attribute = if inherited.is_empty() && console.is_none() {
         None
     } else {
-        Some(HandleListAttribute::new(inherited)?)
+        Some(HandleListAttribute::new(inherited, console)?)
     };
     let mut flags = CREATE_UNICODE_ENVIRONMENT;
     if request.new_process_group {
@@ -544,7 +589,7 @@ pub fn spawn(request: &SpawnRequest<'_>) -> Result<Child, Win32Error> {
             command_line.as_mut_ptr(),
             ptr::null(),
             ptr::null(),
-            i32::from(attribute.is_some()),
+            i32::from(inherits),
             flags,
             environment.as_ptr().cast(),
             directory.as_ptr(),

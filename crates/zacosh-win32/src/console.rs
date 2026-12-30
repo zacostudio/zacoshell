@@ -11,14 +11,14 @@ use windows_sys::Win32::Foundation::{
     ERROR_OPERATION_ABORTED, GetLastError, HANDLE, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{
-    CONSOLE_READCONSOLE_CONTROL, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
-    ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
-    ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT, ENABLE_WRAP_AT_EOL_OUTPUT,
-    GetConsoleCP, GetConsoleMode, GetConsoleOutputCP, GetConsoleProcessList,
-    GetConsoleScreenBufferInfo, GetConsoleWindow, INPUT_RECORD, KEY_EVENT, LEFT_ALT_PRESSED,
-    LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW, ReadConsoleW,
-    SHIFT_PRESSED, SetConsoleCP, SetConsoleMode, SetConsoleOutputCP, WINDOW_BUFFER_SIZE_EVENT,
-    WriteConsoleW,
+    CHAR_INFO, CONSOLE_READCONSOLE_CONTROL, CONSOLE_SCREEN_BUFFER_INFO, COORD, ENABLE_ECHO_INPUT,
+    ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
+    ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
+    ENABLE_WRAP_AT_EOL_OUTPUT, GetConsoleCP, GetConsoleMode, GetConsoleOutputCP,
+    GetConsoleProcessList, GetConsoleScreenBufferInfo, GetConsoleWindow, INPUT_RECORD, KEY_EVENT,
+    LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW,
+    ReadConsoleOutputW, ReadConsoleW, SHIFT_PRESSED, SMALL_RECT, SetConsoleCP, SetConsoleMode,
+    SetConsoleOutputCP, WINDOW_BUFFER_SIZE_EVENT, WriteConsoleOutputW, WriteConsoleW,
 };
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -253,6 +253,21 @@ pub struct Console {
     pending_surrogate: Option<u16>,
 }
 
+/// 화면의 한 줄에서 읽어 둔 글자와 색.
+#[derive(Clone)]
+pub struct RowText(Vec<CHAR_INFO>);
+
+impl RowText {
+    /// 빈칸뿐인 줄인가.
+    pub fn is_blank(&self) -> bool {
+        self.0.iter().all(|cell| {
+            // SAFETY: `Char`는 두 표현 모두 16비트 정수라 어느 쪽으로 읽어도 유효하다.
+            let unit = unsafe { cell.Char.UnicodeChar };
+            unit == 0 || unit == u16::from(b' ')
+        })
+    }
+}
+
 /// 편집 모드에 들어가기 전의 콘솔 모드. `Console::restore`에 넘겨 되돌린다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SavedModes {
@@ -382,6 +397,85 @@ impl Console {
         let columns = i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1;
         let rows = i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1;
         Ok((columns.max(1) as usize, rows.max(1) as usize))
+    }
+
+    /// 커서의 자리: (칸, 창 안에서의 줄, 창의 줄 수). 모두 0부터 센다.
+    pub fn cursor(&self) -> Result<(usize, usize, usize), Win32Error> {
+        // SAFETY: CONSOLE_SCREEN_BUFFER_INFO는 정수로만 이루어져 0으로 채운 값이 유효하다.
+        let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: `self.output`은 열려 있는 콘솔 출력 핸들이고 `info`는 쓰기 가능한 지역 변수다.
+        if unsafe { GetConsoleScreenBufferInfo(self.output.as_raw_handle(), &mut info) } == 0 {
+            return Err(Win32Error::last());
+        }
+        let row = i32::from(info.dwCursorPosition.Y) - i32::from(info.srWindow.Top);
+        let rows = i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1;
+        Ok((
+            info.dwCursorPosition.X.max(0) as usize,
+            row.max(0) as usize,
+            rows.max(1) as usize,
+        ))
+    }
+
+    /// 창 안의 `row`번째 줄에서 앞의 `columns`칸에 적힌 것(글자와 색)을 읽는다.
+    pub fn read_row(&self, row: usize, columns: usize) -> Option<RowText> {
+        let (region, size) = self.row_region(row, columns)?;
+        let mut cells = vec![CHAR_INFO::default(); columns];
+        let mut read = region;
+        // SAFETY: `cells`는 `size`에 적은 칸 수만큼 쓸 수 있는 버퍼이고 `read`는 쓰기 가능한 지역 변수다.
+        let ok = unsafe {
+            ReadConsoleOutputW(
+                self.output.as_raw_handle(),
+                cells.as_mut_ptr(),
+                size,
+                COORD { X: 0, Y: 0 },
+                &mut read,
+            )
+        };
+        (ok != 0).then_some(RowText(cells))
+    }
+
+    /// [`Console::read_row`]로 읽어 둔 것을 창 안의 `row`번째 줄에 다시 적는다. 커서는 움직이지 않는다.
+    pub fn write_row(&self, row: usize, text: &RowText) {
+        let Some((mut region, size)) = self.row_region(row, text.0.len()) else {
+            return;
+        };
+        // SAFETY: `text`는 `size`에 적은 칸 수만큼의 유효한 값이고 `region`은 쓰기 가능한 지역 변수다.
+        unsafe {
+            WriteConsoleOutputW(
+                self.output.as_raw_handle(),
+                text.0.as_ptr(),
+                size,
+                COORD { X: 0, Y: 0 },
+                &mut region,
+            )
+        };
+    }
+
+    /// 창 안의 한 줄에서 앞의 `columns`칸이 화면 버퍼의 어디인가.
+    fn row_region(&self, row: usize, columns: usize) -> Option<(SMALL_RECT, COORD)> {
+        // SAFETY: CONSOLE_SCREEN_BUFFER_INFO는 정수로만 이루어져 0으로 채운 값이 유효하다.
+        let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: `self.output`은 열려 있는 콘솔 출력 핸들이고 `info`는 쓰기 가능한 지역 변수다.
+        if unsafe { GetConsoleScreenBufferInfo(self.output.as_raw_handle(), &mut info) } == 0 {
+            return None;
+        }
+        let line = i32::from(info.srWindow.Top) + i32::try_from(row).ok()?;
+        if columns == 0 || line > i32::from(info.srWindow.Bottom) || columns > i16::MAX as usize {
+            return None;
+        }
+        let region = SMALL_RECT {
+            Left: 0,
+            Top: line as i16,
+            Right: columns as i16 - 1,
+            Bottom: line as i16,
+        };
+        Some((
+            region,
+            COORD {
+                X: columns as i16,
+                Y: 1,
+            },
+        ))
     }
 
     /// 글을 콘솔에 쓴다. 콘솔의 코드 페이지와 상관없이 유니코드로 나간다.

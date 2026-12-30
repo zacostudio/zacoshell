@@ -1,0 +1,44 @@
+# Changelog
+
+What changed in each release of ZacoShell, in plain words. Newest first.
+Other languages: [한국어](CHANGELOG.ko.md), [日本語](CHANGELOG.ja.md).
+
+## 0.1.16 (2026-12-30)
+
+- Running the setup on a PC that already has ZacoShell now simply updates it. It does not ask anything and leaves your PATH, Windows Terminal profile and Start menu shortcut as they are.
+- `dnf install btop` and other packages from EPEL keep working after the system packages have been updated.
+- Your accounts and passwords are safer: the files that hold them can no longer be emptied by accident.
+
+## 0.1.15 (2026-12-30)
+
+- `sudo` works right after installation. Before, some PCs answered "is not in the sudoers file".
+- New option `--no-logo` starts the shell without the logo, for terminal programs that show their own.
+- Several ways to become root without the password were closed.
+
+## 0.1.14 (2026-12-30)
+
+- `sudo` no longer opens the Windows permission prompt. It asks only for your ZacoShell password, as on Linux.
+- Fixed: on some PCs the shell started with "cd: /home/name: No such file or directory".
+- The shell shows a logo with its version and the time when it starts. `touch ~/.hushlogin` turns it off.
+- `zsh` can be installed with `dnf install zsh` and starts cleanly.
+
+## 0.1.12 (2026-12-30)
+
+- Your home is now `/home/name` inside ZacoShell, with `.bashrc` and `.profile` ready, so the Windows user folder stays clean.
+- Linux programs follow the window when you resize it. `btop`, `top`, `less`, `nano`, `vi`, `ip`, `free` and `vmstat` work.
+- `btop` shows the network. `/proc` and `/sys` can be read with `cat` and `ls` like on Linux.
+- 256 colours and true colour work, and Windows Terminal shows the ZacoShell icon.
+
+## 0.1.10 (2026-12-30)
+
+- Fixed a problem when running `cmd.exe` commands from the shell.
+- Every release is now tested automatically before it is published.
+
+## 0.1.9 (2026-12-30)
+
+- The setup file is built and published automatically with each release.
+
+## 0.1.8 (2026-12-30)
+
+- First public release, under the AGPL-3.0-or-later licence.
+- The program and its setup file have an icon.

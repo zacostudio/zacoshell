@@ -73,18 +73,12 @@ jobs:
           FILE: ${{ steps.version.outputs.file }}
           SHA256: ${{ steps.sum.outputs.sha256 }}
         run: |
+          # 릴리스 노트는 변경 내역(CHANGELOG, 세 언어)에서 그 판의 절을 뽑아 만든다.
+          sh .github/scripts/release-notes.sh "$VERSION" "$FILE" "$SHA256" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > notes.md
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "build/$FILE" "build/$FILE.sha256" --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
           else
-            {
-              echo "Download \`$FILE\` and run it. It installs into your user folder; administrator rights are not needed. To remove it, run \`zacosh --uninstall\`."
-              echo
-              echo "- Windows 10 or 11, x86-64."
-              echo "- The file is not code-signed, so Windows may show an \"unknown publisher\" (SmartScreen) warning."
-              echo "- SHA-256: \`$SHA256\`"
-              echo
-              echo "Details: [docs/installer.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/installer.md)"
-            } > notes.md
             gh release create "$GITHUB_REF_NAME" "build/$FILE" "build/$FILE.sha256" \
               --verify-tag --title "ZacoShell $VERSION" --notes-file notes.md
           fi

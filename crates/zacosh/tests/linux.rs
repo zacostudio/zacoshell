@@ -974,3 +974,41 @@ fn linux_programs_keep_modes_and_owners() {
          uid 0 reads a file without permissions: Ok(0)\n"
     );
 }
+
+/// Linux 프로그램은 컴퓨터와 프로세스의 상태를 `/proc`에서 읽는다. 내용은 Windows가 알려 주는 것이다.
+#[test]
+fn linux_programs_read_the_machine_from_proc() {
+    let folder = scratch("machine");
+    let guest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/linux/guest.elf");
+    std::fs::copy(guest, folder.join("prog")).unwrap();
+    let output = run(
+        zacosh()
+            .arg(folder.join("prog"))
+            .arg("machine")
+            .env_remove("ZACOSH_EUID")
+            .current_dir(&folder),
+        "",
+    );
+    assert_eq!(text(&output.stderr), "");
+    assert_eq!(
+        text(&output.stdout),
+        "memory: true\n\
+         processors: true true\n\
+         cpuinfo: true\n\
+         uptime: true loadavg: true\n\
+         stat: true (prog) 52 fields\n\
+         status: Pid true Uid 1000 Threads true\n\
+         self -> own: true\n\
+         exe: \"prog\"\n\
+         cwd: true\n\
+         listing: true true true\n\
+         other processes: true\n\
+         the kernel belongs to root: true\n\
+         mounts: true\n\
+         write: Err(PermissionDenied)\n\
+         missing: Err(NotFound)\n\
+         kind: true true\n\
+         space: 0 true true\n\
+         not a terminal: -1\n"
+    );
+}

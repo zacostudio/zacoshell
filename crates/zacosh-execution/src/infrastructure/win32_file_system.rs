@@ -64,6 +64,23 @@ impl FileSystem for Win32FileSystem {
                 is_directory: fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()),
             });
         }
+        // `/usr/bin`에는 쉘의 도구와 설치한 패키지의 프로그램이 함께 보인다.
+        if let Some(overlay) = vpath::mounts().overlay(path)
+            && let Ok(found) = fs::read_dir(overlay)
+        {
+            for entry in found.flatten() {
+                let name = vpath::shown_name(&entry.file_name().to_string_lossy());
+                if !entries
+                    .iter()
+                    .any(|entry| entry.name.eq_ignore_ascii_case(&name))
+                {
+                    entries.push(DirectoryEntry {
+                        name,
+                        is_directory: fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()),
+                    });
+                }
+            }
+        }
         for name in shown.unwrap_or_default() {
             if !entries
                 .iter()

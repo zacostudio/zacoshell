@@ -568,6 +568,55 @@ fn modes() {
     println!("uid {} reads a file without permissions: {read:?}", unsafe { getuid() });
 }
 
+/// 컴퓨터와 프로세스의 상태를 `/proc`에서 읽는다. 값은 컴퓨터마다 다르므로 맞는 꼴인지만 적는다.
+fn machine() {
+    unsafe extern "C" {
+        fn statfs(path: *const u8, buffer: *mut u64) -> i32;
+        fn tcgetattr(file: i32, buffer: *mut u8) -> i32;
+    }
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_else(|error| format!("{path}: {error}"));
+    let field = |text: &str, name: &str| -> u64 {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0)
+    };
+    let own = std::process::id();
+    let memory = read("/proc/meminfo");
+    let (total, available) = (field(&memory, "MemTotal:"), field(&memory, "MemAvailable:"));
+    println!("memory: {}", total > 0 && available > 0 && available <= total);
+    let stat = read("/proc/stat");
+    let cores = stat.lines().filter(|line| line.starts_with("cpu") && !line.starts_with("cpu ")).count();
+    let counted = std::thread::available_parallelism().map_or(0, |count| count.get());
+    println!("processors: {} {}", stat.starts_with("cpu  "), cores == counted && cores > 0);
+    println!("cpuinfo: {}", read("/proc/cpuinfo").matches("processor\t: ").count() == cores);
+    let up: f64 = read("/proc/uptime").split(' ').next().unwrap().parse().unwrap_or(0.0);
+    println!("uptime: {} loadavg: {}", up > 0.0, read("/proc/loadavg").split(' ').count() == 5);
+    let stat = read("/proc/self/stat");
+    let fields: Vec<&str> = stat.trim_end().split(' ').collect();
+    println!("stat: {} {} {} fields", fields[0] == own.to_string(), fields[1], fields.len());
+    let status = read("/proc/self/status");
+    println!("status: Pid {} Uid {} Threads {}", field(&status, "Pid:") == u64::from(own), field(&status, "Uid:"), field(&status, "Threads:") >= 1);
+    println!("self -> own: {}", std::fs::read_link("/proc/self").unwrap().to_str() == Some(format!("/proc/{own}").as_str()));
+    println!("exe: {:?}", std::fs::read_link("/proc/self/exe").unwrap().file_name().unwrap());
+    println!("cwd: {}", std::fs::read_link(format!("/proc/{own}/cwd")).unwrap() == std::env::current_dir().unwrap());
+    let names: Vec<String> = std::fs::read_dir("/proc").unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    let has = |name: &str| names.iter().any(|found| found == name);
+    println!("listing: {} {} {}", has("meminfo"), has("self"), has(&own.to_string()));
+    let others = names.iter().filter(|name| name.parse::<u32>().is_ok()).count();
+    println!("other processes: {}", others > 5);
+    let system = std::fs::read_to_string("/proc/4/status").unwrap_or_default();
+    println!("the kernel belongs to root: {}", system.contains("Uid:\t0\t0"));
+    println!("mounts: {}", read("/proc/mounts").lines().any(|line| line.split(' ').nth(1) == Some("/")));
+    println!("write: {:?}", std::fs::write("/proc/meminfo", "x").map_err(|error| error.kind()));
+    println!("missing: {:?}", std::fs::read("/proc/none").map_err(|error| error.kind()));
+    println!("kind: {} {}", std::fs::metadata("/proc").unwrap().is_dir(), std::fs::metadata("/proc/self/stat").unwrap().is_file());
+    let mut space = [0u64; 15];
+    let found = unsafe { statfs("/\0".as_ptr(), space.as_mut_ptr()) };
+    println!("space: {found} {} {}", space[2] > 0, space[3] <= space[2]);
+    let mut settings = [0u8; 64];
+    println!("not a terminal: {}", unsafe { tcgetattr(0, settings.as_mut_ptr()) });
+}
+
 fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     match arguments.get(1).map(String::as_str) {
@@ -577,6 +626,7 @@ fn main() {
         Some("sockets") => return sockets(),
         Some("owner") => return owner(&arguments),
         Some("modes") => return modes(),
+        Some("machine") => return machine(),
         Some("child" | "upper" | "count" | "where" | "sleep" | "exit") => child(&arguments),
         _ => {}
     }

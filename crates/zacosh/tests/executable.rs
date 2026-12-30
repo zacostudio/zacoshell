@@ -309,6 +309,76 @@ cd 'C:\'; pwd
     std::fs::remove_dir_all(&base).unwrap();
 }
 
+/// 홈은 Windows의 사용자 폴더가 아니라 루트 폴더 안에 있고, 시작 파일이 들어 있다. Windows 프로그램에게는
+/// Windows의 사용자 폴더를 홈으로 알려 준다. `/dev`에서도 프로그램이 뜨고, `/usr/bin`의 와일드카드는 설치한
+/// 프로그램도 찾는다.
+#[test]
+fn the_home_is_apart_from_the_windows_profile() {
+    let base = home_directory("apart");
+    let folder = |name: &str| {
+        let folder = base.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    let (app, profile, temp, root) = (
+        folder("app"),
+        folder("Users/me"),
+        folder("t"),
+        folder("root"),
+    );
+    let shell = app.join("zacosh.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), &shell).unwrap();
+    let bin = folder("app/bin");
+    for name in ["sh.exe", "cat.exe", "ls.exe", "which.exe"] {
+        std::fs::copy(&shell, bin.join(name)).unwrap();
+    }
+    // 설치한 패키지의 프로그램 노릇을 하는 스크립트.
+    for name in ["etc", "var", "usr/bin"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::write(root.join("usr/bin/installed"), "#!/bin/sh\necho ran\n").unwrap();
+    let script = r#"echo "$HOME $TERM $COLORTERM"; cd; pwd; ls -A ~ | tr '\n' ' '; echo; ls -A /root 2>&1 | tail -n 1
+grep -c 'bashrc' ~/.bash_profile ~/.profile; cat /etc/fstab | head -n 2 | cut -c2-
+cmd /c "echo %HOME%"; HOME=/tmp cmd /c "echo %HOME%"; sh -c 'echo $HOME'
+cd /dev && pwd && cmd /c "echo started" && ls | tr '\n' ' '; echo
+cd /usr/bin && echo inst* && ls /usr/bin/inst* /bin/c[a]t*; which installed; installed
+"#;
+    let output = Command::new(&shell)
+        .args(["-c", script])
+        .env("USERPROFILE", &profile)
+        .env("USERNAME", "me")
+        .env("HOME", &profile)
+        .env("TEMP", &temp)
+        .env("ZACOSH_ROOT", &root)
+        .env_remove("TMP")
+        .env_remove("TERM")
+        .env_remove("COLORTERM")
+        .env_remove("ZACOSH_EUID")
+        .env_remove("MSYS_NO_PATHCONV")
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    let windows = |path: &std::path::Path| path.to_string_lossy().replace('/', "\\");
+    assert_eq!(text(&output.stderr), "");
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        format!(
+            "/home/me xterm-256color truecolor\n/home/me\n.bash_logout .bash_profile .bashrc .profile \n\
+             ls: cannot open directory '/root': Permission denied\n\
+             /home/me/.bash_profile:2\n/home/me/.profile:2\n /etc/fstab\n: / ntfs defaults 0 0\n\
+             {}\n{}\n/home/me\n\
+             /dev\nstarted\nnull random stderr stdin stdout tty urandom zero \n\
+             installed\n/bin/cat.exe\n/usr/bin/installed\n/usr/bin/installed\nran\n",
+            windows(&profile),
+            windows(&temp),
+        )
+    );
+    // Windows의 사용자 폴더에는 아무것도 만들지 않았다.
+    assert_eq!(std::fs::read_dir(&profile).unwrap().count(), 0);
+    assert!(root.join("root/.bashrc").is_file());
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
 /// 권한은 Red Hat 계열 Linux를 따른다: 쉘을 쓰는 사람은 보통 사용자이고, 시스템 폴더는 `root`의 것이라
 /// `sudo` 없이는 고치지 못한다.
 #[test]

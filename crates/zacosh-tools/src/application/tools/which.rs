@@ -63,7 +63,29 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 .iter()
                 .map(|extension| format!("{name}{extension}")),
         );
+        if names.first().map(String::as_str) != Some(name) {
+            names.push(name.to_string());
+        }
         names
+    };
+    // 확장자 없는 파일은 내용으로 본다: Linux 프로그램(ELF)과 `#!`로 시작하는 스크립트는 쉘이 실행한다.
+    let is_file = |context: &ToolContext<'_>, shown: &str| {
+        if !is_file(context, shown) {
+            return false;
+        }
+        let lower = shown.to_lowercase();
+        if extensions
+            .iter()
+            .any(|extension| lower.ends_with(extension))
+        {
+            return true;
+        }
+        let mut start = [0u8; 4];
+        context
+            .files
+            .open(&resolve(context.directory, shown))
+            .and_then(|mut file| file.read_exact(&mut start))
+            .is_ok_and(|()| start == *b"\x7fELF" || start.starts_with(b"#!"))
     };
     let mut status = ExitStatus::SUCCESS;
     for name in &parsed.operands {

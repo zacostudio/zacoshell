@@ -399,6 +399,7 @@ The remaining differences are as follows.
 | `sudo -g group` | Runs as that group | Only checks the rules and does not change the group | |
 | `usermod -u`, `groupmod -g` | Also change the numbers of the files in the home | Only the account files are modified | |
 | `/etc/gshadow`, group passwords (`newgrp`, `gpasswd` passwords) | Present | Absent. `gpasswd` has only `-a`, `-d`, `-M` | |
+| Names of Windows programs | Not applicable | When a Linux program (zsh and the like) reads or runs a name that has no file and the name with `.exe` exists, that one is used (`notepad` → `notepad.exe`). Not when the name has a dot, and not when a file is created or written. Folder listings show the name with `.exe` as it is | The same as Cygwin and MSYS |
 | Login shell (`chsh`) | The shell in `/etc/passwd` starts at login | When zacosh starts as the outermost shell in a terminal and the account's shell is not bash or sh, it starts that shell and ends with it. `ZACOSH_LOGIN_SHELL=0` keeps zacosh (for example `cmd /c "set ZACOSH_LOGIN_SHELL=0&& zacosh"`), and so does a shell that is missing | There is no login program; the terminal always starts zacosh |
 | Location of `useradd` and the like | `/usr/sbin` | `/usr/bin` | The tools are in one folder |
 | Password quality check | `pwquality` (with a dictionary) | Refuses only passwords shorter than 8 characters, those containing the user name, and repetitions of one character (only a warning when `root` changes it) | There is no dictionary |

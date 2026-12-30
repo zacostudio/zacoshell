@@ -399,6 +399,7 @@ Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/et
 | `sudo -g 그룹` | 그 그룹으로 실행 | 규칙만 따지고 그룹은 바꾸지 않는다 | |
 | `usermod -u`, `groupmod -g` | 홈의 파일들의 번호도 바꾼다 | 계정 파일만 고친다 | |
 | `/etc/gshadow`, 그룹 암호(`newgrp`, `gpasswd` 암호) | 있다 | 없다. `gpasswd`는 `-a`, `-d`, `-M`만 | |
+| Windows 프로그램의 이름 | 해당 없음 | Linux 프로그램(zsh 등)이 읽거나 실행하려는 이름의 파일이 없고 `.exe`를 붙인 것이 있으면 그것을 쓴다 (`notepad` → `notepad.exe`). 이름에 점이 있으면 하지 않고, 파일을 만들거나 쓸 때도 하지 않는다. 폴더 목록에는 `.exe`가 붙은 이름 그대로 나온다 | Cygwin, MSYS와 같은 방식이다 |
 | 로그인 쉘 (`chsh`) | 로그인하면 `/etc/passwd`에 적힌 쉘이 뜬다 | zacosh가 터미널의 맨 바깥 쉘로 뜰 때 계정의 쉘이 bash나 sh가 아니면 그 쉘을 띄우고 같이 끝난다. `ZACOSH_LOGIN_SHELL=0`이면 zacosh로 남고(예: `cmd /c "set ZACOSH_LOGIN_SHELL=0&& zacosh"`), 그 쉘이 없을 때도 그렇다 | 로그인 프로그램이 없고 터미널은 늘 zacosh를 띄운다 |
 | `useradd` 등의 자리 | `/usr/sbin` | `/usr/bin` | 도구가 한 폴더에 있다 |
 | 암호 품질 검사 | `pwquality`(사전 포함) | 8자 미만, 사용자 이름이 든 것, 한 글자의 반복만 거절한다 (`root`가 바꿀 때는 경고만) | 사전이 없다 |

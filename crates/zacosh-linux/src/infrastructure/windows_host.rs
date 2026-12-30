@@ -169,6 +169,21 @@ fn windows(path: &str) -> String {
     vpath::mounts().to_windows(path)
 }
 
+/// 읽거나 실행하려는 경로. 그 이름의 파일이 없고 `.exe`를 붙인 것이 있으면 그것이다: Windows 프로그램을
+/// Linux 프로그램(쉘 등)이 확장자 없는 이름(`notepad`)으로 찾고 실행할 수 있다. 쓰거나 만드는 데에는 쓰지 않는다.
+fn existing(path: &str) -> String {
+    let native = windows(path);
+    let name = native.rsplit('/').next().unwrap_or("");
+    if name.is_empty() || name.contains('.') || fs::symlink_metadata(&native).is_ok() {
+        return native;
+    }
+    let program = format!("{native}.exe");
+    if fs::metadata(&program).is_ok_and(|found| found.is_file()) {
+        return program;
+    }
+    native
+}
+
 fn errno(error: io::Error) -> Errno {
     Errno::from_io(&error)
 }
@@ -1014,7 +1029,11 @@ impl Host for WindowsHost {
                 None => Err(Errno::ENXIO),
             };
         }
-        let native = windows(path);
+        let native = if options.write || options.create {
+            windows(path)
+        } else {
+            existing(path)
+        };
         // POSIX 세마포어와 함께 쓰는 메모리의 파일이 놓이는 곳. Linux에는 언제나 있다.
         if options.write && path.starts_with("/dev/shm/") {
             let _ = fs::create_dir_all(windows("/dev/shm"));
@@ -1078,7 +1097,7 @@ impl Host for WindowsHost {
         if path == "/dev/tty" || path == "/dev/pts/0" {
             return Ok(terminal_status());
         }
-        let native = windows(path);
+        let native = existing(path);
         let metadata = if follow {
             fs::metadata(&native)
         } else {
@@ -1397,7 +1416,7 @@ impl Host for WindowsHost {
         let (application, mut line) = match request.program {
             Program::Translator => (own.clone(), vec![own.to_string_lossy().into_owned()]),
             Program::Windows(path) => {
-                let native = windows(path).replace('/', "\\");
+                let native = existing(path).replace('/', "\\");
                 (PathBuf::from(&native), vec![native])
             }
         };
@@ -1595,7 +1614,7 @@ impl Host for WindowsHost {
     }
 
     fn peek(&mut self, path: &str, length: usize) -> Result<Vec<u8>, Errno> {
-        let native = windows(path);
+        let native = existing(path);
         if fs::metadata(&native).map_err(errno)?.is_dir() {
             return Err(Errno::EACCES);
         }

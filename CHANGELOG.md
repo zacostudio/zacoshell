@@ -2,6 +2,10 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
+## 0.1.18 (unreleased)
+
+- In zsh and other Linux programs, Windows programs run by their short name, without typing `.exe` (for example `notepad` or `code`).
+
 ## 0.1.17 (2026-12-30)
 
 - New command `chsh`. After `chsh -s /usr/bin/zsh`, ZacoShell opens with zsh (or any shell you choose) from the next start.

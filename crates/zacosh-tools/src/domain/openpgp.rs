@@ -239,7 +239,9 @@ pub fn public_keys(bytes: &[u8]) -> Vec<PublicKey> {
 
 fn hash_algorithm(number: u8) -> Result<Algorithm, Problem> {
     match number {
-        2 => Ok(Algorithm::Sha1),
+        // SHA-1로 한 서명은 받지 않는다 (Red Hat 9의 기본 정책과 같다): 같은 해시가 나오는 다른 내용을
+        // 만들 수 있다.
+        2 => Err(Problem::Unsupported("SHA-1".to_string())),
         8 => Ok(Algorithm::Sha256),
         other => Err(Problem::Unsupported(format!("hash algorithm {other}"))),
     }

@@ -14,6 +14,8 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - `exit` closes the shell at once even when something is still running in the background (it used to wait for it to finish).
 - A mistyped command name is reported faster.
 - zsh no longer prints a `nice(5) failed` warning when you start something with `&`.
+- `rpm -i` now checks a package's signature with the installed keys and refuses a package whose signature is wrong.
+- A stopped program no longer stays behind if the shell is closed or crashes.
 - Several safety fixes around stopping and continuing programs.
 
 ## 0.1.19 (2026-12-30)

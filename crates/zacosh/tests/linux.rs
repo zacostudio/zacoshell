@@ -489,7 +489,7 @@ rpm -e hello-linux; echo \"e=$?\"; rpm -i --nodeps broken.rpm; echo \"i=$?\"; rp
          error: junk.rpm: not an rpm package (or package manifest)\n\
          error: open of missing.rpm failed: No such file or directory\n\
          error: package hello-linux is not installed\n\
-         error: unpacking of archive failed: /usr/bin/hello-linux: digest mismatch\n\
+         error: unpacking of archive failed: payload digest mismatch\n\
          error: hello-linux-3.0-1.el9.x86_64: install failed\n"
     );
 

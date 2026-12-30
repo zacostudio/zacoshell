@@ -141,6 +141,13 @@ fn open(process_id: u32, access: u32) -> Result<OwnedHandle, Win32Error> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
+/// 돌고 있는 프로세스를 묶음에 넣는다. 그 프로세스가 뒤에 만드는 자손도 함께 들어간다.
+pub fn join(job: &JobObject, process_id: u32) -> Result<(), Win32Error> {
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    job.assign(&open(process_id, PROCESS_SET_QUOTA | PROCESS_TERMINATE)?)
+}
+
 /// 그 ID의 프로세스가 지금 돌고 있는가.
 pub fn is_running(process_id: u32) -> bool {
     let Ok(process) = open(process_id, PROCESS_QUERY_LIMITED_INFORMATION) else {

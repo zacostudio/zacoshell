@@ -48,6 +48,29 @@ impl JobObject {
         Ok(job)
     }
 
+    /// 이 핸들이 닫힐 때 안의 프로세스를 끝낼지를 켜고 끈다.
+    pub fn set_kill_on_close(&self, on: bool) -> Result<(), Win32Error> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = if on {
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        } else {
+            0
+        };
+        // SAFETY: `limits`는 이 호출 동안 살아 있는, 정보 종류에 맞는 구조체이고 크기를 그대로 넘긴다.
+        let ok = unsafe {
+            SetInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(Win32Error::last());
+        }
+        Ok(())
+    }
+
     /// 프로세스를 이 묶음에 넣는다. 그 프로세스가 뒤에 만드는 자손도 함께 들어온다.
     pub(crate) fn assign(&self, process: &OwnedHandle) -> Result<(), Win32Error> {
         // SAFETY: 두 핸들은 각각의 소유자가 살아 있는 동안 유효하다.

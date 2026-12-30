@@ -16,6 +16,7 @@ use zacosh_kernel::domain::vpath;
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::cpio::Archive;
 use crate::domain::digest::{Algorithm, Digest};
+use crate::domain::openpgp;
 use crate::domain::options::{Mode, Parsed, Spec};
 use crate::domain::path;
 use crate::domain::port::{Create, Files, Limit};
@@ -572,6 +573,83 @@ pub(crate) fn satisfied(
         || (requirement.starts_with('/') && context.files.metadata(requirement).is_ok())
 }
 
+/// 설치된 키들(`/etc/pki/rpm-gpg`). `rpm`은 이 키로 서명한 패키지를 믿는다.
+fn trusted_keys(context: &ToolContext<'_>) -> Vec<openpgp::PublicKey> {
+    const KEYS: &str = "/etc/pki/rpm-gpg";
+    let mut keys = Vec::new();
+    for entry in context.files.read_directory(KEYS).unwrap_or_default() {
+        let mut bytes = Vec::new();
+        let read = context
+            .files
+            .open(&format!("{KEYS}/{}", entry.name))
+            .and_then(|mut file| file.read_to_end(&mut bytes));
+        if read.is_err() {
+            continue;
+        }
+        let binary = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(openpgp::dearmor)
+            .unwrap_or(bytes);
+        keys.extend(openpgp::public_keys(&binary));
+    }
+    keys
+}
+
+/// 패키지의 서명이 맞는가. rpm처럼 한다: 틀린 서명이면 설치하지 않고, 키가 없으면 경고만 하고,
+/// 서명이 없는 패키지는 요약값만 확인하고 설치한다.
+fn signature_holds(
+    context: &mut ToolContext<'_>,
+    candidate: &Candidate,
+    keys: &[openpgp::PublicKey],
+) -> bool {
+    let file = candidate.path.rsplit('/').next().unwrap_or(&candidate.path);
+    let Ok(signed) = crate::domain::rpm::read_signed(&mut candidate.header.as_slice()) else {
+        return true;
+    };
+    let Some(blob) = signed.signature else {
+        return true;
+    };
+    let signature = match openpgp::signature(&blob) {
+        Ok(signature) => signature,
+        Err(openpgp::Problem::Unsupported(what)) => {
+            fail(
+                context,
+                format_args!("{file}: Header signature uses {what}, which is not accepted"),
+            );
+            return false;
+        }
+        Err(_) => {
+            fail(context, format_args!("{file}: Header signature: BAD"));
+            return false;
+        }
+    };
+    let id = signature.issuer.map_or_else(String::new, |issuer| {
+        format!("{:08x}", issuer & 0xFFFF_FFFF)
+    });
+    let candidates: Vec<&openpgp::PublicKey> = keys
+        .iter()
+        .filter(|key| signature.issuer.is_none_or(|issuer| issuer == key.id))
+        .collect();
+    if candidates.is_empty() {
+        let _ = writeln!(
+            context.stderr,
+            "warning: {file}: Header V4 RSA/SHA256 Signature, key ID {id}: NOKEY"
+        );
+        return true;
+    }
+    if candidates
+        .iter()
+        .any(|key| openpgp::verify(&signature, key, &[&signed.header]).is_ok())
+    {
+        return true;
+    }
+    fail(
+        context,
+        format_args!("{file}: Header V4 RSA/SHA256 Signature, key ID {id}: BAD"),
+    );
+    false
+}
+
 /// 패키지 파일들을 설치한다. `has`는 옵션이 켜져 있는지 답한다 (`upgrade`, `nodeps`, `verbose` 등. `dnf`는 dnf가 부른 것).
 pub(crate) fn install(
     context: &mut ToolContext<'_>,
@@ -598,6 +676,17 @@ pub(crate) fn install(
     }
     if failures > 0 {
         return Ok(FAILURE);
+    }
+    // 서명을 확인한다. `dnf`는 저장소의 키로 이미 확인하고 부른다.
+    if !has("dnf") && !has("nosignature") {
+        let keys = trusted_keys(context);
+        let mut bad = false;
+        for candidate in &candidates {
+            bad |= !signature_holds(context, candidate, &keys);
+        }
+        if bad {
+            return Ok(FAILURE);
+        }
     }
     let installed = database(context);
 
@@ -969,6 +1058,31 @@ fn extract(
         &mut source.as_mut().take(candidate.header.len() as u64),
         &mut io::sink(),
     )?;
+    // 풀기 전에 눌린 내용 전체의 해시를 먼저 견준다. 맞지 않는 패키지의 파일은 하나도 쓰지 않는다.
+    if let Some(expected) = package
+        .payload_digest
+        .as_ref()
+        .filter(|expected| expected.len() == 64)
+    {
+        let mut digest = Digest::new(Algorithm::Sha256);
+        let mut buffer = vec![0u8; 1 << 16];
+        loop {
+            context.check()?;
+            let count = source.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&buffer[..count]);
+        }
+        if !digest.finish().eq_ignore_ascii_case(expected) {
+            return Err(invalid("payload digest mismatch".to_string()));
+        }
+        source = files.open(&candidate.path)?;
+        io::copy(
+            &mut source.as_mut().take(candidate.header.len() as u64),
+            &mut io::sink(),
+        )?;
+    }
     let hashing = Hashing {
         inner: source,
         digest: Digest::new(Algorithm::Sha256),

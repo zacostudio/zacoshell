@@ -143,7 +143,7 @@ impl ProcessLauncher for Win32ProcessLauncher {
     }
 
     fn stopped(&self, process_id: u32) -> Option<u8> {
-        zacosh_win32::jobstate::stopped(process_id)
+        zacosh_win32::jobstate::watched(process_id)
     }
 
     fn resume(&self, process_id: u32) {

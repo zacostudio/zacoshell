@@ -162,7 +162,7 @@ impl Courier for Mailman {
     }
 
     fn stopped(&self, process: u32) -> Option<u32> {
-        zacosh_win32::jobstate::stopped(process).map(u32::from)
+        zacosh_win32::jobstate::watched(process).map(u32::from)
     }
 
     fn foreground(&self) -> Option<(u32, u32)> {

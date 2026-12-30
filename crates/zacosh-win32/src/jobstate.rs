@@ -65,6 +65,48 @@ pub fn stopped(process_id: u32) -> Option<u8> {
     }
 }
 
+/// 이 프로세스(작업을 다루는 쉘)가 멈춘 채로 쥐고 있는 작업들: 프로세스 번호마다 묶음과, 끈이 켜져 있는지.
+static HELD: std::sync::Mutex<Vec<(u32, crate::job::JobObject, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn held() -> std::sync::MutexGuard<'static, Vec<(u32, crate::job::JobObject, bool)>> {
+    HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// [`stopped`]와 같되, 작업을 다루는 쉘이 제 작업을 볼 때 쓴다: 멈춘 작업을 이 쉘에 묶어 둔다.
+///
+/// 멈춘 프로세스는 스스로 끝나지 못한다. 쉘이 죽으면(창을 닫지 않고 쉘만 끝내면) 멈춘 채로 영영 남는다.
+/// 묶음의 끈을 켜 두면 쉘이 어떻게 끝나든 함께 끝난다. 다시 돌릴 때 끈을 끈다([`continue_tree`]).
+pub fn watched(process_id: u32) -> Option<u8> {
+    let signal = stopped(process_id)?;
+    let mut held = held();
+    held.retain(|(id, _, _)| *id == process_id || process::is_running(*id));
+    match held.iter_mut().find(|(id, _, _)| *id == process_id) {
+        Some((_, _, true)) => {}
+        Some((_, job, on)) => *on = job.set_kill_on_close(true).is_ok(),
+        None => {
+            if let Ok(job) = crate::job::JobObject::new() {
+                // 지금 있는 자손은 하나씩 넣는다. 뒤에 생기는 자손은 저절로 들어온다.
+                for id in process::tree(process_id) {
+                    let _ = process::join(&job, id);
+                }
+                let on = job.set_kill_on_close(true).is_ok();
+                held.push((process_id, job, on));
+            }
+        }
+    }
+    Some(signal)
+}
+
+/// 다시 도는 작업은 쉘이 끝나도 계속 돈다: 끈을 끈다.
+fn release(process_id: u32) {
+    if let Some((_, job, on)) = held().iter_mut().find(|(id, _, _)| *id == process_id)
+        && *on
+    {
+        *on = job.set_kill_on_close(false).is_err();
+    }
+}
+
 /// 프로세스와 그것이 띄운 것들을 멈추고 멈췄다고 적는다.
 pub fn stop_tree(process_id: u32, signal: u8) {
     process::suspend_tree(process_id);
@@ -98,6 +140,7 @@ pub fn continue_tree(process_id: u32) {
     if stopped(process_id).is_none() {
         return;
     }
+    release(process_id);
     clear_stopped(process_id);
     process::resume_tree(process_id);
     // 스스로 멈추는 프로세스는 멈췄다고 적은 뒤에야 멈춘다. 그 사이에 깨우면 깨운 것이 헛일이 되고

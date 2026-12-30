@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "tests", "xtask"]
 
 [workspace.package]
-version = "0.1.9"
+version = "0.1.10"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/zacostudio/zacoshell"
 edition = "2024"

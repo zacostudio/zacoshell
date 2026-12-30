@@ -158,6 +158,7 @@ sudo dnf install @development               # 이렇게 써도 같다
 - `dnf`는 받은 패키지의 서명(GPG)을 저장소의 키로 확인한 뒤에 설치한다.
 - 파이썬 `multiprocessing`, sqlite처럼 프로세스끼리 메모리를 함께 보거나 파일을 잠그는 프로그램도 된다.
 - Linux 프로그램은 `/proc`과 `/sys`를 본다(`/proc/stat`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/net/dev`, `/proc/<pid>/stat`, `/sys/class/net` 등). Windows가 알려 주는 값으로 만든 읽기 전용 정보이고, 프로세스는 Windows 프로세스다(`chrome.exe` 같은 이름). EPEL의 `btop`이 CPU, 메모리, 디스크, 네트워크, 프로세스를 보여 주고, `top` `free` `uptime` `vmstat` `ip addr` `ip route`가 된다. 부하 평균은 CPU 사용률로 어림한 값이고, 온도, 코어별 주파수, 배터리, 디스크 입출력은 나오지 않는다.
+- 패키지에 든 도구와 쉘에 든 도구의 이름이 같으면(`sed`, `ls`, `grep`, `bash` 등. `coreutils`는 다른 패키지를 깔 때 함께 깔린다) 쉘에 든 것을 쓴다. 프로세스를 띄우지 않아 훨씬 빠르고 Windows 경로를 안다. `sed --version`이 `sed (zacosh)`라고 답하는 것은 그래서다. 패키지의 것을 쓰려면 루트 폴더 쪽 경로로 부른다: `"$(cygpath -u "$LOCALAPPDATA")/zacosh/root/usr/bin/sed" --version`.
 - Linux 프로그램의 터미널 설정이 콘솔에 적용된다: 줄 단위 입력과 글자 단위(raw) 입력, 에코, Ctrl+C를 신호로 받을지 글자로 받을지. raw 방식에서 키는 유닉스 터미널처럼 이스케이프 열로 오고, 색과 커서 이동이 된다. 설정은 Linux에서처럼 프로그램이 끝나도 남는다(`stty -echo`는 `stty echo`를 할 때까지다). 창 크기가 바뀌면 프로그램에 알린다(`SIGWINCH`). `nano`, `vi`, `less`(파이프로 받은 것도)가 된다.
 - 아직 안 되는 것: Lua로 쓴 설치 스크립트. 자세한 것은 `docs/linux-runtime.md`와 `docs/tool-differences.md`의 rpm, dnf 절에 있다.
 

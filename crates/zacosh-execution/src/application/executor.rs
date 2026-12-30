@@ -120,26 +120,13 @@ impl Drop for JobFinisher {
 
 /// 자식의 Windows 종료 코드를 쉘의 종료 상태로 바꾼다.
 /// 이 프로그램에게는 글쇠를 예전처럼 직접 받게 둘 것인가 (`ZACOSH_NO_PTY`).
-///
-/// 값이 `1`이나 `*`이면 모든 프로그램이고, 아니면 빈칸·쉼표·쌍점으로 나눈 프로그램 이름들이다. Ctrl+Z를
-/// 제 일(되돌리기, 입력의 끝)에 쓰는 프로그램을 여기에 적는다.
 fn keeps_the_keys(request: &ProcessRequest) -> bool {
-    let Some((_, listed)) = request
+    request
         .environment
         .iter()
         .find(|(name, _)| name == "ZACOSH_NO_PTY")
-    else {
-        return false;
-    };
-    let program = request.program.replace('\\', "/").to_ascii_lowercase();
-    let file = program.rsplit('/').next().unwrap_or(&program);
-    let stem = file.strip_suffix(".exe").unwrap_or(file);
-    listed
-        .split([' ', ',', ':'])
-        .filter(|entry| !entry.is_empty())
-        .any(|entry| {
-            let entry = entry.to_ascii_lowercase();
-            matches!(entry.as_str(), "1" | "*") || entry == file || entry == stem
+        .is_some_and(|(_, listed)| {
+            zacosh_kernel::domain::terminal::keeps_keys(listed, &request.program)
         })
 }
 

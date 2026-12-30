@@ -309,6 +309,10 @@ pub struct Spawn<'a> {
     pub inherit: &'a [Passed],
     /// 자식을 이 프로세스에 묶는다: 이 프로세스가 어떻게든 끝나면 자식도 끝난다 (`execve`의 대리인).
     pub tied: bool,
+    /// 터미널을 통째로 내줄 수 있다: 이 프로세스의 그룹과, 밖에 알려진 번호. 표준 입출력이 모두 터미널이고
+    /// 이 프로세스가 터미널의 앞쪽 작업일 때만 준다. 글쇠를 이쪽에서 먼저 받아 전해 주므로, 키보드를 읽는
+    /// Windows 프로그램도 Ctrl+Z로 멈출 수 있다.
+    pub terminal: Option<(u32, u32)>,
 }
 
 pub enum Program<'a> {

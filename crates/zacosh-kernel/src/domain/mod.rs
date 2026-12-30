@@ -10,5 +10,6 @@ pub mod pattern;
 pub mod permission;
 pub mod procfs;
 pub mod regex;
+pub mod terminal;
 pub mod vpath;
 pub mod width;

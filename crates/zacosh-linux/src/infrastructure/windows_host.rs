@@ -58,6 +58,9 @@ impl Children for WindowsChildren {
                     // 다른 스레드가 먼저 거뒀으면 다시 본다.
                     if let Some(at) = list.iter().position(|other| Arc::ptr_eq(other, child)) {
                         list.remove(at);
+                        drop(list);
+                        // 가상 콘솔에서 돌았으면 남은 출력을 다 옮기고 터미널을 거둔다.
+                        zacosh_win32::pty::finish(child.id());
                         return Ok(Some((child.id(), code as i32)));
                     }
                 }
@@ -190,6 +193,48 @@ fn terminal_stop() -> bool {
     let _ = post(front.shell, exit_status::group_letter(SIGTSTP, front.group))
         || post(front.group, exit_status::signal_letter(SIGTSTP, 0));
     true
+}
+
+/// 가상 콘솔에서 도는 프로그램 `child`에게 터미널을 내줄 때와 거둘 때를 지켜본다.
+///
+/// 유닉스에서는 터미널이 앞쪽 작업에게만 글쇠를 준다. 여기서는 이 프로세스가 그 일을 한다: 이 프로세스의
+/// 그룹 `group`이 터미널의 앞쪽이고 멈춰 있지 않을 때만 글쇠를 전한다. 쉘의 `fg`가 앞쪽을 바꾸고 다시 돌리면
+/// 글쇠가 돌아오고, `bg`로 뒤에서 돌 때는 오지 않는다.
+fn watch_terminal(child: u32, group: u32, known_as: u32, keyed: Arc<Mutex<Option<Instant>>>) {
+    /// 멈춤 글쇠를 받은 뒤 멈춤이 적힐 때까지 기다려 주는 시간.
+    const SETTLE: Duration = Duration::from_secs(2);
+    let watch = move || {
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            if !zacosh_win32::pty::owns(child) {
+                return;
+            }
+            let front = zacosh_win32::jobstate::foreground();
+            // 이 프로그램이 멈췄거나, 이 프로그램이 든 작업 전체가 멈췄다.
+            let held = zacosh_win32::jobstate::stopped(known_as).is_some()
+                || front
+                    .is_some_and(|front| zacosh_win32::jobstate::stopped(front.group).is_some());
+            {
+                // 멈춤 글쇠를 막 받았다. 멈춤이 적히기 전에 글쇠를 도로 내주지 않는다.
+                let mut keyed = keyed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match *keyed {
+                    Some(since) if !held && since.elapsed() < SETTLE => continue,
+                    _ => *keyed = None,
+                }
+            }
+            if !held && front.is_some_and(|front| front.group == group) {
+                zacosh_win32::pty::bring_front(child);
+            } else {
+                zacosh_win32::pty::detach(child);
+            }
+        }
+    };
+    let _ = std::thread::Builder::new()
+        .name("terminal watch".to_string())
+        .stack_size(64 << 10)
+        .spawn(watch);
 }
 
 /// 넘기려고 복제한 핸들을 잠깐 쥔다. 놓을 때 닫지 않으려면 [`lend`]로 되돌린다.
@@ -1615,7 +1660,7 @@ impl Host for WindowsHost {
             .tied
             .then(|| zacosh_win32::job::JobObject::tie().ok())
             .flatten();
-        let result = process::spawn(&SpawnRequest {
+        let spawn = SpawnRequest {
             application: &application,
             command_line: &command_line,
             environment: &environment,
@@ -1626,7 +1671,41 @@ impl Host for WindowsHost {
             job: tie.as_ref(),
             new_process_group: false,
             inherit: &inherit,
+        };
+        // 터미널을 통째로 쓰는 Windows 프로그램은 가상 콘솔에 띄운다. 글쇠를 이 프로세스가 먼저 받는다.
+        let keeps = environment
+            .iter()
+            .find(|(name, _)| name == "ZACOSH_NO_PTY")
+            .is_some_and(|(_, listed)| {
+                zacosh_kernel::domain::terminal::keeps_keys(listed, &application.to_string_lossy())
+            });
+        let terminal = request.terminal.filter(|_| {
+            foreign
+                && !keeps
+                && (0..3).all(|index| standard(index).is_some_and(|handle| handle.is_terminal()))
+                && zacosh_win32::pty::wraps(&application)
         });
+        let result = match terminal {
+            Some((group, known_as)) => {
+                let keyed = Arc::new(Mutex::new(None::<Instant>));
+                let suspended = Arc::clone(&keyed);
+                let result = zacosh_win32::pty::spawn(
+                    &spawn,
+                    Box::new(move |_| {
+                        *suspended
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(Instant::now());
+                        terminal_stop();
+                    }),
+                );
+                if let Ok(child) = &result {
+                    watch_terminal(child.id(), group, known_as, keyed);
+                }
+                result
+            }
+            None => process::spawn(&spawn),
+        };
         self.ties.extend(tie);
         drop(inherit);
         lend(extra);

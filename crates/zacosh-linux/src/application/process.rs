@@ -584,6 +584,7 @@ impl Kernel {
             standard: [Some(&STANDARD[0]), Some(&STANDARD[1]), Some(&STANDARD[2])],
             inherit: &inherit,
             tied: false,
+            terminal: None,
         });
         self.release(&inherit);
         drop(writer);
@@ -843,8 +844,15 @@ impl Kernel {
                 standard: [Some(&STANDARD[0]), Some(&STANDARD[1]), Some(&STANDARD[2])],
                 inherit: &passed,
                 tied: true,
+                terminal: None,
             })
         } else {
+            // 터미널의 앞쪽 작업이고 표준 입출력이 모두 이 프로세스의 것(터미널인지는 띄우는 쪽이 본다)일 때.
+            let whole = (0..3).all(|number| matches!(standard(number), Some(Passed::Standard(_))));
+            let front = self
+                .courier
+                .foreground()
+                .is_some_and(|front| front.0 == self.group);
             self.host.spawn(&Spawn {
                 program: Program::Windows(&program),
                 arguments: &arguments[1..],
@@ -853,6 +861,7 @@ impl Kernel {
                 standard: [standard(0), standard(1), standard(2)],
                 inherit: &[],
                 tied: true,
+                terminal: (whole && front).then_some((self.group, self.known_as)),
             })
         };
         self.release(&passed);

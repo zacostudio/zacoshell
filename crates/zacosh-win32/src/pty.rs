@@ -973,6 +973,23 @@ pub fn attach(process_id: u32) -> bool {
     }
 }
 
+/// 그 프로그램에게 터미널을 내주고 있지 않으면 내주고, 화면을 다시 그리게 한다.
+pub fn bring_front(process_id: u32) {
+    if let Some(session) = find(process_id)
+        && lock(&session.attached).is_none()
+        && session.attach().is_ok()
+    {
+        redraw(process_id);
+    }
+}
+
+/// 그 프로그램에게서 터미널을 거둔다.
+pub fn detach(process_id: u32) {
+    if let Some(session) = find(process_id) {
+        session.detach();
+    }
+}
+
 /// 터미널을 내주고 있던 프로그램에게서 거둔다. 그런 것이 없으면 아무 일도 없다.
 pub fn release() {
     let sessions: Vec<Arc<Session>> = lock(&SESSIONS).clone();

@@ -3,6 +3,7 @@ name = "zacosh-tools"
 description = "도구 컨텍스트: 쉘에 함께 들어 있는 유닉스 도구 세트"
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

@@ -3,6 +3,7 @@ name = "zacosh-linux"
 description = "Linux 프로그램 실행 컨텍스트: ELF 적재, 시스템 콜 번역, 가상 루트."
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

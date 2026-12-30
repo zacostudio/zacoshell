@@ -14,7 +14,7 @@ cargo installer
 
 설치 파일은 `zacosh.exe`를 이름만 바꿔 복사한 것이다. `zacosh.exe`는 자기 이름에 `setup`이 들어 있으면 쉘이 아니라 설치 프로그램으로 돈다. 설치할 것이 `zacosh.exe` 하나뿐이고(도구 이름들은 같은 파일의 하드 링크다) 그 일을 `zacosh.exe`가 스스로 할 수 있어서, 따로 묶거나 압축하는 도구가 필요 없다. 내려받을 때 이름이 `zacosh-0.1.0-setup (1).exe`처럼 바뀌어도 알아본다.
 
-GitHub에서는 `v0.1.9` 같은 태그를 올리면 워크플로(`.github/workflows/release.yml`)가 같은 명령으로 설치 파일을 만들어 그 태그의 릴리스에 SHA-256 파일과 함께 붙인다. 태그와 `Cargo.toml`의 판이 다르면 실패한다. 지금은 빌드만 하고 테스트는 돌리지 않는다.
+GitHub에서는 `v0.1.9` 같은 태그를 올리면 워크플로(`.github/workflows/release.yml`)가 같은 명령으로 설치 파일을 만들어 그 태그의 릴리스에 SHA-256 파일과 함께 붙인다. 태그와 `Cargo.toml`의 판이 다르면 실패한다. 빌드하기 전에 테스트를 돌리고, 하나라도 실패하면 릴리스를 만들지 않는다. `master`에 올라온 커밋과 풀 리퀘스트마다 서식·린트·테스트를 돌리는 워크플로(`.github/workflows/ci.yml`)도 있다. GitHub의 러너는 관리자 권한이라 쉘이 `root`로 시작하므로, 테스트는 그때 만든 보통 사용자로 돌린다(`.github/scripts/test-as-user.ps1`).
 
 ## 설치하기
 

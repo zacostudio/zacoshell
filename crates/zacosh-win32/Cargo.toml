@@ -3,6 +3,7 @@ name = "zacosh-win32"
 description = "공유 인프라: Win32 API 호출 래퍼. unsafe 코드는 이 크레이트에만 둔다."
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

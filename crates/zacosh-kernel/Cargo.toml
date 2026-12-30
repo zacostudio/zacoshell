@@ -3,6 +3,7 @@ name = "zacosh-kernel"
 description = "공유 커널: 여러 컨텍스트가 함께 쓰는 값 객체와 순수 알고리즘"
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

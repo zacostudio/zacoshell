@@ -3,6 +3,7 @@ name = "zacosh-syntax"
 description = "구문 컨텍스트: 소스 텍스트를 AST로 변환"
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

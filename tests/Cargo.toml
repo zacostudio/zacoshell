@@ -3,6 +3,7 @@ name = "zacosh-spec"
 description = "스크립트 기반 테스트 묶음과 계층 의존 규칙 검사. 제품 코드가 아니므로 DDD 계층 규칙의 적용 대상이 아니다."
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

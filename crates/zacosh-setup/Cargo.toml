@@ -3,6 +3,7 @@ name = "zacosh-setup"
 description = "설치 컨텍스트: zacosh를 이 컴퓨터의 사용자 폴더에 놓고 지운다"
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

@@ -3,6 +3,7 @@ name = "zacosh-execution"
 description = "실행 컨텍스트(핵심 도메인): 쉘 상태, 단어 확장, 리디렉션, 명령 실행, 내장 명령"
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

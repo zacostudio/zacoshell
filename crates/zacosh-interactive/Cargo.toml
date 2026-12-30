@@ -3,6 +3,7 @@ name = "zacosh-interactive"
 description = "대화형 컨텍스트: 줄 편집, 히스토리, 자동 완성, 프롬프트"
 version.workspace = true
 license.workspace = true
+repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

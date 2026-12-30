@@ -2,7 +2,7 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.19 (unreleased)
+## 0.1.19 (2026-12-30)
 
 - In zsh, a file given to a Windows program opens: `notepad ~/.zshrc` now hands the program the real Windows location of the file.
 - Programs installed from the Microsoft Store (`winget`, `python3` and so on) run from zsh.

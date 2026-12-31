@@ -403,6 +403,7 @@ Red Hat Enterprise Linux 9と同じになるように作った。アカウント
 | `/etc/gshadow`、グループパスワード(`newgrp`、`gpasswd`のパスワード) | ある | ない。`gpasswd`は`-a`、`-d`、`-M`だけ | |
 | Windowsプログラムの名前 | 該当なし | Linuxプログラム(zshなど)が読むか実行しようとする名前のファイルがなく、`.exe`を付けたものがあれば、それを使う (`notepad` → `notepad.exe`)。名前に点があれば行わず、ファイルを作るときや書くときも行わない。フォルダーの一覧には`.exe`の付いた名前がそのまま出る | Cygwin、MSYSと同じ方式である |
 | Windowsプログラムに渡すパス | 該当なし | Linuxプログラム(zshなど)がWindowsプログラムを起動するときも、シェルと同じく引数と環境変数の仮想パスをWindowsのパスに変える (`notepad ~/.zshrc`)。`MSYS_NO_PATHCONV=1`か`ZACOSH_NO_PATHCONV=1`なら変えない。シェルのツールにはそのまま渡す | Windowsプログラムは`/home/…`を知らない |
+| `tar` | GNU tar | パッケージを入れるまでは、Windows に入っている `tar.exe`(bsdtar)が動く。このプログラムは、末尾に `/` を付けたフォルダを読めない(`tar czf x.tar.gz ./フォルダ/` → `Couldn't visit directory`、PowerShell でも同じ)。`/` を外すか、`sudo dnf install tar` で GNU tar を入れる | Windows のプログラムであり、シェルはその引数を書き換えない |
 | ログインシェル (`chsh`) | ログインすると`/etc/passwd`に書かれたシェルが起動する | zacoshがターミナルのいちばん外側のシェルとして起動し、アカウントのシェルがbashでもshでもなければ、そのシェルを起動して一緒に終わる。`ZACOSH_LOGIN_SHELL=0`ならzacoshのままで(例: `cmd /c "set ZACOSH_LOGIN_SHELL=0&& zacosh"`)、そのシェルがないときも同じ | ログインプログラムがなく、ターミナルは常にzacoshを起動する |
 | `useradd`などの場所 | `/usr/sbin` | `/usr/bin` | ツールが1つのフォルダーにある |
 | パスワードの品質検査 | `pwquality`(辞書を含む) | 8文字未満、ユーザー名を含むもの、1文字の繰り返しだけを拒否する (`root`が変更するときは警告だけ) | 辞書がない |

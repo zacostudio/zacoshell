@@ -403,6 +403,7 @@ Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/et
 | `/etc/gshadow`, 그룹 암호(`newgrp`, `gpasswd` 암호) | 있다 | 없다. `gpasswd`는 `-a`, `-d`, `-M`만 | |
 | Windows 프로그램의 이름 | 해당 없음 | Linux 프로그램(zsh 등)이 읽거나 실행하려는 이름의 파일이 없고 `.exe`를 붙인 것이 있으면 그것을 쓴다 (`notepad` → `notepad.exe`). 이름에 점이 있으면 하지 않고, 파일을 만들거나 쓸 때도 하지 않는다. 폴더 목록에는 `.exe`가 붙은 이름 그대로 나온다 | Cygwin, MSYS와 같은 방식이다 |
 | Windows 프로그램에 넘기는 경로 | 해당 없음 | Linux 프로그램(zsh 등)이 Windows 프로그램을 띄울 때도 쉘이 하듯 인자와 환경 변수의 가상 경로를 Windows 경로로 바꾼다 (`notepad ~/.zshrc`). `MSYS_NO_PATHCONV=1`이나 `ZACOSH_NO_PATHCONV=1`이면 바꾸지 않는다. 쉘에 든 도구에게는 그대로 넘긴다 | Windows 프로그램은 `/home/…`을 모른다 |
+| `tar` | GNU tar | 패키지를 넣기 전에는 Windows에 든 `tar.exe`(bsdtar)가 실행된다. 이 프로그램은 끝에 `/`를 붙인 폴더를 읽지 못한다(`tar czf x.tar.gz ./폴더/` → `Couldn't visit directory`, PowerShell에서도 같다). `/`를 빼거나 `sudo dnf install tar`로 GNU tar를 넣는다 | Windows의 프로그램이고 쉘은 그 인자를 고치지 않는다 |
 | 로그인 쉘 (`chsh`) | 로그인하면 `/etc/passwd`에 적힌 쉘이 뜬다 | zacosh가 터미널의 맨 바깥 쉘로 뜰 때 계정의 쉘이 bash나 sh가 아니면 그 쉘을 띄우고 같이 끝난다. `ZACOSH_LOGIN_SHELL=0`이면 zacosh로 남고(예: `cmd /c "set ZACOSH_LOGIN_SHELL=0&& zacosh"`), 그 쉘이 없을 때도 그렇다 | 로그인 프로그램이 없고 터미널은 늘 zacosh를 띄운다 |
 | `useradd` 등의 자리 | `/usr/sbin` | `/usr/bin` | 도구가 한 폴더에 있다 |
 | 암호 품질 검사 | `pwquality`(사전 포함) | 8자 미만, 사용자 이름이 든 것, 한 글자의 반복만 거절한다 (`root`가 바꿀 때는 경고만) | 사전이 없다 |

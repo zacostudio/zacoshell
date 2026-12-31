@@ -2,6 +2,11 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
+## 0.1.25 (unreleased)
+
+- Fixed: GNU `tar` (`sudo dnf install tar`) could not write a compressed archive. `tar czf file.tar.gz folder/` failed with "Cannot open: Function not implemented". The Linux `creat` system call was missing.
+- Note: without that package, `tar` is the `tar.exe` that comes with Windows. It fails on a folder written with a slash at the end (`tar czf x.tar.gz ./folder/` says "Couldn't visit directory"), in PowerShell as well. Leave the slash out, or install GNU tar.
+
 ## 0.1.24 (2026-12-31)
 
 - Fixed: a Linux program that asked a question on the terminal got your answer with a stray carriage return at the end. `git pull` showed the user name as `name%0D` and the login failed, because the same stray character was added to the password. Enter now reaches Linux programs as one line feed, as on Linux.

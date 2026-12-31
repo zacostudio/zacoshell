@@ -473,6 +473,9 @@ impl Kernel {
             0 => self.read(a[0], a[1], a[2]),
             1 => self.write(a[0], a[1], a[2]),
             2 => self.open(HERE, a[0], a[1], a[2]),
+            // creat: `open`에 쓰기 전용·만들기·비우기(`O_WRONLY | O_CREAT | O_TRUNC`)를 준 것과 같다.
+            // GNU tar가 압축한 묶음 파일을 이것으로 만든다.
+            85 => self.open(HERE, a[0], 0o1 | 0o100 | 0o1000, a[1]),
             3 => self.close(a[0]),
             4 => self.stat(HERE, a[0], a[1], 0),
             5 => self.fstat(a[0], a[1]),

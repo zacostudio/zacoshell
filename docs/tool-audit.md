@@ -399,6 +399,10 @@ Three faults found in daily use were fixed, and an independent review read the c
 - Speed: the console mode is read once per chunk of input, and only when the chunk holds a CR or LF (50 to 100 microseconds). With nothing left behind, ending takes as long as before. The time from the end of the shell to the closing of the window went from 5.0 to 0.01 seconds (zsh with powerlevel10k, measured in a plain console window).
 - Checked: with keys put into a real console, `read`, `/dev/tty`, `getpass`, `input` and `git credential fill` get no CR; `exit` after Ctrl+C closes the window and ends with 0; `exit 3` ends with 3; a program inside zsh gets Ctrl+C; a program that ignores `SIGHUP` and a Windows program stay. Not measured in Windows Terminal. 564 tests pass.
 
+## 0.1.25: the `creat` system call
+
+GNU `tar` could not create a compressed archive; that is fixed. `creat` is `open` with write-only, create and truncate, so it takes the same path (permission check, path resolution). There is no new code path, so security and speed are those of `open`. Checked: `tar czf`, `cjf`, `cJf`, `cf` and `xzf`, `tzvf`, from the shell and from zsh. 564 tests pass.
+
 ## Remaining work
 
 - Using the state table for finding the matched span in `grep -o` and `sed`.

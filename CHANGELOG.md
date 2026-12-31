@@ -8,6 +8,12 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - Linux programs can hand an open file to another program over a socket pair (`SCM_RIGHTS`). nginx no longer writes `sendmsg() failed` to its error log at every start.
 - Linux asynchronous file I/O (`io_setup`, `io_submit`, `io_getevents`) works. nginx no longer logs `io_setup() failed`, and `aio on;` in its configuration serves files correctly.
 - A program waiting on an `eventfd` with edge-triggered `epoll` is now told about every new event (it could miss the second one).
+- `systemctl` runs timer units: `OnCalendar=`, `OnBootSec=`, `OnActiveSec=`, `OnUnitActiveSec=` and `OnUnitInactiveSec=`. `Persistent=true` runs a turn that was missed while the timer was off. `systemctl list-timers` shows what runs next and what ran last.
+- `systemctl` starts what a service depends on first: `Requires=`, `Wants=`, `BindsTo=` and `After=` are followed. Stopping or restarting a unit also stops or restarts the units bound to it (`Requires=`, `PartOf=`). A service whose required unit is missing fails with "A dependency job failed".
+- Target units work: `systemctl start my.target` starts everything the target wants. `network.target`, `multi-user.target` and the other standard targets count as already reached, so `After=network.target` does not wait. `systemctl get-default` is new.
+- Drop-in files are read: `/etc/systemd/system/nginx.service.d/*.conf` changes a packaged unit without editing it. `systemctl status` and `systemctl cat` show them.
+- An enabled timer (`systemctl enable backup.timer`) starts when you log in to Windows.
+- A script stuck in one long command (`exec sleep 300`, or waiting for input) now ends right after `kill` instead of waiting for that command, unless it has a `trap` for the signal.
 
 ## 0.1.21 (2026-12-31)
 

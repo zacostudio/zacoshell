@@ -166,6 +166,8 @@ struct Loaded {
     /// 유닛 파일의 경로.
     path: String,
     unit: Unit,
+    /// 함께 읽은 덧붙임 파일들 (`이름.service.d/*.conf`). 읽은 순서대로.
+    drop_ins: Vec<String>,
 }
 
 /// 파일에 적어 두는 서비스의 상태.
@@ -184,6 +186,9 @@ struct State {
     /// 주 프로세스의 번호 (알 때).
     main: u32,
     restarts: u32,
+    /// 타이머: 다음에 띄울 때와 마지막으로 띄운 때 (유닉스 시간, 없으면 0).
+    next: i64,
+    last: i64,
 }
 
 impl State {
@@ -198,6 +203,8 @@ impl State {
                 "code" => state.code = value.parse().unwrap_or(0),
                 "main" => state.main = value.parse().unwrap_or(0),
                 "restarts" => state.restarts = value.parse().unwrap_or(0),
+                "next" => state.next = value.parse().unwrap_or(0),
+                "last" => state.last = value.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -206,8 +213,16 @@ impl State {
 
     fn text(&self) -> String {
         format!(
-            "active={}\nsub={}\nsince={}\nresult={}\ncode={}\nmain={}\nrestarts={}\n",
-            self.active, self.sub, self.since, self.result, self.code, self.main, self.restarts
+            "active={}\nsub={}\nsince={}\nresult={}\ncode={}\nmain={}\nrestarts={}\nnext={}\nlast={}\n",
+            self.active,
+            self.sub,
+            self.since,
+            self.result,
+            self.code,
+            self.main,
+            self.restarts,
+            self.next,
+            self.last
         )
     }
 
@@ -274,6 +289,64 @@ fn now(context: &ToolContext<'_>) -> i64 {
     unix::epoch(context.clock.now()).0
 }
 
+/// 유닛에 덧붙이는 파일들: 유닛 폴더마다의 `이름.d/*.conf`. 파일 이름 순서로 읽고, 같은 이름은 앞 자리
+/// 폴더의 것만 읽는다. 인스턴스 유닛은 틀의 것(`이름@.service.d`)도 읽는다.
+fn drop_ins(context: &ToolContext<'_>, name: &str) -> Vec<String> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    let units = [Some(name.to_string()), unit::template_of(name)];
+    for unit in units.iter().flatten() {
+        for folder in UNIT_PATHS {
+            let directory = format!("{folder}/{unit}.d");
+            for entry in context.files.read_directory(&directory).unwrap_or_default() {
+                if entry.name.ends_with(".conf")
+                    && !found.iter().any(|(other, _)| *other == entry.name)
+                {
+                    let path = format!("{directory}/{}", entry.name);
+                    found.push((entry.name, path));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// 유닛의 종류 (`service`, `timer`, `target` 등).
+fn kind_of(name: &str) -> &str {
+    name.rsplit_once('.').map_or("", |(_, kind)| kind)
+}
+
+/// Windows가 켜지고 로그인한 것으로 이미 이른 것으로 치는 목표들. 그 뒤에 선 유닛(`After=network.target`)은
+/// 기다릴 것이 없고, 이것들을 띄우라는 부탁은 관리자가 거기에 켜 둔 유닛만 띄운다.
+const REACHED: [&str; 22] = [
+    "basic.target",
+    "cryptsetup.target",
+    "default.target",
+    "getty.target",
+    "graphical.target",
+    "local-fs-pre.target",
+    "local-fs.target",
+    "multi-user.target",
+    "network-online.target",
+    "network-pre.target",
+    "network.target",
+    "nss-lookup.target",
+    "nss-user-lookup.target",
+    "paths.target",
+    "remote-fs-pre.target",
+    "remote-fs.target",
+    "slices.target",
+    "sockets.target",
+    "swap.target",
+    "sysinit.target",
+    "time-sync.target",
+    "timers.target",
+];
+
+fn reached(name: &str) -> bool {
+    REACHED.contains(&name)
+}
+
 /// 유닛 파일을 찾아 읽는다. 인스턴스 유닛(`이름@값.service`)은 틀 파일(`이름@.service`)을 읽는다.
 fn load(context: &ToolContext<'_>, name: &str) -> Option<Loaded> {
     if !valid_name(name) {
@@ -284,10 +357,18 @@ fn load(context: &ToolContext<'_>, name: &str) -> Option<Loaded> {
         for folder in UNIT_PATHS {
             let path = format!("{folder}/{file}");
             if let Some(text) = accounts::read(context.files, &path) {
+                let mut unit = unit::parse(name, &text);
+                let drop_ins = drop_ins(context, name);
+                for file in &drop_ins {
+                    if let Some(text) = accounts::read(context.files, file) {
+                        unit::parse_into(&mut unit, name, &text);
+                    }
+                }
                 return Some(Loaded {
                     name: name.to_string(),
-                    unit: unit::parse(name, &text),
+                    unit,
                     path,
+                    drop_ins,
                 });
             }
         }
@@ -319,6 +400,14 @@ fn write_state(context: &ToolContext<'_>, name: &str, state: &State) {
 /// 지금의 상태. 돌고 있는지는 묶음이 있는지로 안다: 파일에 돌고 있다고 적혀 있어도 묶음이 없으면
 /// (감독이 죽었거나 컴퓨터를 다시 켰으면) 죽은 것이다.
 fn current(context: &ToolContext<'_>, name: &str) -> State {
+    if reached(name) {
+        return State {
+            active: "active".to_string(),
+            sub: "active".to_string(),
+            result: "success".to_string(),
+            ..State::default()
+        };
+    }
     let noted = read_state(context, name);
     match (context.machine.service_group(name), noted) {
         (Some(_), Some(state)) if state.active != "inactive" && state.active != "failed" => state,
@@ -328,7 +417,12 @@ fn current(context: &ToolContext<'_>, name: &str) -> State {
             ..noted.unwrap_or_default()
         },
         // 일을 마치고 끝난 서비스(`RemainAfterExit=yes`)는 프로세스 없이도 켜져 있는 것이다.
-        (None, Some(state)) if state.active == "active" && state.sub == "exited" => state,
+        // 목표도 프로세스 없이 켜져 있다.
+        (None, Some(state))
+            if state.active == "active" && matches!(state.sub.as_str(), "exited" | "active") =>
+        {
+            state
+        }
         (None, Some(state)) if state.active == "failed" => state,
         (None, Some(state)) if state.active == "inactive" => state,
         (None, noted) => State {
@@ -350,6 +444,123 @@ fn is_root(context: &ToolContext<'_>) -> bool {
 
 fn say(context: &mut ToolContext<'_>, message: std::fmt::Arguments<'_>) {
     let _ = writeln!(context.stderr, "{message}");
+}
+
+/// 감독이 유닛의 기록에 관리자(systemd)의 말을 한 줄 적는다. 감독의 표준 출력이 그 유닛의 기록이다.
+fn log_line(context: &mut ToolContext<'_>, message: std::fmt::Arguments<'_>) {
+    let stamp =
+        DateTime::new(now(context), context.clock.zone_at(now(context))).format("%b %d %H:%M:%S");
+    let host = context.machine.host_name();
+    let host = host.split('.').next().unwrap_or("localhost").to_lowercase();
+    let _ = writeln!(context.stdout, "{stamp} {host} systemd[1]: {message}");
+    let _ = context.stdout.flush();
+}
+
+// ---- 딸린 유닛 ----
+
+/// 유닛에 딸린 것들: (이름, 꼭 있어야 하는가). 유닛 파일에 적힌 것(`Requires=`, `Wants=`)과 유닛 폴더의
+/// `이름.requires`, `이름.wants`에 든 것. 이미 이른 것으로 치는 목표는 관리자가 켜 둔 것만 본다: 패키지가
+/// 거기에 걸어 둔 것(부팅 준비 등)은 진짜 컴퓨터의 부팅에나 뜻이 있다.
+fn dependencies(context: &ToolContext<'_>, name: &str, unit: Option<&Unit>) -> Vec<(String, bool)> {
+    let mut found: Vec<(String, bool)> = Vec::new();
+    let mut add = |dependency: &str, hard: bool| {
+        if dependency == name || !valid_name(dependency) {
+            return;
+        }
+        match found.iter_mut().find(|(other, _)| other == dependency) {
+            Some(entry) => entry.1 |= hard,
+            None => found.push((dependency.to_string(), hard)),
+        }
+    };
+    let (unit, folders): (Option<&Unit>, &[&str]) = if reached(name) {
+        (None, &[ENABLED])
+    } else {
+        (unit, &UNIT_PATHS)
+    };
+    if let Some(unit) = unit {
+        for dependency in &unit.requires {
+            add(dependency, true);
+        }
+        for dependency in &unit.wants {
+            add(dependency, false);
+        }
+    }
+    for folder in folders {
+        for (suffix, hard) in [("requires", true), ("wants", false)] {
+            let directory = format!("{folder}/{name}.{suffix}");
+            for entry in context.files.read_directory(&directory).unwrap_or_default() {
+                add(&entry.name, hard);
+            }
+        }
+    }
+    found
+}
+
+/// 유닛에 딸린 것들을 띄운다. 꼭 있어야 하는 것이 없거나 뜨지 못하면 그 이름을 돌려준다.
+///
+/// `block`이 `None`이면(서비스) 꼭 있어야 하는 것과 먼저 떠야 하는 것(`After=`)만 뜰 때까지 기다리고,
+/// 있으면(목표) 그 값대로 모두를 기다리거나 기다리지 않는다. 서비스·타이머·목표가 아닌 것(소켓, 마운트,
+/// 장치 등)은 Windows가 이미 해 둔 것으로 치고 넘어간다.
+fn start_dependencies(
+    context: &mut ToolContext<'_>,
+    name: &str,
+    unit: Option<&Unit>,
+    block: Option<bool>,
+    depth: u8,
+) -> io::Result<Result<(), String>> {
+    for (dependency, hard) in dependencies(context, name, unit) {
+        let known = match kind_of(&dependency) {
+            "service" | "timer" => load(context, &dependency).is_some(),
+            "target" => reached(&dependency) || load(context, &dependency).is_some(),
+            _ => continue,
+        };
+        if !known {
+            if hard {
+                return Ok(Err(dependency));
+            }
+            continue;
+        }
+        let wait = block
+            .unwrap_or_else(|| hard || unit.is_some_and(|unit| unit.after.contains(&dependency)));
+        let status = start_unit(context, &dependency, wait, depth + 1)?;
+        if hard && status != ExitStatus::SUCCESS {
+            return Ok(Err(dependency));
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// 켜져 있는 유닛 가운데 `name`에 묶인 것들 (`Requires=`, `BindsTo=`, `PartOf=`). `name`이 멈추거나 다시
+/// 뜨면 이것들도 그렇게 한다.
+fn followers(context: &ToolContext<'_>, name: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in context.all_files.read_directory(STATE).unwrap_or_default() {
+        let Some(unit) = entry.name.strip_suffix(".state") else {
+            continue;
+        };
+        if unit == name
+            || !valid_name(unit)
+            || !matches!(
+                current(context, unit).active.as_str(),
+                "active" | "activating"
+            )
+        {
+            continue;
+        }
+        let bound = load(context, unit).is_some_and(|loaded| {
+            loaded
+                .unit
+                .requires
+                .iter()
+                .chain(&loaded.unit.part_of)
+                .any(|other| other == name)
+        });
+        if bound {
+            found.push(unit.to_string());
+        }
+    }
+    found.sort();
+    found
 }
 
 // ---- 감독하는 프로세스 ----
@@ -469,12 +680,7 @@ impl Service {
 
     /// 로그에 관리자의 말을 한 줄 적는다.
     fn log(&self, context: &mut ToolContext<'_>, message: std::fmt::Arguments<'_>) {
-        let stamp = DateTime::new(now(context), context.clock.zone_at(now(context)))
-            .format("%b %d %H:%M:%S");
-        let host = context.machine.host_name();
-        let host = host.split('.').next().unwrap_or("localhost").to_lowercase();
-        let _ = writeln!(context.stdout, "{stamp} {host} systemd[1]: {message}");
-        let _ = context.stdout.flush();
+        log_line(context, message);
     }
 
     fn describe(&self) -> &str {
@@ -538,6 +744,11 @@ fn supervise(context: &mut ToolContext<'_>, name: &str) -> io::Result<ExitStatus
     if !context.machine.service_join(name) {
         return Ok(FAILURE);
     }
+    match kind_of(name) {
+        "service" => {}
+        "timer" => return supervise_timer(context, name, &loaded),
+        _ => return Ok(FAILURE),
+    }
     let Some(service) = Service::new(context, loaded) else {
         let stamp = now(context);
         write_state(
@@ -572,6 +783,23 @@ fn supervise(context: &mut ToolContext<'_>, name: &str) -> io::Result<ExitStatus
         state.main = 0;
         state.restarts = 0;
     });
+    // 함께 떠 있어야 하는 유닛들을 먼저 띄운다.
+    if let Err(dependency) = start_dependencies(context, name, Some(&service.unit), None, 1)? {
+        service.log(
+            context,
+            format_args!("Dependency failed for {}.", service.describe()),
+        );
+        service.log(
+            context,
+            format_args!(
+                "{name}: Job {name}/start failed with result 'dependency' ({dependency})."
+            ),
+        );
+        note(context, "failed", "failed", &|state| {
+            state.result = "dependency".to_string();
+        });
+        return Ok(FAILURE);
+    }
     service.log(context, format_args!("Starting {}...", service.describe()));
 
     let mut starts: Vec<i64> = Vec::new();
@@ -734,6 +962,327 @@ fn supervise(context: &mut ToolContext<'_>, name: &str) -> io::Result<ExitStatus
     Ok(if failed { FAILURE } else { ExitStatus::SUCCESS })
 }
 
+// ---- 타이머 ----
+
+/// 타이머가 마지막으로 서비스를 띄운 때를 적어 두는 곳 (`Persistent=yes`).
+const STAMPS: &str = "/var/lib/systemd/timers";
+
+/// 타이머 유닛이 띄우는 유닛: `Unit=`에 적힌 것, 없으면 이름이 같은 서비스.
+fn timer_target(name: &str, unit: &Unit) -> String {
+    match &unit.timer.unit {
+        Some(target) => full_name(target),
+        None => format!("{}.service", name.strip_suffix(".timer").unwrap_or(name)),
+    }
+}
+
+/// 타이머의 다음 차례. `reference`보다 뒤의 달력 차례와, 아직 하지 않은 한 번짜리 차례, 서비스가 뜨거나
+/// 끝난 때에서 센 차례 가운데 가장 이른 것이다.
+fn timer_next(
+    context: &ToolContext<'_>,
+    unit: &Unit,
+    target: &str,
+    reference: i64,
+    once: &[i64],
+    started: i64,
+    last: Option<i64>,
+) -> Option<i64> {
+    let seconds = |span: &Duration| i64::try_from(span.as_secs()).unwrap_or(i64::MAX);
+    let zone = |epoch: i64| context.clock.zone_at(epoch);
+    let mut next: Option<i64> = None;
+    let mut consider = |at: i64| next = Some(next.map_or(at, |other: i64| other.min(at)));
+    for (calendar, _) in &unit.timer.calendar {
+        if let Some(at) = calendar.next(reference, &zone) {
+            consider(at);
+        }
+    }
+    for at in once {
+        consider(*at);
+    }
+    if let Some(last) = last {
+        for span in &unit.timer.on_unit_active {
+            consider(last.saturating_add(seconds(span)));
+        }
+    }
+    if !unit.timer.on_unit_inactive.is_empty() {
+        // 이 타이머가 켜진 뒤에 서비스가 끝난 적이 있을 때만 센다.
+        let state = current(context, target);
+        let ended = matches!(state.active.as_str(), "inactive" | "failed")
+            && state.since >= last.unwrap_or(started)
+            && last.is_some();
+        if ended {
+            for span in &unit.timer.on_unit_inactive {
+                consider(state.since.saturating_add(seconds(span)));
+            }
+        }
+    }
+    next
+}
+
+/// 타이머 하나를 지켜본다: 차례가 올 때마다 서비스를 띄운다. 멈추라는 표시가 생기면 끝난다.
+fn supervise_timer(
+    context: &mut ToolContext<'_>,
+    name: &str,
+    loaded: &Loaded,
+) -> io::Result<ExitStatus> {
+    let unit = &loaded.unit;
+    let target = timer_target(name, unit);
+    let describe = if unit.description.is_empty() {
+        name
+    } else {
+        &unit.description
+    };
+    let started = now(context);
+    let fail = |context: &mut ToolContext<'_>, why: &str| {
+        log_line(context, format_args!("{name}: {why}"));
+        write_state(
+            context,
+            name,
+            &State {
+                active: "failed".to_string(),
+                sub: "failed".to_string(),
+                since: started,
+                result: "resources".to_string(),
+                ..State::default()
+            },
+        );
+        Ok(FAILURE)
+    };
+    if !unit.timer.is_set() {
+        return fail(context, "Timer unit lacks value setting. Refusing.");
+    }
+    if !valid_name(&target) || kind_of(&target) == "timer" || load(context, &target).is_none() {
+        return fail(context, "Unit to trigger not found. Refusing.");
+    }
+    let seconds = |span: &Duration| i64::try_from(span.as_secs()).unwrap_or(i64::MAX);
+    let stamp = format!("{STAMPS}/stamp-{name}");
+    // 지난번에 띄운 때. 꺼져 있던 동안 달력의 차례가 지나갔으면 바로 한 번 한다.
+    let remembered = accounts::read(context.all_files, &stamp)
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .filter(|at| *at > 0 && *at <= started);
+    let mut once: Vec<i64> = unit
+        .timer
+        .on_active
+        .iter()
+        .map(|span| started.saturating_add(seconds(span)))
+        .collect();
+    // 컴퓨터를 켠 때를 모르면 타이머를 켠 때부터 센다.
+    let boot = context
+        .machine
+        .uptime()
+        .map_or(started, |uptime| started - seconds(&uptime));
+    once.extend(
+        unit.timer
+            .on_boot
+            .iter()
+            .map(|span| boot.saturating_add(seconds(span))),
+    );
+    if unit.timer.persistent
+        && let Some(remembered) = remembered
+    {
+        let zone = |epoch: i64| context.clock.zone_at(epoch);
+        let missed = unit
+            .timer
+            .calendar
+            .iter()
+            .filter_map(|(calendar, _)| calendar.next(remembered, &zone))
+            .any(|at| at <= started);
+        if missed {
+            once.push(started);
+        }
+    }
+    let mut last: Option<i64> = None;
+    let shown_last = |last: Option<i64>| last.or(remembered).unwrap_or(0);
+    log_line(context, format_args!("Started {describe}."));
+    let mut reference = started;
+    loop {
+        let mut next = timer_next(context, unit, &target, reference, &once, started, last);
+        let mut state = State {
+            active: "active".to_string(),
+            sub: if next.is_some() { "waiting" } else { "elapsed" }.to_string(),
+            since: started,
+            result: "success".to_string(),
+            next: next.unwrap_or(0),
+            last: shown_last(last),
+            ..State::default()
+        };
+        write_state(context, name, &state);
+        // 차례를 기다린다. 서비스가 끝난 때에서 세는 타이머는 그때가 언제 올지 모르므로 가끔 다시 본다.
+        let mut looked = now(context);
+        let due = loop {
+            if context.all_files.metadata(&want_path(name)).is_ok() {
+                break None;
+            }
+            let moment = now(context);
+            if let Some(next) = next
+                && moment >= next
+            {
+                break Some(moment);
+            }
+            if !unit.timer.on_unit_inactive.is_empty() && moment - looked >= 2 {
+                looked = moment;
+                let again = timer_next(context, unit, &target, reference, &once, started, last);
+                if again != next {
+                    next = again;
+                    state.next = next.unwrap_or(0);
+                    state.sub = if next.is_some() { "waiting" } else { "elapsed" }.to_string();
+                    write_state(context, name, &state);
+                }
+            }
+            let left = next.map_or(1, |next| (next - moment).clamp(0, 1)) as u64;
+            context
+                .clock
+                .sleep(Duration::from_millis(if left == 0 { 50 } else { 500 }));
+        };
+        let Some(moment) = due else {
+            break;
+        };
+        once.retain(|at| *at > moment);
+        reference = moment;
+        last = Some(moment);
+        if unit.timer.persistent {
+            accounts::make_directories(context.all_files, STAMPS);
+            let _ = accounts::write(context.all_files, &stamp, &format!("{moment}\n"));
+        }
+        // 이미 돌고 있으면 systemd처럼 그대로 둔다.
+        let status = start_unit(context, &target, false, 1)?;
+        if status != ExitStatus::SUCCESS {
+            log_line(
+                context,
+                format_args!("{name}: Failed to queue unit startup job for {target}."),
+            );
+        }
+    }
+    write_state(
+        context,
+        name,
+        &State {
+            since: now(context),
+            last: shown_last(last),
+            ..State::dead()
+        },
+    );
+    log_line(context, format_args!("{name}: Deactivated successfully."));
+    log_line(context, format_args!("Stopped {describe}."));
+    let _ = context.all_files.remove_file(&want_path(name));
+    Ok(ExitStatus::SUCCESS)
+}
+
+/// 앞으로 남은 시간을 systemd처럼: `45s`, `12min`, `3h 5min`, `2 days`.
+fn left(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => match seconds % 60 {
+            0 => format!("{}min", seconds / 60),
+            rest if seconds < 600 => format!("{}min {rest}s", seconds / 60),
+            _ => format!("{}min", seconds / 60),
+        },
+        3600..86400 => match (seconds % 3600) / 60 {
+            0 => format!("{}h", seconds / 3600),
+            minutes => format!("{}h {minutes}min", seconds / 3600),
+        },
+        _ => match (seconds / 86400, (seconds % 86400) / 3600) {
+            (1, 0) => "1 day".to_string(),
+            (1, hours) => format!("1 day {hours}h"),
+            (days, 0) => format!("{days} days"),
+            (days, hours) if days < 7 => format!("{days} days {hours}h"),
+            (days, _) => format!("{days} days"),
+        },
+    }
+}
+
+/// `systemctl list-timers`.
+fn list_timers(context: &mut ToolContext<'_>, all: bool, legend: bool) -> io::Result<ExitStatus> {
+    let moment = now(context);
+    // (다음, 마지막, 이름, 띄우는 유닛)
+    let mut rows: Vec<(i64, i64, String, String)> = Vec::new();
+    for (name, _) in unit_files(context) {
+        if kind_of(&name) != "timer" || name.contains("@.") {
+            continue;
+        }
+        let state = current(context, &name);
+        if !all && state.active != "active" {
+            continue;
+        }
+        let target = load(context, &name)
+            .map_or_else(String::new, |loaded| timer_target(&name, &loaded.unit));
+        let (next, last) = if state.active == "active" {
+            (state.next, state.last)
+        } else {
+            (0, state.last)
+        };
+        rows.push((next, last, name, target));
+    }
+    // 곧 올 것부터. 차례가 없는 것은 맨 뒤다.
+    rows.sort_by_key(|(next, _, name, _)| {
+        (if *next == 0 { i64::MAX } else { *next }, name.clone())
+    });
+    let text: Vec<[String; 6]> = rows
+        .iter()
+        .map(|(next, last, name, target)| {
+            let when = |at: i64| {
+                if at == 0 {
+                    "-".to_string()
+                } else {
+                    stamp(context, at)
+                }
+            };
+            [
+                when(*next),
+                if *next == 0 {
+                    "-".to_string()
+                } else {
+                    format!("{} left", left(next - moment))
+                },
+                when(*last),
+                if *last == 0 {
+                    "-".to_string()
+                } else {
+                    format!("{} ago", left(moment - last))
+                },
+                name.clone(),
+                target.clone(),
+            ]
+        })
+        .collect();
+    const TITLES: [&str; 6] = ["NEXT", "LEFT", "LAST", "PASSED", "UNIT", "ACTIVATES"];
+    let width = |column: usize| {
+        text.iter()
+            .map(|row| row[column].chars().count())
+            .chain(std::iter::once(TITLES[column].len()))
+            .max()
+            .unwrap_or(0)
+    };
+    let widths: Vec<usize> = (0..5).map(width).collect();
+    let line = |cells: [&str; 6]| {
+        let mut line = String::new();
+        for (index, cell) in cells.iter().enumerate() {
+            match widths.get(index) {
+                Some(width) => line.push_str(&format!("{cell:<width$} ")),
+                None => line.push_str(cell),
+            }
+        }
+        line.trim_end().to_string()
+    };
+    if legend {
+        writeln!(context.stdout, "{}", line(TITLES))?;
+    }
+    for row in &text {
+        let cells: [&str; 6] = std::array::from_fn(|index| row[index].as_str());
+        writeln!(context.stdout, "{}", line(cells))?;
+    }
+    if legend {
+        writeln!(context.stdout, "\n{} timers listed.", text.len())?;
+        if !all {
+            writeln!(
+                context.stdout,
+                "Pass --all to see loaded but inactive timers, too."
+            )?;
+        }
+    }
+    Ok(ExitStatus::SUCCESS)
+}
+
 // ---- 띄우기와 멈추기 ----
 
 /// 권한이 없을 때의 말. systemd는 인증을 거친 뒤 이렇게 거절한다.
@@ -753,19 +1302,77 @@ fn missing(context: &mut ToolContext<'_>, verb: &str, name: &str) -> ExitStatus 
     NOT_FOUND
 }
 
-/// 서비스 유닛만 다룬다. 다른 종류(`.socket`, `.target`)는 그렇다고 알린다.
-fn service_only(context: &mut ToolContext<'_>, verb: &str, name: &str) -> Option<ExitStatus> {
-    if name.ends_with(".service") {
+/// 서비스와 타이머, 목표 유닛만 다룬다. 다른 종류(`.socket`, `.mount`)는 그렇다고 알린다.
+fn supported(context: &mut ToolContext<'_>, verb: &str, name: &str) -> Option<ExitStatus> {
+    let kind = kind_of(name);
+    if matches!(kind, "service" | "timer" | "target") {
         return None;
     }
-    let kind = name.rsplit('.').next().unwrap_or("");
     say(
         context,
         format_args!(
-            "Failed to {verb} {name}: Unit type {kind} is not supported by this shell (only services are)."
+            "Failed to {verb} {name}: Unit type {kind} is not supported by this shell (services, timers and targets are)."
         ),
     );
     Some(FAILURE)
+}
+
+fn failed_dependency(context: &mut ToolContext<'_>, name: &str) -> ExitStatus {
+    say(
+        context,
+        format_args!("A dependency job for {name} failed. See 'journalctl -xe' for details."),
+    );
+    FAILURE
+}
+
+/// 목표를 띄운다: 거기에 딸린 유닛들을 띄우고 켜졌다고 적는다. 목표에는 프로세스가 없다.
+fn start_target(
+    context: &mut ToolContext<'_>,
+    name: &str,
+    block: bool,
+    depth: u8,
+) -> io::Result<ExitStatus> {
+    let loaded = load(context, name);
+    if loaded.is_none() && !reached(name) {
+        return Ok(missing(context, "start", name));
+    }
+    if !is_root(context) {
+        return Ok(denied(context, "start", name));
+    }
+    if !reached(name) {
+        if current(context, name).active == "active" {
+            return Ok(ExitStatus::SUCCESS);
+        }
+        // 딸린 것을 띄우기 전에 적어 둔다: 서로 물고 있는 목표들이 끝없이 돌지 않는다.
+        write_state(
+            context,
+            name,
+            &State {
+                active: "active".to_string(),
+                sub: "active".to_string(),
+                since: now(context),
+                result: "success".to_string(),
+                ..State::default()
+            },
+        );
+    }
+    let unit = loaded.as_ref().map(|loaded| &loaded.unit);
+    match start_dependencies(context, name, unit, Some(block), depth)? {
+        Ok(()) => Ok(ExitStatus::SUCCESS),
+        Err(_) => {
+            if !reached(name) {
+                write_state(
+                    context,
+                    name,
+                    &State {
+                        since: now(context),
+                        ..State::dead()
+                    },
+                );
+            }
+            Ok(failed_dependency(context, name))
+        }
+    }
 }
 
 fn failed_job(context: &mut ToolContext<'_>, name: &str) -> ExitStatus {
@@ -781,8 +1388,25 @@ fn failed_job(context: &mut ToolContext<'_>, name: &str) -> ExitStatus {
 
 /// 서비스를 띄운다. `block`이면 떴는지(또는 실패했는지)를 기다려 본다.
 fn start(context: &mut ToolContext<'_>, name: &str, block: bool) -> io::Result<ExitStatus> {
-    if let Some(status) = service_only(context, "start", name) {
+    start_unit(context, name, block, 0)
+}
+
+/// [`start`]의 속. `depth`는 딸린 유닛을 따라 들어온 깊이다: 서로 물고 있는 유닛들에서 끝없이 들어가지 않는다.
+fn start_unit(
+    context: &mut ToolContext<'_>,
+    name: &str,
+    block: bool,
+    depth: u8,
+) -> io::Result<ExitStatus> {
+    const DEPTH_LIMIT: u8 = 8;
+    if let Some(status) = supported(context, "start", name) {
         return Ok(status);
+    }
+    if depth > DEPTH_LIMIT {
+        return Ok(ExitStatus::SUCCESS);
+    }
+    if kind_of(name) == "target" {
+        return start_target(context, name, block, depth);
     }
     if load(context, name).is_none() {
         return Ok(missing(context, "start", name));
@@ -842,6 +1466,9 @@ fn start(context: &mut ToolContext<'_>, name: &str, block: bool) -> io::Result<E
             continue;
         };
         match state.active.as_str() {
+            "failed" if state.result == "dependency" => {
+                return Ok(failed_dependency(context, name));
+            }
             "failed" => return Ok(failed_job(context, name)),
             "inactive" => return Ok(ExitStatus::SUCCESS),
             "active" => {
@@ -890,14 +1517,56 @@ fn main_process(context: &ToolContext<'_>, name: &str, members: &[u32]) -> u32 {
 
 /// 서비스를 멈춘다. 돌고 있지 않으면 아무 일도 없다.
 fn stop(context: &mut ToolContext<'_>, name: &str) -> io::Result<ExitStatus> {
-    if let Some(status) = service_only(context, "stop", name) {
+    stop_unit(context, name, 0)
+}
+
+fn stop_unit(context: &mut ToolContext<'_>, name: &str, depth: u8) -> io::Result<ExitStatus> {
+    const DEPTH_LIMIT: u8 = 8;
+    if let Some(status) = supported(context, "stop", name) {
         return Ok(status);
     }
-    let Some(loaded) = load(context, name) else {
+    let loaded = load(context, name);
+    if loaded.is_none() && !(kind_of(name) == "target" && reached(name)) {
         return Ok(missing(context, "stop", name));
-    };
+    }
     if !is_root(context) {
         return Ok(denied(context, "stop", name));
+    }
+    // 이 유닛에 묶인 것들을 먼저 멈춘다.
+    if depth < DEPTH_LIMIT {
+        for follower in followers(context, name) {
+            stop_unit(context, &follower, depth + 1)?;
+        }
+    }
+    let was_active = !reached(name) && current(context, name).active == "active";
+    let mark_dead = |context: &ToolContext<'_>| {
+        write_state(
+            context,
+            name,
+            &State {
+                since: now(context),
+                ..State::dead()
+            },
+        );
+    };
+    let Some(loaded) = loaded.filter(|_| kind_of(name) != "target") else {
+        // 목표에는 프로세스가 없다. 이미 이른 것으로 치는 목표는 멈출 것도 없다.
+        if was_active {
+            mark_dead(context);
+        }
+        return Ok(ExitStatus::SUCCESS);
+    };
+    if kind_of(name) == "timer" {
+        // 타이머의 감독은 멈추라는 표시를 보고 스스로 끝난다.
+        if context.machine.service_group(name).is_none() {
+            if was_active {
+                mark_dead(context);
+            }
+            return Ok(ExitStatus::SUCCESS);
+        }
+        accounts::make_directories(context.all_files, STATE);
+        let _ = accounts::write(context.all_files, &want_path(name), "stop\n");
+        return finish_stop(context, name, Duration::from_secs(5));
     }
     let Some(members) = context.machine.service_group(name) else {
         // 프로세스 없이 켜져 있던 것(`RemainAfterExit=yes`)과 실패한 것은 기록만 고친다.
@@ -1054,12 +1723,17 @@ fn enabled_state(context: &ToolContext<'_>, loaded: &Loaded) -> &'static str {
 /// 다른 목표에 딸린 것(`getty.target`의 로그인 화면, `sysinit.target`의 부팅 준비 등)은 띄우지 않는다.
 /// 패키지가 켜 둔 그런 유닛은 진짜 컴퓨터의 부팅에나 뜻이 있다.
 fn enabled_units(context: &ToolContext<'_>) -> Vec<String> {
-    const TARGETS: [&str; 3] = ["multi-user.target", "default.target", "graphical.target"];
+    const TARGETS: [&str; 4] = [
+        "multi-user.target",
+        "default.target",
+        "graphical.target",
+        "timers.target",
+    ];
     let mut units = Vec::new();
     for target in TARGETS {
         let path = format!("{ENABLED}/{target}.wants");
         for entry in context.files.read_directory(&path).unwrap_or_default() {
-            if entry.name.ends_with(".service") && !units.contains(&entry.name) {
+            if matches!(kind_of(&entry.name), "service" | "timer") && !units.contains(&entry.name) {
                 units.push(entry.name);
             }
         }
@@ -1373,6 +2047,30 @@ fn status(context: &mut ToolContext<'_>, name: &str, lines: usize) -> io::Result
         loaded.path,
         enabled_state(context, &loaded)
     )?;
+    // 덧붙임 파일들을 폴더별로 보여 준다.
+    let mut folder = "";
+    for (index, file) in loaded.drop_ins.iter().enumerate() {
+        let (directory, file_name) = file.rsplit_once('/').unwrap_or(("", file));
+        if directory != folder {
+            folder = directory;
+            let label = if index == 0 {
+                "    Drop-In:"
+            } else {
+                "            "
+            };
+            writeln!(context.stdout, "{label} {directory}")?;
+        }
+        let last_here = loaded
+            .drop_ins
+            .get(index + 1)
+            .is_none_or(|next| !next.starts_with(&format!("{directory}/")));
+        let branch = if last_here {
+            "\u{2514}\u{2500}"
+        } else {
+            "\u{251c}\u{2500}"
+        };
+        writeln!(context.stdout, "             {branch}{file_name}")?;
+    }
     let mut active = format!("{} ({})", state.active, state.sub);
     if state.active == "failed" {
         active = format!("failed (Result: {})", state.result);
@@ -1387,6 +2085,23 @@ fn status(context: &mut ToolContext<'_>, name: &str, lines: usize) -> io::Result
         String::new()
     };
     writeln!(context.stdout, "     Active: {}{since}", painted(&active))?;
+    if kind_of(name) == "timer" {
+        let trigger = if state.active == "active" && state.next > 0 {
+            format!(
+                "{}; {} left",
+                stamp(context, state.next),
+                left(state.next - now(context))
+            )
+        } else {
+            "n/a".to_string()
+        };
+        writeln!(context.stdout, "    Trigger: {trigger}")?;
+        writeln!(
+            context.stdout,
+            "   Triggers: \u{25cf} {}",
+            timer_target(name, &loaded.unit)
+        )?;
+    }
     if !members.is_empty() {
         let rows = context.machine.processes();
         let main = main_process(context, name, &members);
@@ -1455,7 +2170,7 @@ fn unit_files(context: &ToolContext<'_>) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
     for folder in UNIT_PATHS {
         for entry in context.files.read_directory(folder).unwrap_or_default() {
-            if entry.name.ends_with(".service")
+            if matches!(kind_of(&entry.name), "service" | "timer" | "target")
                 && !found.iter().any(|(name, _)| *name == entry.name)
             {
                 found.push((entry.name.clone(), format!("{folder}/{}", entry.name)));
@@ -1720,10 +2435,20 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                         reload(context, name)?
                     }
                     "try-reload-or-restart" if !active => ExitStatus::SUCCESS,
-                    _ => match stop(context, name)? {
-                        ExitStatus::SUCCESS => start(context, name, block)?,
-                        status => status,
-                    },
+                    _ => {
+                        // 이 유닛에 묶인 것들은 함께 멈추고 함께 다시 뜬다.
+                        let bound = followers(context, name);
+                        match stop(context, name)? {
+                            ExitStatus::SUCCESS => {
+                                let status = start(context, name, block)?;
+                                for follower in &bound {
+                                    start(context, follower, block)?;
+                                }
+                                status
+                            }
+                            status => status,
+                        }
+                    }
                 };
                 keep(status);
             }
@@ -1811,6 +2536,21 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             }
         }
         "list-units" => return list_units(context, all, legend),
+        "list-timers" => return list_timers(context, all, legend),
+        "get-default" => {
+            // `default.target`을 다른 목표로 걸어 두었으면 그것, 아니면 Red Hat 서버의 기본값.
+            let chosen = context
+                .files
+                .read_link(&format!("{ENABLED}/default.target"))
+                .ok()
+                .and_then(|path| path.rsplit('/').next().map(str::to_string))
+                .filter(|name| kind_of(name) == "target" && valid_name(name));
+            writeln!(
+                context.stdout,
+                "{}",
+                chosen.as_deref().unwrap_or("multi-user.target")
+            )?;
+        }
         "list-unit-files" => return list_unit_files(context, legend),
         "cat" => {
             if !need_unit(context) {
@@ -1825,6 +2565,11 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                         writeln!(context.stdout, "# {}", loaded.path)?;
                         let text = accounts::read(context.files, &loaded.path).unwrap_or_default();
                         context.stdout.write_all(text.as_bytes())?;
+                        for file in &loaded.drop_ins {
+                            let text = accounts::read(context.files, file).unwrap_or_default();
+                            writeln!(context.stdout, "\n# {file}")?;
+                            context.stdout.write_all(text.as_bytes())?;
+                        }
                     }
                     None => {
                         say(context, format_args!("No files found for {name}."));
@@ -2129,9 +2874,46 @@ mod tests {
             code: 0,
             main: 4242,
             restarts: 2,
+            next: 1_800_000_600,
+            last: 1_799_999_400,
         };
         assert_eq!(State::parse(&state.text()), state);
         assert_eq!(State::parse("nonsense\n"), State::default());
+    }
+
+    #[test]
+    fn time_left_reads_like_systemd() {
+        assert_eq!(left(-3), "0s");
+        assert_eq!(left(45), "45s");
+        assert_eq!(left(125), "2min 5s");
+        assert_eq!(left(12 * 60 + 7), "12min");
+        assert_eq!(left(3 * 3600 + 5 * 60), "3h 5min");
+        assert_eq!(left(86400 + 2 * 3600), "1 day 2h");
+        assert_eq!(left(10 * 86400 + 3600), "10 days");
+    }
+
+    #[test]
+    fn a_timer_starts_the_service_of_its_name_unless_it_names_another() {
+        let plain = unit::parse("backup.timer", "[Timer]\nOnCalendar=daily\n");
+        assert_eq!(timer_target("backup.timer", &plain), "backup.service");
+        let named = unit::parse("backup.timer", "[Timer]\nUnit=dump\n");
+        assert_eq!(timer_target("backup.timer", &named), "dump.service");
+    }
+
+    #[test]
+    fn kinds_and_the_targets_windows_has_already_reached() {
+        assert_eq!(kind_of("nginx.service"), "service");
+        assert_eq!(kind_of("getty@tty1.service"), "service");
+        assert_eq!(kind_of("a.b.timer"), "timer");
+        assert_eq!(kind_of("plain"), "");
+        assert!(reached("multi-user.target"));
+        assert!(reached("network-online.target"));
+        assert!(!reached("rescue.target"));
+        assert!(!reached("shutdown.target"));
+        assert!(!reached("my.target"));
+        let mut sorted = REACHED;
+        sorted.sort_unstable();
+        assert_eq!(sorted, REACHED, "the list stays sorted");
     }
 
     #[test]

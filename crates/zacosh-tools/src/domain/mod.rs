@@ -1,6 +1,7 @@
 //! 도구들의 순수 로직.
 
 pub mod awk;
+pub mod calendar_spec;
 pub mod comps;
 pub mod cpio;
 pub mod crypt;

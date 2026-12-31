@@ -158,6 +158,8 @@ pub struct ShellState {
     pub command_cache: Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
     /// 지금 줄을 Ctrl+C가 끊었다. 줄의 남은 명령을 버릴 때 `$?`를 130으로 남긴다.
     pub line_interrupted: bool,
+    /// 쉘이 스스로 다루는 신호들을 신호를 받는 쪽에 알려 두었다. `trap`이 달라지면 다시 알린다.
+    pub guarded: bool,
     /// 터미널의 앞쪽에서 도는 명령의 기록. 대화형 쉘에만 있다: 있으면 Ctrl+Z로 명령을 멈출 수 있다.
     pub foreground: Option<Arc<crate::domain::model::Foreground>>,
     /// 이 쉘 상태가 파이프라인의 단계(스레드)인가.
@@ -284,6 +286,7 @@ impl ShellState {
             job: None,
             command_cache: Arc::default(),
             line_interrupted: false,
+            guarded: false,
             foreground: None,
             stage: false,
             exit_warned: false,

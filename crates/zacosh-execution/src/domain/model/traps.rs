@@ -162,6 +162,14 @@ impl Traps {
         (!self.inherited || kept || trap.command.is_empty()).then_some(trap)
     }
 
+    /// `trap`을 걸어 둔(무시하기로 한 것도) 신호들. 번호 자리의 비트다.
+    pub fn handled(&self) -> u64 {
+        self.entries
+            .keys()
+            .filter(|key| (1..64).contains(*key) && self.active(**key, false).is_some())
+            .fold(0, |mask, key| mask | 1 << key)
+    }
+
     /// `EXIT` 트랩을 꺼낸다. 한 번만 실행되게 표에서 뺀다.
     pub fn take_exit(&mut self) -> Option<Trap> {
         if self.inherited {

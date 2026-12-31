@@ -1,6 +1,7 @@
 //! `Signals` 포트의 Win32 구현: 콘솔 제어 이벤트를 유닉스 신호 번호로 옮긴다.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use zacosh_kernel::domain::exit_status;
 use zacosh_win32::signal::{self, ControlEvent};
@@ -19,6 +20,12 @@ pub fn install() -> std::io::Result<()> {
 /// 다른 프로세스가 보낸 신호를 번호마다 센 것과 그 합.
 static POSTED: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
 static POSTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// 쉘이 스스로 다루는 신호들 ([`Signals::guard`]). 쉘이 알려 주기 전에는 모두 쉘이 다루는 것으로 본다.
+static HANDLED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// 받으면 끝나야 하는 신호를 쉘이 이만큼 지나도록 처리하지 못하면 프로세스를 끝낸다. 쉘은 명령과 명령
+/// 사이에서 신호를 보는데, 오래 걸리는 일(`exec sleep 300`, 파이프에서 읽기)에 붙들려 있을 수 있다.
+const GRACE: Duration = Duration::from_millis(400);
 
 /// 다른 프로세스가 `kill`로 보내는 신호를 받기 시작한다. 받은 것은 Ctrl+C처럼 세어 두고, 쉘이 명령
 /// 사이에서 `trap`을 실행하거나 스스로 끝낸다. 실패하면 그런 `kill`은 전처럼 프로세스를 바로 끝낸다.
@@ -47,9 +54,23 @@ pub fn listen() {
                 else {
                     continue;
                 };
-                if exit_status::shell_takes(signal) {
-                    POSTED[signal as usize].fetch_add(1, Ordering::SeqCst);
-                    POSTED_TOTAL.fetch_add(1, Ordering::SeqCst);
+                if !exit_status::shell_takes(signal) {
+                    continue;
+                }
+                POSTED[signal as usize].fetch_add(1, Ordering::SeqCst);
+                POSTED_TOTAL.fetch_add(1, Ordering::SeqCst);
+                // SIGCHLD, SIGCONT, SIGURG, SIGWINCH는 받아도 아무 일이 없다.
+                let fatal = !matches!(signal, 17 | 18 | 23 | 28)
+                    && HANDLED.load(Ordering::SeqCst) & (1 << signal) == 0;
+                if fatal {
+                    // 쉘이 제때 스스로 끝나면 이 스레드도 함께 사라진다.
+                    let _ = std::thread::Builder::new()
+                        .stack_size(64 << 10)
+                        .spawn(move || {
+                            std::thread::sleep(GRACE);
+                            let _ =
+                                zacosh_win32::process::terminate(std::process::id(), 128 + signal);
+                        });
                 }
             }
         });
@@ -62,6 +83,10 @@ impl Signals for Win32Signals {
 
     fn posted(&self) -> u64 {
         POSTED_TOTAL.load(Ordering::SeqCst)
+    }
+
+    fn guard(&self, handled: u64) {
+        HANDLED.store(handled, Ordering::SeqCst);
     }
 
     fn count(&self, number: u8) -> u64 {

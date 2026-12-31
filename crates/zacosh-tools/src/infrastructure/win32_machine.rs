@@ -65,6 +65,10 @@ impl Machine for Win32Machine {
         system::host_name().unwrap_or_else(|| "localhost".to_string())
     }
 
+    fn uptime(&self) -> Option<Duration> {
+        Some(Duration::from_millis(zacosh_win32::time::uptime()))
+    }
+
     fn processors(&self) -> usize {
         std::thread::available_parallelism().map_or(1, usize::from)
     }

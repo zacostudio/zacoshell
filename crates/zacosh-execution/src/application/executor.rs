@@ -747,6 +747,17 @@ impl<'e> Executor<'e> {
         if self.state.job.is_some() {
             return Ok(());
         }
+        if !self.state.guarded && self.state.subshell_depth == 0 {
+            // 다른 프로세스가 보낸 신호 가운데 쉘이 스스로 다루는 것들을 알려 둔다. 대화형 쉘은 bash처럼
+            // SIGINT, SIGQUIT, SIGTERM에 끝나지 않는다.
+            self.state.guarded = true;
+            let own = if self.state.interactive {
+                1 << 2 | 1 << 3 | 1 << 15
+            } else {
+                0
+            };
+            self.host.signals.guard(self.state.traps.handled() | own);
+        }
         for signal in self.state.take_signals(self.host.signals) {
             let trap = self
                 .state

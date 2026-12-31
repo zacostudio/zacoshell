@@ -1,6 +1,9 @@
-//! systemd의 유닛 파일(`이름.service`)을 읽는다. 서비스를 띄우고 멈추는 데 쓰는 항목만 안다.
+//! systemd의 유닛 파일(`이름.service`, `이름.timer`, `이름.target`)을 읽는다. 서비스를 띄우고 멈추는 데 쓰는
+//! 항목만 안다.
 
 use std::time::Duration;
+
+use super::calendar_spec::Calendar;
 
 /// 서비스가 뜬 것으로 치는 때.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +77,46 @@ pub struct Unit {
     pub wanted_by: Vec<String>,
     /// `[Install]`의 `Alias=`.
     pub aliases: Vec<String>,
+    /// 이 유닛을 띄우려면 함께 떠 있어야 하는 유닛들 (`Requires=`, `BindsTo=`).
+    pub requires: Vec<String>,
+    /// 함께 띄우되 없거나 실패해도 되는 유닛들 (`Wants=`).
+    pub wants: Vec<String>,
+    /// 이 유닛보다 먼저 떠 있어야 하는 유닛들 (`After=`). 순서만 정한다.
+    pub after: Vec<String>,
+    /// 그 유닛이 멈추거나 다시 뜨면 이 유닛도 그렇게 한다 (`PartOf=`, `BindsTo=`).
+    pub part_of: Vec<String>,
+    /// `[Timer]`에 적힌 것 (타이머 유닛).
+    pub timer: Timer,
+}
+
+/// 타이머 유닛이 서비스를 띄우는 때.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Timer {
+    /// `OnCalendar=`: 달력의 그때마다. 읽은 것과 적힌 글.
+    pub calendar: Vec<(Calendar, String)>,
+    /// `OnActiveSec=`: 타이머를 켜고 이만큼 뒤에 한 번.
+    pub on_active: Vec<Duration>,
+    /// `OnBootSec=`, `OnStartupSec=`: 컴퓨터를 켜고 이만큼 뒤에 한 번.
+    pub on_boot: Vec<Duration>,
+    /// `OnUnitActiveSec=`: 서비스를 마지막으로 띄우고 이만큼 뒤에.
+    pub on_unit_active: Vec<Duration>,
+    /// `OnUnitInactiveSec=`: 서비스가 마지막으로 끝나고 이만큼 뒤에.
+    pub on_unit_inactive: Vec<Duration>,
+    /// `Unit=`: 띄울 유닛. 없으면 타이머와 이름이 같은 서비스다.
+    pub unit: Option<String>,
+    /// `Persistent=`: 꺼져 있던 동안 지나간 달력의 차례를 켜지자마자 한다.
+    pub persistent: bool,
+}
+
+impl Timer {
+    /// 때를 하나라도 정했는가.
+    pub fn is_set(&self) -> bool {
+        !(self.calendar.is_empty()
+            && self.on_active.is_empty()
+            && self.on_boot.is_empty()
+            && self.on_unit_active.is_empty()
+            && self.on_unit_inactive.is_empty())
+    }
 }
 
 impl Default for Unit {
@@ -100,6 +143,11 @@ impl Default for Unit {
             kill_signal: 15,
             wanted_by: Vec::new(),
             aliases: Vec::new(),
+            requires: Vec::new(),
+            wants: Vec::new(),
+            after: Vec::new(),
+            part_of: Vec::new(),
+            timer: Timer::default(),
         }
     }
 }
@@ -124,6 +172,13 @@ pub fn template_of(name: &str) -> Option<String> {
 /// 유닛 파일의 글을 읽는다. `name`은 유닛의 온전한 이름이다 (`%n` 등을 푸는 데 쓴다).
 pub fn parse(name: &str, text: &str) -> Unit {
     let mut unit = Unit::default();
+    parse_into(&mut unit, name, text);
+    unit
+}
+
+/// 이미 읽은 유닛 위에 글을 더 읽는다 (덧붙임 파일 `이름.service.d/*.conf`). 뒤에 읽은 값이 앞의 값을
+/// 바꾸고, 목록에는 더해지며, 빈 값은 목록을 비운다.
+pub fn parse_into(unit: &mut Unit, name: &str, text: &str) {
     let mut section = String::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
@@ -152,9 +207,8 @@ pub fn parse(name: &str, text: &str) -> Unit {
             continue;
         };
         let value = specifiers(name, value.trim());
-        assign(&mut unit, &section, key.trim(), &value);
+        assign(unit, &section, key.trim(), &value);
     }
-    unit
 }
 
 fn assign(unit: &mut Unit, section: &str, key: &str, value: &str) {
@@ -165,8 +219,48 @@ fn assign(unit: &mut Unit, section: &str, key: &str, value: &str) {
             None => list.clear(),
         }
     }
+    /// 유닛 이름의 목록. 빈 값은 비운다.
+    fn names(list: &mut Vec<String>, value: &str) {
+        if value.is_empty() {
+            list.clear();
+        }
+        for name in value.split_whitespace() {
+            if !list.iter().any(|other| other == name) {
+                list.push(name.to_string());
+            }
+        }
+    }
+    /// 시간의 목록. 빈 값은 비운다.
+    fn spans(list: &mut Vec<Duration>, value: &str) {
+        match time_span(value) {
+            Some(span) => list.push(span),
+            None if value.is_empty() => list.clear(),
+            None => {}
+        }
+    }
     match (section, key) {
         ("Unit", "Description") => unit.description = value.to_string(),
+        ("Unit", "Requires" | "Requisite") => names(&mut unit.requires, value),
+        ("Unit", "BindsTo") => {
+            names(&mut unit.requires, value);
+            names(&mut unit.part_of, value);
+        }
+        ("Unit", "Wants") => names(&mut unit.wants, value),
+        ("Unit", "After") => names(&mut unit.after, value),
+        ("Unit", "PartOf") => names(&mut unit.part_of, value),
+        ("Timer", "OnCalendar") => {
+            if value.is_empty() {
+                unit.timer.calendar.clear();
+            } else if let Some(calendar) = Calendar::parse(value) {
+                unit.timer.calendar.push((calendar, value.to_string()));
+            }
+        }
+        ("Timer", "OnActiveSec") => spans(&mut unit.timer.on_active, value),
+        ("Timer", "OnBootSec" | "OnStartupSec") => spans(&mut unit.timer.on_boot, value),
+        ("Timer", "OnUnitActiveSec") => spans(&mut unit.timer.on_unit_active, value),
+        ("Timer", "OnUnitInactiveSec") => spans(&mut unit.timer.on_unit_inactive, value),
+        ("Timer", "Unit") => unit.timer.unit = (!value.is_empty()).then(|| value.to_string()),
+        ("Timer", "Persistent") => unit.timer.persistent = truth(value),
         ("Service", "Type") => {
             unit.kind = match value {
                 "forking" => Kind::Forking,
@@ -540,6 +634,65 @@ WantedBy=multi-user.target
         );
         assert!(unit.remain_after_exit);
         assert_eq!(unit.pid_file.as_deref(), Some("/run/app.pid"));
+    }
+
+    #[test]
+    fn dependencies_and_ordering_are_read() {
+        let unit = parse(
+            "a.service",
+            "[Unit]\nRequires=b.service c.service\nWants=d.service\nWants=d.service e.target\n\
+             After=b.service network.target\nBindsTo=f.service\nPartOf=g.service\n",
+        );
+        assert_eq!(unit.requires, ["b.service", "c.service", "f.service"]);
+        assert_eq!(unit.wants, ["d.service", "e.target"]);
+        assert_eq!(unit.after, ["b.service", "network.target"]);
+        assert_eq!(unit.part_of, ["f.service", "g.service"]);
+    }
+
+    #[test]
+    fn a_drop_in_changes_values_adds_to_lists_and_an_empty_value_clears() {
+        let mut unit = parse(
+            "a.service",
+            "[Unit]\nDescription=First\nWants=one.service\n\
+             [Service]\nExecStart=/bin/one\nRestart=no\nEnvironment=A=1\n",
+        );
+        parse_into(
+            &mut unit,
+            "a.service",
+            "[Unit]\nDescription=Second\nWants=two.service\n\
+             [Service]\nExecStart=\nExecStart=/bin/two %n\nRestart=always\nEnvironment=B=2\n",
+        );
+        assert_eq!(unit.description, "Second");
+        assert_eq!(unit.wants, ["one.service", "two.service"]);
+        assert_eq!(unit.start.len(), 1);
+        assert_eq!(unit.start[0].words, ["/bin/two", "a.service"]);
+        assert_eq!(unit.restart, Restart::Always);
+        assert_eq!(unit.environment.len(), 2);
+        parse_into(&mut unit, "a.service", "[Unit]\nWants=\n");
+        assert!(unit.wants.is_empty());
+    }
+
+    #[test]
+    fn a_timer_unit_is_read() {
+        let unit = parse(
+            "backup.timer",
+            "[Timer]\nOnCalendar=daily\nOnCalendar=not a time\nOnBootSec=5min\nOnStartupSec=10\n\
+             OnActiveSec=30s\nOnUnitActiveSec=1h\nOnUnitInactiveSec=2h\nPersistent=true\n\
+             Unit=dump.service\n",
+        );
+        assert!(unit.timer.is_set());
+        assert_eq!(unit.timer.calendar.len(), 1);
+        assert_eq!(unit.timer.calendar[0].1, "daily");
+        assert_eq!(
+            unit.timer.on_boot,
+            [Duration::from_secs(300), Duration::from_secs(10)]
+        );
+        assert_eq!(unit.timer.on_active, [Duration::from_secs(30)]);
+        assert_eq!(unit.timer.on_unit_active, [Duration::from_secs(3600)]);
+        assert_eq!(unit.timer.on_unit_inactive, [Duration::from_secs(7200)]);
+        assert!(unit.timer.persistent);
+        assert_eq!(unit.timer.unit.as_deref(), Some("dump.service"));
+        assert!(!parse("x.timer", "[Timer]\nPersistent=yes\n").timer.is_set());
     }
 
     #[test]

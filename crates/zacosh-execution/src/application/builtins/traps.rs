@@ -97,6 +97,8 @@ pub fn trap(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
             None => context.state.traps.reset(key),
         }
     }
+    // 어느 신호를 쉘이 다루는지가 달라졌다. 다음 명령 앞에서 다시 알린다.
+    context.state.guarded = false;
     Ok(status)
 }
 

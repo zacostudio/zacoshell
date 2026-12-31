@@ -221,6 +221,10 @@ pub trait Machine: Sync {
     fn host_name(&self) -> String {
         "localhost".to_string()
     }
+    /// 컴퓨터를 켠 뒤로 지난 시간. 모르면 `None`이다.
+    fn uptime(&self) -> Option<Duration> {
+        None
+    }
     /// 쓸 수 있는 프로세서의 수.
     fn processors(&self) -> usize {
         1

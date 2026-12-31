@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::places::{Places, clear, same_path, sweep};
 use crate::domain::options::Options;
-use crate::domain::port::{Setting, System};
+use crate::domain::port::{Pause, Setting, System};
 use crate::domain::{search_path, shortcut, terminal};
 
 /// 설치한다. 사용자가 그만두었으면 `false`다.
@@ -157,9 +157,11 @@ enum Waited {
 ///
 /// 기다리지 않아도 설치는 된다(쓰이는 파일은 옆으로 비켜 둔다). 그래도 그 프로세스들은 이전 판으로 계속
 /// 돌므로, 새 판으로 깨끗이 바뀌게 기다려 준다. 사용자가 Enter를 누르면 그만 기다린다. 이 설치를 띄운
-/// 쉘은 설치가 끝나야 끝날 수 있으므로 기다리지 않는다.
+/// 쉘과 그 쉘이 함께 띄운 것(`설치 | tee`)은 설치가 끝나야 끝날 수 있으므로 기다리지 않는다. Enter를 누를
+/// 사람이 없으면(입력이 끝나 있으면) 1분만 기다린다.
 fn wait_for_running(system: &mut dyn System, options: &Options, folder: &Path) -> Waited {
     const STEP: Duration = Duration::from_millis(300);
+    const UNATTENDED: Duration = Duration::from_secs(60);
     let all = system.running(folder);
     if all.is_empty() {
         return Waited::Nothing;
@@ -178,8 +180,22 @@ fn wait_for_running(system: &mut dyn System, options: &Options, folder: &Path) -
     }
     system.say("Waiting for them to end. Close them (a service: sudo systemctl stop NAME),");
     system.say("or press Enter to go on without waiting.");
+    system.listen();
+    let mut unattended: Option<Duration> = None;
     loop {
-        if system.pause(STEP) {
+        let give_up = match system.pause(STEP) {
+            Pause::Enter => true,
+            Pause::Quiet => false,
+            Pause::NoInput => {
+                if unattended.is_none() {
+                    system.say("No one can press Enter here: going on after one minute.");
+                }
+                let waited = unattended.unwrap_or_default() + STEP;
+                unattended = Some(waited);
+                waited >= UNATTENDED
+            }
+        };
+        if give_up {
             system
                 .say("Not waiting any longer; what is still running keeps the earlier version.\n");
             return Waited::Left;

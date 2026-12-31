@@ -23,6 +23,16 @@ pub struct Running {
     pub launcher: bool,
 }
 
+/// 쉬는 동안 있었던 일.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pause {
+    Quiet,
+    /// 사용자가 Enter를 눌렀다.
+    Enter,
+    /// 입력이 끝나 있다: Enter를 누를 사람이 없다.
+    NoInput,
+}
+
 pub trait System {
     /// 환경 변수. 없거나 비었으면 `None`이다.
     fn variable(&self, name: &str) -> Option<String>;
@@ -58,8 +68,10 @@ pub trait System {
 
     /// `folder` 안의 실행 파일로 돌고 있는 프로세스들. 이 프로그램 자신은 뺀다.
     fn running(&self, folder: &Path) -> Vec<Running>;
-    /// 그만큼 쉰다. 그사이 사용자가 Enter를 눌렀으면 `true`다.
-    fn pause(&mut self, time: Duration) -> bool;
+    /// Enter를 기다리기 시작한다. 그 전에 눌러 둔 것은 버린다.
+    fn listen(&mut self);
+    /// 그만큼 쉰다. 그사이 사용자가 Enter를 눌렀는지 알려 준다.
+    fn pause(&mut self, time: Duration) -> Pause;
 
     fn say(&mut self, text: &str);
     /// 화면이 로고를 그릴 수 있는 터미널이면 색을 쓸지(`Some(true)`) 말지를 답한다. 터미널이 아니면 `None`이다.

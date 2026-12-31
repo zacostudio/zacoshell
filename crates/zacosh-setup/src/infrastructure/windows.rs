@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use zacosh_win32::registry::{self, Value};
 
-use crate::domain::port::{Running, Setting, System};
+use crate::domain::port::{Pause, Running, Setting, System};
 
 #[derive(Debug, Default)]
 pub struct Windows {
@@ -143,7 +143,31 @@ impl System for Windows {
     }
 
     fn running(&self, folder: &Path) -> Vec<Running> {
-        let folder = format!("{}\\", plain(folder).trim_end_matches('\\'));
+        // 설치가 놓는 실행 파일들: `zacosh.exe`와 `bin` 폴더의 것. 같은 폴더의 다른 프로그램은 보지 않는다.
+        // 폴더는 적힌 대로도, 링크와 짧은 이름을 푼 꼴로도 견준다.
+        let prefixes: Vec<String> = [Some(folder.to_path_buf()), fs::canonicalize(folder).ok()]
+            .into_iter()
+            .flatten()
+            .map(|folder| format!("{}\\", plain(&folder).trim_end_matches('\\')))
+            .collect();
+        let ours = |path: &str| {
+            let path = plain(Path::new(path));
+            prefixes.iter().any(|prefix| {
+                path.strip_prefix(prefix.as_str()).is_some_and(|rest| {
+                    let name = rest.strip_prefix("bin\\").unwrap_or(rest);
+                    !name.contains('\\')
+                        && (rest.starts_with("zacosh.exe") || rest.starts_with("bin\\"))
+                        && name.contains(".exe")
+                })
+            })
+        };
+        // 프로세스를 하나하나 열어 보기 전에 이름으로 거른다 (비켜 둔 파일로 도는 것도 처음 이름을 지닌다).
+        let mut names: Vec<String> = self
+            .names(&folder.join("bin"))
+            .into_iter()
+            .map(|name| name.to_lowercase())
+            .collect();
+        names.push("zacosh.exe".to_string());
         let own = std::process::id();
         let all = zacosh_win32::system::processes();
         // 이 프로그램을 띄운 쪽들: 부모, 그 부모…
@@ -158,33 +182,57 @@ impl System for Windows {
             launchers.push(parent);
             at = parent;
         }
-        all.iter()
+        let mut found: Vec<Running> = all
+            .iter()
             .filter(|process| process.id != own && process.id != 0)
+            .filter(|process| names.contains(&process.name.to_lowercase()))
             .filter(|process| {
                 zacosh_win32::system::process_detail(process.id)
                     .and_then(|detail| detail.path)
-                    .is_some_and(|path| plain(Path::new(&path)).starts_with(&folder))
+                    .is_some_and(|path| ours(&path))
             })
             .map(|process| Running {
                 id: process.id,
                 name: process.name.clone(),
                 launcher: launchers.contains(&process.id),
             })
-            .collect()
+            .collect();
+        // 설치를 띄운 이전 판의 쉘이 함께 띄운 것(`설치 | tee`의 `tee`)도 설치가 끝나야 끝난다. 탐색기처럼
+        // 이전 판이 아닌 것이 띄운 다른 쉘들은 그렇지 않다.
+        let shells: Vec<u32> = found
+            .iter()
+            .filter(|process| process.launcher)
+            .map(|process| process.id)
+            .collect();
+        for process in &mut found {
+            let parent = all
+                .iter()
+                .find(|other| other.id == process.id)
+                .map_or(0, |other| other.parent);
+            process.launcher |= shells.contains(&parent);
+        }
+        found
     }
 
-    fn pause(&mut self, time: Duration) -> bool {
+    fn listen(&mut self) {
+        if self.lines.is_none() {
+            zacosh_win32::console::discard_typed();
+            self.lines();
+        }
+    }
+
+    fn pause(&mut self, time: Duration) -> Pause {
         if self.ended {
             std::thread::sleep(time);
-            return false;
+            return Pause::NoInput;
         }
         match self.lines().recv_timeout(time) {
-            Ok(Some(_)) => true,
+            Ok(Some(_)) => Pause::Enter,
             Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.ended = true;
-                false
+                Pause::NoInput
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Err(mpsc::RecvTimeoutError::Timeout) => Pause::Quiet,
         }
     }
 

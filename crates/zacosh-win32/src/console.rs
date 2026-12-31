@@ -14,11 +14,12 @@ use windows_sys::Win32::System::Console::{
     CHAR_INFO, CONSOLE_READCONSOLE_CONTROL, CONSOLE_SCREEN_BUFFER_INFO, COORD, ENABLE_ECHO_INPUT,
     ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_PROCESSED_OUTPUT,
     ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, ENABLE_WINDOW_INPUT,
-    ENABLE_WRAP_AT_EOL_OUTPUT, GetConsoleCP, GetConsoleMode, GetConsoleOutputCP,
-    GetConsoleProcessList, GetConsoleScreenBufferInfo, GetConsoleWindow, INPUT_RECORD, KEY_EVENT,
-    LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, ReadConsoleInputW,
-    ReadConsoleOutputW, ReadConsoleW, SHIFT_PRESSED, SMALL_RECT, SetConsoleCP, SetConsoleMode,
-    SetConsoleOutputCP, WINDOW_BUFFER_SIZE_EVENT, WriteConsoleOutputW, WriteConsoleW,
+    ENABLE_WRAP_AT_EOL_OUTPUT, FlushConsoleInputBuffer, GetConsoleCP, GetConsoleMode,
+    GetConsoleOutputCP, GetConsoleProcessList, GetConsoleScreenBufferInfo, GetConsoleWindow,
+    GetStdHandle, INPUT_RECORD, KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED,
+    RIGHT_CTRL_PRESSED, ReadConsoleInputW, ReadConsoleOutputW, ReadConsoleW, SHIFT_PRESSED,
+    SMALL_RECT, STD_INPUT_HANDLE, SetConsoleCP, SetConsoleMode, SetConsoleOutputCP,
+    WINDOW_BUFFER_SIZE_EVENT, WriteConsoleOutputW, WriteConsoleW,
 };
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
@@ -38,6 +39,14 @@ pub fn identity() -> Option<usize> {
     // SAFETY: 인자가 없는 호출이다.
     let window = unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() };
     (!window.is_null()).then_some(window as usize)
+}
+
+/// 표준 입력이 콘솔이면 이미 눌러 둔 글쇠들을 버린다. 콘솔이 아니면 아무 일도 없다.
+pub fn discard_typed() {
+    // SAFETY: 표준 입력의 핸들을 얻어 그 콘솔 입력 버퍼를 비운다. 콘솔이 아니면 호출이 실패할 뿐이다.
+    unsafe {
+        FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
+    }
 }
 
 pub fn alone() -> bool {

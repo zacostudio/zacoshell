@@ -380,6 +380,15 @@ An independent review read the code of three things: `trap` for signals sent by 
 - Speed: shell start 63 ms (the same as 0.1.21). One `recvmsg` on a socket pair went from 34.4 µs to 38.3 µs (it peeks first and checks whether the queue exists, which is needed so that data with files is not mixed with its neighbours). `systemctl is-active` under 1 ms, `status` 1 ms. `list-units --all` went from 19 ms to 40 ms: timers and targets are now listed, so there are 127 units instead of 63, and the time per unit is the same (drop-in folders that do not exist are not opened).
 - Checked: in the scratch root, `kill`, `env kill`, zsh's `kill` and `systemctl stop` were sent to scripts with and without a `trap`. nginx was started, reloaded and stopped and `error.log` had neither `sendmsg() failed` nor `io_setup() failed`; with `aio on` a 3 MB download was compared. Python ran seven cases of passing files, pipes, sockets and folders over a pair, and asynchronous I/O. A timer every three seconds, a missed turn, login start, the order of `Requires=` and `After=`, a missing dependency, a target and drop-in files were tried, and the cases above were run again after the fixes. 562 tests pass.
 
+## 0.1.23: the step where setup waits for processes of the earlier version
+
+An independent review read the code. It found nothing of high severity: two ways to wait forever, one input handling fault, and four lesser points.
+
+- Fixed: with standard input closed (`--yes < NUL`) nobody could press Enter, so one service held setup forever (it goes on after one minute). The `tee` in `setup | tee` ends only when setup does, and setup waited for it (what the shell that started setup started along with it is not waited for). An Enter pressed before the wait skipped the wait (keys already in the console are discarded first). Unrelated programs below the install folder were waited for too (only `zacosh.exe` and those in `bin` are looked at). A folder given by a short name or a junction did not match (the resolved form is compared as well).
+- Known and left: processes of another user or of the system account cannot be opened and are not seen (they are not waited for, and their files are moved aside as before). A line already present in piped input counts as Enter. With a pipe that is neither written nor closed as input, neither Enter nor the one-minute limit comes.
+- Speed: every 0.3 seconds the process list is read once, and only processes named like an installed executable are opened to look at their path. When nothing is running, setup takes as long as before (one check).
+- Checked: with the real setup file, waiting for a shell that runs three seconds, `--no-wait`, skipping with Enter, `setup | tee` from the installed shell (done in 1.2 seconds), another program below the folder (not waited for), and the one-minute limit without input (61 seconds). 563 tests pass.
+
 ## Remaining work
 
 - Using the state table for finding the matched span in `grep -o` and `sed`.

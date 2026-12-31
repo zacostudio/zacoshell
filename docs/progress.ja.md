@@ -124,7 +124,7 @@ Red Hat Enterprise Linux 9 と同じに (2026-12-29 に作り直した)。
 - [x] `dnf`・`yum` のグループ | `group list`・`info`・`install`・`remove`・`mark`、`groupinstall`などの古い名前、`install @グループ`。インストールと削除は`root`だけ(`rpm`も)
 - [x] `dnf install ./ファイル.rpm` | ダウンロードしたパッケージファイルをどのフォルダからでも(Windows のフォルダも)インストールし、必要なものはリポジトリから取る
 - [x] サービス | `systemctl`・`service`・`journalctl`。systemd のユニットファイルをそのまま読み、サービスごとに監督プロセスと名前付きの Job Object。`Restart=`、`Type=forking`(`PIDFile`)、`oneshot`、`enable`(ログイン時に起動)。nginx を `dnf` で入れて起動し、ページを取得するところまで確認。独立したレビューで出たものを修正(`docs/tool-audit.md` の 0.1.21)
-- [x] サービスで残っていたもの(0.1.22 で出る) | タイマーユニット(`OnCalendar=` など、`list-timers`)、ターゲットユニット、`Requires=`・`Wants=`・`After=`・`PartOf=`、追加ファイル(`名前.d/*.conf`)、ほかのプロセスが送ったシグナルで動く `trap`、ソケットの対で開いたファイルを渡すこと(`SCM_RIGHTS`)、Linux の非同期ファイル入出力。ソケットとマウントのユニットは作らない(Windows の仕事である)
+- [x] サービスで残っていたもの(0.1.22) | タイマーユニット(`OnCalendar=` など、`list-timers`)、ターゲットユニット、`Requires=`・`Wants=`・`After=`・`PartOf=`、追加ファイル(`名前.d/*.conf`)、ほかのプロセスが送ったシグナルで動く `trap`、ソケットの対で開いたファイルを渡すこと(`SCM_RIGHTS`)、Linux の非同期ファイル入出力。ソケットとマウントのユニットは作らない(Windows の仕事である)
 - [x] Linux プログラム | シェルと同じユーザーで動く(`getuid`、所有者、権限ビット、`chown`・`chmod`システムコール)
 - [x] セキュリティ・性能の点検 | 独立したレビューを含む。致命的なもの3件(値が`00`の`root`の主張、実行ファイルのすり替え、ルートフォルダーのすり替え)とその他の10件を直した。読み取り側の速度は権限の作業前と同じに戻した。結果と残った限界は`docs/tool-audit.md`
 - [x] 名前 | 正式名称は **ZacoShell**(空白なし。インストールされたアプリ、スタートメニュー、Windows Terminal のプロファイル、インストールの案内、`--version`、文書の題名)。コマンドとファイルに使う名前は`zacosh`(実行ファイル、メッセージ、`ZACOSH_*`、データフォルダー、クレート)。以前の`zbsh`データフォルダーは初回実行時に移し、古いキャッシュは捨てる

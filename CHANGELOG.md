@@ -2,7 +2,7 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.22 (unreleased)
+## 0.1.22 (2026-12-31)
 
 - A shell script now runs its `trap` when another program sends it a signal (`kill`, `systemctl stop`, a `kill` typed in zsh). Before, the script was ended at once and the trap never ran. `kill -USR1` and the other signals can now be sent to a script too.
 - Linux programs can hand an open file to another program over a socket pair (`SCM_RIGHTS`). nginx no longer writes `sendmsg() failed` to its error log at every start.

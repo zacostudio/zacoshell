@@ -124,7 +124,7 @@ Red Hat Enterprise Linux 9와 같게 (2026-12-29에 다시 만듦).
 - [x] `dnf`·`yum` 그룹 | `group list`·`info`·`install`·`remove`·`mark`, `groupinstall` 등 옛 이름, `install @그룹`. 설치와 삭제는 `root`만(`rpm`도)
 - [x] `dnf install ./파일.rpm` | 내려받은 패키지 파일을 어느 폴더에서든(Windows 폴더 포함) 설치하고, 필요한 것은 저장소에서 가져옴
 - [x] 서비스 | `systemctl`·`service`·`journalctl`. systemd의 유닛 파일을 그대로 읽고, 서비스마다 감독 프로세스와 이름 붙은 Job Object. `Restart=`, `Type=forking`(`PIDFile`), `oneshot`, `enable`(로그인할 때 뜸). nginx를 `dnf`로 깔아 띄우고 페이지를 받는 것까지 확인. 독립 검토에서 나온 것을 고침(`docs/tool-audit.md`의 0.1.21)
-- [x] 서비스에서 남았던 것 (0.1.22에 나감) | 타이머 유닛(`OnCalendar=` 등, `list-timers`), 타깃 유닛, `Requires=`·`Wants=`·`After=`·`PartOf=`, 덧붙임 파일(`이름.d/*.conf`), 다른 프로세스가 보낸 신호에 도는 `trap`, 소켓 쌍으로 열린 파일 넘기기(`SCM_RIGHTS`), Linux 비동기 파일 입출력. 소켓·마운트 유닛은 하지 않는다(Windows가 하는 일)
+- [x] 서비스에서 남았던 것 (0.1.22) | 타이머 유닛(`OnCalendar=` 등, `list-timers`), 타깃 유닛, `Requires=`·`Wants=`·`After=`·`PartOf=`, 덧붙임 파일(`이름.d/*.conf`), 다른 프로세스가 보낸 신호에 도는 `trap`, 소켓 쌍으로 열린 파일 넘기기(`SCM_RIGHTS`), Linux 비동기 파일 입출력. 소켓·마운트 유닛은 하지 않는다(Windows가 하는 일)
 - [x] Linux 프로그램 | 쉘과 같은 사용자로 돎(`getuid`, 소유자, 권한 비트, `chown`·`chmod` 시스템 콜)
 - [x] 보안·성능 점검 | 독립 검토 포함. 치명적 3건(값이 `00`인 `root` 주장, 실행 파일 바꿔치기, 루트 폴더 바꿔치기)과 그 밖의 10건을 고침. 읽는 쪽 속도는 권한 작업 전과 같게 되돌림. 결과와 남은 한계는 `docs/tool-audit.md`
 - [x] 이름 | 정식 이름은 **ZacoShell**(공백 없이. 설치된 앱, 시작 메뉴, Windows Terminal 프로필, 설치 안내, `--version`, 문서 제목). 명령과 파일에 쓰는 이름은 `zacosh`(실행 파일, 메시지, `ZACOSH_*`, 데이터 폴더, 크레이트). 예전 `zbsh` 데이터 폴더는 처음 실행 때 옮기고 옛 캐시는 버림

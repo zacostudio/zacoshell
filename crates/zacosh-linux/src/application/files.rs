@@ -14,15 +14,16 @@ use super::mounts;
 use super::process::Watch;
 use super::procfs::{self, Node};
 use super::signals::{Info, SIGPIPE, Woke};
+use super::terminals::{Named, terminal_in};
 use crate::domain::errno::Errno;
 use crate::domain::port::{
-    Entry, File, Kind, Mount, Open, Passed, Status, Whence, device_number, filesystem,
+    Allocate, Entry, File, Kind, Mount, Open, Passed, Status, Whence, device_number, filesystem,
 };
 
 /// `AT_FDCWD`.
 const HERE: u64 = -100i64 as u64;
 /// `O_NONBLOCK`: 읽을 것이 없으면 기다리지 않고 `EAGAIN`으로 돌아온다.
-const NON_BLOCKING: u64 = 0x800;
+pub(crate) const NON_BLOCKING: u64 = 0x800;
 /// `O_PATH`: 파일을 열지 않고 자리만 가리킨다.
 pub(crate) const PATH_ONLY: u64 = 0x20_0000;
 /// `*at` 시스템 콜의 깃발들: `AT_SYMLINK_NOFOLLOW`, `AT_SYMLINK_FOLLOW`, `AT_EMPTY_PATH`.
@@ -32,13 +33,13 @@ const AT_EMPTY: u64 = 0x1000;
 /// `newfstatat`, `statx`가 받는 깃발: 위의 둘과 `AT_NO_AUTOMOUNT`, `AT_STATX_*`.
 const STATUS_FLAGS: u64 = AT_NO_FOLLOW | AT_EMPTY | 0x800 | 0x6000;
 /// 한 번의 읽기나 쓰기에서 옮기는 가장 큰 덩어리.
-const CHUNK: usize = 1 << 20;
+pub(crate) const CHUNK: usize = 1 << 20;
 /// 잠글 수 있는 범위의 끝. "파일 끝까지"는 여기까지다.
 const LOCK_LIMIT: u64 = 1 << 62;
 /// `flock`이 잠그는 자리. `fcntl`의 잠금이 닿지 않는 곳이다.
 const FLOCK_AT: u64 = 1 << 62;
 /// 이름 붙은 파이프의 상대가 갑자기 죽었는지, 신호가 왔는지 다시 보는 사이.
-const FIFO_WAIT: Duration = Duration::from_millis(20);
+pub(crate) const FIFO_WAIT: Duration = Duration::from_millis(20);
 /// 잠금이 풀리기를 기다릴 때 다시 해 보는 사이.
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -812,6 +813,20 @@ impl Kernel {
                     }
                     return Ok(found);
                 }
+                // 다른 프로세스가 열어 둔 파이프.
+                if let Some(number) = self.pipe_elsewhere(&next) {
+                    if within {
+                        return Err(Errno::ENOTDIR);
+                    }
+                    let status = self
+                        .host
+                        .open_pipe(number, false, false)
+                        .and_then(|mut pipe| pipe.status());
+                    return Ok(Found {
+                        path: next,
+                        status: Some(status),
+                    });
+                }
                 let status = self.status_of(&next);
                 match status {
                     Ok(status) if status.kind == Kind::Link => {
@@ -1191,6 +1206,9 @@ impl Kernel {
 
     /// 그 이름의 상태. 링크면 따라가지 않고 링크라고 답한다.
     pub(crate) fn status_of(&mut self, path: &str) -> Result<Status, Errno> {
+        if let Some(status) = self.terminal_status(path) {
+            return status;
+        }
         if let Some(device) = Device::at(path, || 0) {
             return Ok(placed(path, device.shown()));
         }
@@ -1294,6 +1312,21 @@ impl Kernel {
         permissions: u64,
         rules: Rules,
     ) -> Outcome {
+        // 한 번 여는 동안 같은 파일의 주인과 권한을 여러 번 묻는다(끈적이 디렉터리, 읽기, 쓰기). 디스크는 한 번만 본다.
+        self.glance = Some(Vec::new());
+        let outcome = self.open_as(directory, path, flags, permissions, rules);
+        self.glance = None;
+        outcome
+    }
+
+    fn open_as(
+        &mut self,
+        directory: u64,
+        path: u64,
+        flags: u64,
+        permissions: u64,
+        rules: Rules,
+    ) -> Outcome {
         const NO_FOLLOW: u64 = 0x2_0000;
         let text = self.read_text(path)?;
         let path_only = flags & PATH_ONLY != 0;
@@ -1339,6 +1372,10 @@ impl Kernel {
         if creates && kind == Some(Kind::Directory) {
             return Err(Errno::EISDIR);
         }
+        if !path_only && let Some(named) = self.terminal_named(&path) {
+            status?;
+            return self.open_terminal(named, path, flags);
+        }
         if creates
             && let Some(kind) = kind
             && !procfs::covers(&path)
@@ -1350,6 +1387,12 @@ impl Kernel {
         // 새로 연다. 경로가 있는 것은 Linux처럼 새로 연다(자리와 깃발을 나눠 쓰지 않고, 권한도 다시 본다).
         if !path_only && let Some(number) = self.descriptor_named(&path) {
             return self.open_again(number, flags);
+        }
+        if !path_only && let Some(number) = self.pipe_elsewhere(&path) {
+            let file = self
+                .host
+                .open_pipe(number, flags & 3 != 1, flags & 3 != 0)?;
+            return self.install_opened(file, String::new(), flags);
         }
         // 자리만 가리킨다 (`O_PATH`): 그것을 읽을 권한은 없어도 된다.
         if path_only {
@@ -1420,9 +1463,22 @@ impl Kernel {
                 }
                 Box::new(file)
             }
-            None => self
-                .host
-                .open(&path, options, permissions as u32 & 0o7777)?,
+            None => {
+                let mode = permissions as u32 & 0o7777;
+                // 있는 파일을 여는 데는 만들기가 필요 없다. Windows는 만들면서 여는 것이 훨씬 느리다. 그사이에 지워졌으면
+                // 만든다.
+                let plain = Open {
+                    create: options.create && !(exists && options.write),
+                    ..options
+                };
+                match self.host.open(&path, plain, mode) {
+                    Err(Errno::ENOENT) if options.create && !plain.create => {
+                        made = true;
+                        self.host.open(&path, options, mode)?
+                    }
+                    file => file?,
+                }
+            }
         };
         if made {
             self.stamp(&path, permissions as u32, false);
@@ -1440,6 +1496,16 @@ impl Kernel {
             ..Open::default()
         };
         let opened = self.opened(number)?;
+        if let Some(terminal) = terminal_in(&opened) {
+            // 주인 쪽을 다시 열면 `/dev/ptmx`를 연 것과 같다: 새 터미널이 생긴다.
+            let (named, path) = if terminal.is_master() {
+                (Named::Master, "/dev/ptmx".to_string())
+            } else {
+                let number = terminal.number();
+                (Named::Slave(number), format!("/dev/pts/{number}"))
+            };
+            return self.open_terminal(named, path, flags);
+        }
         let (terminal, held, path) = {
             let opened = opened
                 .lock()
@@ -1471,28 +1537,7 @@ impl Kernel {
                 .map_err(|_| Errno::EBADF)
                 .and_then(|opened| opened.file.again(options))
         };
-        let mut file = again(&opened);
-        // 파이프의 다른 쪽 끝: 이 프로세스가 그것도 쥐고 있으면 거기서 연다.
-        if matches!(file, Err(Errno::EBADF)) {
-            let others: Vec<_> = self
-                .files
-                .iter()
-                .flatten()
-                .map(|descriptor| Arc::clone(&descriptor.opened))
-                .collect();
-            file = others
-                .iter()
-                .filter(|other| {
-                    other.try_lock().is_ok_and(|mut other| {
-                        other.path.is_empty()
-                            && other.file.status().is_ok_and(|other| {
-                                (other.device, other.inode) == (status.device, status.inode)
-                            })
-                    })
-                })
-                .find_map(|other| again(other).ok())
-                .ok_or(Errno::ENXIO);
-        }
+        let file = again(&opened);
         self.install_opened(file?, path, flags)
     }
 
@@ -1524,7 +1569,12 @@ impl Kernel {
         }))
     }
 
-    fn install_opened(&mut self, file: Box<dyn File + Send>, path: String, flags: u64) -> Outcome {
+    pub(crate) fn install_opened(
+        &mut self,
+        file: Box<dyn File + Send>,
+        path: String,
+        flags: u64,
+    ) -> Outcome {
         let descriptor = Descriptor {
             opened: Arc::new(Mutex::new(Opened {
                 file,
@@ -1877,6 +1927,10 @@ impl Kernel {
         }
         let opened = self.opened(number)?;
         // 기다리지 않는 파일(`eventfd`): 읽을 것이 없으면 생길 때까지 기다렸다가 다시 한다.
+        let signals = opened.try_lock().ok().and_then(|file| file.file.signals());
+        if let Some(mask) = signals {
+            return self.read_signals(&opened, &mask, address, length);
+        }
         if let Ok(mut file) = opened.try_lock()
             && file.file.polls()
         {
@@ -1901,6 +1955,9 @@ impl Kernel {
                 }
             };
         }
+        if let Some(terminal) = terminal_in(&opened) {
+            return self.read_terminal(opened, terminal, address, length);
+        }
         if Self::is_slow(&opened) {
             // 이름 붙은 파이프는 스스로 기다리지 않는다: 바로 되면 바로 답한다.
             if let Ok(mut file) = opened.try_lock()
@@ -1919,6 +1976,7 @@ impl Kernel {
             if let Ok(mut file) = opened.try_lock()
                 && file.flags & NON_BLOCKING != 0
                 && !file.file.ready().read
+                && file.file.hang_up() == 0
             {
                 return Err(Errno::EAGAIN);
             }
@@ -2037,7 +2095,8 @@ impl Kernel {
         self.block(Box::new(move || {
             let mut done = 0;
             let mut failure = None;
-            while done < bytes.len() && failure.is_none() {
+            let mut refused = false;
+            while done < bytes.len() && failure.is_none() && !refused {
                 let mut pause = None;
                 {
                     let mut opened = opened
@@ -2046,7 +2105,8 @@ impl Kernel {
                     while done < bytes.len() {
                         match opened.file.write(&bytes[done..]) {
                             Ok(0) => {
-                                failure = Some(Errno::EIO);
+                                // 더 받지 않는 파일이다. 쓴 만큼만 알린다.
+                                refused = true;
                                 break;
                             }
                             Ok(count) => done += count,
@@ -2076,8 +2136,6 @@ impl Kernel {
                     kernel.broken_pipe();
                 }
                 match failure {
-                    // 더 받지 않는 파일이다. 쓴 만큼만 알린다.
-                    Some(Errno::EIO) => {}
                     Some(errno) if done == 0 => return Err(errno),
                     _ => {}
                 }
@@ -2099,6 +2157,7 @@ impl Kernel {
             return self.send_to(number, address, length, 0, 0, 0);
         }
         let opened = self.opened(number)?;
+        self.check_writer(&opened)?;
         if Self::is_slow(&opened) {
             let bytes = self.read_bytes(address, (length as usize).min(CHUNK))?;
             return self.write_slow(opened, bytes);
@@ -2192,6 +2251,7 @@ impl Kernel {
             return self.send_vectors(number, address, count);
         }
         let opened = self.opened(number)?;
+        self.check_writer(&opened)?;
         if Self::is_slow(&opened) {
             // 조각들을 한데 모아 한 번에 쓴다. 다른 스레드의 글이 사이에 끼지 않는다.
             let mut bytes = Vec::new();
@@ -2228,6 +2288,14 @@ impl Kernel {
             0 => Whence::Start,
             1 => Whence::Current,
             2 => Whence::End,
+            // SEEK_DATA, SEEK_HOLE.
+            3 | 4 => {
+                let opened = self.opened(number)?;
+                let mut opened = opened
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                return opened.file.seek_extent(offset, whence == 4);
+            }
             _ => return Err(Errno::EINVAL),
         };
         let opened = self.opened(number)?;
@@ -2251,6 +2319,52 @@ impl Kernel {
         Ok(0)
     }
 
+    /// `fallocate`. 막는 순서는 커널의 것이다.
+    pub(crate) fn allocate(&mut self, number: u64, mode: u64, offset: i64, length: i64) -> Outcome {
+        const KEEP: u32 = 1;
+        const PUNCH: u32 = 2;
+        const COLLAPSE: u32 = 8;
+        const ZERO: u32 = 0x10;
+        const INSERT: u32 = 0x20;
+        const UNSHARE: u32 = 0x40;
+        let opened = self.opened(number)?;
+        let mut opened = opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mode = mode as u32;
+        if offset < 0 || length <= 0 {
+            return Err(Errno::EINVAL);
+        }
+        let how = match mode & !KEEP {
+            0 => Allocate::Room,
+            ZERO => Allocate::Zero,
+            PUNCH if mode & KEEP != 0 => Allocate::Hole,
+            COLLAPSE | INSERT if mode & KEEP != 0 => return Err(Errno::EINVAL),
+            // 조각을 빼내거나 끼워 넣는 것은 NTFS가 하지 못한다.
+            _ if mode & !(KEEP | PUNCH | COLLAPSE | ZERO | INSERT | UNSHARE) != 0
+                || mode & PUNCH != 0
+                || matches!(mode & !KEEP, COLLAPSE | INSERT | UNSHARE) =>
+            {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            _ => return Err(Errno::EINVAL),
+        };
+        if opened.flags & 3 == 0 {
+            return Err(Errno::EBADF);
+        }
+        match opened.file.status()?.kind {
+            Kind::Regular => {}
+            Kind::Pipe => return Err(Errno::ESPIPE),
+            Kind::Directory => return Err(Errno::EISDIR),
+            _ => return Err(Errno::ENODEV),
+        }
+        let end = offset.checked_add(length).ok_or(Errno::EFBIG)?;
+        opened
+            .file
+            .allocate(how, mode & KEEP != 0, offset as u64, end as u64)?;
+        Ok(0)
+    }
+
     pub(crate) fn fstat(&mut self, number: u64, address: u64) -> Outcome {
         let (status, path) = self.status_open(number)?;
         let (status, owner) = self.owned(status, &path);
@@ -2259,7 +2373,7 @@ impl Kernel {
     }
 
     /// 지금 사용자와 그 사람이 든 그룹들.
-    fn who(&self) -> Identity {
+    pub(crate) fn who(&self) -> Identity {
         Identity::of(self.user)
     }
 
@@ -2311,13 +2425,22 @@ impl Kernel {
     }
 
     /// 파일의 주인과 권한. 이름 붙은 파이프와 소켓은 따라가서 열 수 없으므로 그 자리에 적힌 것을 본다.
-    fn facts_of(&self, path: &str) -> Option<permission::Facts> {
+    fn facts_of(&mut self, path: &str) -> Option<permission::Facts> {
+        if let Some(seen) = &self.glance
+            && let Some((_, facts)) = seen.iter().find(|(known, _)| known == path)
+        {
+            return *facts;
+        }
         let world = permission::world();
-        match world.facts(path) {
+        let facts = match world.facts(path) {
             Some(facts) if facts.exact || facts.directory => Some(facts),
             // 따라가 열 수 없는 것이면 적힌 것이 없다고 나온다.
             facts => world.link_facts(path).or(facts),
+        };
+        if let Some(seen) = &mut self.glance {
+            seen.push((path.to_string(), facts));
         }
+        facts
     }
 
     /// 그 이름 자신(링크면 링크)의 주인과 그룹. 없는 이름이면 `None`이다.
@@ -2398,6 +2521,9 @@ impl Kernel {
         if procfs::covers(path) && status.device == procfs::device(path) {
             let user = self.made_owner(path);
             return (status, (user, user));
+        }
+        if let Some(owner) = self.terminal_owner(path) {
+            return (status, owner);
         }
         // 터미널은 그것을 쓰는 사람의 것이고, 그룹은 `tty`(5)다.
         match path {
@@ -2547,6 +2673,9 @@ impl Kernel {
         if procfs::covers(&target) {
             return Err(Errno::EPERM);
         }
+        if self.terminal_named(&target).is_some() {
+            return Ok(0);
+        }
         let now = self.host.real_time();
         let mut wanted = [Some(now), Some(now)];
         // 둘 다 지금으로 하는 것은 쓸 수 있기만 해도 된다. 때를 정하는 것은 주인만 한다.
@@ -2592,6 +2721,9 @@ impl Kernel {
 
     /// 이미 찾은 것의 주인과 그룹. 링크면 링크 자신의 것이다.
     fn owner_of(&mut self, path: &str, kind: Kind) -> Owner {
+        if let Some(owner) = self.terminal_owner(path) {
+            return owner;
+        }
         let owner = if kind == Kind::Link {
             self.own_owner(path)
         } else {
@@ -2622,6 +2754,12 @@ impl Kernel {
             } else {
                 Ok(0)
             };
+        }
+        if self.terminal_named(&path).is_some() {
+            if mode & 1 != 0 {
+                return Err(Errno::EACCES);
+            }
+            return self.may_use_terminal(&path, mode as u32 & 6).map(|()| 0);
         }
         // 실행 권한은 파일에 권한이 적혀 있을 때만 따진다. 적히지 않은 파일은 Windows처럼 실행할 수 있다고 본다.
         let exact = self
@@ -2702,6 +2840,9 @@ impl Kernel {
             return Err(Errno::EPERM);
         }
         let mode = mode as u32 & 0o7777;
+        if self.mark_terminal(&path, None, None, Some(mode)) {
+            return Ok(0);
+        }
         if matches!(status.kind, Kind::Pipe | Kind::Socket) {
             self.mark_node(&path, owner, mode | self::mode(&status) & 0o170_000);
         } else {
@@ -2748,6 +2889,9 @@ impl Kernel {
             if !allowed {
                 return Err(Errno::EPERM);
             }
+        }
+        if self.mark_terminal(&path, user, group, None) {
+            return Ok(0);
         }
         if user.is_some() || group.is_some() {
             // 링크를 대신해 놓은 것은 가리키는 파일 자신일 수 있다. 링크의 주인은 장부에 적는다.
@@ -2924,6 +3068,19 @@ impl Kernel {
         }
         self.may(Wish::ChangeEntry, &from)?;
         self.may(Wish::ChangeEntry, &to)?;
+        if let Some(real) = merged(&to)
+            && flags & EXCHANGE == 0
+            && source == Kind::Link
+            && self
+                .host
+                .read_link(&from)
+                .is_ok_and(|text| text == merged_text(&real))
+        {
+            // 언제나 있는 링크(`/bin`)를 같은 글의 링크로 바꾸는 것이다. `rpm`이 `filesystem` 패키지를 풀 때 그렇게 한다.
+            self.host.unlink(&from)?;
+            self.forget_directories();
+            return Ok(0);
+        }
         if merged(&from).is_some() || merged(&to).is_some() {
             return Err(Errno::EBUSY);
         }
@@ -3292,8 +3449,10 @@ impl Kernel {
         if path == "/dev" {
             let devices = [
                 ("fd", Kind::Link),
+                ("console", Kind::Character),
                 ("full", Kind::Character),
                 ("null", Kind::Character),
+                ("ptmx", Kind::Character),
                 ("pts", Kind::Directory),
                 ("random", Kind::Character),
                 ("shm", Kind::Directory),
@@ -3339,6 +3498,20 @@ impl Kernel {
                 kind: Kind::Character,
                 inode: status.inode,
             });
+        }
+        if path == "/dev/pts" {
+            entries.retain(|entry| entry.name != "ptmx");
+            let numbers = self.host.terminals();
+            let inodes = numbers
+                .iter()
+                .map(|number| (number.to_string(), u64::from(*number) + 3));
+            for (name, inode) in inodes.chain([("ptmx".to_string(), 2)]) {
+                entries.push(Entry {
+                    name,
+                    kind: Kind::Character,
+                    inode,
+                });
+            }
         }
         // 다른 곳이 붙은 자리의 `..`은 Windows의 위 폴더가 아니라 가상 경로의 위다.
         if path == "/" || is_mount(path) {
@@ -3481,6 +3654,9 @@ impl Kernel {
             }
             _ => {}
         }
+        if let Some(terminal) = terminal_in(&opened) {
+            return self.control_terminal(terminal, request, address);
+        }
         let (terminal, size) = {
             let opened = opened
                 .lock()
@@ -3526,7 +3702,7 @@ impl Kernel {
                 let group = self
                     .courier
                     .foreground()
-                    .map_or(self.group, |front| front.0);
+                    .map_or(self.member().group, |front| front.0);
                 self.write_bytes(address, &group.to_le_bytes())?;
                 Ok(0)
             }
@@ -3539,7 +3715,7 @@ impl Kernel {
                     .map_err(|_| Errno::EFAULT)?;
                 let group = u32::from_le_bytes(bytes);
                 // 쉘이 띄운 자식도 제 그룹을 앞에 세우려고 부른다. 그때 작업을 다루는 쉘은 그 부모다.
-                let shell = if group == self.group && self.courier.signal(self.parent, 0) {
+                let shell = if group == self.member().group && self.courier.signal(self.parent, 0) {
                     self.parent
                 } else {
                     self.known_as

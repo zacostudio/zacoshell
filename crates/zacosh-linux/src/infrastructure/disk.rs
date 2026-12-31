@@ -13,12 +13,35 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zacosh_kernel::domain::links::{Disk, Found, Shape};
 use zacosh_kernel::domain::permission::Refusal;
 
+use zacosh_win32::shared::Counter;
+
 use super::guarded;
 
 /// 0x0200_0000: 디렉터리도 연다. 0x0020_0000: 링크 자체를 연다.
 const ITSELF: u32 = 0x0200_0000 | 0x0020_0000;
 
 pub(super) struct WindowsDisk;
+
+/// 장부 `path`를 고칠 때마다 올리는 수. 만들 수 없으면 `None`이고, 그때는 시간과 파일의 고친 시각으로만 안다.
+fn changes(path: &str) -> Option<&'static Counter> {
+    static CHANGES: OnceLock<Option<(String, Counter)>> = OnceLock::new();
+    CHANGES
+        .get_or_init(|| {
+            let name = zacosh_kernel::domain::links::hashed(&path.to_lowercase());
+            let counter = Counter::new(&format!("links-{name:x}")).ok()?;
+            Some((path.to_string(), counter))
+        })
+        .as_ref()
+        .filter(|(known, _)| known == path)
+        .map(|(_, counter)| counter)
+}
+
+/// 장부 `path`를 고쳤다. 다 적은 다음에 부른다: 먼저 올리면 다른 프로세스가 옛것을 새것으로 알고 기억한다.
+fn changed(path: &str) {
+    if let Some(counter) = changes(path) {
+        counter.raise();
+    }
+}
 
 impl Disk for WindowsDisk {
     fn load(&self, path: &str) -> Option<Vec<u8>> {
@@ -28,6 +51,10 @@ impl Disk for WindowsDisk {
     fn stamp(&self, path: &str) -> Option<(u64, SystemTime)> {
         let metadata = fs::metadata(path).ok()?;
         Some((metadata.len(), metadata.modified().ok()?))
+    }
+
+    fn turn(&self, path: &str) -> Option<u64> {
+        changes(path).map(Counter::get)
     }
 
     fn append(&self, path: &str, text: &str) -> io::Result<()> {
@@ -42,6 +69,7 @@ impl Disk for WindowsDisk {
                 open()
             })?
             .write_all(text.as_bytes())
+            .inspect(|()| changed(path))
     }
 
     fn replace(&self, path: &str, text: &str) -> io::Result<()> {
@@ -53,6 +81,7 @@ impl Disk for WindowsDisk {
                 let _ = fs::remove_file(&fresh);
                 fs::write(path, text)
             })
+            .inspect(|()| changed(path))
     }
 
     fn retire(&self, old: &str, new: &str, kept: &str) -> io::Result<()> {

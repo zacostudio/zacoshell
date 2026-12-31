@@ -51,6 +51,16 @@ pub fn machine() -> Arc<Machine> {
     machine
 }
 
+/// 들고 있는 답이 프로세스 `id`가 도는지(`lives`)와 어긋나면 버린다.
+pub(super) fn check(id: u32, lives: bool) {
+    let mut state = state();
+    if let Some((_, machine)) = &state.taken
+        && machine.processes.iter().any(|running| running.id == id) != lives
+    {
+        state.taken = None;
+    }
+}
+
 fn gather(known: &mut Known) -> Machine {
     let memory = system::memory_use();
     let up = system::up_time();

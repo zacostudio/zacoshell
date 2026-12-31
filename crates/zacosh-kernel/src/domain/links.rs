@@ -39,6 +39,10 @@ pub trait Disk: Send + Sync {
     fn load(&self, path: &str) -> Option<Vec<u8>>;
     /// 파일의 크기와 고친 시각.
     fn stamp(&self, path: &str) -> Option<(u64, SystemTime)>;
+    /// 장부 `path`를 어느 프로세스든 고칠 때마다 달라지는 수. 볼 때마다 물어도 되게 싸야 한다. 알 수 없으면 `None`이다.
+    fn turn(&self, _path: &str) -> Option<u64> {
+        None
+    }
     /// 파일 끝에 덧붙인다. 파일이나 그것이 든 폴더가 없으면 만든다.
     fn append(&self, path: &str, text: &str) -> io::Result<()>;
     /// 파일을 통째로 바꾼다. 다른 프로세스는 옛것이나 새것만 본다.
@@ -237,6 +241,8 @@ struct Ledger {
     lines: usize,
     /// 읽었을 때의 파일 크기와 고친 시각.
     seen: Option<(u64, SystemTime)>,
+    /// 읽기 전의 [`Disk::turn`].
+    turn: Option<u64>,
     checked: Instant,
     /// 다른 프로세스가 고쳤을 만한 일이 있었다. 다음에 볼 때 파일부터 확인한다.
     doubted: bool,
@@ -261,6 +267,10 @@ fn old_file(path: &str) -> &str {
 
 fn stamp(path: &str) -> Option<(u64, SystemTime)> {
     disk()?.stamp(path)
+}
+
+fn turn(path: &str) -> Option<u64> {
+    disk()?.turn(path)
 }
 
 fn parse(line: &str) -> Option<(String, Row)> {
@@ -346,7 +356,7 @@ fn line(link: &str, row: &Row) -> String {
 impl Ledger {
     fn read(path: &str) -> Self {
         // 읽는 사이에 바뀌면 다음에 다시 읽게, 읽기 전의 것을 적어 둔다.
-        let seen = stamp(path);
+        let (turn, seen) = (turn(path), stamp(path));
         let (mut entries, lines) = rows_of(path);
         // 옮기지 못한 예전 장부가 있으면(쓸 수 없는 디스크) 읽기만 한다.
         for (link, row) in rows_of(old_file(path)).0 {
@@ -363,6 +373,7 @@ impl Ledger {
             waiting: HashMap::new(),
             lines,
             seen,
+            turn,
             checked: Instant::now(),
             doubted: false,
         };
@@ -410,6 +421,7 @@ impl Ledger {
         if !appended {
             self.rewrite(path);
         }
+        self.turn = turn(path);
         self.seen = stamp(path);
         self.checked = Instant::now();
     }
@@ -564,9 +576,11 @@ fn with<T>(action: impl FnOnce(&mut Ledger, &str) -> T) -> Option<T> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(ledger) = guard.as_mut()
-        && (ledger.doubted || ledger.checked.elapsed() >= RECHECK)
+        && let turn = turn(&path)
+        // 수로 바로 알지만, 다른 세션이나 이 수를 모르는 예전 버전이 고친 것도 있으므로 파일도 때때로 본다.
+        && (ledger.turn != turn || ledger.doubted || ledger.checked.elapsed() >= RECHECK)
     {
-        if ledger.seen == stamp(&path) {
+        if ledger.turn == turn && ledger.seen == stamp(&path) {
             ledger.checked = Instant::now();
             ledger.doubted = false;
         } else {
@@ -588,7 +602,7 @@ fn change<T>(
 ) -> Option<T> {
     with(|ledger, path| {
         let _lock = disk()?.lock(path);
-        if ledger.seen != stamp(path) {
+        if ledger.turn != turn(path) || ledger.seen != stamp(path) {
             *ledger = Ledger::read(path);
         }
         let (result, rows) = action(&ledger.entries);

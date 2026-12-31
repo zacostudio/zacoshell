@@ -7,12 +7,14 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsHandle, BorrowedHandle, IntoRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zacosh_win32::fifo::{Blocked, Fifo, Waiter};
 use zacosh_win32::process;
+use zacosh_win32::shared::coarse_now;
 
 use super::windows_host::{Look, errno, status};
+use super::{roster, tty};
 use crate::domain::errno::Errno;
 use crate::domain::port::{Entry, File, Kind, Passed, Pause, Ready, Status, Whence};
 
@@ -24,7 +26,14 @@ pub(super) struct Named {
     file: Option<fs::File>,
     read: bool,
     write: bool,
+    /// 마지막으로 읽은 때와 쓴 때. 아직 파일에 적지 않았으면 `true`다.
+    used: [Option<(SystemTime, bool)>; 2],
+    /// 마지막으로 파일에 적은 때.
+    stamped: Option<u64>,
 }
+
+/// 파일에 시각을 적는 사이. 바이트가 오갈 때마다 적으면 느리다. 상태를 묻거나 닫을 때에는 남은 것을 마저 적는다.
+const STAMP: u64 = 50_000_000;
 
 /// 재분석 지점 자체를 연다.
 fn node(native: &str) -> io::Result<fs::File> {
@@ -52,6 +61,8 @@ impl Named {
                 file: Some(file),
                 read,
                 write,
+                used: [None; 2],
+                stamped: None,
             }),
             Ok(Err(_)) => Err(Errno::ENXIO),
             Err(error) => Err(errno(error)),
@@ -87,7 +98,59 @@ impl Named {
             file: node(path).ok(),
             read: *reader != 0,
             write: *writer != 0,
+            used: [None; 2],
+            stamped: None,
         })
+    }
+}
+
+impl Named {
+    /// 읽었거나(0) 썼다(1). Linux처럼 파일의 읽은 때와 바뀐 때가 된다.
+    fn touch(&mut self, what: usize) {
+        let now = UNIX_EPOCH + Duration::from_nanos(coarse_now());
+        self.used[what] = Some((now, true));
+        if self
+            .stamped
+            .is_none_or(|at| coarse_now().saturating_sub(at) >= STAMP)
+        {
+            self.stamp();
+        }
+    }
+
+    /// 아직 적지 않은 시각을 파일에 적는다. 적을 권한이 없으면 그대로 둔다.
+    fn stamp(&mut self) {
+        let waiting = |used: Option<(SystemTime, bool)>| {
+            used.filter(|(_, waiting)| *waiting).map(|(time, _)| time)
+        };
+        let (read, written) = (waiting(self.used[0]), waiting(self.used[1]));
+        if read.is_none() && written.is_none() {
+            return;
+        }
+        for (_, waiting) in self.used.iter_mut().flatten() {
+            *waiting = false;
+        }
+        self.stamped = Some(coarse_now());
+        // FILE_WRITE_ATTRIBUTES.
+        let file = fs::OpenOptions::new()
+            .access_mode(0x100)
+            .custom_flags(0x0220_0000)
+            .open(&self.path);
+        if let Ok(file) = file {
+            let mut times = fs::FileTimes::new();
+            if let Some(read) = read {
+                times = times.set_accessed(read);
+            }
+            if let Some(written) = written {
+                times = times.set_modified(written);
+            }
+            let _ = file.set_times(times);
+        }
+    }
+}
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        self.stamp();
     }
 }
 
@@ -96,23 +159,33 @@ impl File for Named {
         if !self.read {
             return Err(Errno::EBADF);
         }
-        self.fifo
+        let count = self
+            .fifo
             .read(buffer)
             .map_err(errno)?
-            .map_err(|_| Errno::EAGAIN)
+            .map_err(|_| Errno::EAGAIN)?;
+        if count > 0 {
+            self.touch(0);
+        }
+        Ok(count)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
         if !self.write {
             return Err(Errno::EBADF);
         }
-        self.fifo
+        let count = self
+            .fifo
             .write(bytes)
             .map_err(errno)?
             .map_err(|blocked| match blocked {
                 Blocked::Wait => Errno::EAGAIN,
                 Blocked::Broken => Errno::EPIPE,
-            })
+            })?;
+        if count > 0 {
+            self.touch(1);
+        }
+        Ok(count)
     }
 
     fn seek(&mut self, _offset: i64, _whence: Whence) -> Result<u64, Errno> {
@@ -128,6 +201,7 @@ impl File for Named {
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
+        self.stamp();
         let file = self.file.as_ref().ok_or(Errno::ENOENT)?;
         Ok(status(&self.path, &Look::of(file).map_err(errno)?))
     }
@@ -243,15 +317,18 @@ pub(super) fn make(native: &str, kind: Kind) -> Result<(), Errno> {
 
 // ---- Windows 프로그램에게 넘기기 ----
 
-/// Windows 프로그램의 표준 입출력에는 Windows의 파이프가 있어야 한다. FIFO와 그 파이프 사이를 이 프로세스의 스레드가
-/// 옮겨 준다. 이 프로세스는 그 프로그램이 끝날 때까지 대리인으로 남아 있다.
+/// Windows 프로그램의 표준 입출력에는 Windows의 파이프가 있어야 한다. FIFO나 가상 터미널과 그 파이프 사이를 이 프로세스의
+/// 스레드가 옮겨 준다. 이 프로세스는 그 프로그램이 끝날 때까지 대리인으로 남아 있다.
 struct Relay {
     child: u32,
+    /// 옮기는 스레드가 끝났다.
     done: Arc<AtomicBool>,
     /// 받아서 아직 다 쓰지 못한 것이 있다.
     busy: Arc<AtomicBool>,
-    /// 프로그램이 쓴 것이 남아 있는지 보는 손잡이.
+    /// 아직 읽지 않은 것이 있는지 보는, 파이프의 읽는 쪽.
     source: OwnedHandle,
+    /// 터미널의 입력을 옮기는 것이면 그 터미널과, 그만두라는 표시. 프로그램이 읽지 않은 글자는 돌려놓는다.
+    typed: Option<(Arc<tty::Shared>, Arc<AtomicBool>)>,
 }
 
 static RELAYS: Mutex<Vec<Relay>> = Mutex::new(Vec::new());
@@ -266,37 +343,117 @@ fn relays() -> std::sync::MutexGuard<'static, Vec<Relay>> {
 const UNCLAIMED: u32 = 0;
 /// 상대가 갑자기 죽었는지 다시 보는 사이.
 const LIMIT: Duration = Duration::from_millis(20);
+/// 읽지는 않고 들여다보기만 하는 프로그램에게 입력을 주기까지 기다리는 시간.
+const PEEKERS: Duration = Duration::from_millis(300);
 
-/// `passed`를 표준 입력(`input`)이나 출력으로 쓸 Windows 파이프를 만들고 옮기기 시작한다. 프로그램에게 줄 쪽을 준다.
-pub(super) fn relay(passed: &Passed, input: bool) -> Option<OwnedHandle> {
+/// 이 프로세스의 작업이 그 터미널의 앞쪽에 있는가. 뒤에서 도는 작업은 글자를 받지 않는다.
+fn is_front(terminal: &tty::Shared) -> bool {
+    let own = roster::member(std::process::id()).map(|member| member.group);
+    terminal
+        .state()
+        .is_none_or(|state| state.group == 0 || Some(state.group) == own)
+}
+
+/// `passed`(FIFO나 가상 터미널)를 표준 입력(`input`)이나 출력으로 쓸 Windows 파이프를 만들고 옮기기 시작한다. 프로그램에게
+/// 줄 쪽을 준다.
+/// `foreign`은 이 쉘의 것이 아닌 프로그램이라는 뜻이다: 읽기 전에 파이프를 들여다보는 것이 있을 수 있다.
+pub(super) fn relay(passed: &Passed, input: bool, foreign: bool) -> Option<OwnedHandle> {
     let copies = duplicate(passed)?;
-    let fifo = Named::adopt(&copies).ok()?.fifo;
-    let waiter = fifo.waiter().ok()?;
-    let (mut reader, mut writer) = io::pipe().ok()?;
-    let mut buffer = vec![0; 1 << 16];
-    if input {
-        let thread = move || {
-            loop {
-                match fifo.read(&mut buffer) {
-                    Ok(Ok(0)) | Err(_) | Ok(Err(Blocked::Broken)) => return,
-                    Ok(Ok(count)) => {
-                        if writer.write_all(&buffer[..count]).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Err(Blocked::Wait)) => waiter.wait(false, LIMIT),
-                }
-            }
-        };
-        std::thread::Builder::new().spawn(thread).ok()?;
-        return Some(OwnedHandle::from(reader));
-    }
+    let (mut file, terminal): (Box<dyn File + Send>, _) = match &copies {
+        Passed::Terminal { .. } => {
+            let end = tty::End::adopt(&copies).ok()?;
+            let terminal = end.shared();
+            (Box::new(end), Some(terminal))
+        }
+        _ => (Box::new(Named::adopt(&copies).ok()?), None),
+    };
+    let pause = file.pause()?;
+    let (reader, writer) = match &copies {
+        Passed::Terminal { number, .. } => zacosh_win32::io::terminal_pipe(*number, input).ok()?,
+        _ => {
+            let (reader, writer) = io::pipe().ok()?;
+            (OwnedHandle::from(reader), OwnedHandle::from(writer))
+        }
+    };
+    let (mut reader, mut writer) = (fs::File::from(reader), fs::File::from(writer));
     let source = reader.as_handle().try_clone_to_owned().ok()?;
     let (done, busy) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
     let (ended, holding) = (Arc::clone(&done), Arc::clone(&busy));
+    let mut buffer = vec![0; 1 << 16];
+    if input {
+        let Some(terminal) = terminal else {
+            let thread = move || {
+                loop {
+                    match file.read(&mut buffer) {
+                        Ok(count) if count > 0 => {
+                            if writer.write_all(&buffer[..count]).is_err() {
+                                return;
+                            }
+                        }
+                        Err(Errno::EAGAIN) => pause.wait(false, LIMIT),
+                        _ => return,
+                    }
+                }
+            };
+            std::thread::Builder::new().spawn(thread).ok()?;
+            return Some(OwnedHandle::from(reader));
+        };
+        let over = Arc::new(AtomicBool::new(false));
+        let (ending, front) = (Arc::clone(&over), Arc::clone(&terminal));
+        let thread = move || {
+            // 읽을 것이 생긴 때. 읽으며 기다리지 않고 들여다보기만 하는 프로그램에게는 조금 기다렸다가 준다.
+            let mut since: Option<Instant> = None;
+            while !ending.load(Ordering::SeqCst) {
+                // 프로그램이 읽으려 할 때만 준다. 그 프로그램이 띄운 Linux 프로그램이 터미널을 바로 읽고 있을 수 있다.
+                let wanted = zacosh_win32::io::reader_waits(writer.as_handle()) || {
+                    let waiting = foreign && file.ready().read && is_front(&front);
+                    since = since.filter(|_| waiting).or(waiting.then(Instant::now));
+                    since.is_some_and(|since| since.elapsed() > PEEKERS)
+                };
+                if !wanted || !is_front(&front) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                since = None;
+                holding.store(true, Ordering::SeqCst);
+                if ending.load(Ordering::SeqCst) {
+                    holding.store(false, Ordering::SeqCst);
+                    break;
+                }
+                // 파이프에 한 번에 들어가는 만큼만 읽는다.
+                let open = match file.read(&mut buffer[..4096]) {
+                    Ok(count) if count > 0 => {
+                        let written = writer.write_all(&buffer[..count]).is_ok();
+                        zacosh_win32::io::wait_read(writer.as_handle());
+                        written
+                    }
+                    Err(Errno::EAGAIN) => {
+                        holding.store(false, Ordering::SeqCst);
+                        pause.wait(false, LIMIT);
+                        true
+                    }
+                    _ => false,
+                };
+                holding.store(false, Ordering::SeqCst);
+                if !open {
+                    break;
+                }
+            }
+            ended.store(true, Ordering::SeqCst);
+        };
+        std::thread::Builder::new().spawn(thread).ok()?;
+        relays().push(Relay {
+            child: UNCLAIMED,
+            done,
+            busy,
+            source,
+            typed: Some((terminal, over)),
+        });
+        return Some(OwnedHandle::from(reader));
+    }
     let thread = move || {
         'all: loop {
             let count = match reader.read(&mut buffer) {
@@ -306,16 +463,16 @@ pub(super) fn relay(passed: &Passed, input: bool) -> Option<OwnedHandle> {
             holding.store(true, Ordering::Release);
             let mut rest = &buffer[..count];
             while !rest.is_empty() {
-                match fifo.write(rest) {
-                    Ok(Ok(count)) => rest = &rest[count..],
-                    Ok(Err(Blocked::Wait)) => waiter.wait(true, LIMIT),
+                match file.write(rest) {
+                    Ok(count) => rest = &rest[count..],
+                    Err(Errno::EAGAIN) => pause.wait(true, LIMIT),
                     // 읽는 쪽이 없다. 파이프를 닫으면 프로그램도 그것을 안다.
-                    Ok(Err(Blocked::Broken)) | Err(_) => break 'all,
+                    Err(_) => break 'all,
                 }
             }
             holding.store(false, Ordering::Release);
         }
-        drop((reader, fifo));
+        drop((reader, file));
         ended.store(true, Ordering::Release);
     };
     std::thread::Builder::new().spawn(thread).ok()?;
@@ -324,6 +481,7 @@ pub(super) fn relay(passed: &Passed, input: bool) -> Option<OwnedHandle> {
         done,
         busy,
         source,
+        typed: None,
     });
     Some(OwnedHandle::from(writer))
 }
@@ -353,7 +511,14 @@ pub(super) fn claim(child: Option<u32>) {
                 relay.child = child;
             }
         }
-        None => relays.retain(|relay| relay.child != UNCLAIMED),
+        None => relays.retain(|relay| {
+            if relay.child == UNCLAIMED
+                && let Some((_, over)) = &relay.typed
+            {
+                over.store(true, Ordering::SeqCst);
+            }
+            relay.child != UNCLAIMED
+        }),
     }
 }
 
@@ -369,7 +534,29 @@ pub(super) fn finish(child: u32) {
         *relays = others;
         mine
     };
-    for relay in mine {
+    for mut relay in mine {
+        if let Some((terminal, over)) = relay.typed.take() {
+            // 더 가져오지 못하게 한 뒤, 프로그램이 읽지 않은 글자를 돌려놓는다.
+            over.store(true, Ordering::SeqCst);
+            let mut left = Vec::new();
+            let mut pipe = fs::File::from(relay.source);
+            let mut buffer = [0; 4096];
+            loop {
+                let busy = relay.busy.load(Ordering::SeqCst);
+                while zacosh_win32::io::readable_now(pipe.as_handle())
+                    && let Ok(count) = pipe.read(&mut buffer)
+                    && count > 0
+                {
+                    left.extend(&buffer[..count]);
+                }
+                if !busy {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            terminal.put_back(&left);
+            continue;
+        }
         let mut since = Instant::now();
         while !relay.done.load(Ordering::Acquire) {
             if relay.busy.load(Ordering::Acquire)

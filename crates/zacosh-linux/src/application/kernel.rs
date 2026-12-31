@@ -156,8 +156,15 @@ pub struct Kernel {
     /// 부모가 이 프로세스를 아는 번호. `execve`로 새 프로세스에서 돌게 된 프로그램이면 처음 프로세스(대리인)의
     /// 번호이고, 아니면 제 번호다.
     pub(crate) known_as: u32,
-    /// 자식마다 정해 준 프로세스 그룹 (`setpgid`). 없는 자식은 이 프로세스와 같은 그룹이다.
-    pub(crate) groups: HashMap<u32, u32>,
+    /// 지금 여는 파일에서 이미 본 주인과 권한. 여는 동안에만 있다.
+    pub(crate) glance: Option<Vec<(String, Option<zacosh_kernel::domain::permission::Facts>)>>,
+    /// 방금 물어본 다른 프로세스의 열어 둔 파일들 ([`Kernel::files_elsewhere`]).
+    pub(crate) asked: Option<(u32, std::time::Instant, super::procfs::OpenFiles)>,
+    /// 세션과 제어 터미널. 명부([`Kernel::member`])가 있으면 그쪽이 옳다.
+    pub(crate) session: u32,
+    pub(crate) terminal: u32,
+    /// 쉘이 바로 띄운 프로그램인가: 어느 세션의 누구인지 이어받은 것이 없다.
+    pub(crate) launched: bool,
     /// 멈췄다고 `wait4`로 이미 알린 자식들.
     pub(crate) stops: Vec<u32>,
     /// 스레드들이 함께 쓰는, 이 커널을 싼 것 ([`Kernel::shared`]가 채운다).
@@ -274,7 +281,11 @@ impl Kernel {
             courier,
             group: process,
             known_as: process,
-            groups: HashMap::new(),
+            asked: None,
+            glance: None,
+            session: process,
+            terminal: crate::domain::port::CONSOLE,
+            launched: true,
             stops: Vec::new(),
             this: Weak::new(),
             ready: None,
@@ -346,6 +357,10 @@ impl Kernel {
         let _ = std::thread::Builder::new()
             .stack_size(256 << 10)
             .spawn(move || signals::pump(weak, pump));
+        kernel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .enroll();
         if let Some(mut ready) = ready {
             let _ = ready.write(&[1]);
         }
@@ -694,48 +709,12 @@ impl Kernel {
                 }
                 Ok(0)
             }
-            // setpgid: 자기나 자식의 프로세스 그룹을 정한다. 작업 제어를 하는 쉘이 작업마다 그룹을 만든다.
-            109 => {
-                let (who, group) = (a[0] as u32, a[1] as u32);
-                if who == 0 || who == self.process || who == self.known_as {
-                    self.group = if group == 0 { self.process } else { group };
-                    // 부모(작업 제어를 하는 쉘)가 이 프로세스가 어느 작업에 드는지 알게 한다.
-                    if self.group < zacosh_kernel::domain::exit_status::JOINED_GROUP {
-                        self.courier.note(
-                            self.parent,
-                            zacosh_kernel::domain::exit_status::JOINED_GROUP | self.group,
-                            self.known_as,
-                        );
-                    }
-                } else if self.children.has(who) {
-                    self.groups
-                        .insert(who, if group == 0 { who } else { group });
-                } else {
-                    return Err(Errno::ESRCH);
-                }
-                Ok(0)
-            }
-            // getpgrp
-            111 => Ok(u64::from(self.group)),
-            // setsid: 새 세션과 새 그룹의 우두머리가 된다.
-            112 => {
-                self.group = self.process;
-                Ok(u64::from(self.process))
-            }
-            // getpgid
-            121 => Ok(if a[0] == 0 || a[0] == u64::from(self.process) {
-                u64::from(self.group)
-            } else {
-                self.groups
-                    .get(&(a[0] as u32))
-                    .map_or(a[0], |group| u64::from(*group))
-            }),
-            // getsid
-            124 => Ok(if a[0] == 0 {
-                u64::from(self.process)
-            } else {
-                a[0]
-            }),
+            // setpgid, getpgrp, setsid, getpgid, getsid
+            109 => self.set_group(a[0] as u32, a[1] as u32),
+            111 => self.group_or_session(0, false),
+            112 => self.new_session(),
+            121 => self.group_or_session(a[0] as u32, false),
+            124 => self.group_or_session(a[0] as u32, true),
             97 => self.limit(a[0], a[1]),
             98 => {
                 self.write_bytes(a[1], &[0; 144])?;
@@ -808,6 +787,8 @@ impl Kernel {
                 };
                 self.epoll_wait(a[0], a[1], a[2], limit)
             }
+            282 => self.signal_file(a[0], a[1], a[2], 0),
+            289 => self.signal_file(a[0], a[1], a[2], a[3]),
             284 => self.event_counter(a[0], 0),
             290 => self.event_counter(a[0], a[1]),
             40 => self.send_file(a[0], a[1], a[2], a[3]),
@@ -850,6 +831,7 @@ impl Kernel {
             261 => self.set_times(a[0], a[1], a[2], 0, 1),
             280 => self.set_times(a[0], a[1], a[2], a[3] as u32 as u64, 0),
             77 => self.truncate(a[0], a[1]),
+            285 => self.allocate(a[0], a[1], a[2] as i64, a[3] as i64),
             79 => self.current_directory(a[0], a[1]),
             76 => self.truncate_path(a[0], a[1]),
             80 => self.change_directory(a[0]),
@@ -873,6 +855,7 @@ impl Kernel {
             201 => self.time(a[0]),
             202 => self.futex(a),
             204 => self.affinity(a[1], a[2]),
+            309 => self.current_processor(a[0], a[1]),
             217 => self.directory_entries(a[0], a[1], a[2]),
             218 => {
                 self.threads.insert(thread.id(), a[0]);
@@ -1169,6 +1152,20 @@ impl Kernel {
         Ok(0)
     }
 
+    /// `getcpu`: 지금의 프로세서와 메모리 노드. 노드는 하나로 보인다.
+    fn current_processor(&mut self, processor: u64, node: u64) -> Outcome {
+        // `sched_getaffinity`가 알려 주는 번호들 안에 들게 한다.
+        let count = self.host.processors().clamp(1, 64);
+        let number = self.host.processor() % count;
+        if processor != 0 {
+            self.write_bytes(processor, &number.to_le_bytes())?;
+        }
+        if node != 0 {
+            self.write_bytes(node, &0u32.to_le_bytes())?;
+        }
+        Ok(0)
+    }
+
     fn affinity(&mut self, size: u64, address: u64) -> Outcome {
         if size < 8 {
             return Err(Errno::EINVAL);
@@ -1224,6 +1221,7 @@ impl Kernel {
     /// 연결을 끊어 버려서(RST), 상대가 마지막 글을 받지 못한다.
     pub(crate) fn leave(&mut self, status: i32) -> ! {
         self.write_back(0, u64::MAX, false);
+        self.depart();
         self.files.clear();
         self.host.exit(status)
     }

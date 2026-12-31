@@ -32,6 +32,7 @@ pub(crate) struct Fork {
     pub(crate) clear_tid: u64,
     /// 준비가 끝났음을 알릴 파이프(쓰는 쪽)의 핸들.
     pub(crate) ready: u64,
+    pub(crate) ready_number: u64,
 }
 
 pub(crate) struct Handover {
@@ -40,6 +41,9 @@ pub(crate) struct Handover {
     /// 프로세스 그룹과, 부모가 이 프로그램을 아는 번호 (0이면 새 프로세스의 번호 그대로).
     pub(crate) group: u32,
     pub(crate) known_as: u32,
+    /// 세션과 제어 터미널 ([`crate::domain::port::Member`]).
+    pub(crate) session: u32,
+    pub(crate) terminal: u32,
     /// 누구로 도는가 (사용자 번호).
     pub(crate) user: u32,
     /// 새 파일의 권한에서 뺄 비트 (`umask`).
@@ -49,6 +53,8 @@ pub(crate) struct Handover {
     pub(crate) opened: Vec<PassedFile>,
     pub(crate) actions: Vec<[u8; 32]>,
     pub(crate) blocked: u64,
+    /// 와 있지만 아직 받지 않은 신호들. `execve`를 해도 남는다.
+    pub(crate) pending: u64,
     pub(crate) fork: Option<Fork>,
 }
 
@@ -112,10 +118,15 @@ fn put_file(out: &mut Writer, file: &PassedFile) {
             out.text(path);
             out.number(u64::from(*append));
         }
-        Passed::Pipe { handle, writer } => {
+        Passed::Pipe {
+            reader,
+            writer,
+            number,
+        } => {
             out.number(2);
-            out.number(*handle);
-            out.number(u64::from(*writer));
+            out.number(*reader);
+            out.number(*writer);
+            out.number(*number);
         }
         Passed::Directory { path } => {
             out.number(3);
@@ -134,6 +145,18 @@ fn put_file(out: &mut Writer, file: &PassedFile) {
             out.number(*writer);
             out.text(name);
             out.text(path);
+        }
+        Passed::Terminal {
+            section,
+            end,
+            number,
+            master,
+        } => {
+            out.number(8);
+            out.number(*section);
+            out.number(*end);
+            out.number(u64::from(*number));
+            out.number(u64::from(*master));
         }
         Passed::Device { kind, state } => {
             out.number(4);
@@ -184,8 +207,9 @@ fn take_file(input: &mut Reader<'_>) -> Option<PassedFile> {
             append: input.number()? != 0,
         },
         2 => Passed::Pipe {
-            handle: input.number()?,
-            writer: input.number()? != 0,
+            reader: input.number()?,
+            writer: input.number()?,
+            number: input.number()?,
         },
         3 => Passed::Directory {
             path: input.text()?,
@@ -200,6 +224,12 @@ fn take_file(input: &mut Reader<'_>) -> Option<PassedFile> {
             writer: input.number()?,
             name: input.text()?,
             path: input.text()?,
+        },
+        8 => Passed::Terminal {
+            section: input.number()?,
+            end: input.number()?,
+            number: input.number()? as u32,
+            master: input.number()? != 0,
         },
         6 => Passed::Made {
             path: input.text()?,
@@ -255,6 +285,7 @@ impl Handover {
         out.number(MAGIC);
         out.number(u64::from(self.parent));
         out.number(u64::from(self.group) | (u64::from(self.known_as) << 32));
+        out.number(u64::from(self.session) | (u64::from(self.terminal) << 32));
         out.number(u64::from(self.user) | (u64::from(self.mask) << 32));
         out.number(self.files.len() as u64);
         for (number, close_on_exec, at) in &self.files {
@@ -271,6 +302,7 @@ impl Handover {
             out.0.extend_from_slice(action);
         }
         out.number(self.blocked);
+        out.number(self.pending);
         match &self.fork {
             None => out.number(0),
             Some(fork) => {
@@ -311,6 +343,7 @@ impl Handover {
                 out.number(fork.set_tid);
                 out.number(fork.clear_tid);
                 out.number(fork.ready);
+                out.number(fork.ready_number);
             }
         }
         out.0
@@ -324,6 +357,8 @@ impl Handover {
         let parent = input.number()? as u32;
         let packed = input.number()?;
         let (group, known_as) = (packed as u32, (packed >> 32) as u32);
+        let packed = input.number()?;
+        let (session, terminal) = (packed as u32, (packed >> 32) as u32);
         let packed = input.number()?;
         let (user, mask) = (packed as u32, (packed >> 32) as u32 & 0o777);
         let mut files = Vec::new();
@@ -345,6 +380,7 @@ impl Handover {
             actions.push(*head);
         }
         let blocked = input.number()?;
+        let pending = input.number()?;
         let fork = match input.number()? {
             0 => None,
             _ => {
@@ -392,6 +428,7 @@ impl Handover {
                     set_tid: input.number()?,
                     clear_tid: input.number()?,
                     ready: input.number()?,
+                    ready_number: input.number()?,
                 })
             }
         };
@@ -399,12 +436,15 @@ impl Handover {
             parent,
             group,
             known_as,
+            session,
+            terminal,
             user,
             mask,
             files,
             opened,
             actions,
             blocked,
+            pending,
             fork,
         })
     }
@@ -469,6 +509,8 @@ mod tests {
             parent: 77,
             group: 4040,
             known_as: 5000,
+            session: 4000,
+            terminal: 3,
             user: 0,
             mask: 0o022,
             files: vec![(0, false, 0), (5, true, 1), (9, false, 1)],
@@ -492,6 +534,7 @@ mod tests {
             ],
             actions: vec![[7; 32]; 3],
             blocked: 0x4000,
+            pending: 0x200,
             fork: Some(Fork {
                 directory: "/home/user".to_string(),
                 executable: "/usr/bin/python3".to_string(),
@@ -512,6 +555,7 @@ mod tests {
                 set_tid: 0x10,
                 clear_tid: 0x18,
                 ready: 0x2b0,
+                ready_number: 9,
             }),
         };
         let bytes = handover.encode();

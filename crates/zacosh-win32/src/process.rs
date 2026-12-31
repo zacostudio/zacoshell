@@ -584,7 +584,7 @@ const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
 
 /// 자식 프로세스를 만든다. 끝나기를 기다리지 않는다.
 pub fn spawn(request: &SpawnRequest<'_>) -> Result<Child, Win32Error> {
-    create(request, None)
+    create(request, None, true)
 }
 
 /// 자식을 가상 콘솔 `console`에 붙여 만든다. 표준 입출력은 그 콘솔의 것이 된다 (`request`의 것은 쓰지
@@ -593,10 +593,23 @@ pub(crate) fn spawn_attached(
     request: &SpawnRequest<'_>,
     console: HANDLE,
 ) -> Result<Child, Win32Error> {
-    create(request, Some(console))
+    create(request, Some(console), false)
 }
 
-fn create(request: &SpawnRequest<'_>, console: Option<HANDLE>) -> Result<Child, Win32Error> {
+/// [`spawn_attached`]와 같되, 이 프로세스의 표준 입출력이 파일이나 파이프여도 자식에게 넘어가지 않는다. Windows는 따로 말하지
+/// 않으면 그런 것을 자식에게 베껴 준다.
+pub(crate) fn spawn_apart(
+    request: &SpawnRequest<'_>,
+    console: HANDLE,
+) -> Result<Child, Win32Error> {
+    create(request, Some(console), true)
+}
+
+fn create(
+    request: &SpawnRequest<'_>,
+    console: Option<HANDLE>,
+    given: bool,
+) -> Result<Child, Win32Error> {
     let application = to_wide_null(request.application.as_os_str()).map_err(invalid_parameter)?;
     let mut command_line =
         to_wide_null(OsStr::new(request.command_line)).map_err(invalid_parameter)?;
@@ -627,7 +640,7 @@ fn create(request: &SpawnRequest<'_>, console: Option<HANDLE>) -> Result<Child, 
 
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    if console.is_none() {
+    if given {
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     }
     startup.StartupInfo.hStdInput = raw(&stdio[0]);

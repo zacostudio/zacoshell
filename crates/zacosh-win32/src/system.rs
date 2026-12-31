@@ -655,6 +655,12 @@ pub fn os_version() -> (u32, u32, u32) {
     (info.major, info.minor, info.build)
 }
 
+/// 이 스레드가 지금 돌고 있는 프로세서의 번호.
+pub fn current_processor() -> u32 {
+    // SAFETY: 인자가 없고 수 하나를 돌려줄 뿐이다.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

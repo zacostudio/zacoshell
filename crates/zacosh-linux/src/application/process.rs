@@ -46,6 +46,8 @@ pub(crate) type Judge = Box<dyn Fn(&[u16]) -> Vec<u16> + Send>;
 const POLL_IN: u16 = 0x1;
 const POLL_OUT: u16 = 0x4;
 const POLL_INVALID: u16 = 0x20;
+/// [`Passed::Device`]의 종류: `signalfd`. 다른 종류는 [`Device`]가 정한다.
+pub(crate) const SIGNAL_FILE: u8 = 6;
 /// 묻지 않아도 알리는 것들: `POLLERR`, `POLLHUP`.
 const POLL_ERROR: u16 = 0x8;
 const POLL_HUNG_UP: u16 = 0x10;
@@ -440,6 +442,10 @@ impl Kernel {
                     status: self.status_of(path).ok()?,
                 })
             }
+            Passed::Device {
+                kind: SIGNAL_FILE,
+                state,
+            } => Box::new(super::signalfd::SignalFile::new(*state, self.arrived())),
             Passed::Device { kind, state } => Box::new(Device::revive(*kind, *state)?),
             Passed::Made { path, position } => Box::new(self.open_made(path, *position).ok()?),
             socket @ Passed::Socket { .. } => {
@@ -515,12 +521,16 @@ impl Kernel {
         self.adopt_files(&handover);
         self.parent = handover.parent;
         self.group = handover.group;
+        self.session = handover.session;
+        self.terminal = handover.terminal;
+        self.launched = false;
         if handover.known_as != 0 {
             self.known_as = handover.known_as;
         }
         self.user = handover.user;
         self.mask = u64::from(handover.mask);
         self.blocked = handover.blocked;
+        self.signals.inherit(handover.pending);
         // 무시하기로 한 신호는 새 프로그램에서도 무시한다. 처리기를 둔 것은 기본 동작으로 돌아간다.
         for (slot, action) in self.actions.iter_mut().zip(&handover.actions) {
             if action[..8] == 1u64.to_le_bytes() {
@@ -550,13 +560,21 @@ impl Kernel {
         }
         let (mut reader, writer) = self.host.pipe()?;
         let ready = writer.pass()?;
-        let Passed::Pipe { handle, .. } = ready else {
+        let Passed::Pipe {
+            writer: handle,
+            number: ready_number,
+            ..
+        } = ready
+        else {
             return Err(Errno::EAGAIN);
         };
+        let me = self.member();
         let (files, opened) = self.pass_files(false);
         let handover = Handover {
             parent: self.process,
-            group: self.group,
+            group: me.group,
+            session: me.session,
+            terminal: me.terminal,
             known_as: 0,
             user: self.user,
             mask: self.mask as u32,
@@ -564,6 +582,8 @@ impl Kernel {
             opened,
             actions: self.actions.clone(),
             blocked: self.signals_of(thread.id()).mask,
+            // 부모에게 와 있는 신호는 자식의 것이 아니다.
+            pending: 0,
             fork: Some(Fork {
                 directory: self.directory.clone(),
                 executable: self.executable.clone(),
@@ -595,6 +615,7 @@ impl Kernel {
                     0
                 },
                 ready: handle,
+                ready_number,
             }),
         };
         // 자식이 다 읽어 갈 때까지(준비됐다고 알릴 때까지) 이 자료가 살아 있어야 한다.
@@ -666,6 +687,9 @@ impl Kernel {
         kernel.adopt_files(&handover);
         kernel.parent = parent;
         kernel.group = handover.group;
+        kernel.session = handover.session;
+        kernel.terminal = handover.terminal;
+        kernel.launched = false;
         kernel.user = handover.user;
         kernel.mask = u64::from(handover.mask);
         kernel.executable.clone_from(&fork.executable);
@@ -708,8 +732,9 @@ impl Kernel {
         kernel.threads.insert(process, fork.clear_tid);
         // 다 옮겼다고 부모에게 알릴 파이프. 신호를 받을 준비까지 마친 뒤에([`Kernel::shared`]) 알린다.
         kernel.ready = Some(kernel.host.adopt(&Passed::Pipe {
-            handle: fork.ready,
-            writer: true,
+            reader: 0,
+            writer: fork.ready,
+            number: fork.ready_number,
         })?);
         Ok((kernel, fork.registers))
     }
@@ -804,7 +829,9 @@ impl Kernel {
             .read_texts(environment)?
             .iter()
             .filter_map(|entry| entry.split_once('='))
-            .filter(|(name, _)| *name != STATE_VARIABLE)
+            .filter(|(name, _)| {
+                ![STATE_VARIABLE, crate::domain::port::TERMINAL_VARIABLE].contains(name)
+            })
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
         // 누구로 도는가는 프로그램이 환경을 어떻게 꾸미든 그대로 이어진다.
@@ -869,6 +896,11 @@ impl Kernel {
             arguments = replaced;
             program = self.runnable(interpreter)?;
         }
+        let me = self.member();
+        let (blocked, waiting) = {
+            let thread = self.current_thread;
+            (self.signals_of(thread).mask, self.waiting_signals(thread))
+        };
         let (files, opened) = self.pass_files(true);
         let passed: Vec<Passed> = opened.iter().map(|file| file.passed.clone()).collect();
         let standard = |number: u32| {
@@ -880,17 +912,17 @@ impl Kernel {
         // Linux 프로그램에게는 파일 표를 통째로 넘긴다. 이 자료는 이 프로세스가 끝날 때까지 남아 있는다.
         let bytes = Handover {
             parent: self.parent,
-            group: self.group,
+            group: me.group,
+            session: me.session,
+            terminal: me.terminal,
             known_as: self.known_as,
             user: self.user,
             mask: self.mask as u32,
             files: files.clone(),
             opened,
             actions: self.actions.clone(),
-            blocked: {
-                let thread = self.current_thread;
-                self.signals_of(thread).mask
-            },
+            blocked,
+            pending: waiting,
             fork: None,
         }
         .encode();
@@ -921,7 +953,7 @@ impl Kernel {
             let front = self
                 .courier
                 .foreground()
-                .is_some_and(|front| front.0 == self.group);
+                .is_some_and(|front| front.0 == me.group);
             self.host.spawn(&Spawn {
                 program: Program::Windows(&program),
                 arguments: &arguments[1..],
@@ -930,7 +962,7 @@ impl Kernel {
                 standard: [standard(0), standard(1), standard(2)],
                 inherit: &[],
                 tied: true,
-                terminal: (whole && front).then_some((self.group, self.known_as)),
+                terminal: (whole && front).then_some((me.group, self.known_as)),
             })
         };
         self.release(&passed);
@@ -938,6 +970,12 @@ impl Kernel {
         // 여기서부터 이 프로세스는 새 프로그램의 대리인이다: 쥐고 있던 것을 놓고, 끝나기를 기다렸다가 같은 상태로 끝난다.
         // 그동안 받는 신호는 새 프로그램에게 넘긴다.
         self.become_proxy(id);
+        if !linux {
+            // Windows 프로그램은 와 있던 신호를 물려받지 못한다. 대신 넘긴다.
+            for signal in (1..=64).filter(|signal| waiting & !blocked & 1 << (signal - 1) != 0) {
+                self.pump.forward(id, signal);
+            }
+        }
         self.write_back(0, u64::MAX, true);
         self.files.clear();
         for number in 0..3 {
@@ -1005,7 +1043,7 @@ impl Kernel {
             let Some((id, code)) = reaped? else {
                 return Ok(0);
             };
-            kernel.groups.remove(&id);
+            kernel.courier.bury(id);
             // 신호로 죽은 자식은 그 신호로 죽었다고 알리고, 나머지는 종료 코드를 알린다.
             let signal = kernel
                 .killed
@@ -1071,7 +1109,7 @@ impl Kernel {
         }
         if target <= 0 {
             let group = if target == 0 {
-                self.group
+                self.member().group
             } else {
                 target.unsigned_abs()
             };
@@ -1080,27 +1118,27 @@ impl Kernel {
         self.send(target as u32, signal)
     }
 
-    /// 프로세스 그룹에 신호를 보낸다: 그 그룹에 든 자식들과, 이 프로세스가 그 그룹이면 자기 자신.
-    /// 자식이 띄운 프로세스는 따로 보내지 않아도 자식이 멈추거나 끝날 때 함께 멈추거나 끝난다.
+    /// 프로세스 그룹에 신호를 보낸다: 명부에서 그 그룹에 든 모두에게.
     pub(crate) fn kill_group(&mut self, group: u32, signal: u32) -> Outcome {
-        let mut found = false;
-        for child in self.children.all() {
-            if self.groups.get(&child).copied().unwrap_or(self.group) == group {
-                let _ = self.send(child, signal);
-                found = true;
-            }
+        const SIGCONT: u32 = 18;
+        if signal == SIGCONT {
+            // 다시 멈추면 `wait4`가 또 알려야 한다.
+            let courier = Arc::clone(&self.courier);
+            self.stops.retain(|child| {
+                courier
+                    .member(*child)
+                    .is_some_and(|member| member.group != group)
+            });
         }
-        if self.group == group {
+        let found = self.courier.signal_group(group, signal, self.process);
+        if self.member().group == group {
             return self.kill(u64::from(signal));
         }
-        if found {
-            return Ok(0);
+        if found || self.courier.session_of(group).is_some() {
+            Ok(0)
+        } else {
+            Err(Errno::ESRCH)
         }
-        // 아는 자식이 그 그룹의 우두머리일 때만 직접 보낸다. 모르는 번호에는 보내지 않는다.
-        if self.children.has(group) {
-            return self.send(group, signal);
-        }
-        Err(Errno::ESRCH)
     }
 
     /// 다른 프로세스에게 신호를 보낸다. Linux 프로그램이면 그 프로그램이 받고, Windows 프로그램인 자식이면
@@ -1108,11 +1146,17 @@ impl Kernel {
     fn send(&mut self, id: u32, signal: u32) -> Outcome {
         const SIGKILL: u32 = 9;
         const SIGCONT: u32 = 18;
+        if signal == SIGCONT {
+            // 다시 멈추면 `wait4`가 또 알려야 한다.
+            self.stops.retain(|child| *child != id);
+        }
+        // Linux 프로그램이면 멈춰 있어도 받는다.
+        if self.courier.deliver(id, signal) {
+            return Ok(0);
+        }
         // 멈춘 프로세스는 편지를 읽지 못한다. 다시 돌리는 신호와 죽이는 신호는 먼저 깨운다.
         if signal == SIGCONT || (signal == SIGKILL && self.courier.stopped(id).is_some()) {
             self.courier.resume(id);
-            // 다시 멈추면 `wait4`가 또 알려야 한다.
-            self.stops.retain(|child| *child != id);
         }
         if self.courier.signal(id, signal) {
             return Ok(0);

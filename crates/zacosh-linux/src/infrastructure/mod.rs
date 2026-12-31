@@ -3,10 +3,14 @@
 mod disk;
 mod fifo;
 mod guarded;
+mod inquiry;
 pub mod machine;
 mod native;
 mod netlink;
+mod pipe;
+mod roster;
 mod sockets;
+mod tty;
 mod windows_host;
 
 pub use native::{NativeKicker, NativeMemory, hardware, reserve, reserve_exact, resume, run};

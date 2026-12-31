@@ -82,14 +82,14 @@ pub struct Fifo {
 // SAFETY: 보이는 메모리는 프로세스들이 함께 쓰는 것이고, 모든 접근은 이름 붙인 뮤텍스를 쥐고 한다. 나머지는 핸들이다.
 unsafe impl Send for Fifo {}
 
-fn wide(name: &str) -> Vec<u16> {
+pub(crate) fn wide(name: &str) -> Vec<u16> {
     name.encode_utf16()
         .filter(|unit| *unit != 0)
         .chain(std::iter::once(0))
         .collect()
 }
 
-fn owned(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<OwnedHandle> {
+pub(crate) fn owned(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<OwnedHandle> {
     if handle.is_null() {
         return Err(Win32Error::last().into());
     }
@@ -98,21 +98,21 @@ fn owned(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<OwnedHand
 }
 
 /// `reset`이 거짓이면 한 번에 하나만 깨우고 저절로 내려가는 이벤트다.
-fn event(name: &str, manual: bool) -> io::Result<OwnedHandle> {
+pub(crate) fn event(name: &str, manual: bool) -> io::Result<OwnedHandle> {
     let name = wide(name);
     // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다. 보안 속성은 기본값(상속하지 않음)이다.
     owned(unsafe { CreateEventW(std::ptr::null(), i32::from(manual), 0, name.as_ptr()) })
 }
 
 /// 그런 이름의 이벤트를 누가 쥐고 있는가. 뮤텍스를 쥐고 불러야 한다.
-fn held(name: &str) -> bool {
+pub(crate) fn held(name: &str) -> bool {
     let name = wide(name);
     // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다.
     owned(unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) }).is_ok()
 }
 
 /// 뮤텍스를 쥐고 있는 동안. 사라질 때 푼다.
-struct Held<'a>(&'a OwnedHandle);
+pub(crate) struct Held<'a>(&'a OwnedHandle);
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
@@ -123,7 +123,7 @@ impl Drop for Held<'_> {
     }
 }
 
-fn hold(mutex: &OwnedHandle) -> io::Result<Held<'_>> {
+pub(crate) fn hold(mutex: &OwnedHandle) -> io::Result<Held<'_>> {
     // SAFETY: 살아 있는 뮤텍스 핸들이다. 쥔 프로세스가 죽었으면 `WAIT_ABANDONED`로 넘겨받는다: 든 값은 쓸 때마다
     // 확인하므로 그대로 이어 쓴다.
     match unsafe { WaitForSingleObject(mutex.as_raw_handle(), INFINITE) } {
@@ -132,7 +132,7 @@ fn hold(mutex: &OwnedHandle) -> io::Result<Held<'_>> {
     }
 }
 
-fn set(event: &OwnedHandle) {
+pub(crate) fn set(event: &OwnedHandle) {
     // SAFETY: 살아 있는 이벤트 핸들이다.
     unsafe {
         SetEvent(event.as_raw_handle());

@@ -53,9 +53,10 @@ fn protected() -> &'static Protected {
                 folders
                     .own_profiles
                     .into_iter()
-                    .chain(beside.map(text))
-                    .chain(above.map(text))
-                    .chain([mounts.root.clone(), mounts.tools.clone()])
+                    // 도구 폴더(`/usr/bin`) 자신으로 가는 링크는 된다: Red Hat의 `/bin`이 그런 링크다. 그 위의 설치한
+                    // 폴더만 지킨다.
+                    .chain(above.or(beside).map(text))
+                    .chain([mounts.root.clone()])
                     .chain(drives)
                     .collect(),
             ),

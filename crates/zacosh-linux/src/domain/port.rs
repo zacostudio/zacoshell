@@ -222,6 +222,17 @@ pub enum Whence {
     End,
 }
 
+/// `fallocate`가 할 일.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Allocate {
+    /// 디스크의 자리를 잡아 둔다. 적힌 것은 그대로다.
+    Room,
+    /// 자리를 잡고 0으로 만든다.
+    Zero,
+    /// 자리를 비운다. 0으로 읽힌다.
+    Hole,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ready {
     pub read: bool,
@@ -239,10 +250,11 @@ pub enum Passed {
         path: String,
         append: bool,
     },
-    /// 파이프의 한쪽.
+    /// 파이프. 핸들은 읽는 쪽과 쓰는 쪽의 것이고 없는 쪽은 0이다.
     Pipe {
-        handle: u64,
-        writer: bool,
+        reader: u64,
+        writer: u64,
+        number: u64,
     },
     Directory {
         path: String,
@@ -255,6 +267,13 @@ pub enum Passed {
         /// 버퍼의 이름과 그 파일의 Windows 경로.
         name: String,
         path: String,
+    },
+    /// 가상 터미널의 한쪽. 핸들은 버퍼와, 이쪽이 있다는 표시의 것이다.
+    Terminal {
+        section: u64,
+        end: u64,
+        number: u32,
+        master: bool,
     },
     /// 번역 계층이 만든 장치 (`/dev/null` 등)와 그 상태.
     Device {
@@ -302,9 +321,11 @@ impl Passed {
             }
         };
         match &mut passed {
-            Self::Regular { handle, .. }
-            | Self::Pipe { handle, .. }
-            | Self::Socket { handle, .. } => put(handle),
+            Self::Regular { handle, .. } | Self::Socket { handle, .. } => put(handle),
+            Self::Pipe { reader, writer, .. } => {
+                put(reader);
+                put(writer);
+            }
             Self::Fifo {
                 section,
                 reader,
@@ -314,6 +335,10 @@ impl Passed {
                 put(section);
                 put(reader);
                 put(writer);
+            }
+            Self::Terminal { section, end, .. } => {
+                put(section);
+                put(end);
             }
             Self::Standard(_)
             | Self::Directory { .. }
@@ -326,15 +351,15 @@ impl Passed {
     /// 넘기려고 복제해 둔 핸들들.
     pub fn handles(&self) -> Vec<u64> {
         let handles = match self {
-            Self::Regular { handle, .. }
-            | Self::Pipe { handle, .. }
-            | Self::Socket { handle, .. } => [*handle, 0, 0],
+            Self::Regular { handle, .. } | Self::Socket { handle, .. } => [*handle, 0, 0],
+            Self::Pipe { reader, writer, .. } => [*reader, *writer, 0],
             Self::Fifo {
                 section,
                 reader,
                 writer,
                 ..
             } => [*section, *reader, *writer],
+            Self::Terminal { section, end, .. } => [*section, *end, 0],
             Self::Standard(_)
             | Self::Directory { .. }
             | Self::Device { .. }
@@ -478,6 +503,51 @@ pub trait Children: Send + Sync {
     fn watch(&self, id: u32, gone: Box<dyn FnOnce(i32) + Send>);
 }
 
+/// 가상 터미널 안에서 도는 Windows 프로그램에게 그 터미널과 세션을 알리는 환경 변수. 그 프로그램이 Linux 프로그램을 띄우면
+/// 그 세션에 든다. Linux 프로그램에게는 보이지 않는다.
+pub const TERMINAL_VARIABLE: &str = "ZACOSH_TERMINAL";
+
+/// 우편함의 신호 자리에 얹는 비트: 열어 둔 파일들을 알려 달라는 물음이다. 아래 비트들은 물음의 번호다.
+pub const ASKED: u32 = 0x2000_0000;
+
+/// 터미널 번호 자리의 값: 이 쉘이 도는 Windows 콘솔.
+pub const CONSOLE: u32 = u32::MAX;
+
+/// 돌고 있는 Linux 프로세스 하나.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Member {
+    pub process: u32,
+    /// 부모가 아는 번호. `execve`로 새 프로세스에서 돌게 되어도 그대로다.
+    pub known_as: u32,
+    pub parent: u32,
+    pub group: u32,
+    pub session: u32,
+    /// 제어 터미널의 번호. 없으면 0이고 Windows 콘솔이면 [`CONSOLE`]이다.
+    pub terminal: u32,
+    pub user: u32,
+}
+
+impl Member {
+    /// 세션의 우두머리인가.
+    pub fn leads(&self) -> bool {
+        self.session == self.process || self.session == self.known_as
+    }
+
+    /// 제어 터미널이 번역 계층이 만든 것인가.
+    pub fn has_pseudo(&self) -> bool {
+        self.terminal != 0 && self.terminal != CONSOLE
+    }
+}
+
+/// 번역 계층이 만든 터미널 하나의 손잡이. 이것을 쥐고 있어도 터미널을 연 것으로 치지 않는다.
+pub trait Terminal: Send + Sync {
+    fn number(&self) -> u32;
+    fn is_master(&self) -> bool;
+    fn state(&self) -> Option<super::terminal::State>;
+    /// 터미널을 쥐고 일한다.
+    fn change(&self, work: &mut dyn FnMut(&mut super::terminal::Line<'_>)) -> Result<(), Errno>;
+}
+
 /// 다른 프로세스에게 신호를 보내는 길.
 pub trait Courier: Send + Sync {
     /// 그 프로세스가 Linux 프로그램이 아니면(받는 곳이 없으면) `false`다. 신호 0은 받는 곳이 있는지만 본다.
@@ -485,9 +555,58 @@ pub trait Courier: Send + Sync {
 
     // ---- 작업 제어 ----
 
-    /// 신호가 아닌 알림을 보낸다: 편지의 두 자리에 `word`와 `value`를 그대로 싣는다.
-    fn note(&self, _process: u32, _word: u32, _value: u32) -> bool {
+    /// 돌고 있는 Linux 프로세스의 명부에 이름을 올린다. 그사이 부모가 고친 것이 있으면 고친 것을 돌려준다.
+    fn join(&self, member: Member) -> Member {
+        member
+    }
+
+    /// 명부에서 그 번호(부모가 아는 번호여도 된다)의 프로세스를 찾는다.
+    fn member(&self, _process: u32) -> Option<Member> {
+        None
+    }
+
+    fn change(&self, _process: u32, _work: &mut dyn FnMut(&mut Member)) {}
+
+    /// 그룹 `group`이 든 세션. 그런 그룹이 없으면 `None`이다.
+    fn session_of(&self, _group: u32) -> Option<u32> {
+        None
+    }
+
+    /// 프로세스가 끝난다. 부모가 거둘 때까지는 이름이 남는다.
+    fn depart(&self, _process: u32) {}
+
+    /// 부모가 끝난 자식을 거뒀다.
+    fn bury(&self, _known_as: u32) {}
+
+    /// 명부에 있는 프로세스에게 신호를 보낸다. 멈춰 있어도 전해진다.
+    fn deliver(&self, _process: u32, _signal: u32) -> bool {
         false
+    }
+
+    /// 그룹의 모두에게(`except`는 빼고) 신호를 보낸다. 받은 것이 있으면 `true`다.
+    fn signal_group(&self, _group: u32, _signal: u32, _except: u32) -> bool {
+        false
+    }
+
+    /// 멈춰 있는 동안 온 신호들을 꺼낸다 (신호 번호 `n`의 비트는 `n - 1`).
+    fn take_pending(&self, _process: u32) -> u64 {
+        0
+    }
+
+    /// 다른 Linux 프로세스가 열어 둔 파일들: 번호와 가리키는 것. 답이 없으면 `None`이다.
+    fn files_of(&self, _process: u32) -> Option<Vec<(u32, String)>> {
+        None
+    }
+
+    /// 프로세스 `asker`의 물음 `question`에 [`Courier::files_of`]의 답을 준다.
+    fn answer(&self, _asker: u32, _question: u32, _files: &[(u32, String)]) {}
+
+    /// 세션의 모두가 터미널을 잃는다.
+    fn forget_terminal(&self, _session: u32, _terminal: u32) {}
+
+    /// 터미널이 낸 신호로 그 프로세스가 멈춰도 되는가: 다시 돌릴 이가 있는가.
+    fn may_stop(&self, _process: u32) -> bool {
+        self.foreground().is_some()
     }
 
     /// 이 프로세스가 `signal`로 멈춘다: 부모(`parent`)가 `known_as`라는 번호로 아는 프로세스가 멈췄다고
@@ -588,6 +707,14 @@ pub trait File {
     fn is_met(&self) -> bool {
         true
     }
+    /// `signalfd`면 그것으로 읽는 신호들.
+    fn signals(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        None
+    }
+    /// 번역 계층이 만든 터미널이면 그 손잡이.
+    fn terminal(&self) -> Option<std::sync::Arc<dyn Terminal>> {
+        None
+    }
     /// 이 파일을 자식 프로세스에게 넘길 때의 모습. 넘길 수 없는 것이면 `EBADF`다.
     fn pass(&self) -> Result<Passed, Errno>;
     /// 읽을 것이 새로 생길 때마다 달라지는 수 (`eventfd`에 쓴 횟수). 가장자리 방식의 `epoll`은 읽을 것이
@@ -617,6 +744,21 @@ pub trait File {
     /// 디렉터리면 그 안의 항목들 (`.`과 `..` 포함).
     fn entries(&mut self) -> Result<Vec<Entry>, Errno>;
     fn truncate(&mut self, length: u64) -> Result<(), Errno>;
+    /// `offset`부터 처음 만나는, 내용이 있는 자리(`hole`이면 구멍)로 옮긴다 (`SEEK_DATA`, `SEEK_HOLE`).
+    fn seek_extent(&mut self, _offset: i64, _hole: bool) -> Result<u64, Errno> {
+        self.seek(0, Whence::Current)?;
+        Err(Errno::EINVAL)
+    }
+    /// 디스크의 자리를 잡거나 비운다. `keep`이면 파일의 길이를 바꾸지 않는다. 보통 파일만 할 수 있다.
+    fn allocate(
+        &mut self,
+        _how: Allocate,
+        _keep: bool,
+        _from: u64,
+        _end: u64,
+    ) -> Result<(), Errno> {
+        Err(Errno::ENODEV)
+    }
     /// 같은 것을 새로 연다 (`/proc/self/fd/3`을 여는 것): 자리와 깃발을 나눠 쓰지 않는다. `EBADF`면 이쪽 끝으로는
     /// 그렇게 열 수 없는 파이프다. 소켓처럼 이름으로 열 수 없는 것은 `ENXIO`다.
     fn again(&self, _options: Open) -> Result<Box<dyn File + Send>, Errno> {
@@ -670,6 +812,10 @@ pub trait Host {
     }
     /// 물려받은 표준 입출력 (0, 1, 2).
     fn standard(&mut self, number: u32) -> Stream;
+    /// 가상 터미널 안에서 Windows 프로그램(쉘 등)을 거쳐 떴으면 그 터미널과 세션, 그룹이 든 것.
+    fn launched_in(&mut self) -> Option<Member> {
+        None
+    }
     /// 손님이 표준 입출력 `number`를 닫거나 다른 것으로 바꿨다: 이 프로세스가 물려받은 파이프나 파일을 따로 쥐고 있지 않게
     /// 한다. 쥐고 있으면 저쪽은 이 프로세스가 끝날 때까지 끝(EOF)을 보지 못한다.
     fn let_go(&mut self, _number: u32) {}
@@ -721,6 +867,36 @@ pub trait Host {
     ) -> Result<Box<dyn File + Send>, Errno> {
         Err(Errno::ENXIO)
     }
+    /// 어느 프로세스든 쥐고 있는 파이프를 번호로 찾아 연다.
+    fn open_pipe(
+        &mut self,
+        _number: u64,
+        _read: bool,
+        _write: bool,
+    ) -> Result<Box<dyn File + Send>, Errno> {
+        Err(Errno::ENXIO)
+    }
+    /// 새 가상 터미널을 만들고 그 주인 쪽을 연다 (`/dev/ptmx`).
+    fn open_master(&mut self, _user: u32) -> Result<Box<dyn File + Send>, Errno> {
+        Err(Errno::ENXIO)
+    }
+    /// 가상 터미널의 프로그램 쪽을 연다.
+    fn open_slave(&mut self, _number: u32) -> Result<Box<dyn File + Send>, Errno> {
+        Err(Errno::ENOENT)
+    }
+    /// 번호로 찾은 가상 터미널.
+    fn terminal(&mut self, _number: u32) -> Option<std::sync::Arc<dyn Terminal>> {
+        None
+    }
+    fn terminal_status(&mut self, _number: u32) -> Option<Status> {
+        None
+    }
+    /// 지금 있는 가상 터미널들의 번호.
+    fn terminals(&mut self) -> Vec<u32> {
+        Vec::new()
+    }
+    /// 세션 `session`의 우두머리로서, 그 터미널의 주인이 갑자기 사라지는지 지켜본다.
+    fn guard_terminal(&mut self, _number: u32, _session: u32) {}
     /// 두 이름을 한 번에 맞바꾼다. 그럴 수 없으면 `false`이고 아무것도 바뀌지 않았다.
     fn exchange(&mut self, _one: &str, _two: &str, _aside: &str) -> bool {
         false
@@ -750,6 +926,10 @@ pub trait Host {
     fn host_name(&self) -> String;
     /// 쓸 수 있는 CPU의 수.
     fn processors(&self) -> u32;
+    /// 지금 돌고 있는 프로세서의 번호.
+    fn processor(&self) -> u32 {
+        0
+    }
     /// 손님 프로세스를 끝낸다.
     fn exit(&mut self, status: i32) -> !;
     /// 파일의 접근 시각과 수정 시각(초와 나노초)을 바꾼다. `None`인 쪽은 그대로 둔다.
@@ -809,6 +989,10 @@ pub trait Host {
     /// 소켓을 기다리는 길.
     fn waiter(&self) -> Option<std::sync::Arc<dyn Waiter>> {
         None
+    }
+    /// 그 번호의 프로세스가 돌고 있는가.
+    fn lives(&mut self, _process: u32) -> bool {
+        true
     }
     /// 컴퓨터의 지금 상태. 알 수 없는 것은 0이거나 비어 있다.
     fn machine(&mut self) -> Machine {

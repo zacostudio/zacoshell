@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use zacosh_kernel::domain::account;
 use zacosh_kernel::domain::procfs::{self as shared, Own, View};
 
 use zacosh_kernel::domain::permission;
@@ -180,6 +181,9 @@ impl File for Made {
     }
 }
 
+/// 어느 프로세스가 열어 둔 파일들: 번호와 가리키는 것.
+pub(crate) type OpenFiles = Arc<Vec<(u32, String)>>;
+
 impl Kernel {
     /// 컴퓨터의 지금 상태. 방금 물었으면 그 답을 다시 쓴다.
     pub(crate) fn machine(&mut self) -> Arc<Machine> {
@@ -232,6 +236,8 @@ impl Kernel {
                 Ok(opened) if opened.file.is_terminal() && opened.path.is_empty() => {
                     TERMINAL.to_string()
                 }
+                // 물은 것이 아닌 것은 건드리지 않는다. 다른 프로세스가 같은 파이프에서 읽으며 기다리면 묻는 것도 멈춘다.
+                Ok(_) if wanted.is_some_and(|wanted| wanted != number) => String::new(),
                 Ok(mut opened) if opened.path.starts_with('/') => {
                     let path = opened.path.clone();
                     if wanted == Some(number) {
@@ -247,6 +253,7 @@ impl Kernel {
                         Kind::Socket => format!("socket:[{}]", status.inode),
                         Kind::Pipe => format!("pipe:[{}]", status.inode),
                         _ if poller => "anon_inode:[eventpoll]".to_string(),
+                        _ if opened.file.signals().is_some() => "anon_inode:[signalfd]".to_string(),
                         _ => "anon_inode:[eventfd]".to_string(),
                     },
                     Err(_) => format!("anon_inode:[{number}]"),
@@ -322,9 +329,86 @@ impl Kernel {
         self.descriptor(number).is_ok().then_some(number)
     }
 
+    /// 경로가 다른 프로세스의 `fd` 디렉터리이거나 그 안이면, 그 프로세스가 열어 둔 파일들과 그 안의 이름. 남의 것이면 `EACCES`다.
+    fn files_elsewhere<'a>(
+        &mut self,
+        path: &'a str,
+    ) -> Option<Result<(OpenFiles, Option<&'a str>), Errno>> {
+        /// 경로 하나를 풀며 여러 번 묻는다. 그동안은 같은 답을 쓴다.
+        const REMEMBER: std::time::Duration = std::time::Duration::from_millis(50);
+        let (process, rest) = path.strip_prefix("/proc/")?.split_once('/')?;
+        let process: u32 = process.parse().ok().filter(|id| *id != self.process)?;
+        let name = match rest.strip_prefix("fd")? {
+            "" => None,
+            name => Some(name.strip_prefix('/')?),
+        };
+        let member = self.courier.member(process)?;
+        if self.user != account::ROOT && member.user != self.user {
+            return Some(Err(Errno::EACCES));
+        }
+        let now = std::time::Instant::now();
+        if let Some((id, at, files)) = &self.asked
+            && *id == process
+            && now.duration_since(*at) < REMEMBER
+        {
+            return Some(Ok((Arc::clone(files), name)));
+        }
+        let files = Arc::new(self.courier.files_of(member.process)?);
+        self.asked = Some((process, now, Arc::clone(&files)));
+        Some(Ok((files, name)))
+    }
+
+    /// 다른 프로세스의 물음에 열어 둔 파일들을 알려 준다. 같은 사용자나 `root`가 물었을 때만이다.
+    pub(crate) fn tell_files(&mut self, asker: u32, question: u32) {
+        let allowed = self
+            .courier
+            .member(asker)
+            .is_some_and(|asker| asker.user == account::ROOT || asker.user == self.user);
+        if !allowed {
+            return;
+        }
+        let numbers: Vec<u32> = (0..)
+            .zip(&self.files)
+            .filter(|(_, descriptor)| descriptor.is_some())
+            .map(|(number, _)| number)
+            .collect();
+        let mut files = Vec::new();
+        for number in numbers {
+            files.extend(
+                self.descriptor_targets(Some(number))
+                    .into_iter()
+                    .filter(|(at, _)| *at == number),
+            );
+        }
+        self.courier.answer(asker, question, &files);
+    }
+
+    /// 경로가 다른 프로세스가 열어 둔 파이프를 가리키면(`/proc/123/fd/4`) 그 번호.
+    pub(crate) fn pipe_elsewhere(&mut self, path: &str) -> Option<u64> {
+        let (files, name) = self.files_elsewhere(path)?.ok()?;
+        let number: u32 = name?.parse().ok()?;
+        let (_, target) = files.iter().find(|(at, _)| *at == number)?;
+        target
+            .strip_prefix("pipe:[")?
+            .strip_suffix(']')?
+            .parse()
+            .ok()
+    }
+
     /// 만들어 보여 줄 것을 `work`에게 보여 준다.
     /// 붙어 있는 파일 시스템들과 열어 둔 파일들은 `path`가 그것을 보여 주는 것일 때만 알아 온다.
     fn viewed<T>(&mut self, path: &str, work: impl FnOnce(&View<'_>) -> T) -> T {
+        // 방금 생겼거나 끝난 프로세스는 조금 전에 만든 목록과 어긋난다.
+        let named = path
+            .strip_prefix("/proc/")
+            .and_then(|rest| rest.split('/').next()?.parse::<u32>().ok());
+        if let Some(id) = named
+            && id != self.process
+            && let Some((_, machine)) = &self.machine
+            && machine.processes.iter().any(|running| running.id == id) != self.host.lives(id)
+        {
+            self.machine = None;
+        }
         let machine = self.machine();
         let mounts = if shared::wants_mounts(path) {
             self.mounted()
@@ -386,6 +470,22 @@ impl Kernel {
             (None, None) => inside && path != "/proc/self",
             _ => false,
         };
+        if let Some(found) = self.files_elsewhere(path) {
+            let (files, name) = found?;
+            let Some(name) = name else {
+                return Ok(Node::Directory(
+                    files
+                        .iter()
+                        .map(|(number, _)| (number.to_string(), shared::Kind::Link))
+                        .collect(),
+                ));
+            };
+            return files
+                .iter()
+                .find(|(number, _)| number.to_string() == name)
+                .map(|(_, target)| Node::Link(target.clone()))
+                .ok_or(Errno::ENOENT);
+        }
         let mut node = self
             .viewed(path, |view| shared::node(path, view))
             .ok_or(Errno::ENOENT)?;

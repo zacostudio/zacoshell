@@ -522,6 +522,149 @@ pub fn make_sparse(file: BorrowedHandle<'_>) -> Result<(), Win32Error> {
     Ok(())
 }
 
+/// 파일 시스템에 넘기고 받는 수들: `FSCTL_…`의 `input`과 `output`은 모두 8바이트 수의 나열이다. 채운 수의 개수를 돌려준다.
+fn control(
+    file: BorrowedHandle<'_>,
+    code: u32,
+    input: &[u64],
+    output: &mut [u64],
+) -> Result<usize, Win32Error> {
+    /// `ERROR_MORE_DATA`: 자리만큼은 채웠다.
+    const MORE: i32 = 234;
+    let mut returned = 0u32;
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이다. 두 버퍼는 적은 크기만큼 읽고 쓸 수 있고, `returned`는 쓰기
+    // 가능한 지역 변수다.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            code,
+            input.as_ptr().cast(),
+            size_of_val(input) as u32,
+            output.as_mut_ptr().cast(),
+            size_of_val(output) as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 && std::io::Error::last_os_error().raw_os_error() != Some(MORE) {
+        return Err(Win32Error::last());
+    }
+    Ok((returned as usize / size_of::<u64>()).min(output.len()))
+}
+
+/// 적은 것을 캐시에서 파일 시스템으로 넘긴다. 디스크에 닿기를 기다리지는 않는다. NTFS는 구멍이 있는 파일에 방금 적은 것을
+/// 넘겨받기 전까지 구멍이라고 답할 수 있어서, 어디가 구멍인지 묻기 전에 부른다. 파일에 쓸 권한이 있어야 한다.
+pub fn settle(file: BorrowedHandle<'_>) -> Result<(), Win32Error> {
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtFlushBuffersFileEx(
+            file: std::os::windows::io::RawHandle,
+            flags: u32,
+            parameters: *const std::ffi::c_void,
+            size: u32,
+            outcome: *mut [usize; 2],
+        ) -> i32;
+    }
+    /// `FLUSH_FLAGS_NO_SYNC`.
+    const NO_SYNC: u32 = 2;
+    // 4: FILE_APPEND_DATA. 읽으려고 연 핸들로는 넘길 수 없다.
+    let writable = reopen(file, 4)?;
+    let mut outcome = [0usize; 2];
+    // SAFETY: `writable`은 방금 연 유효한 핸들이고, `outcome`은 답(IO_STATUS_BLOCK, 포인터 크기 둘)을 쓸 수 있는 지역
+    // 변수다. 매개변수는 없다.
+    let status = unsafe {
+        NtFlushBuffersFileEx(
+            writable.as_raw_handle(),
+            NO_SYNC,
+            ptr::null(),
+            0,
+            &mut outcome,
+        )
+    };
+    if status < 0 {
+        // SAFETY: 수를 다른 수로 바꿀 뿐이다.
+        return Err(Win32Error::from_code(unsafe {
+            RtlNtStatusToDosError(status)
+        }));
+    }
+    Ok(())
+}
+
+/// `from`부터 `end` 앞까지에서 디스크를 차지하는 첫 자리의 (처음, 끝). 나머지가 모두 구멍이면 `None`이다.
+pub fn next_allocated(
+    file: BorrowedHandle<'_>,
+    from: u64,
+    end: u64,
+) -> Result<Option<(u64, u64)>, Win32Error> {
+    /// `FSCTL_QUERY_ALLOCATED_RANGES`.
+    const RANGES: u32 = 0x0009_40CF;
+    if from >= end {
+        return Ok(None);
+    }
+    let mut found = [0u64; 2];
+    let count = control(file, RANGES, &[from, end - from], &mut found)?;
+    let (start, stop) = (
+        found[0].max(from),
+        found[0].saturating_add(found[1]).min(end),
+    );
+    Ok((count == 2 && start < stop).then_some((start, stop)))
+}
+
+/// 구멍이 있는 파일의 앞 `length`바이트 가운데 디스크를 차지하는 양. [`allocated_size`]는 쓴 것이 디스크에 닿을 때까지
+/// 예전 값을 답하지만 이것은 바로 안다. 자료를 읽을 수 있게 연 핸들이어야 한다.
+pub fn allocated_within(file: BorrowedHandle<'_>, length: u64) -> Result<u64, Win32Error> {
+    /// `FSCTL_QUERY_ALLOCATED_RANGES`.
+    const RANGES: u32 = 0x0009_40CF;
+    let mut total = 0u64;
+    let mut at = 0;
+    let mut found = [0u64; 128];
+    while at < length {
+        let count = control(file, RANGES, &[at, length - at], &mut found)?;
+        let mut last = at;
+        for &[start, size] in found[..count].as_chunks::<2>().0 {
+            let end = start.saturating_add(size).min(length);
+            total += end.saturating_sub(start.max(last));
+            last = end.max(last);
+        }
+        // 다 채우지 않았으면 남은 것이 없다.
+        if count < found.len() || last <= at {
+            break;
+        }
+        at = last;
+    }
+    Ok(total)
+}
+
+/// `from`부터 `end` 앞까지를 0으로 만든다. 구멍을 둘 수 있는 파일이면 그 자리를 비운다. NTFS는 64 KiB씩만 비울 수 있어서
+/// 그보다 작은 조각은 0이 적힌 채로 남는다. 파일의 길이는 바뀌지 않는다.
+pub fn zero(file: BorrowedHandle<'_>, from: u64, end: u64) -> Result<(), Win32Error> {
+    /// `FSCTL_SET_ZERO_DATA`.
+    const ZERO: u32 = 0x0009_80C8;
+    control(file, ZERO, &[from, end], &mut []).map(|_| ())
+}
+
+/// 파일의 길이는 두고 디스크의 자리를 `length`바이트만큼 잡아 둔다. 길이보다 작게 부르면 안 된다: 파일이 잘린다. Windows는
+/// 남는 자리를 파일이 닫힐 때 돌려받는다.
+pub fn reserve(file: BorrowedHandle<'_>, length: u64) -> Result<(), Win32Error> {
+    /// `FileAllocationInfo`.
+    const ALLOCATION: i32 = 5;
+    let length = i64::try_from(length).unwrap_or(i64::MAX);
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, 넘기는 것은 8바이트짜리 지역 변수다.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            ALLOCATION,
+            (&raw const length).cast(),
+            size_of::<i64>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
 /// 이 핸들로 읽어도 파일의 접근 시각이 바뀌지 않게 한다. 핸들은 속성을 쓸 권한(`FILE_WRITE_ATTRIBUTES`)으로 연 것이어야
 /// 한다.
 pub fn keep_access_time(file: BorrowedHandle<'_>) -> Result<(), Win32Error> {
@@ -890,6 +1033,133 @@ pub fn pipe_holding(
     })
 }
 
+/// 파이프의 이름 (`\\msys-…`). 이름 없는 파이프도 Windows가 지은 이름이 있다.
+pub fn pipe_name(pipe: BorrowedHandle<'_>) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{FileNameInfo, GetFileInformationByHandleEx};
+    const LIMIT: usize = 512;
+    if handle_kind(pipe) != HandleKind::Pipe {
+        return None;
+    }
+    // 첫 칸은 길이(바이트), 그 뒤가 UTF-16 이름이다.
+    let mut buffer = [0u32; 1 + LIMIT / 4];
+    // SAFETY: `pipe`는 살아 있는 핸들이고, `buffer`는 말한 크기만큼 쓸 수 있으며 `FILE_NAME_INFO`의 정렬(4)에 맞는다.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            pipe.as_raw_handle(),
+            FileNameInfo,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+        )
+    };
+    let length = buffer[0] as usize / 2;
+    if ok == 0 || length > LIMIT / 2 {
+        return None;
+    }
+    let units: Vec<u16> = buffer[1..]
+        .iter()
+        .flat_map(|pair| [*pair as u16, (*pair >> 16) as u16])
+        .take(length)
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// 파이프의 사정(`FilePipeLocalInformation`): 네 바이트 수 열 개. 여섯째부터 내보내는 버퍼의 크기, 남은 자리, 상태다.
+fn pipe_facts(pipe: BorrowedHandle<'_>) -> Option<[u32; 10]> {
+    const LOCAL: i32 = 24;
+    let mut outcome = Outcome::default();
+    let mut found = [0u32; 10];
+    // SAFETY: `pipe`는 살아 있는 핸들이다. `outcome`과 `found`는 쓸 수 있는 지역 변수이고 답은 40바이트다.
+    let status = unsafe {
+        NtQueryInformationFile(
+            pipe.as_raw_handle(),
+            &raw mut outcome,
+            found.as_mut_ptr().cast(),
+            size_of_val(&found) as u32,
+            LOCAL,
+        )
+    };
+    (status >= 0).then_some(found)
+}
+
+/// 비어 있는 파이프의 쓰는 쪽에서: 읽는 쪽이 지금 읽으며 기다리고 있는가. 기다리는 읽기는 읽으려는 만큼 자리를 미리
+/// 차지한다. 쓴 것이 남아 있으면 그것도 그렇게 보인다.
+pub fn reader_waits(writer: BorrowedHandle<'_>) -> bool {
+    pipe_facts(writer).is_some_and(|found| found[7] < found[6])
+}
+
+/// 다른 쪽이 모두 닫혔는가.
+pub fn other_side_closed(pipe: BorrowedHandle<'_>) -> bool {
+    /// `FILE_PIPE_CONNECTED_STATE`.
+    const CONNECTED: u32 = 3;
+    pipe_facts(pipe).is_none_or(|found| found[8] != CONNECTED)
+}
+
+/// 읽는 쪽이 쓴 것을 다 읽거나 닫을 때까지 기다린다.
+pub fn wait_read(writer: BorrowedHandle<'_>) {
+    // SAFETY: `writer`는 살아 있는 핸들이다. 실패하면(읽는 쪽이 닫혔다) 기다릴 것이 없다.
+    unsafe {
+        windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(writer.as_raw_handle());
+    }
+}
+
+/// 가상 터미널 `number`에 이어진 것으로 보이는 파이프를 만든다. (읽는 쪽, 쓰는 쪽)
+///
+/// Windows에는 콘솔이 아닌 터미널이 없다. MSYS와 Cygwin의 터미널은 이름이 정해진 꼴인 파이프이고, 많은 프로그램(Rust와 Go의
+/// 표준 라이브러리, git 등)이 그 이름을 보고 터미널로 여긴다. 같은 꼴로 지어 색과 줄 단위 출력이 나오게 한다. 이름에 든 설치
+/// 번호가 달라서 MSYS 프로그램 자신은 제 터미널로 잘못 알지 않는다.
+///
+/// 입력에는 그런 이름을 주지 않는다. 이름을 보고 터미널로 여긴 프로그램이 콘솔 함수로 읽으려다 실패하기 때문이다.
+pub fn terminal_pipe(
+    number: u32,
+    input: bool,
+) -> std::io::Result<(
+    std::os::windows::io::OwnedHandle,
+    std::os::windows::io::OwnedHandle,
+)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let name = format!(
+        r"\\.\pipe\{}-{:08x}{:08x}-pty{number}-{}-master",
+        if input { "zacosh" } else { "msys" },
+        std::process::id(),
+        MADE.fetch_add(1, Ordering::Relaxed),
+        if input { "from" } else { "to" },
+    );
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: `wide`는 0으로 끝나는 문자열이고 호출 동안 살아 있다. 보안 속성은 기본값(상속하지 않음)이다.
+    let reader = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            1 << 16,
+            1 << 16,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if reader == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: 방금 만든, 이 값만이 가리키는 핸들이다.
+    let reader = unsafe { OwnedHandle::from_raw_handle(reader) };
+    // 자리는 하나뿐이다. 다른 프로세스가 먼저 붙었으면 여는 것이 실패한다. 이름을 묻는 데에는 속성을 읽을 권한이 든다.
+    let writer = std::fs::OpenOptions::new()
+        .access_mode(0x4000_0000 | 0x80)
+        .open(&name)?;
+    Ok((reader, OwnedHandle::from(writer)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -916,6 +1186,31 @@ mod tests {
         assert_eq!(access_of(writer.as_handle()).unwrap() & 3, 2);
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
         assert_eq!(pipe_number(file.as_handle()), None);
+    }
+
+    #[test]
+    fn a_terminal_pipe_carries_bytes_and_looks_like_a_terminal() {
+        use std::io::{IsTerminal, Read, Write};
+        for input in [true, false] {
+            let (reader, writer) = terminal_pipe(7, input).unwrap();
+            let (mut reader, mut writer) =
+                (std::fs::File::from(reader), std::fs::File::from(writer));
+            assert!(!readable_now(reader.as_handle()));
+            assert!(!reader_waits(writer.as_handle()));
+            assert!(pipe_name(reader.as_handle()).unwrap().contains("-pty7-"));
+            writer.write_all(b"typed").unwrap();
+            // 표준 핸들 가운데 콘솔이 있으면 Rust는 이름을 보지 않는다. 시험은 어디서 돌지 모른다.
+            if !std::io::stdin().is_terminal()
+                && !std::io::stdout().is_terminal()
+                && !std::io::stderr().is_terminal()
+            {
+                assert_eq!([reader.is_terminal(), writer.is_terminal()], [!input; 2]);
+            }
+            drop(writer);
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            assert_eq!(text, "typed");
+        }
     }
 
     #[test]

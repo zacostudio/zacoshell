@@ -105,6 +105,13 @@ pub fn read_line(
     read_waking(input, units, 1 << 4)
 }
 
+/// 진짜 콘솔의 핸들인가. 터미널처럼 다루는 파이프(mintty)는 아니다.
+pub fn is_console(handle: BorrowedHandle<'_>) -> bool {
+    let mut mode = 0u32;
+    // SAFETY: `handle`은 부른 쪽이 살려 둔 유효한 핸들이고, `mode`는 쓸 수 있는 지역 변수다.
+    unsafe { GetConsoleMode(handle.as_raw_handle(), &mut mode) != 0 }
+}
+
 /// 콘솔 입력에 무엇이 올 때까지 길어야 `milliseconds` 동안 기다린다.
 pub fn wait_input(input: BorrowedHandle<'_>, milliseconds: u32) {
     // SAFETY: `input`은 부른 쪽이 살려 둔 유효한 핸들이다.

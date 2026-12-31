@@ -15,12 +15,15 @@ use zacosh_kernel::domain::{exit_status, vpath};
 use zacosh_win32::io::FileFacts;
 use zacosh_win32::process::{self, Child, SpawnRequest};
 
-use super::{fifo, guarded};
+use super::pipe::Pipe;
+use super::{fifo, guarded, roster, tty};
 
 use crate::domain::errno::Errno;
+use crate::domain::port::TERMINAL_VARIABLE;
 use crate::domain::port::{
-    Children, Courier, Ends, Entry, File, Host, Kind, Machine, Mount, Open, Outside, Passed,
-    Program, Ready, Socket, Spawn, Status, Stream, Waiter, Whence, device_number, filesystem,
+    Allocate, Children, Courier, Ends, Entry, File, Host, Kind, Machine, Member, Mount, Open,
+    Outside, Passed, Program, Ready, Socket, Spawn, Status, Stream, Terminal, Waiter, Whence,
+    device_number, filesystem,
 };
 
 #[derive(Default)]
@@ -142,7 +145,7 @@ impl Children for WindowsChildren {
 }
 
 /// 신호를 다른 프로세스의 우편함에 넣는다.
-struct Mailman;
+pub(super) struct Mailman;
 
 impl Courier for Mailman {
     fn signal(&self, target: u32, signal: u32) -> bool {
@@ -153,16 +156,71 @@ impl Courier for Mailman {
             || (exit_status::shell_takes(signal) && post(exit_status::shell_box(target)))
     }
 
-    fn note(&self, target: u32, word: u32, value: u32) -> bool {
-        let letter = exit_status::signal_letter(word, value);
-        zacosh_win32::mailbox::post_to(target, &exit_status::signal_box(target), &letter).is_ok()
+    fn join(&self, member: Member) -> Member {
+        roster::join(member)
+    }
+
+    fn member(&self, process: u32) -> Option<Member> {
+        roster::member(process)
+    }
+
+    fn change(&self, process: u32, work: &mut dyn FnMut(&mut Member)) {
+        roster::change(process, work);
+    }
+
+    fn session_of(&self, group: u32) -> Option<u32> {
+        roster::session_of(group)
+    }
+
+    fn depart(&self, process: u32) {
+        roster::depart(process);
+    }
+
+    fn bury(&self, known_as: u32) {
+        roster::bury(known_as);
+    }
+
+    fn files_of(&self, process: u32) -> Option<Vec<(u32, String)>> {
+        super::inquiry::files_of(process)
+    }
+
+    fn answer(&self, asker: u32, question: u32, files: &[(u32, String)]) {
+        super::inquiry::answer(asker, question, files);
+    }
+
+    fn deliver(&self, process: u32, signal: u32) -> bool {
+        roster::signal(process, signal)
+    }
+
+    fn take_pending(&self, process: u32) -> u64 {
+        roster::take_pending(process)
+    }
+
+    fn signal_group(&self, group: u32, signal: u32, except: u32) -> bool {
+        roster::signal_group(group, signal, except)
+    }
+
+    fn forget_terminal(&self, session: u32, terminal: u32) {
+        roster::forget_terminal(session, terminal);
+    }
+
+    fn may_stop(&self, process: u32) -> bool {
+        roster::may_stop(process)
     }
 
     fn stop_self(&self, known_as: u32, signal: u32, parent: u32) {
         const SIGCHLD: u32 = 17;
         zacosh_win32::jobstate::mark_stopped(known_as, signal as u8);
         let _ = self.signal(parent, SIGCHLD);
-        zacosh_win32::jobstate::stop_self();
+        // 함께 보는 메모리를 쥔 프로세스를 멈추면 다른 프로세스가 모두 기다리게 된다. 명부와 제 터미널을 먼저 쥐고 멈춘다.
+        let terminal = roster::member(process::own_id())
+            .filter(Member::has_pseudo)
+            .and_then(|member| tty::Shared::existing(member.terminal));
+        roster::quietly(|| match &terminal {
+            Some(terminal) => terminal.quietly(zacosh_win32::jobstate::stop_below),
+            None => zacosh_win32::jobstate::stop_below(),
+        });
+        zacosh_win32::jobstate::halt(known_as);
     }
 
     fn stop(&self, process: u32, known_as: u32, signal: u32) {
@@ -259,6 +317,38 @@ fn lend(handles: Vec<OwnedHandle>) {
     }
 }
 
+/// 이 프로세스의 제어 터미널이 가상 터미널이면 [`TERMINAL_VARIABLE`]에 적을 것.
+fn terminal_note() -> Option<String> {
+    let me = roster::member(std::process::id()).filter(Member::has_pseudo)?;
+    let born = tty::find(me.terminal)?.state()?.born;
+    Some(format!(
+        "{}:{}:{}:{born}",
+        me.terminal, me.session, me.group
+    ))
+}
+
+/// Windows 프로그램에게 가상 터미널 대신 준 파이프([`zacosh_win32::io::terminal_pipe`])를 물려받았으면, 그 터미널을 바로 연다.
+fn terminal_behind(handle: BorrowedHandle<'_>) -> Option<Stream> {
+    let name = zacosh_win32::io::pipe_name(handle)?;
+    let name = name.strip_prefix('\\').unwrap_or(&name);
+    if !name.starts_with("msys-") && !name.starts_with("zacosh-") {
+        return None;
+    }
+    let (_, rest) = name.split_once("-pty")?;
+    let (number, _) = rest.strip_suffix("-master")?.split_once('-')?;
+    let number: u32 = number.parse().ok()?;
+    // 진짜 MSYS의 터미널에도 번호가 있다. 이 계층의 것은 지금의 세션에 적혀 있는 것뿐이다.
+    let own = std::env::var(TERMINAL_VARIABLE).ok()?;
+    if own.split(':').next()?.parse::<u32>().ok()? != number {
+        return None;
+    }
+    Some(Stream {
+        file: Box::new(tty::End::open(number).ok()?),
+        path: format!("/dev/pts/{number}"),
+        flags: 2,
+    })
+}
+
 /// 물려받은 표준 입출력이 파일이나 파이프, `NUL`이면 그것으로 다룬다. 그래야 `stat`과 자리 옮기기, `/dev/stdin`으로 다시
 /// 여는 것이 Linux와 같다. 터미널이거나 알 수 없는 것이면 `None`이다.
 fn inherited(number: u32) -> Option<Stream> {
@@ -289,14 +379,10 @@ fn inherited(number: u32) -> Option<Stream> {
             })
         }
         HandleKind::Pipe => {
-            zacosh_win32::io::pipe_number(handle)?;
-            // 두 쪽으로 다 쓸 수 있는 파이프면 번호가 정한다.
-            let writer = if reads && writes { number != 0 } else { writes };
-            Some(Stream {
-                file: Box::new(Pipe::new(owned()?, writer)),
-                path: String::new(),
-                flags: u64::from(writer),
-            })
+            if let Some(stream) = terminal_behind(handle) {
+                return Some(stream);
+            }
+            Pipe::inherited(handle, number)
         }
         HandleKind::Character => Some(Stream {
             file: Box::new(Standard { number }),
@@ -492,8 +578,13 @@ impl Look {
         };
         // 구멍이 있는 파일(0x200)은 크기보다 적게 차지한다.
         let room = if metadata.file_attributes() & 0x200 != 0 {
-            zacosh_win32::io::allocated_size(file.as_handle())
-                .map_or(metadata.len(), |taken| taken.min(metadata.len()))
+            let length = metadata.len();
+            let _ = zacosh_win32::io::settle(file.as_handle());
+            // 1: FILE_READ_DATA. 상태를 물으려고 연 핸들에는 이 권한이 없다.
+            zacosh_win32::io::reopen(file.as_handle(), 1)
+                .and_then(|file| zacosh_win32::io::allocated_within(file.as_handle(), length))
+                .or_else(|_| zacosh_win32::io::allocated_size(file.as_handle()))
+                .map_or(length, |taken| taken.min(length))
         } else {
             metadata.len()
         };
@@ -573,7 +664,11 @@ fn runs(path: &str, length: u64) -> bool {
         .inspect(|file| {
             let _ = zacosh_win32::io::keep_access_time(file.as_handle());
         });
-    // 속성을 고칠 권한이 없는 파일(Windows 폴더의 것)은 그냥 읽는다.
+    // 속성을 고칠 권한이 없는 파일(Windows 폴더의 것)은 읽으면 접근 시각이 바뀐다: Windows에는 막을 길이 없다. 이름으로 알 수
+    // 있는 것은 읽지 않는다.
+    if quiet.is_err() && zacosh_kernel::domain::permission::runs_by_name(path) {
+        return true;
+    }
     let Ok(count) = quiet
         .or_else(|_| fs::File::open(path))
         .and_then(|mut file| file.read(&mut head))
@@ -696,6 +791,61 @@ impl Regular {
     }
 }
 
+/// 한 번에 적는 0의 양.
+const ZEROS: usize = 1 << 20;
+
+impl Regular {
+    /// 파일의 길이를 `end`로 늘린다. 지금의 끝과 `from` 사이는 구멍으로 남는다.
+    fn truncate_to(&mut self, from: u64, end: u64) -> Result<(), Errno> {
+        self.reached = 0;
+        self.leave_hole(from);
+        self.reached = 0;
+        self.file
+            .set_len(end)
+            .map_err(|error| match error.raw_os_error() {
+                // ERROR_INVALID_PARAMETER: 이 파일 시스템의 파일이 될 수 있는 크기를 넘는다.
+                Some(87) => Errno::EFBIG,
+                _ => errno(error),
+            })
+    }
+
+    /// `from`부터 `end` 앞까지를 0으로 만든다.
+    fn clear(&mut self, from: u64, end: u64) -> Result<(), Errno> {
+        // 메모리에 붙어 있는 파일처럼 Windows가 해 주지 않으면 0을 적는다.
+        zacosh_win32::io::zero(self.file.as_handle(), from, end)
+            .or_else(|_| self.write_zeros(from, end))
+    }
+
+    /// `from`부터 `end` 앞까지의 구멍에 0을 적어 디스크의 자리를 잡는다.
+    fn fill(&mut self, from: u64, end: u64) -> Result<(), Errno> {
+        // 이미 적힌 것을 구멍으로 알고 덮으면 안 된다.
+        if zacosh_win32::io::settle(self.file.as_handle()).is_err() {
+            return Ok(());
+        }
+        let mut at = from;
+        while at < end {
+            let Ok(next) = zacosh_win32::io::next_allocated(self.file.as_handle(), at, end) else {
+                // 구멍을 모르는 파일 시스템이다.
+                return Ok(());
+            };
+            let (start, stop) = next.unwrap_or((end, end));
+            self.write_zeros(at, start)?;
+            at = stop;
+        }
+        Ok(())
+    }
+
+    fn write_zeros(&mut self, from: u64, end: u64) -> Result<(), Errno> {
+        let zeros = vec![0; ZEROS.min(end.saturating_sub(from) as usize)];
+        let mut at = from;
+        while at < end {
+            let part = zeros.len().min((end - at) as usize);
+            at += self.write_at(at, &zeros[..part])? as u64;
+        }
+        Ok(())
+    }
+}
+
 /// 읽기와 쓰기의 오류. ERROR_ACCESS_DENIED는 그 일을 할 수 있게 열지 않은 것이다: Linux는 `EBADF`로 답한다.
 fn misused(error: io::Error) -> Errno {
     if error.raw_os_error() == Some(5) {
@@ -753,6 +903,54 @@ impl File for Regular {
 
     fn status(&mut self) -> Result<Status, Errno> {
         Ok(status(&self.path, &Look::of(&self.file).map_err(errno)?))
+    }
+
+    fn seek_extent(&mut self, offset: i64, hole: bool) -> Result<u64, Errno> {
+        let size = self.file.metadata().map_err(errno)?.len();
+        let offset = u64::try_from(offset)
+            .ok()
+            .filter(|offset| *offset < size)
+            .ok_or(Errno::ENXIO)?;
+        let file = self.file.as_handle();
+        let found = zacosh_win32::io::settle(file)
+            .and_then(|()| zacosh_win32::io::next_allocated(file, offset, size))
+            // 알 수 없으면 통째로 내용이라고 답한다: 적힌 것을 구멍이라고 하면 `cp`가 그것을 빠뜨린다. 구멍을 모르는
+            // 파일 시스템, 읽을 권한만 있는 파일이 그렇다.
+            .unwrap_or(Some((offset, size)));
+        let at = match (hole, found) {
+            (false, Some((start, _))) => start,
+            (false, None) => return Err(Errno::ENXIO),
+            (true, Some((start, end))) if start == offset => end,
+            (true, _) => offset,
+        };
+        self.seek(at as i64, Whence::Start)
+    }
+
+    fn allocate(&mut self, how: Allocate, keep: bool, from: u64, end: u64) -> Result<(), Errno> {
+        let size = self.file.metadata().map_err(errno)?.len();
+        // 파일의 길이 안쪽에 드는 만큼.
+        let within = end.min(size);
+        if how == Allocate::Hole {
+            if from < within {
+                // 구멍을 모르는 파일 시스템에서는 비우지 못한다. Linux도 그런 곳에서는 이렇게 답한다.
+                zacosh_win32::io::make_sparse(self.file.as_handle())
+                    .map_err(|_| Errno::EOPNOTSUPP)?;
+                self.clear(from, within)?;
+            }
+            return Ok(());
+        }
+        if how == Allocate::Zero && from < within {
+            self.clear(from, within)?;
+        }
+        if end > size {
+            if keep {
+                zacosh_win32::io::reserve(self.file.as_handle(), end)
+                    .map_err(|error| errno(io::Error::from(error)))?;
+            } else {
+                self.truncate_to(from, end)?;
+            }
+        }
+        self.fill(from, if keep { within } else { end })
     }
 
     fn set_append(&mut self, on: bool) {
@@ -1145,15 +1343,37 @@ struct Standard {
 const CONTROLLING: u32 = 3;
 
 impl Standard {
-    /// 표준 입력이 아니라 콘솔에서 따로 읽어야 하는가: `/dev/tty`인데 표준 입력이 터미널이 아니다
-    /// (`ls | less`).
+    /// 표준 입력이 아니라 콘솔에서 따로 읽어야 하는가: 터미널인데 표준 입력은 터미널이 아니다 (`ls | less`).
     fn apart(&self) -> bool {
-        self.number == CONTROLLING && !io::stdin().is_terminal()
+        self.number != 0 && !io::stdin().is_terminal()
+    }
+
+    /// 읽을 수 있는가. 터미널에 이어진 것이면 표준 출력과 오류에서도 글쇠를 읽는다: Linux의 터미널은 읽기와 쓰기로 함께
+    /// 열려 있어서 `more`와 `vi -`는 표준 오류에서 글쇠를 읽는다.
+    fn reads(&self) -> bool {
+        match self.number {
+            0 | CONTROLLING => true,
+            number => {
+                self.is_terminal()
+                    && (io::stdin().is_terminal()
+                        || standard_handle(number).is_some_and(zacosh_win32::console::is_console))
+            }
+        }
+    }
+
+    /// 줄 단위로 읽는 터미널에서 입력의 끝을 알리는 글자 (`VEOF`, 보통 Ctrl+D). 정해 두지 않았으면 `None`이다.
+    fn end_mark() -> Option<u8> {
+        match *terminal_memory() {
+            None => Some(4),
+            Some((_, settings)) => {
+                (settings[12] & 0x2 != 0 && settings[21] != 0).then_some(settings[21])
+            }
+        }
     }
 
     /// 터미널에 보여 준다.
     fn show(&self, bytes: &[u8]) -> io::Result<()> {
-        if self.number == CONTROLLING && !io::stdout().is_terminal() {
+        if self.number != 1 && !io::stdout().is_terminal() {
             let console = zacosh_win32::console::Console::open()?;
             return console
                 .write(&String::from_utf8_lossy(bytes))
@@ -1165,20 +1385,20 @@ impl Standard {
 
     /// 입력을 한 덩어리 읽어 온다.
     fn take(&self) -> Result<Vec<u8>, Errno> {
-        if self.apart() {
-            let input = console_input().ok_or(Errno::EIO)?;
-            let mut units = vec![0u16; 2048];
-            let count = zacosh_win32::console::read_line(input.as_handle(), &mut units)
-                .map_err(|_| Errno::EIO)?
-                // Ctrl+C로 깨어났다.
-                .ok_or(Errno::EINTR)?;
-            return Ok(String::from_utf16_lossy(&units[..count]).into_bytes());
-        }
+        let input = if self.apart() {
+            Some(console_input().ok_or(Errno::EIO)?.as_handle())
+        } else if io::stdin().is_terminal() {
+            standard_handle(0)
+        } else {
+            None
+        };
         // 콘솔은 직접 읽는다. 표준 라이브러리는 그만두게 한 읽기를 스스로 다시 해서 신호를 받아도 깨어나지
-        // 않고, Ctrl+Z를 입력의 끝으로 바꿔 버린다. Ctrl+Z에서는 Enter를 기다리지 않고 깨어난다.
-        if io::stdin().is_terminal()
-            && let Some(input) = standard_handle(0)
-        {
+        // 않고, Ctrl+Z를 입력의 끝으로 바꿔 버린다. Ctrl+Z와 입력의 끝(Ctrl+D)에서는 Enter를 기다리지 않고 깨어난다.
+        if let Some(input) = input {
+            let wake = Self::end_mark()
+                .filter(|mark| *mark < 0x20)
+                .map_or(0, |mark| 1 << mark)
+                | 1 << 0x1a;
             // 글쇠가 올 때까지는 읽기를 걸어 두지 않고 기다리기만 한다. 걸어 둔 읽기를 신호 때문에 그만두게
             // 하면 콘솔이 그다음에 친 글쇠 하나를 삼킨다.
             let before = INTERRUPTIONS.load(std::sync::atomic::Ordering::SeqCst);
@@ -1189,7 +1409,7 @@ impl Standard {
                 zacosh_win32::console::wait_input(input, 10);
             }
             let mut units = vec![0u16; 2048];
-            let count = zacosh_win32::console::read_waking(input, &mut units, 1 << 0x1a)
+            let count = zacosh_win32::console::read_waking(input, &mut units, wake)
                 .map_err(|_| Errno::EIO)?
                 // 신호가 깨웠다. 받을 신호가 없으면 다시 읽게 된다.
                 .ok_or(Errno::ERESTARTSYS)?;
@@ -1215,7 +1435,7 @@ impl Standard {
 
 impl File for Standard {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Errno> {
-        if self.number != 0 && self.number != CONTROLLING {
+        if !self.reads() {
             return Err(Errno::EBADF);
         }
         if buffer.is_empty() {
@@ -1241,6 +1461,17 @@ impl File for Standard {
                 // 멈추라는 신호가 오면 이 읽기는 그만두게 된다. 오지 않으면(무시하는 프로그램) 계속 읽는다.
             };
             let mut chunk = chunk;
+            // 입력의 끝: 그때까지 친 것을 Enter 없이 넘긴다. 친 것이 없으면 0바이트가 읽히고, 프로그램은 끝으로 안다.
+            let mark = Self::end_mark()
+                .filter(|_| self.is_terminal())
+                .and_then(|mark| chunk.iter().position(|byte| *byte == mark));
+            if let Some(at) = mark {
+                chunk.remove(at);
+                if at == 0 {
+                    self.held().extend(&chunk);
+                    return Ok(0);
+                }
+            }
             if chunk.iter().any(|byte| matches!(byte, b'\r' | b'\n')) && self.is_terminal() {
                 // 터미널에 적어 둔 설정을 따른다. 그 뒤에 다른 프로그램이 콘솔의 방식을 바꿔 놓아 맞지 않게
                 // 되었으면(편집기가 띄운 Windows 프로그램) 이 프로그램이 마지막으로 알던 설정을 따른다.
@@ -1279,6 +1510,8 @@ impl File for Standard {
         // 표준 라이브러리가 콘솔에는 유니코드로 바꿔 쓴다. 모아 두지 않고 바로 내보낸다.
         let result = match self.number {
             1 | CONTROLLING => self.show(bytes),
+            // 터미널은 읽기와 쓰기로 함께 열려 있다.
+            0 if self.is_terminal() => self.show(bytes),
             2 => io::stderr().lock().write_all(bytes),
             _ => return Err(Errno::EBADF),
         };
@@ -1316,15 +1549,16 @@ impl File for Standard {
     fn ready(&mut self) -> Ready {
         Ready {
             read: if self.apart() {
-                !self.held().is_empty()
-                    || console_input()
-                        .is_none_or(|input| zacosh_win32::io::readable_now(input.as_handle()))
+                self.reads()
+                    && (!self.held().is_empty()
+                        || console_input()
+                            .is_none_or(|input| zacosh_win32::io::readable_now(input.as_handle())))
             } else {
-                (self.number == 0 || self.number == CONTROLLING)
+                self.reads()
                     && (!pending().is_empty()
                         || standard_handle(0).is_none_or(zacosh_win32::io::readable_now))
             },
-            write: self.number != 0,
+            write: self.number != 0 || self.is_terminal(),
         }
     }
 
@@ -1396,122 +1630,6 @@ impl File for Standard {
         let _ = console.enable_virtual_terminal();
         // Linux에서처럼 바꾼 설정은 프로그램이 끝나도 남는다 (`stty -echo`). 되돌리는 것은 프로그램의 몫이다.
         let _ = console.set_input_style(line, echo, signals);
-    }
-
-    fn entries(&mut self) -> Result<Vec<Entry>, Errno> {
-        Err(Errno::ENOTDIR)
-    }
-
-    fn truncate(&mut self, _length: u64) -> Result<(), Errno> {
-        Err(Errno::EINVAL)
-    }
-}
-
-/// 파이프의 한쪽.
-struct Pipe {
-    file: fs::File,
-    writer: bool,
-    /// 이 프로세스가 이것을 처음 본 때. 파이프의 시각으로 답한다.
-    since: (i64, u32),
-}
-
-impl Pipe {
-    fn new(file: fs::File, writer: bool) -> Self {
-        Self {
-            file,
-            writer,
-            since: since_1970(SystemTime::now()),
-        }
-    }
-}
-
-impl File for Pipe {
-    fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Errno> {
-        if self.writer {
-            return Err(Errno::EBADF);
-        }
-        match self.file.read(buffer) {
-            Ok(count) => Ok(count),
-            // 쓰는 쪽이 모두 닫혔다: 끝이다.
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(0),
-            Err(error) => Err(errno(error)),
-        }
-    }
-
-    fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
-        if !self.writer {
-            return Err(Errno::EBADF);
-        }
-        match self.file.write(bytes) {
-            Ok(count) => Ok(count),
-            // 읽는 쪽이 모두 닫혔다 (ERROR_NO_DATA, ERROR_BROKEN_PIPE).
-            Err(error)
-                if error.kind() == io::ErrorKind::BrokenPipe
-                    || matches!(error.raw_os_error(), Some(109 | 232)) =>
-            {
-                Err(Errno::EPIPE)
-            }
-            Err(error) => Err(errno(error)),
-        }
-    }
-
-    fn seek(&mut self, _offset: i64, _whence: Whence) -> Result<u64, Errno> {
-        Err(Errno::ESPIPE)
-    }
-
-    fn read_at(&mut self, _offset: u64, _buffer: &mut [u8]) -> Result<usize, Errno> {
-        Err(Errno::ESPIPE)
-    }
-
-    fn write_at(&mut self, _offset: u64, _bytes: &[u8]) -> Result<usize, Errno> {
-        Err(Errno::ESPIPE)
-    }
-
-    fn status(&mut self) -> Result<Status, Errno> {
-        // 두 끝이 같고, 다른 프로세스에서 보아도 같은 번호.
-        let number = zacosh_win32::io::pipe_number(self.file.as_handle())
-            .unwrap_or(self.file.as_raw_handle() as usize as u64);
-        Ok(Status::plain(Kind::Pipe, 0o600, number, filesystem::PIPES).at(self.since))
-    }
-
-    fn again(&self, options: Open) -> Result<Box<dyn File + Send>, Errno> {
-        if options.read && options.write {
-            return Err(Errno::ENXIO);
-        }
-        if options.write != self.writer {
-            return Err(Errno::EBADF);
-        }
-        Ok(Box::new(Self {
-            file: self.file.try_clone().map_err(errno)?,
-            ..*self
-        }))
-    }
-
-    fn ready(&mut self) -> Ready {
-        Ready {
-            read: !self.writer && zacosh_win32::io::readable_now(self.file.as_handle()),
-            write: self.writer,
-        }
-    }
-
-    fn pass(&self) -> Result<Passed, Errno> {
-        let handle = process::inheritable(self.file.as_handle()).map_err(|_| Errno::EBADF)?;
-        Ok(Passed::Pipe {
-            handle: handle.into_raw_handle() as usize as u64,
-            writer: self.writer,
-        })
-    }
-
-    fn may_block(&self) -> bool {
-        true
-    }
-
-    fn is_terminal(&self) -> bool {
-        false
-    }
-
-    fn terminal_size(&self) -> Option<(u16, u16)> {
-        None
     }
 
     fn entries(&mut self) -> Result<Vec<Entry>, Errno> {
@@ -1686,6 +1804,10 @@ impl Host for WindowsHost {
     }
 
     fn standard(&mut self, number: u32) -> Stream {
+        // 이름만 보고 터미널로 여기는 것보다 먼저 본다.
+        if let Some(stream) = standard_handle(number).and_then(terminal_behind) {
+            return stream;
+        }
         let standard = Standard { number };
         if !standard.is_terminal()
             && let Some(stream) = inherited(number)
@@ -1699,11 +1821,34 @@ impl Host for WindowsHost {
         {
             let _ = console.enable_virtual_terminal();
         }
+        // 터미널은 읽기와 쓰기로 함께 열려 있다 (`O_RDWR`).
+        let flags = if standard.is_terminal() {
+            2
+        } else {
+            u64::from(number != 0)
+        };
         Stream {
             file: Box::new(standard),
             path: String::new(),
-            flags: u64::from(number != 0),
+            flags,
         }
+    }
+
+    fn launched_in(&mut self) -> Option<Member> {
+        let note = std::env::var(TERMINAL_VARIABLE).ok()?;
+        let mut fields = note.split(':').map(|field| field.parse::<u32>().ok());
+        let mut next = || fields.next().flatten();
+        let (terminal, session, group, born) = (next()?, next()?, next()?, next()?);
+        // 번호는 다시 쓰인다. 그때의 터미널이고 그 세션의 것일 때만 믿는다.
+        tty::find(terminal)?
+            .state()
+            .filter(|state| state.born == born && state.session == session)?;
+        Some(Member {
+            terminal,
+            session,
+            group,
+            ..Member::default()
+        })
     }
 
     fn let_go(&mut self, number: u32) {
@@ -2089,6 +2234,41 @@ impl Host for WindowsHost {
             .map(|fifo| Box::new(fifo) as Box<dyn File + Send>)
     }
 
+    fn open_pipe(
+        &mut self,
+        number: u64,
+        read: bool,
+        write: bool,
+    ) -> Result<Box<dyn File + Send>, Errno> {
+        Pipe::find(number, read, write).map(|pipe| Box::new(pipe) as Box<dyn File + Send>)
+    }
+
+    fn open_master(&mut self, user: u32) -> Result<Box<dyn File + Send>, Errno> {
+        let born = self.real_time().0 as u32;
+        tty::End::create(user, born).map(|end| Box::new(end) as Box<dyn File + Send>)
+    }
+
+    fn open_slave(&mut self, number: u32) -> Result<Box<dyn File + Send>, Errno> {
+        tty::End::open(number).map(|end| Box::new(end) as Box<dyn File + Send>)
+    }
+
+    fn terminal(&mut self, number: u32) -> Option<Arc<dyn Terminal>> {
+        tty::find(number)
+    }
+
+    fn terminal_status(&mut self, number: u32) -> Option<Status> {
+        let state = tty::find(number)?.state()?;
+        Some(tty::status(number, &state))
+    }
+
+    fn terminals(&mut self) -> Vec<u32> {
+        tty::list()
+    }
+
+    fn guard_terminal(&mut self, number: u32, session: u32) {
+        tty::guard(number, session);
+    }
+
     fn exchange(&mut self, one: &str, two: &str, aside: &str) -> bool {
         let native = |path: &str| PathBuf::from(windows(path));
         if zacosh_win32::io::exchange(&native(one), &native(two), &native(aside)).is_err() {
@@ -2184,6 +2364,10 @@ impl Host for WindowsHost {
         }
     }
 
+    fn processor(&self) -> u32 {
+        zacosh_win32::system::current_processor()
+    }
+
     fn processors(&self) -> u32 {
         std::thread::available_parallelism().map_or(1, |count| count.get() as u32)
     }
@@ -2200,11 +2384,8 @@ impl Host for WindowsHost {
     }
 
     fn pipe(&mut self) -> Result<Ends, Errno> {
-        let (reader, writer) = io::pipe().map_err(errno)?;
-        Ok((
-            Box::new(Pipe::new(fs::File::from(OwnedHandle::from(reader)), false)),
-            Box::new(Pipe::new(fs::File::from(OwnedHandle::from(writer)), true)),
-        ))
+        let (reader, writer) = Pipe::pair().map_err(errno)?;
+        Ok((Box::new(reader), Box::new(writer)))
     }
 
     fn adopt(&mut self, passed: &Passed) -> Result<Box<dyn File + Send>, Errno> {
@@ -2220,11 +2401,10 @@ impl Host for WindowsHost {
                 path.clone(),
                 *append,
             )),
-            Passed::Pipe { handle, writer } => {
-                Box::new(Pipe::new(fs::File::from(own(*handle)?), *writer))
-            }
+            Passed::Pipe { .. } => Box::new(Pipe::adopt(passed)?),
             Passed::Directory { path } => Box::new(Directory { path: path.clone() }),
             Passed::Fifo { .. } => Box::new(fifo::Named::adopt(passed)?),
+            Passed::Terminal { .. } => Box::new(tty::End::adopt(passed)?),
             Passed::Device { .. } | Passed::Made { .. } | Passed::Socket { .. } => {
                 return Err(Errno::EBADF);
             }
@@ -2233,7 +2413,10 @@ impl Host for WindowsHost {
 
     fn release(&mut self, passed: &Passed) {
         match passed {
-            Passed::Regular { .. } | Passed::Pipe { .. } | Passed::Fifo { .. } => {
+            Passed::Regular { .. }
+            | Passed::Pipe { .. }
+            | Passed::Fifo { .. }
+            | Passed::Terminal { .. } => {
                 for handle in passed.handles() {
                     drop(process::adopt_handle(handle));
                 }
@@ -2332,7 +2515,10 @@ impl Host for WindowsHost {
             environment = mounts.environment_to_windows(&environment, convert);
         }
         if matches!(request.program, Program::Windows(_)) {
-            environment.retain(|(name, _)| name != "ZACOSH_CALLER");
+            environment.retain(|(name, _)| name != "ZACOSH_CALLER" && name != TERMINAL_VARIABLE);
+            if let Some(place) = terminal_note() {
+                environment.push((TERMINAL_VARIABLE.to_string(), place));
+            }
             environment.push(("ZACOSH_CALLER".to_string(), "linux".to_string()));
         }
         let directory = PathBuf::from(windows(request.directory));
@@ -2354,12 +2540,34 @@ impl Host for WindowsHost {
                         .open("NUL")
                         .ok();
                 }
-                Some(passed @ Passed::Fifo { .. }) => {
-                    relayed[index] = fifo::relay(passed, index == 0);
+                // Linux 프로그램은 파일 표로 받는다. 여기서 옮기기 시작하면 그 프로그램이 읽을 것을 가로챈다.
+                Some(Passed::Fifo { .. } | Passed::Terminal { .. })
+                    if matches!(request.program, Program::Translator) =>
+                {
+                    relayed[index] = fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open("NUL")
+                        .ok()
+                        .map(OwnedHandle::from);
+                }
+                Some(passed @ (Passed::Fifo { .. } | Passed::Terminal { .. })) => {
+                    relayed[index] = fifo::relay(passed, index == 0, foreign);
                 }
                 Some(passed) => {
-                    standard_owned[index] =
-                        passed.handles().first().copied().and_then(borrow_passed);
+                    let handle = match passed {
+                        // 두 끝을 다 쥔 파이프면 번호에 맞는 끝.
+                        Passed::Pipe { reader, writer, .. } => {
+                            let (first, other) = if index == 0 {
+                                (*reader, *writer)
+                            } else {
+                                (*writer, *reader)
+                            };
+                            Some(if first == 0 { other } else { first })
+                        }
+                        _ => passed.handles().first().copied(),
+                    };
+                    standard_owned[index] = handle.and_then(borrow_passed);
                 }
                 None => {}
             }
@@ -2371,7 +2579,9 @@ impl Host for WindowsHost {
                 }
                 Some(Passed::Standard(number)) => standard_handle(*number),
                 Some(Passed::Device { .. }) => null[index].as_ref().map(AsHandle::as_handle),
-                Some(Passed::Fifo { .. }) => relayed[index].as_ref().map(AsHandle::as_handle),
+                Some(Passed::Fifo { .. } | Passed::Terminal { .. }) => {
+                    relayed[index].as_ref().map(AsHandle::as_handle)
+                }
                 Some(_) => standard_owned[index].as_ref().map(AsHandle::as_handle),
                 None => None,
             }
@@ -2525,6 +2735,12 @@ impl Host for WindowsHost {
             });
     }
 
+    fn lives(&mut self, id: u32) -> bool {
+        let lives = process::is_running(id);
+        super::machine::check(id, lives);
+        lives
+    }
+
     fn machine(&mut self) -> Machine {
         (*super::machine::machine()).clone()
     }
@@ -2559,6 +2775,51 @@ impl Host for WindowsHost {
             Err(_) if native.to_ascii_lowercase().ends_with(".exe") => Ok(b"MZ".to_vec()),
             Err(error) => Err(errno(error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod hole_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_data_in_a_hole_is_seen_and_room_can_be_taken_and_given_back() {
+        const PART: u64 = 1 << 16;
+        let path = std::env::temp_dir().join(format!("zacosh-holes-{}", std::process::id()));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let mut file = Regular::new(file, path.to_string_lossy().into_owned(), false);
+        // 구멍을 모르는 파일 시스템이면 볼 것이 없다.
+        if zacosh_win32::io::make_sparse(file.file.as_handle()).is_ok() {
+            file.truncate(16 * PART).unwrap();
+            assert_eq!(file.seek_extent(0, false), Err(Errno::ENXIO));
+            assert_eq!(file.seek_extent(5, true), Ok(5));
+            file.write_at(4 * PART, b"x").unwrap();
+            assert_eq!(file.seek_extent(0, false), Ok(4 * PART));
+            assert_eq!(file.seek_extent(4 * PART as i64, true), Ok(5 * PART));
+            file.allocate(Allocate::Room, false, 3 * PART, 6 * PART)
+                .unwrap();
+            // NTFS는 파일의 처음과 끝에 자리를 더 잡아 두기도 한다. 잡은 자리가 구멍으로 보이지만 않으면 된다.
+            assert!(file.seek_extent(3 * PART as i64, true).unwrap() >= 6 * PART);
+            let full = file.status().unwrap().room;
+            assert!(full >= 3 * PART);
+            let mut byte = [0];
+            file.read_at(4 * PART, &mut byte).unwrap();
+            assert_eq!(&byte, b"x");
+            file.allocate(Allocate::Hole, true, 4 * PART, 5 * PART)
+                .unwrap();
+            assert_eq!(file.status().unwrap().room, full - PART);
+            file.read_at(4 * PART, &mut byte).unwrap();
+            assert_eq!(byte, [0]);
+            assert_eq!(file.seek_extent(16 * PART as i64, true), Err(Errno::ENXIO));
+        }
+        drop(file);
+        let _ = fs::remove_file(path);
     }
 }
 

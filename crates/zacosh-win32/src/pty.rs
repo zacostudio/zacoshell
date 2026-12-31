@@ -886,6 +886,56 @@ impl Session {
     }
 }
 
+/// 화면 없이 도는 가상 콘솔: 글쇠를 적어 넣고 화면에 나온 것을 읽는다. 터미널에서 도는 프로그램을 시험할 때 쓴다.
+pub struct Headless {
+    console: Hpcon,
+    /// 적으면 친 것이 된다.
+    pub keys: File,
+}
+
+impl Headless {
+    /// `request`를 `columns`×`rows`칸짜리 새 가상 콘솔에 띄운다. 돌려주는 파일에서 화면에 나온 것을 읽는다. 읽지 않고 두면
+    /// 콘솔이 멈춘다.
+    pub fn spawn(
+        request: &SpawnRequest<'_>,
+        (columns, rows): (i16, i16),
+    ) -> Result<(Child, Self, File), Win32Error> {
+        let api = api().ok_or(Win32Error::from_code(50))?;
+        let (feed_read, keys) = pipe()?;
+        let (output, output_write) = pipe()?;
+        let mut console: Hpcon = ptr::null_mut();
+        // SAFETY: 두 파이프 끝은 이 호출 동안 살아 있고(가상 콘솔이 제 것으로 복제한다), `console`은 쓰기 가능한 지역
+        // 변수다.
+        let result = unsafe {
+            (api.create)(
+                COORD {
+                    X: columns,
+                    Y: rows,
+                },
+                feed_read.as_raw_handle(),
+                output_write.as_raw_handle(),
+                0,
+                &mut console,
+            )
+        };
+        if result < 0 || console.is_null() {
+            return Err(Win32Error::from_code(result as u32 & 0xffff));
+        }
+        let headless = Self { console, keys };
+        let child = process::spawn_apart(request, console)?;
+        Ok((child, headless, output))
+    }
+}
+
+impl Drop for Headless {
+    fn drop(&mut self) {
+        if let Some(api) = api() {
+            // SAFETY: `console`은 이 값이 만들어 가진 가상 콘솔이고, 여기서 한 번만 닫는다.
+            unsafe { (api.close)(self.console) };
+        }
+    }
+}
+
 /// 프로그램을 가상 콘솔에 띄우고 터미널을 내준다. 멈춤 글쇠를 받으면 터미널을 거둔 뒤 `on_suspend`를
 /// 프로그램의 번호와 함께 부른다 (글쇠를 전하는 스레드에서).
 ///

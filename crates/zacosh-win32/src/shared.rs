@@ -1,0 +1,312 @@
+//! 여러 프로세스가 함께 보는 메모리 한 덩이와, 그것을 지키는 뮤텍스. 누가 살아서 쥐고 있는지 보는 표시와, 기다리는 쪽을
+//! 깨우는 종도 여기 있다.
+//!
+//! 덩이의 값은 다른 프로세스가 쓴 것이므로 읽는 쪽이 믿지 말고 확인해야 한다. 여기서는 범위를 벗어난 접근만 막는다.
+
+use std::io;
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
+
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    OpenFileMappingW, UnmapViewOfFile,
+};
+use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+use crate::error::Win32Error;
+use crate::fifo::{Held, event, held, hold, owned, set, wide};
+
+/// 이 프로세스의 스레드가 덩이를 쥐고 있는 동안 이 프로세스를 멈추지 않게 하는 문. 쥔 채로 멈추면 다른 프로세스들이 다시
+/// 돌 때까지 기다리게 된다.
+static GATE: RwLock<()> = RwLock::new(());
+
+fn path(name: &str) -> String {
+    format!("Local\\zacosh-{name}")
+}
+
+/// 이 프로세스의 어느 스레드도 덩이를 쥐고 있지 않은 동안. 스스로 멈추기 직전에 얻는다.
+pub fn still() -> RwLockWriteGuard<'static, ()> {
+    GATE.write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 이름 붙은 메모리 한 덩이.
+#[derive(Debug)]
+pub struct Block {
+    section: OwnedHandle,
+    view: *mut u8,
+    size: usize,
+    mutex: OwnedHandle,
+}
+
+// SAFETY: 보이는 메모리는 이름 붙인 뮤텍스를 쥔 [`Grip`]으로만 읽고 쓴다. 나머지는 핸들이다.
+unsafe impl Send for Block {}
+// SAFETY: 위와 같다. 같은 프로세스의 스레드들도 뮤텍스가 한 번에 하나만 들인다.
+unsafe impl Sync for Block {}
+
+impl Block {
+    fn attach(name: &str, section: OwnedHandle, size: usize) -> io::Result<Self> {
+        let mutex = wide(&path(&format!("{name}-m")));
+        // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다. 처음부터 쥐지는 않는다.
+        let mutex = owned(unsafe { CreateMutexW(std::ptr::null(), 0, mutex.as_ptr()) })?;
+        // SAFETY: 살아 있는 섹션 핸들이다. 섹션이 `size`보다 작으면 붙이기가 실패한다.
+        let view =
+            unsafe { MapViewOfFile(section.as_raw_handle(), FILE_MAP_ALL_ACCESS, 0, 0, size) };
+        if view.Value.is_null() {
+            return Err(Win32Error::last().into());
+        }
+        Ok(Self {
+            section,
+            view: view.Value.cast(),
+            size,
+            mutex,
+        })
+    }
+
+    /// 그 이름의 덩이를 연다. 없으면 0으로 채워 만들고, 그랬으면 `true`를 함께 준다.
+    pub fn create(name: &str, size: usize) -> io::Result<(Self, bool)> {
+        let wide = wide(&path(&format!("{name}-s")));
+        let length = u32::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다. 파일 핸들 자리의 값은 "쪽 파일로 받친다"는
+        // 뜻의 약속된 값이다.
+        let section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                0x04,
+                0,
+                length,
+                wide.as_ptr(),
+            )
+        };
+        // SAFETY: 이 스레드의 마지막 오류를 읽기만 한다. 바로 앞의 호출이 정한 값이다.
+        let fresh = unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
+        Ok((Self::attach(name, owned(section)?, size)?, fresh))
+    }
+
+    /// 이미 있는 덩이를 연다. 없으면 `None`이다.
+    pub fn existing(name: &str, size: usize) -> Option<Self> {
+        let wide = wide(&path(&format!("{name}-s")));
+        // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다.
+        let section = owned(unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, wide.as_ptr()) });
+        Self::attach(name, section.ok()?, size).ok()
+    }
+
+    /// 부모가 물려준 섹션으로 다시 붙인다.
+    pub fn adopt(name: &str, section: OwnedHandle, size: usize) -> io::Result<Self> {
+        Self::attach(name, section, size)
+    }
+
+    /// 자식에게 넘길 섹션.
+    pub fn section(&self) -> BorrowedHandle<'_> {
+        self.section.as_handle()
+    }
+
+    /// 다른 쪽이 만지지 못하게 쥔다.
+    pub fn hold(&self) -> io::Result<Grip<'_>> {
+        let gate = GATE.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(Grip {
+            block: self,
+            _held: hold(&self.mutex)?,
+            _gate: gate,
+        })
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        // SAFETY: `attach`에서 붙인 주소이고 한 번만 뗀다.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.view.cast(),
+            });
+        }
+    }
+}
+
+/// 덩이를 쥐고 있는 동안. 쥔 순서와 거꾸로 놓는다: 뮤텍스 먼저, 문은 나중.
+pub struct Grip<'a> {
+    block: &'a Block,
+    _held: Held<'a>,
+    _gate: RwLockReadGuard<'static, ()>,
+}
+
+impl Grip<'_> {
+    fn check(&self, at: usize, length: usize) {
+        assert!(
+            at.checked_add(length)
+                .is_some_and(|end| end <= self.block.size),
+            "함께 보는 메모리의 범위를 벗어났다"
+        );
+    }
+
+    /// `at`부터 `buffer`를 채운다.
+    pub fn read(&self, at: usize, buffer: &mut [u8]) {
+        self.check(at, buffer.len());
+        // SAFETY: 범위를 방금 확인했다. 뮤텍스를 쥐고 있고, `buffer`는 이 프로세스의 것이라 겹치지 않는다.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.block.view.add(at),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+            );
+        }
+    }
+
+    /// `at`부터 `bytes`를 쓴다.
+    pub fn write(&self, at: usize, bytes: &[u8]) {
+        self.check(at, bytes.len());
+        // SAFETY: 위와 같다.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.block.view.add(at), bytes.len());
+        }
+    }
+}
+
+/// 여러 프로세스가 함께 올리는 수. 읽는 데 잠금도 시스템 호출도 들지 않는다.
+#[derive(Debug)]
+pub struct Counter(Block);
+
+impl Counter {
+    /// 그 이름의 수를 연다. 없으면 0이다. 쥐고 있는 프로세스가 하나도 없어지면 사라진다.
+    pub fn new(name: &str) -> io::Result<Self> {
+        Ok(Self(Block::create(name, size_of::<u64>())?.0))
+    }
+
+    fn value(&self) -> &std::sync::atomic::AtomicU64 {
+        // SAFETY: 덩이는 8바이트로 만들었고 쪽의 처음에서 시작하므로 정렬이 맞는다. `self`가 살아 있는 동안 붙어 있다. 이
+        // 덩이는 모든 프로세스가 이 원자 값으로만 만진다.
+        unsafe { std::sync::atomic::AtomicU64::from_ptr(self.0.view.cast()) }
+    }
+
+    pub fn get(&self) -> u64 {
+        self.value().load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn raise(&self) {
+        self.value()
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 이 값이 살아 있는 동안 그 이름이 "있는" 것이다. 프로세스가 어떻게 죽든 Windows가 거둔다.
+#[derive(Debug)]
+pub struct Presence(OwnedHandle);
+
+impl Presence {
+    /// 나타난다. 있는지 보는 쪽이 지키는 뮤텍스를 쥐고 불러야 한다.
+    pub fn new(name: &str) -> io::Result<Self> {
+        event(&path(name), true).map(Self)
+    }
+
+    /// 물려받은 핸들로.
+    pub fn adopt(handle: OwnedHandle) -> Self {
+        Self(handle)
+    }
+
+    pub fn handle(&self) -> BorrowedHandle<'_> {
+        self.0.as_handle()
+    }
+
+    /// 누가 있는가. 보는 동안 잠깐 핸들을 열므로, 뮤텍스를 쥐고 불러야 보는 쪽끼리 헷갈리지 않는다.
+    pub fn exists(name: &str) -> bool {
+        held(&path(name))
+    }
+}
+
+/// 기다리는 쪽 하나를 깨우는 종.
+#[derive(Debug)]
+pub struct Bell(OwnedHandle);
+
+impl Bell {
+    pub fn new(name: &str) -> io::Result<Self> {
+        event(&path(name), false).map(Self)
+    }
+
+    pub fn ring(&self) {
+        set(&self.0);
+    }
+
+    pub fn try_clone(&self) -> io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+
+    /// 종이 울리거나 `limit`이 지날 때까지 기다린다. 까닭 없이 깰 수 있다.
+    pub fn wait(&self, limit: Duration) {
+        // SAFETY: 살아 있는 이벤트 핸들이다.
+        unsafe {
+            WaitForSingleObject(
+                self.0.as_raw_handle(),
+                limit.as_millis().clamp(1, 1000) as u32,
+            );
+        }
+    }
+}
+
+/// 지금 (1970년부터, 나노초). 시계 눈금(1~16밀리초)마다만 달라지지만, 정확한 시각을 묻는 것보다 수십 배 싸다. 바이트가 오갈
+/// 때마다 적는 시각에 쓴다. Linux도 파일의 시각에는 눈금마다 가는 시계를 쓴다.
+pub fn coarse_now() -> u64 {
+    /// 1601년부터 1970년까지, 100나노초로.
+    const BEFORE: u64 = 116_444_736_000_000_000;
+    let mut time = windows_sys::Win32::Foundation::FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: `time`은 쓸 수 있는 지역 변수다.
+    unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut time);
+    }
+    let ticks = u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    ticks.saturating_sub(BEFORE) * 100
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(tag: &str) -> String {
+        format!("shared-test-{}-{tag}", std::process::id())
+    }
+
+    #[test]
+    fn a_block_is_one_memory_under_one_name() {
+        let name = name("block");
+        assert!(Block::existing(&name, 64).is_none());
+        let (one, fresh) = Block::create(&name, 64).unwrap();
+        assert!(fresh);
+        let (two, fresh) = Block::create(&name, 64).unwrap();
+        assert!(!fresh);
+        one.hold().unwrap().write(60, b"abcd");
+        let mut found = [0; 4];
+        two.hold().unwrap().read(60, &mut found);
+        assert_eq!(&found, b"abcd");
+        let section = one.section().try_clone_to_owned().unwrap();
+        drop((one, two));
+        let again = Block::adopt(&name, section, 64).unwrap();
+        again.hold().unwrap().read(60, &mut found);
+        assert_eq!(&found, b"abcd");
+        drop(again);
+        assert!(Block::existing(&name, 64).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "범위")]
+    fn nothing_outside_a_block_is_touched() {
+        let (block, _) = Block::create(&name("range"), 64).unwrap();
+        block.hold().unwrap().read(61, &mut [0; 4]);
+    }
+
+    #[test]
+    fn a_presence_ends_with_its_last_handle() {
+        let name = name("presence");
+        assert!(!Presence::exists(&name));
+        let one = Presence::new(&name).unwrap();
+        let two = Presence::adopt(one.handle().try_clone_to_owned().unwrap());
+        drop(one);
+        assert!(Presence::exists(&name));
+        drop(two);
+        assert!(!Presence::exists(&name));
+    }
+}

@@ -5,4 +5,5 @@ pub mod errno;
 pub mod layout;
 pub mod netlink;
 pub mod port;
+pub mod terminal;
 pub mod x86;

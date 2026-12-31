@@ -14,7 +14,7 @@ use zacosh_kernel::domain::exit_status;
 
 use super::kernel::{Kernel, Outcome};
 use crate::domain::errno::Errno;
-use crate::domain::port::{Children, Courier, Outside, Registers, Thread};
+use crate::domain::port::{ASKED, CONSOLE, Children, Courier, Outside, Registers, Thread};
 
 pub(crate) const SIGHUP: u32 = 1;
 pub(crate) const SIGINT: u32 = 2;
@@ -25,6 +25,7 @@ pub(crate) const SIGPIPE: u32 = 13;
 pub(crate) const SIGALRM: u32 = 14;
 pub(crate) const SIGCHLD: u32 = 17;
 pub(crate) const SIGWINCH: u32 = 28;
+const SIGCONT: u32 = 18;
 const SIGSTOP: u32 = 19;
 
 /// `sigaction`의 표시들.
@@ -141,12 +142,21 @@ struct Timer {
 pub(crate) struct Signals {
     /// 프로세스에게 온 신호들.
     raised: u64,
+    /// `signalfd`가 보는, 와 있는 신호들.
+    arrived: Arc<super::signalfd::Arrived>,
     infos: HashMap<u32, Info>,
     pub(crate) threads: HashMap<u32, ThreadSignals>,
     timers: Vec<Timer>,
     next_timer: i32,
     /// 그만둔 시스템 콜을 다시 하게 하는 코드 조각의 주소.
     restart: Option<u64>,
+}
+
+impl Signals {
+    /// `execve` 앞의 프로그램에 와 있던 신호들을 이어받는다.
+    pub(crate) fn inherit(&mut self, pending: u64) {
+        self.raised |= pending;
+    }
 }
 
 /// 스레드 하나를 깨우는 손잡이. 오래 기다리는 시스템 콜은 이것으로 기다리고, 신호가 오면 이것으로 깨운다.
@@ -280,7 +290,7 @@ impl Pump {
 
     /// 대리인이 받은 신호를 `target`에게 넘긴다. 그 프로세스가 신호를 받지 못하는 것(Windows 프로그램)이고
     /// 죽이는 신호였으면 끝낸다.
-    fn forward(&self, target: u32, signal: u32) {
+    pub(crate) fn forward(&self, target: u32, signal: u32) {
         let forwarders = self
             .forwarders
             .lock()
@@ -292,6 +302,14 @@ impl Pump {
         if courier.signal(target, signal) {
             return;
         }
+        if signal == 0 {
+            // 멈춰 있는 동안 온 신호를 보라는 알림인데 받을 이가 없다. 대신 꺼내 하나씩 전한다.
+            let pending = courier.take_pending(known_as);
+            for signal in (1..=64).filter(|signal| pending & bit(*signal) != 0) {
+                self.forward(target, signal);
+            }
+            return;
+        }
         // 받을 곳이 없다: 신호를 받지 못하는 프로그램(Windows 프로그램)이거나, 갓 떠서 아직 받을 채비를 못
         // 한 프로그램이다. 물려준 대로 무시하는 신호면 어느 쪽이든 버리는 것이 옳다. Windows 프로그램은
         // 스스로 무시하지 못하니 여기서 대신 무시하고, 갓 뜬 프로그램은 그 순간 무시하고 있다.
@@ -299,14 +317,15 @@ impl Pump {
         if number < 64 && ignored & (1u64 << number) != 0 {
             return;
         }
-        if signal & exit_status::TO_GROUP == 0 && signal & exit_status::JOINED_GROUP != 0 {
+        if signal & exit_status::TO_GROUP == 0 && signal & (exit_status::JOINED_GROUP | ASKED) != 0
+        {
             return;
         }
         // 받지 못하는 프로그램(Windows 프로그램)이다. 그룹에 보낸 신호도 이 프로그램이 받을 것이다.
         let signal = signal & !exit_status::TO_GROUP;
         if stops_by_default(signal) {
             // 작업 제어를 하는 쉘이 있을 때만 멈춘다. 없으면 다시 돌릴 이가 없다.
-            if signal == SIGSTOP || courier.foreground().is_some() {
+            if signal == SIGSTOP || courier.may_stop(known_as) {
                 courier.stop(target, known_as, signal);
                 let _ = courier.signal(parent, SIGCHLD);
             }
@@ -414,6 +433,11 @@ pub(crate) fn inbox(kernel: Weak<Mutex<Kernel>>, pump: Arc<Pump>) -> impl Fn(Out
 }
 
 impl Kernel {
+    /// 스레드 `thread`가 받을 수 있는, 와 있지만 아직 받지 않은 신호들.
+    pub(crate) fn waiting_signals(&mut self, thread: u32) -> u64 {
+        self.signals.raised | self.signals_of(thread).raised
+    }
+
     /// 이 프로세스는 이제 `child`의 대리인이다: 받는 신호를 그 프로세스에게 넘긴다.
     pub(crate) fn become_proxy(&mut self, child: u32) {
         *self
@@ -454,6 +478,23 @@ impl Kernel {
         );
     }
 
+    pub(crate) fn arrived(&self) -> Arc<super::signalfd::Arrived> {
+        Arc::clone(&self.signals.arrived)
+    }
+
+    /// 와 있는 신호가 달라졌다. `signalfd`를 기다리는 쪽이 본다.
+    fn show_pending(&self) {
+        let pending = self
+            .signals
+            .threads
+            .values()
+            .fold(self.signals.raised, |all, state| all | state.raised);
+        self.signals
+            .arrived
+            .pending
+            .store(pending, Ordering::SeqCst);
+    }
+
     pub(crate) fn forget_thread(&mut self, thread: u32) {
         self.signals.threads.remove(&thread);
         self.wakes.remove(&thread);
@@ -469,6 +510,16 @@ impl Kernel {
     pub(crate) fn raise(&mut self, signal: u32, info: Info, thread: Option<u32>) {
         if signal == 0 || signal > 64 {
             return;
+        }
+        // 다시 돌리는 신호와 멈추는 신호는 서로 와 있던 상대를 지운다.
+        let opposite = match signal {
+            SIGCONT => 0b1111 << (SIGSTOP - 1),
+            _ if stops_by_default(signal) => bit(SIGCONT),
+            _ => 0,
+        };
+        self.signals.raised &= !opposite;
+        for state in self.signals.threads.values_mut() {
+            state.raised &= !opposite;
         }
         let (handler, ..) = self.handler_of(signal);
         // SIGSTOP은 잡지도 무시하지도 못한다.
@@ -503,11 +554,13 @@ impl Kernel {
             None => self.signals.raised |= bit(signal),
         }
         self.signals.infos.insert(signal, info);
+        self.signals.arrived.count.fetch_add(1, Ordering::SeqCst);
+        self.show_pending();
         self.pump.notify();
     }
 
     /// 이 스레드가 지금 받을 수 있는 신호 하나를 꺼낸다. `among`에 든 것만 본다.
-    fn take(&mut self, thread: u32, among: u64) -> Option<(u32, Info)> {
+    pub(crate) fn take(&mut self, thread: u32, among: u64) -> Option<(u32, Info)> {
         let process = self.signals.raised;
         let state = self.signals_of(thread);
         let ready = (state.raised | process) & among;
@@ -520,6 +573,7 @@ impl Kernel {
         } else {
             self.signals.raised &= !bit(signal);
         }
+        self.show_pending();
         let info = self.signals.infos.get(&signal).copied().unwrap_or_default();
         Some((signal, info))
     }
@@ -529,10 +583,20 @@ impl Kernel {
     /// 터미널이 내는 멈춤(SIGTSTP, SIGTTIN, SIGTTOU)은 작업 제어를 하는 쉘이 있을 때만 듣는다. 없으면 다시
     /// 돌릴 이가 없다 (유닉스에서 고아가 된 프로세스 그룹이 멈추지 않는 것과 같다).
     fn stop(&mut self, signal: u32) {
-        if signal != SIGSTOP && self.courier.foreground().is_none() {
+        if signal != SIGSTOP && !self.courier.may_stop(self.process) {
             return;
         }
         self.courier.stop_self(self.known_as, signal, self.parent);
+        // 멈춘 동안 온 신호를 지금 받아야, 하던 일을 다시 하기 전에 그 신호가 먼저 듣는다.
+        self.receive_left();
+    }
+
+    /// 명부에 남겨진 신호들을 받는다: 멈춰 있거나 `execve`로 프로세스가 바뀌는 사이에 온 것이다.
+    pub(crate) fn receive_left(&mut self) {
+        let pending = self.courier.take_pending(self.process);
+        for signal in (1..=64).filter(|signal| pending & bit(*signal) != 0) {
+            self.raise(signal, Info::default(), None);
+        }
     }
 
     /// 신호 `signal`로 프로세스가 죽는다.
@@ -863,6 +927,7 @@ impl Kernel {
                 for state in self.signals.threads.values_mut() {
                     state.raised &= gone;
                 }
+                self.show_pending();
             }
         }
         if old != 0 {
@@ -1314,16 +1379,21 @@ impl Kernel {
         match event {
             Outside::Signal { signal, sender } => {
                 // 터미널이 낸 신호를 이 쉘의 작업(프로세스 그룹 `sender`)에 전해 달라는 부탁이다.
-                // 자식이 프로세스 그룹을 옮겼다는 알림이다.
+                // 자식이 프로세스 그룹을 옮겼다는 알림은 명부가 대신한다.
                 if signal & exit_status::TO_GROUP == 0 && signal & exit_status::JOINED_GROUP != 0 {
-                    if self.children.has(sender) {
-                        self.groups
-                            .insert(sender, signal & !exit_status::JOINED_GROUP);
-                    }
+                    return;
+                }
+                if signal & exit_status::TO_GROUP == 0 && signal & ASKED != 0 {
+                    self.tell_files(sender, signal & !ASKED);
                     return;
                 }
                 if signal & exit_status::TO_GROUP != 0 {
                     let _ = self.kill_group(sender, signal & !exit_status::TO_GROUP);
+                    return;
+                }
+                if signal == 0 {
+                    // 명부에 남겨진 신호가 있으면 받으라는 알림. 이미 꺼냈으면 아무 일도 없다.
+                    self.receive_left();
                     return;
                 }
                 if signal == SIGKILL {
@@ -1331,6 +1401,9 @@ impl Kernel {
                 }
                 self.raise(signal, Info::sent_by(sender), None);
             }
+            // Windows는 콘솔에 붙은 프로세스 모두에게 알린다. 콘솔이 제어 터미널이 아니면 이 프로세스의 일이 아니다.
+            Outside::Interrupt | Outside::Quit | Outside::Resize
+                if self.member().terminal != CONSOLE => {}
             Outside::Interrupt => self.raise(SIGINT, Info::sent_by(0), None),
             Outside::Quit => self.raise(SIGQUIT, Info::sent_by(0), None),
             Outside::HangUp => self.raise(SIGHUP, Info::sent_by(0), None),

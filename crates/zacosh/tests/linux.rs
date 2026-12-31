@@ -1029,3 +1029,118 @@ fn linux_programs_read_the_machine_from_proc() {
          sys: true Linux\n"
     );
 }
+
+/// 한 줄을 물어 읽는 손으로 짠 기계어: 첫 인자의 파일을 열어(`own`이면 표준 오류에서) 한 줄을 읽고 그대로 표준 출력에 쓴다.
+fn asking_program(own: bool) -> Vec<u8> {
+    let question = b"ask>";
+    let mut code: Vec<u8> = if own {
+        // mov r12d, 2
+        vec![0x41, 0xBC, 2, 0, 0, 0]
+    } else {
+        // r12d = open(argv[1], O_RDONLY)
+        vec![
+            0x48, 0x8B, 0x7C, 0x24, 0x10, 0x31, 0xF6, 0xB8, 2, 0, 0, 0, 0x0F, 0x05, 0x41, 0x89,
+            0xC4,
+        ]
+    };
+    // write(1, question, 길이)
+    code.extend_from_slice(&[0xBF, 1, 0, 0, 0, 0x48, 0x8D, 0x35, 0, 0, 0, 0]);
+    let after_lea = code.len();
+    code.extend_from_slice(&[0xBA, question.len() as u8, 0, 0, 0]);
+    code.extend_from_slice(&[0xB8, 1, 0, 0, 0, 0x0F, 0x05]);
+    // sub rsp, 256; eax = read(r12d, rsp, 100)
+    code.extend_from_slice(&[0x48, 0x81, 0xEC, 0, 1, 0, 0, 0x31, 0xC0, 0x44, 0x89, 0xE7]);
+    code.extend_from_slice(&[0x48, 0x89, 0xE6, 0xBA, 100, 0, 0, 0, 0x0F, 0x05]);
+    // write(1, rsp, eax); exit(0)
+    code.extend_from_slice(&[0x89, 0xC2, 0xBF, 1, 0, 0, 0, 0x48, 0x89, 0xE6]);
+    code.extend_from_slice(&[0xB8, 1, 0, 0, 0, 0x0F, 0x05]);
+    code.extend_from_slice(&[0x31, 0xFF, 0xB8, 60, 0, 0, 0, 0x0F, 0x05]);
+    let distance = (code.len() - after_lea) as u32;
+    code[after_lea - 4..after_lea].copy_from_slice(&distance.to_le_bytes());
+    code.extend_from_slice(question);
+    zacosh_linux::domain::elf::minimal(&code)
+}
+
+/// 쉘을 화면 없는 콘솔에서 돌린다. `keys`는 (화면에 이것이 나오면, 이것을 친다)들이다. 화면에 나온 글을 돌려준다.
+fn on_a_console(script: &str, folder: &Path, keys: &[(&str, &str)]) -> String {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    use zacosh_win32::{process::SpawnRequest, pty::Headless};
+
+    let application = Path::new(env!("CARGO_BIN_EXE_zacosh"));
+    let environment: Vec<(String, String)> = std::env::vars().collect();
+    let (child, mut console, mut screen) = Headless::spawn(
+        &SpawnRequest {
+            application,
+            command_line: &format!("zacosh -c \"{script}\""),
+            environment: &environment,
+            directory: folder,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            job: None,
+            new_process_group: false,
+            inherit: &[],
+            windowless: false,
+            breakaway: false,
+        },
+        (100, 30),
+    )
+    .unwrap();
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reader = {
+        let shown = std::sync::Arc::clone(&shown);
+        std::thread::spawn(move || {
+            let mut part = [0; 4096];
+            while let Ok(count @ 1..) = screen.read(&mut part) {
+                shown.lock().unwrap().extend_from_slice(&part[..count]);
+            }
+        })
+    };
+    let wait = |wanted: &str| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !text(&shown.lock().unwrap()).contains(wanted) {
+            assert!(
+                Instant::now() < until,
+                "{wanted:?} never came: {:?}",
+                text(&shown.lock().unwrap())
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    for (after, typed) in keys {
+        wait(after);
+        console.keys.write_all(typed.as_bytes()).unwrap();
+    }
+    wait("status=0");
+    child.wait().unwrap();
+    drop(console);
+    reader.join().unwrap();
+    text(&shown.lock().unwrap())
+}
+
+/// `ls | less`, `echo x | vi -`처럼 표준 입력이 파이프인 프로그램도 글쇠는 터미널에서 읽는다: `/dev/tty`, 표준 오류. 표준
+/// 입력이 터미널이면 `/dev/stdin`을 다시 연 것에서도 읽는다.
+#[test]
+fn programs_read_keys_from_the_terminal_while_their_input_is_a_pipe() {
+    let folder = scratch("terminal");
+    std::fs::write(folder.join("ask"), asking_program(false)).unwrap();
+    std::fs::write(folder.join("ask2"), asking_program(true)).unwrap();
+    for script in [
+        "echo piped | ./ask /dev/tty; echo status=$?",
+        "echo piped | ./ask2; echo status=$?",
+        "./ask /dev/stdin; echo status=$?",
+    ] {
+        let shown = on_a_console(script, &folder, &[("ask>", "typed\r")]);
+        // 콘솔이 보여 준 메아리와 프로그램이 되쓴 것.
+        assert_eq!(shown.matches("typed").count(), 2, "{script}: {shown:?}");
+        assert!(!shown.contains("piped\r"), "{script}: {shown:?}");
+    }
+    // Ctrl+D는 Enter 없이 입력을 끝낸다.
+    let shown = on_a_console(
+        "./ask /dev/stdin; echo status=$?",
+        &folder,
+        &[("ask>", "\x04")],
+    );
+    assert!(!shown.contains("^D"), "{shown:?}");
+}

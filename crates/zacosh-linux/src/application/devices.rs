@@ -163,6 +163,10 @@ impl File for Device {
         Ok(0)
     }
 
+    fn seek_extent(&mut self, _offset: i64, _hole: bool) -> Result<u64, Errno> {
+        Ok(0)
+    }
+
     fn read_at(&mut self, _offset: u64, buffer: &mut [u8]) -> Result<usize, Errno> {
         self.read(buffer)
     }

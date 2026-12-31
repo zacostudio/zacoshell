@@ -6,8 +6,13 @@
 //! 사용자의 프로세스만 읽고 쓴다.
 
 use std::fs;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::PathBuf;
 
+use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+
+use crate::fifo::{owned, wide};
 use crate::process;
 
 fn folder() -> Option<PathBuf> {
@@ -115,6 +120,64 @@ pub fn stop_tree(process_id: u32, signal: u8) {
 
 /// 이 프로세스가 띄운 것들을 멈추고 이 프로세스도 멈춘다. 다른 프로세스가 다시 돌리면 돌아온다.
 pub fn stop_self() {
+    stop_below();
+    suspend_self();
+}
+
+/// 스스로 멈추는 프로세스가 "아직 멈추라고 적혀 있는지 보고 멈추는" 동안 쥐는 문. 멈춰 있는 동안에도 쥐고 있고, 다시 돌면
+/// 놓는다. 깨우는 쪽은 적힌 것을 지운 다음 이 문이 열릴 때까지 깨우면 된다: 언제 멈추든 놓치지 않는다.
+struct Door(OwnedHandle);
+
+impl Door {
+    fn new(process_id: u32) -> Option<Self> {
+        let name = wide(&format!("Local\\zacosh-halt-{process_id}"));
+        // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다. 처음부터 쥐지는 않는다.
+        owned(unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) })
+            .ok()
+            .map(Self)
+    }
+
+    /// 길어야 `milliseconds` 동안 기다려 쥔다. 쥔 프로세스가 죽었으면 바로 쥐어진다.
+    fn hold(&self, milliseconds: u32) -> bool {
+        // SAFETY: 살아 있는 뮤텍스 핸들이다.
+        let outcome = unsafe { WaitForSingleObject(self.0.as_raw_handle(), milliseconds) };
+        matches!(outcome, WAIT_OBJECT_0 | WAIT_ABANDONED)
+    }
+
+    /// 쥔 스레드가 놓는다.
+    fn release(&self) {
+        // SAFETY: 살아 있는 뮤텍스 핸들이다. 쥐지 않은 스레드가 부르면 실패할 뿐이다.
+        unsafe { ReleaseMutex(self.0.as_raw_handle()) };
+    }
+}
+
+/// `known_as`가 아직 멈췄다고 적혀 있으면 이 프로세스를 멈춘다. [`mark_stopped`]와 [`stop_below`] 다음에 부른다. 그사이에
+/// 누가 다시 돌렸으면 멈추지 않고, 멈춰 둔 자손들을 다시 돌린다.
+pub fn halt(known_as: u32) {
+    let door = Door::new(known_as).filter(|door| door.hold(u32::MAX));
+    if stopped(known_as).is_some() {
+        suspend_self();
+    } else {
+        let own = process::own_id();
+        for id in process::tree(own).into_iter().rev() {
+            if id != own {
+                let _ = process::resume(id);
+            }
+        }
+    }
+    if let Some(door) = door {
+        door.release();
+    }
+}
+
+/// 이 프로세스를 멈춘다. 함께 보는 메모리를 쥔 채로 멈추지 않게 한다.
+pub fn suspend_self() {
+    let _still = crate::shared::still();
+    let _ = process::suspend(process::own_id());
+}
+
+/// 이 프로세스가 띄운 것들을 멈춘다.
+pub fn stop_below() {
     let own = process::own_id();
     let mut stopped: Vec<u32> = Vec::new();
     for _ in 0..8 {
@@ -130,7 +193,6 @@ pub fn stop_self() {
             stopped.push(id);
         }
     }
-    let _ = process::suspend(own);
 }
 
 /// [`stop_tree`]나 스스로 멈춘 프로세스를 다시 돌린다.
@@ -143,14 +205,21 @@ pub fn continue_tree(process_id: u32) {
     release(process_id);
     clear_stopped(process_id);
     process::resume_tree(process_id);
-    // 스스로 멈추는 프로세스는 멈췄다고 적은 뒤에야 멈춘다. 그 사이에 깨우면 깨운 것이 헛일이 되고
-    // 프로세스는 영영 멈춘다. 잠깐 지켜보며 다시 깨운다. 그사이 누가 다시 멈추라고 했으면 그만둔다.
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    // 스스로 멈추는 프로세스는 멈췄다고 적은 뒤에야 멈춘다. 그 사이에 깨우면 깨운 것이 헛일이 되고 프로세스는 영영
+    // 멈춘다. 문이 열릴 때까지 다시 깨운다. 문이 열렸으면 다시 돌고 있거나, 아직 멈추지 않았고 지운 것을 보게 된다.
+    // 그사이 누가 다시 멈추라고 했으면 그만둔다.
+    let door = Door::new(process_id);
+    for _ in 0..500 {
+        if door.as_ref().is_none_or(|door| door.hold(10)) {
+            break;
+        }
         if stopped(process_id).is_some() {
             return;
         }
         process::resume_tree(process_id);
+    }
+    if let Some(door) = door {
+        door.release();
     }
 }
 

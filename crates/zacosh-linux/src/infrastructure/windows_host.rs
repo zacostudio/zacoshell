@@ -690,6 +690,26 @@ fn translate_input(chunk: &mut Vec<u8>, flags: u32) {
     *chunk = out;
 }
 
+/// Windows의 시간대를 담은 시간대 파일 (`/etc/localtime`의 내용).
+fn local_zone_file() -> Vec<u8> {
+    use zacosh_kernel::domain::calendar::{ZoneTurn, posix_zone, zone_file};
+    let rules = zacosh_win32::time::zone_rules();
+    let turn = |turn: zacosh_win32::time::Turn| ZoneTurn {
+        month: turn.month,
+        week: turn.week,
+        weekday: turn.weekday,
+        seconds: turn.seconds,
+    };
+    let turns = rules.turns.map(|(start, end)| (turn(start), turn(end)));
+    let text = posix_zone(
+        &rules.name,
+        rules.standard_offset,
+        rules.daylight_offset,
+        turns,
+    );
+    zone_file(&text, rules.standard_offset)
+}
+
 /// 물려받은 표준 입출력(0, 1, 2)이나 이 프로세스의 터미널 자체(`/dev/tty`, [`CONTROLLING`]).
 struct Standard {
     number: u32,
@@ -1232,16 +1252,16 @@ impl Host for WindowsHost {
         }
         // 이름 풀이 설정: 가상 루트에 파일이 없으면 Windows의 설정으로 만든 것을 보여 준다.
         if !options.write && fs::symlink_metadata(&native).is_err() {
-            let text = match path {
-                "/etc/resolv.conf" => Some(super::sockets::resolver()),
-                "/etc/hosts" => Some(String::from("127.0.0.1 localhost\n::1 localhost\n")),
+            let bytes = match path {
+                "/etc/resolv.conf" => Some(super::sockets::resolver().into_bytes()),
+                "/etc/hosts" => Some(b"127.0.0.1 localhost\n::1 localhost\n".to_vec()),
+                // 시간대: Windows의 시간대를 시간대 파일로 보여 준다. 없으면 Linux 프로그램은 시각을
+                // UTC로 보여 준다 (`tar tv`, `python3`, `git log`).
+                "/etc/localtime" => Some(local_zone_file()),
                 _ => None,
             };
-            if let Some(text) = text {
-                return Ok(Box::new(Made {
-                    bytes: text.into_bytes(),
-                    at: 0,
-                }));
+            if let Some(bytes) = bytes {
+                return Ok(Box::new(Made { bytes, at: 0 }));
             }
         }
         match fs::metadata(&native) {

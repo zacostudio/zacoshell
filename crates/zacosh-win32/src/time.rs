@@ -87,6 +87,62 @@ pub fn local_zone(epoch_seconds: i64) -> Option<LocalZone> {
     })
 }
 
+/// 일광 절약 시간이 바뀌는 때: 해마다 `month`월의 `week`번째(5는 마지막) `weekday`요일(0은 일요일) `seconds`초.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Turn {
+    pub month: u16,
+    pub week: u16,
+    pub weekday: u16,
+    /// 그날 자정에서 흐른 초 (현지 시각).
+    pub seconds: u32,
+}
+
+/// 이 컴퓨터의 시간대가 따르는 규칙.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneRules {
+    /// Windows의 시간대 이름 (`Korea Standard Time`). 표시 언어와 상관없이 영어다.
+    pub name: String,
+    /// 표준 시간일 때 현지 시각에서 UTC를 뺀 초.
+    pub standard_offset: i32,
+    /// 일광 절약 시간일 때의 같은 값.
+    pub daylight_offset: i32,
+    /// 일광 절약 시간이 시작하는 때와 끝나는 때. 쓰지 않는 시간대이거나 해마다 정해진 날짜로 적힌 것이면
+    /// `None`이다.
+    pub turns: Option<(Turn, Turn)>,
+}
+
+/// 이 컴퓨터의 시간대 규칙.
+pub fn zone_rules() -> ZoneRules {
+    // SAFETY: DYNAMIC_TIME_ZONE_INFORMATION은 정수와 정수 배열로만 이루어져 0으로 채운 값이 유효하다.
+    let mut information: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `information`은 이 호출 동안 살아 있는 쓰기 가능한 구조체다.
+    unsafe { GetDynamicTimeZoneInformation(&mut information) };
+    let raw = &information.TimeZoneKeyName;
+    let length = raw.iter().position(|unit| *unit == 0).unwrap_or(raw.len());
+    let turn = |date: &SYSTEMTIME| {
+        // 해가 적혀 있으면 그해에만 맞는 날짜다. 달이 0이면 일광 절약 시간이 없다.
+        (date.wYear == 0 && (1..=12).contains(&date.wMonth) && (1..=5).contains(&date.wDay)).then(
+            || Turn {
+                month: date.wMonth,
+                week: date.wDay,
+                weekday: date.wDayOfWeek % 7,
+                seconds: u32::from(date.wHour) * 3600
+                    + u32::from(date.wMinute) * 60
+                    + u32::from(date.wSecond),
+            },
+        )
+    };
+    let turns = (information.DynamicDaylightTimeDisabled == 0)
+        .then(|| turn(&information.DaylightDate).zip(turn(&information.StandardDate)))
+        .flatten();
+    ZoneRules {
+        name: String::from_utf16_lossy(&raw[..length]),
+        standard_offset: -(information.Bias + information.StandardBias) * 60,
+        daylight_offset: -(information.Bias + information.DaylightBias) * 60,
+        turns,
+    }
+}
+
 /// 컴퓨터가 켜진 뒤로 흐른 밀리초. 10~16밀리초씩 나아가는 거친 시계지만 읽는 값이 거의 들지 않는다.
 /// 잠깐 기억해 둔 것이 낡았는지 볼 때 쓴다.
 pub fn uptime() -> u64 {

@@ -339,9 +339,167 @@ pub fn zone_abbreviation(name: &str, offset_seconds: i32) -> String {
     }
 }
 
+/// 일광 절약 시간이 바뀌는 때 (`M달.주.요일/시각`의 재료). 주 5는 그달의 마지막 주다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZoneTurn {
+    pub month: u16,
+    pub week: u16,
+    pub weekday: u16,
+    pub seconds: u32,
+}
+
+/// POSIX의 `TZ` 글 (`KST-9`, `PST8PDT,M3.2.0,M11.1.0`). `name`은 Windows의 시간대 이름이다.
+///
+/// 부호가 거꾸로다: UTC보다 9시간 빠른 곳이 `-9`다.
+pub fn posix_zone(
+    name: &str,
+    standard_offset: i32,
+    daylight_offset: i32,
+    turns: Option<(ZoneTurn, ZoneTurn)>,
+) -> String {
+    // 글자 셋 이상의 영문 약어가 아니면 꺾쇠로 싼다 (`<+0530>`).
+    let label = |name: &str, offset: i32| {
+        // 이름이 이미 약어다 (`UTC`).
+        if (3..=6).contains(&name.len()) && name.chars().all(|c| c.is_ascii_uppercase()) {
+            return name.to_string();
+        }
+        let short = zone_abbreviation(name, offset);
+        if short.len() >= 3 && short.chars().all(|c| c.is_ascii_alphabetic()) {
+            short
+        } else if short.chars().all(|c| c.is_ascii_alphabetic()) {
+            format!("<{}>", zone_abbreviation("", offset))
+        } else {
+            format!("<{short}>")
+        }
+    };
+    let clock = |seconds: i64| {
+        let (sign, seconds) = (if seconds < 0 { "-" } else { "" }, seconds.abs());
+        let (hours, minutes, rest) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+        match (minutes, rest) {
+            (0, 0) => format!("{sign}{hours}"),
+            (_, 0) => format!("{sign}{hours}:{minutes:02}"),
+            _ => format!("{sign}{hours}:{minutes:02}:{rest:02}"),
+        }
+    };
+    let mut text = format!(
+        "{}{}",
+        label(name, standard_offset),
+        clock(-i64::from(standard_offset))
+    );
+    if let Some((start, end)) = turns
+        && daylight_offset != standard_offset
+    {
+        let when = |turn: ZoneTurn| {
+            format!(
+                ",M{}.{}.{}/{}",
+                turn.month,
+                turn.week,
+                turn.weekday,
+                clock(i64::from(turn.seconds))
+            )
+        };
+        text.push_str(&label(
+            &name.replace("Standard", "Daylight"),
+            daylight_offset,
+        ));
+        text.push_str(&clock(-i64::from(daylight_offset)));
+        text.push_str(&when(start));
+        text.push_str(&when(end));
+    }
+    text
+}
+
+/// 시간대 파일(`/etc/localtime`, TZif 2판)의 내용. 규칙은 끝에 붙는 `TZ` 글(`posix`)에 있다.
+///
+/// 바뀌는 때를 아주 먼 옛날에 하나 적어 둔다. glibc는 마지막으로 바뀐 때보다 뒤의 시각에만 끝의 글을 쓰고,
+/// 바뀌는 때가 하나도 없으면 그 글을 보지 않는다.
+pub fn zone_file(posix: &str, standard_offset: i32) -> Vec<u8> {
+    // 끝의 글에서 표준 시간의 약어를 꺼낸다 (`<+09>-9` → `+09`, `KST-9` → `KST`).
+    let short: String = match posix.strip_prefix('<') {
+        Some(rest) => rest.chars().take_while(|c| *c != '>').collect(),
+        None => posix
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect(),
+    };
+    let block = |wide: bool| {
+        let mut bytes = Vec::new();
+        bytes.extend(b"TZif2");
+        bytes.extend([0u8; 15]);
+        // 개수: UTC 표시, 표준 표시, 윤초, 바뀌는 때, 종류, 약어 글자.
+        for count in [0u32, 0, 0, 1, 1, short.len() as u32 + 1] {
+            bytes.extend(count.to_be_bytes());
+        }
+        if wide {
+            bytes.extend((-(1i64 << 59)).to_be_bytes());
+        } else {
+            bytes.extend(i32::MIN.to_be_bytes());
+        }
+        bytes.push(0);
+        bytes.extend(standard_offset.to_be_bytes());
+        bytes.extend([0u8, 0]);
+        bytes.extend(short.as_bytes());
+        bytes.push(0);
+        bytes
+    };
+    let mut bytes = block(false);
+    bytes.extend(block(true));
+    bytes.push(b'\n');
+    bytes.extend(posix.as_bytes());
+    bytes.push(b'\n');
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zone_becomes_a_posix_text_and_a_zone_file() {
+        assert_eq!(
+            posix_zone("Korea Standard Time", 32_400, 32_400, None),
+            "KST-9"
+        );
+        assert_eq!(posix_zone("UTC", 0, 0, None), "UTC0");
+        assert_eq!(
+            posix_zone("India Standard Time", 19_800, 19_800, None),
+            "IST-5:30"
+        );
+        let (start, end) = (
+            ZoneTurn {
+                month: 3,
+                week: 2,
+                weekday: 0,
+                seconds: 7200,
+            },
+            ZoneTurn {
+                month: 11,
+                week: 1,
+                weekday: 0,
+                seconds: 7200,
+            },
+        );
+        assert_eq!(
+            posix_zone(
+                "Pacific Standard Time",
+                -28_800,
+                -25_200,
+                Some((start, end))
+            ),
+            "PST8PDT7,M3.2.0/2,M11.1.0/2"
+        );
+        // 약어로 줄일 수 없는 이름은 시차를 꺾쇠에 넣는다.
+        assert_eq!(
+            posix_zone("대한민국 표준시", 32_400, 32_400, None),
+            "<+09>-9"
+        );
+        let file = zone_file("KST-9", 32_400);
+        assert!(file.starts_with(b"TZif2"));
+        assert!(file.ends_with(b"\nKST-9\n"));
+        // 머리 44바이트, 바뀌는 때 4 + 종류 번호 1 + 종류 6 + 약어 4.
+        assert_eq!(&file[44 + 5..44 + 9], &32_400i32.to_be_bytes());
+        assert_eq!(file.len(), (44 + 15) + (44 + 19) + 7);
+    }
 
     fn utc(epoch: i64) -> DateTime {
         DateTime::new(

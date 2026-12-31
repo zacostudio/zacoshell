@@ -15,6 +15,7 @@ pub(crate) mod cp;
 pub(crate) mod cut;
 pub(crate) mod date;
 pub(crate) mod df;
+mod df_table;
 pub(crate) mod diff;
 pub(crate) mod dirname;
 pub(crate) mod dnf;

@@ -367,7 +367,7 @@ cd /usr/bin && echo inst* && ls /usr/bin/inst* /bin/c[a]t*; which installed; ins
              ls: cannot open directory '/root': Permission denied\n\
              /home/me/.bash_profile:2\n/home/me/.profile:2\n /etc/fstab\n: / ntfs defaults 0 0\n\
              {}\n{}\n/home/me\n\
-             /dev\nstarted\nconsole fd full null ptmx random stderr stdin stdout tty urandom zero \n\
+             /dev\nstarted\nconsole fd full null ptmx pts random shm stderr stdin stdout tty urandom zero \n\
              installed\n/bin/cat.exe\n/usr/bin/installed\n/usr/bin/installed\nran\n",
             windows(&profile),
             windows(&temp),
@@ -740,6 +740,49 @@ done; echo $(cat log)"#;
 }
 
 #[test]
+fn mounts_and_links_into_dev_are_seen_as_linux_programs_see_them() {
+    let base = home_directory("mounts");
+    let root = base.join("root");
+    for name in ["etc", "var", "usr/bin", "dev", "proc", "sys"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    // 장치와 `/proc`으로 가는 링크를 거친 이름도 거기의 것이다. 크기는 컴퓨터마다 달라서 보지 않는다.
+    let script = r#"df --output=fstype,target / /dev /proc /dev/shm; df --output=source,target | sed 1d; df -a --output=target | head -n 7 | tail -n 6
+df --output=itotal,ipcent /dev; df -l --output=target; df -x ext4 -x tmpfs -T | cut -c1-24; df -t none; echo $?
+for p in / /dev/null /proc/version /sys; do stat -f -c '%n %T %t %c' $p; done; find / /dev /proc /sys -maxdepth 0 -printf '%p %F\n'; find /dev /etc -maxdepth 0 -fstype devtmpfs
+ln -s /dev d; ln -s d dd; ln -s /proc p; ln -s /dev/null n
+echo gone > dd/null; echo gone > n; echo $?; [ -c dd/null ] && [ -c n ] && [ -L n ] && [ -r p/version ] && echo device; read -r word rest < p/version; echo $word
+stat -c '%n %F %U %t %T' dd/zero n d; stat -L -c %F n; head -c 2 d/zero | wc -c; ls d/null; ls p/self/fd/ | head -n 1; df --output=target d/shm
+cp p/sys/kernel/ostype kind; cat kind; cp d/null empty; wc -c < empty; mv n m; readlink=$(ls -l m); echo ${readlink##* }; mv d/null here 2>&1; rm -f d/null 2>&1; [ -c /dev/null ] && echo kept
+mkdir /proc/x /proc/self 2>&1; echo $(ls)
+"#;
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args(["-c", &format!("mkdir made-here; cd made-here\n{script}")])
+        .env("ZACOSH_ROOT", &root)
+        .env_remove("ZACOSH_EUID")
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    assert_eq!(text(&output.stderr), "df: no file systems processed\n");
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "Type     Mounted on\next4     /\ndevtmpfs /dev\nproc     /proc\ntmpfs    /dev/shm\n\
+         C:             /\ndevtmpfs       /dev\ntmpfs          /dev/shm\n/\n/proc\n/sys\n/dev\n\
+         /dev/pts\n/dev/shm\n  Inodes IUse%\n16777216   50%\nMounted on\n/dev\n/dev/shm\n\
+         Filesystem     Type     \ndevtmpfs       devtmpfs \n1\n/ ext2/ext3 ef53 16777216\n\
+         /dev/null tmpfs 1021994 16777216\n/proc/version proc 9fa0 0\n/sys sysfs 62656572 0\n\
+         / ext4\n/dev devtmpfs\n/proc proc\n/sys sysfs\n/dev\n0\ndevice\nLinux\n\
+         dd/zero character special file root 1 5\nn symbolic link zacostudio 0 0\n\
+         d symbolic link zacostudio 0 0\ncharacter special file\n2\nd/null\n0\nMounted on\n\
+         /dev/shm\nLinux\n0\n/dev/null\nmv: cannot move 'd/null' to 'here': Permission denied\n\
+         rm: cannot remove 'd/null': Permission denied\nkept\n\
+         mkdir: cannot create directory '/proc/x': No such file or directory\n\
+         mkdir: cannot create directory '/proc/self': File exists\nd dd empty kind m p\n"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn named_pipes_are_made_and_shown_as_pipes() {
     let base = home_directory("fifo");
     let root = base.join("root");
@@ -805,7 +848,7 @@ cd /proc && pwd && cmd /c "echo started" && cd /sys/class/net/lo && cat operstat
     assert_eq!(
         text(&output.stderr),
         "zacosh: line 9: /proc/meminfo: Permission denied\n\
-         mkdir: cannot create directory '/proc/made': Permission denied\n\
+         mkdir: cannot create directory '/proc/made': No such file or directory\n\
          rm: cannot remove '/proc/meminfo': Permission denied\n\
          cat: /proc/none: No such file or directory\n\
          cat: /proc/self: Is a directory\n"

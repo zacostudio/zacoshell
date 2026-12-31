@@ -296,11 +296,15 @@ impl World<'_> {
 
     /// 파일의 소유자와 권한. 링크면 가리키는 것을 본다. 없으면 `None`이다.
     pub fn facts(&self, path: &str) -> Option<Facts> {
+        let there = links::beyond(path, true);
+        let path = there.as_deref().unwrap_or(path);
         self.look(&links::followed(path).ok()?, true)
     }
 
     /// 링크 자신의 소유자와 권한.
     pub fn link_facts(&self, path: &str) -> Option<Facts> {
+        let there = links::beyond(path, false);
+        let path = there.as_deref().unwrap_or(path);
         if let Some(link) = links::entry(path) {
             // 예전에 적은 링크에는 주인이 없다. `root`의 것으로 본다.
             let (user, group) = links::owner_of(&link.path)

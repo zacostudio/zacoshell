@@ -147,7 +147,6 @@ The regular expression engine is written from scratch. It knows basic regular ex
 | `grep` | Extent of subexpressions (unrelated to `-o`; for use by `sed` and `awk`) | POSIX rules (subexpressions are longest too) | The whole match is longest, subexpressions follow backtracking order (Perl style). They differ only in rare cases |
 | `find` | `-perm`, `-printf %m %M` | Unix permissions | The same approximation as `ls -l` (no write if read-only, execute for an executable extension) |
 | `find` | `-executable` | Execute permission | A directory or an extension in `PATHEXT` |
-| `find` | `-fstype` | Looks at the mounted file systems | Every file is on `ntfs` |
 | `find` | `-newerBX`, `-newerXB`, `-printf %B` (birth time) | 4.8 cannot read it: `This system does not provide a way to find the birth time of a file.` | Works, with the creation time Windows keeps |
 | `find` | `-D` | Prints diagnostics | The same. For a builtin or a bundled tool, and for a command that does not exist, the process number of `-D exec` is that of `find` itself or of the shell |
 | `find` | `,` in an expression, when the optimiser changes the order (`find -size +4 , -type f`) | 4.8 may swap the two sides and then use the result of the wrong one | The sides stay in place; the result is that of the last one, as the manual says |
@@ -255,11 +254,10 @@ Windows has no Unix permissions or owners, so the following values are made up o
 | Device (`%d`, `%D`) | Device number | A number made from the drive letter (`C:` is `802`) | |
 | `Birth` time | Shown if the file system gives it | The creation time is always shown | |
 | `IO Block` (`%o`) | The value of the file system | 4096 | |
-| `stat -f` | File system type and inode counts | Type `ntfs`, block size 4096, inode count 0 | |
+| `stat -f` | File system type and inode counts | A Windows volume is `ext2/ext3`, `/dev` is `tmpfs`, `/proc` is `proc`; Linux programs see the same. The inode counts are made up | Windows does not tell how many files fit |
 | Size in `du`, `ls -s`, `%b` | Blocks the file system gives | The file size rounded up to 4096 bytes, as Linux file systems and Linux programs here count it; a directory is 4096 bytes and a link 0. A sparse file counts only what it takes | |
-| File systems in `df` | The mounted devices | One per drive (`C:` → `/c`) and the shell's root folder (`/`) | `/` shows the size of the drive that folder is on |
-| `df -i` | Inode counts | All `-` | |
-| `df --output` | Selects the columns | Absent | |
+| File systems in `df` | The mounted devices | The table in `/proc/self/mountinfo`, as Linux programs see it. A drive is named `C:` and is listed once, at `/`; `df -a` shows its other places (`/tmp`, `/c`). `df C:` works too | `df` treats a name with `:` as another computer's, so `df -l` leaves the drives out |
+| `df -i` | Inode counts | The same made-up numbers as `stat -f` | |
 
 ### diff
 

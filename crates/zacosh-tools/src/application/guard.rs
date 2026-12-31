@@ -114,10 +114,6 @@ impl Files for Guarded<'_> {
         self.inner.space(path)
     }
 
-    fn volumes(&self) -> Vec<String> {
-        self.inner.volumes()
-    }
-
     fn is_placeholder(&self, path: &str) -> bool {
         self.inner.is_placeholder(path)
     }
@@ -145,15 +141,16 @@ impl Files for Guarded<'_> {
 
     fn create_directory(&self, path: &str) -> io::Result<()> {
         // 이미 있는 것을 또 만들려 하면 권한보다 `File exists`가 먼저다.
-        let existed = self.exists(path);
-        if !existed {
-            self.reach(path)?;
+        if self.exists(path) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        self.reach(path)?;
+        // `/proc`에는 만드는 길이 아예 없어서 권한보다 그것이 먼저다.
+        if !path.starts_with("/proc/") {
             self.change_entry(path)?;
         }
         self.inner.create_directory(path)?;
-        if !existed {
-            self.stamp(path, 0o777, true);
-        }
+        self.stamp(path, 0o777, true);
         Ok(())
     }
 

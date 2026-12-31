@@ -77,6 +77,14 @@ pub fn at(path: &str) -> Option<&'static Device> {
     DEVICES.iter().find(|device| device.path == path)
 }
 
+/// [`at`]과 같되, 링크를 거쳐 이르는 이름(`/dev`로 가는 `d`의 `d/null`)도 안다.
+pub fn reached(path: &str) -> Option<&'static Device> {
+    match super::links::beyond(path, true) {
+        Some(there) => at(&there),
+        None => at(path),
+    }
+}
+
 /// `/dev` 바로 아래에 있는 장치들의 이름.
 pub fn names() -> impl Iterator<Item = &'static str> {
     DEVICES

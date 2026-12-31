@@ -6,12 +6,12 @@ use std::time::SystemTime;
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::calendar::DateTime;
 use zacosh_kernel::domain::io_text::describe;
-use zacosh_kernel::domain::mounts::filesystem;
+use zacosh_kernel::domain::mounts::{self, Room, filesystem};
 
 use super::unix;
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
-use crate::domain::port::{BLOCK, Clock, Kind, Metadata, Space};
+use crate::domain::port::{BLOCK, Clock, Kind, Metadata};
 
 pub(crate) const TOOL: Tool = Tool {
     name: "stat",
@@ -455,21 +455,33 @@ impl FileFacts<'_> {
     }
 }
 
-/// 파일 시스템에 대해 형식의 글자가 뜻하는 값. 블록은 4096바이트로 센다.
-fn system_value(name: &str, space: &Space, letter: char) -> Value {
-    const BLOCK: u64 = 4096;
+/// 파일 시스템의 종류를 나타내는 수에 GNU의 `stat`이 붙이는 이름.
+fn system_name(magic: u64) -> String {
+    match magic {
+        0xEF53 => "ext2/ext3",
+        0x9fa0 => "proc",
+        0x6265_6572 => "sysfs",
+        0x1cd1 => "devpts",
+        0x0102_1994 => "tmpfs",
+        _ => return format!("UNKNOWN (0x{magic:x})"),
+    }
+    .to_string()
+}
+
+/// 파일 시스템에 대해 형식의 글자가 뜻하는 값.
+fn system_value(name: &str, magic: u64, room: &Room, letter: char) -> Value {
     match letter {
-        'a' => Value::Number(i128::from(space.available / BLOCK)),
-        'b' => Value::Number(i128::from(space.total / BLOCK)),
-        'c' | 'd' => Value::Number(0),
-        'f' => Value::Number(i128::from(space.free / BLOCK)),
+        'a' => Value::Number(i128::from(room.available)),
+        'b' => Value::Number(i128::from(room.blocks)),
+        'c' => Value::Number(i128::from(room.files)),
+        'd' => Value::Number(i128::from(room.free_files)),
+        'f' => Value::Number(i128::from(room.free)),
         'i' => Value::Hex(0),
         'l' => Value::Number(255),
         'n' => Value::Text(name.to_string()),
-        's' | 'S' => Value::Number(i128::from(BLOCK)),
-        // NTFS. Linux가 이 파일 시스템에 붙이는 번호와 이름이다.
-        't' => Value::Hex(0x5346_544e),
-        'T' => Value::Text("ntfs".to_string()),
+        's' | 'S' => Value::Number(i128::from(mounts::BLOCK)),
+        't' => Value::Hex(magic),
+        'T' => Value::Text(system_name(magic)),
         _ => Value::Unknown,
     }
 }
@@ -527,10 +539,11 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         context.check()?;
         let path = context.resolve(name);
         if system {
-            match context.files.space(&path) {
-                Ok(space) => {
+            match unix::room(context, name) {
+                Ok(room) => {
+                    let magic = mounts::magic(&unix::whole(context, name));
                     let text = fill(&format, escapes, &|letter| {
-                        system_value(name, &space, letter)
+                        system_value(name, magic, &room, letter)
                     });
                     if !print(context, end, text)? {
                         return Ok(FAILURE);

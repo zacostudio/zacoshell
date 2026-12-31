@@ -1,5 +1,6 @@
 //! `Files` 포트의 Windows 구현. 표준 라이브러리의 파일 API를 쓴다.
 
+use std::borrow::Cow;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -273,23 +274,26 @@ fn standard_number(path: &str) -> Option<u32> {
     (number < 3).then_some(number)
 }
 
-/// 도구가 준 경로를 이 파일 시스템이 아는 이름으로: `/dev/stdin` 같은 것은 `/proc/self/fd` 안의 이름이다.
-fn known(path: &str) -> std::borrow::Cow<'_, str> {
-    use std::borrow::Cow;
+/// 도구가 준 경로를 이 파일 시스템이 아는 이름으로: `/dev/stdin` 같은 것은 `/proc/self/fd` 안의 이름이고, `/dev`로 가는
+/// 링크를 거친 것은 `/dev` 안의 이름이다.
+fn known(path: &str) -> Cow<'_, str> {
+    named(path, true)
+}
+
+/// [`known`]과 같되 `follow`가 아니면 링크 자체의 이름은 그대로 둔다.
+fn named(path: &str, follow: bool) -> Cow<'_, str> {
+    if let Some(there) = links::beyond(path, follow) {
+        return named(&there, follow).into_owned().into();
+    }
+    if !follow && links::is_made(path) {
+        return path.into();
+    }
     match devices::plain(path) {
         Cow::Borrowed(path) => zacosh_kernel::domain::procfs::aliased(path),
         Cow::Owned(path) => zacosh_kernel::domain::procfs::aliased(&path)
             .into_owned()
             .into(),
     }
-}
-
-/// [`known`]과 같되 `follow`가 아니면 링크 자체의 이름은 그대로 둔다.
-fn named(path: &str, follow: bool) -> std::borrow::Cow<'_, str> {
-    if !follow && links::is_made(path) {
-        return path.into();
-    }
-    known(path)
 }
 
 /// 만들어 보여 주는 것(`/proc`, `/sys`)의 정보. 고칠 수 없고, 크기는 0으로 보인다. 시각은 컴퓨터를 켠 때다.
@@ -401,6 +405,7 @@ impl Files for Win32Files {
     }
 
     fn open(&self, path: &str) -> io::Result<Box<dyn Read>> {
+        let path = &*known(path);
         if crate::domain::path::is_endless_device(path) {
             return Ok(Box::new(Endless {
                 random: devices::is_random(path),
@@ -417,7 +422,6 @@ impl Files for Win32Files {
         if path == "/dev/tty" || path == "/dev/pts/0" {
             return Ok(Box::new(File::open("CONIN$")?));
         }
-        let path = &*known(path);
         let outside;
         let path = match made(path) {
             Some(found) => match found? {
@@ -440,13 +444,6 @@ impl Files for Win32Files {
             }
             Err(error) => Err(error),
         }
-    }
-
-    fn volumes(&self) -> Vec<String> {
-        zacosh_win32::io::logical_drives()
-            .into_iter()
-            .map(|drive| vpath::mounts().to_virtual(&format!("{drive}:/")))
-            .collect()
     }
 
     fn space(&self, path: &str) -> io::Result<Space> {
@@ -588,6 +585,8 @@ impl Files for Win32Files {
     }
 
     fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write>> {
+        // 없을 때만 만드는 것은 링크를 따라가지 않는다.
+        let path = &*named(path, how != Create::New);
         if crate::domain::path::is_endless_device(path) {
             if path == devices::FULL {
                 return Ok(Box::new(Full));
@@ -607,7 +606,6 @@ impl Files for Win32Files {
         if path == "/dev/tty" || path == "/dev/pts/0" {
             return Ok(Box::new(OpenOptions::new().write(true).open("CONOUT$")?));
         }
-        let path = &*known(path);
         if zacosh_kernel::domain::procfs::covers(path) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -712,8 +710,14 @@ impl Files for Win32Files {
     }
 
     fn create_directory(&self, path: &str) -> io::Result<()> {
+        let path = &*named(path, false);
         if zacosh_kernel::domain::procfs::covers(path) {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            // Linux의 `/proc`에는 만드는 길이 아예 없어서 이렇게 알린다.
+            return Err(if path.starts_with("/proc") {
+                io::ErrorKind::NotFound.into()
+            } else {
+                io::ErrorKind::PermissionDenied.into()
+            });
         }
         if links::entry(path).is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -767,6 +771,7 @@ impl Files for Win32Files {
     }
 
     fn remove_file(&self, path: &str) -> io::Result<()> {
+        let path = &*named(path, false);
         if zacosh_kernel::domain::procfs::covers(path) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -787,6 +792,7 @@ impl Files for Win32Files {
     }
 
     fn remove_directory(&self, path: &str) -> io::Result<()> {
+        let path = &*named(path, false);
         if zacosh_kernel::domain::procfs::covers(path) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -814,6 +820,7 @@ impl Files for Win32Files {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let (from, to) = (&*named(from, false), &*named(to, false));
         if zacosh_kernel::domain::procfs::covers(from) || zacosh_kernel::domain::procfs::covers(to)
         {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -822,15 +829,20 @@ impl Files for Win32Files {
     }
 
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
-        // 장치는 Windows가 베끼지 못한다. 읽어서 옮긴다 (`cp /dev/null 파일`).
-        if devices::at(&known(from)).is_some() || devices::at(&known(to)).is_some() {
-            let mut source = self.open(&known(from))?;
-            let mut target = self.create(&known(to), Create::Truncate)?;
+        // 장치와 만들어 보여 주는 파일은 Windows가 베끼지 못한다. 읽어서 옮긴다 (`cp /dev/null 파일`, `cp /proc/version 파일`).
+        let (source, target) = (known(from), known(to));
+        if [&source, &target]
+            .iter()
+            .any(|path| devices::at(path).is_some())
+            || zacosh_kernel::domain::procfs::covers(&source)
+        {
+            let mut source = self.open(&source)?;
+            let mut target = self.create(&target, Create::Truncate)?;
             let count = io::copy(&mut source, &mut target)?;
             target.flush()?;
             return Ok(count);
         }
-        if zacosh_kernel::domain::procfs::covers(to) {
+        if zacosh_kernel::domain::procfs::covers(&target) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let target = links::followed(to)?;
@@ -840,11 +852,12 @@ impl Files for Win32Files {
     }
 
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()> {
+        let (original, link) = (&*named(original, false), &*named(link, false));
         if zacosh_kernel::domain::procfs::covers(link) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         // `/dev`는 다른 파일 시스템이다.
-        if devices::at(&known(original)).is_some() {
+        if devices::at(original).is_some() {
             return Err(io::ErrorKind::CrossesDevices.into());
         }
         // 링크에 이름을 더 붙이면 그것도 같은 링크다.
@@ -991,11 +1004,12 @@ fn write_times(
 ) -> io::Result<()> {
     /// `FILE_FLAG_OPEN_REPARSE_POINT`.
     const OPEN_ITSELF: u32 = 0x0020_0000;
+    let path = &*named(path, follow);
     if zacosh_kernel::domain::procfs::covers(path) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     // 장치의 시각은 적어 둘 곳이 없다. `touch /dev/null`은 Linux에서 되는 일이다.
-    if devices::at(&known(path)).is_some() {
+    if devices::at(path).is_some() {
         return Ok(());
     }
     if !follow && let Some(link) = links::entry(path) {

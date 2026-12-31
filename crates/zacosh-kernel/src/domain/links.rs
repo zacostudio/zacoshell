@@ -242,6 +242,8 @@ struct Ledger {
     held: Option<HashMap<u64, Vec<String>>>,
     /// [`Ledger::absent`]의 답. 처음 물을 때 만든다.
     absent: Option<Option<HashSet<(u64, u64)>>>,
+    /// `/dev`, `/proc`, `/sys` 안을 가리키는 링크가 있는가 ([`beyond`]). 처음 물을 때 만든다.
+    outward: Option<bool>,
     /// 링크와, 놓지 못한 링크가 가리키는 경로에 든 이름들 (소문자로). 처음 물을 때 만든다.
     words: Option<HashSet<String>>,
     /// 이름마다 그 이름의 링크들. 처음 물을 때 만든다.
@@ -381,6 +383,7 @@ impl Ledger {
             counted: HashMap::new(),
             held: None,
             absent: None,
+            outward: None,
             words: None,
             named: None,
             waiting: HashMap::new(),
@@ -401,6 +404,7 @@ impl Ledger {
         self.counted.clear();
         self.held = None;
         self.absent = None;
+        self.outward = None;
         self.words = None;
         self.named = None;
         self.waiting.clear();
@@ -1671,6 +1675,49 @@ impl Ledger {
                 .then(|| (link.to_string(), row.target.clone()))
         })
     }
+}
+
+/// `/dev`, `/proc`, `/sys` 안인가. 거기 있는 것은 Windows의 파일이 아니라 이름으로 안다.
+fn is_outside(path: &str) -> bool {
+    ["/dev", "/proc", "/sys"]
+        .iter()
+        .any(|top| within(path, top))
+}
+
+/// `path`가 링크를 거쳐 `/dev`, `/proc`, `/sys` 안에 이르면 거기서의 이름. Windows가 링크를 따라가면 빈 폴더만 보인다.
+/// `follow`가 아니면 마지막 이름은 링크여도 풀지 않는다.
+pub fn beyond(path: &str, follow: bool) -> Option<String> {
+    if is_outside(path) {
+        return None;
+    }
+    let leads_out = with(|ledger, _| {
+        let entries = &ledger.entries;
+        *ledger.outward.get_or_insert_with(|| {
+            let leads = |(link, row): (&String, &Row)| is_outside(&pointed(link, &row.target));
+            entries.iter().any(leads)
+        })
+    })?;
+    if !leads_out {
+        return None;
+    }
+    let mut path = normalize(path);
+    for _ in 0..MOST_LINKS {
+        if is_outside(&path) {
+            return Some(path);
+        }
+        let ends = path.match_indices('/').map(|(at, _)| at).skip(1);
+        let ends: Vec<usize> = ends.chain(follow.then_some(path.len())).collect();
+        let written = with(|ledger, _| {
+            let mut links = ends.iter().map(|end| &path[..*end]);
+            links
+                .find(|link| ledger.entries.contains_key(*link))
+                .map(str::len)
+        })??;
+        let (link, rest) = path.split_at(written);
+        let (target, _) = found(link)?;
+        path = normalize(&format!("{}{rest}", pointed(link, &target)));
+    }
+    None
 }
 
 /// 놓지 못한 링크를 지나가는 경로를 푼 것. 놓인 링크는 Windows가 따라간다.

@@ -517,6 +517,12 @@ pub fn install_mounts() {
                         let _ = std::fs::create_dir_all(root.join(folder));
                     }
                 }
+                // Linux에는 언제나 있는 폴더들. 붙어 있는 것의 목록에도 나온다.
+                if !root.join("dev/shm").is_dir() {
+                    for folder in ["dev/pts", "dev/shm"] {
+                        let _ = std::fs::create_dir_all(root.join(folder));
+                    }
+                }
                 // 새 사용자의 홈에 넣어 주는 파일들 (`useradd`).
                 let skel = root.join("etc/skel");
                 if !skel.is_dir() && std::fs::create_dir_all(&skel).is_ok() {

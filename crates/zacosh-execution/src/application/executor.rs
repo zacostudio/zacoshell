@@ -23,6 +23,7 @@ use zacosh_kernel::domain::account;
 use zacosh_kernel::domain::devices;
 use zacosh_kernel::domain::exit_status;
 use zacosh_kernel::domain::io_text::describe;
+use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::pack::{Packer, Unpacker};
 use zacosh_kernel::domain::pattern::Pattern;
 use zacosh_kernel::domain::permission::{self, Wish};
@@ -2512,6 +2513,10 @@ impl<'e> Executor<'e> {
         } else {
             target.to_string()
         };
+        // `/dev`나 `/proc`으로 가는 링크를 거친 이름은 거기서의 이름으로 연다.
+        let there = links::beyond(&path::resolve(self.state.directory(), target), true)
+            .filter(|_| !target.is_empty());
+        let plain = there.unwrap_or(plain);
         let device = devices::plain(&plain);
         // `/dev/stdin`과 `/dev/fd/N`은 Linux에서처럼 `/proc/self/fd/N`의 다른 이름이다.
         let descriptor = zacosh_kernel::domain::procfs::aliased(&device)
@@ -2552,7 +2557,7 @@ impl<'e> Executor<'e> {
         };
         let path = match device {
             Some(device) => device.to_string(),
-            None => path::resolve(self.state.directory(), target),
+            None => path::resolve(self.state.directory(), &plain),
         };
         // Linux의 권한 그대로다 (`echo x > /etc/hosts`는 `sudo` 없이 안 된다).
         let mut made = false;

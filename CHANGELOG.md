@@ -32,6 +32,9 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - `/dev` looks like the one of Linux: `/dev/full`, `/dev/console`, `/dev/ptmx` and `/dev/pts` are there, `/dev/fd` and `/dev/stdin` are links, and `ls`, `stat` and `find -ls` show the device numbers, groups and inode numbers Linux programs see. Writing to `/dev/full` says "No space left on device". `stat %d` and `find %D` give the same numbers as in Linux programs everywhere.
 - Fixed: `cp /dev/null file` failed with "Invalid argument"; it now empties the file. `touch /dev/null` works. `cp` of a file you may not read says "cannot open 'file' for reading", as in GNU.
 - New tools: `mkfifo` and `mknod` (`mknod NAME p`). Named pipes and sockets made by them or by Linux programs are shown as such by `ls`, `stat`, `find -type p`, `du` and `[ -p ]`, and can be moved, removed and given a mode. Opening them from the shell is still to come.
+- `df`, `stat -f` and `find -fstype`/`%F` show the same mounted file systems as Linux programs do (`ext4`, `proc`, `devtmpfs`, …) instead of `ntfs` everywhere. `df` gained `--output` and `--direct`, and `df -i` shows numbers.
+- Fixed: a path through a link to `/dev` or `/proc` (`ln -s /dev d; cat d/null`) was not found, both in the tools and in redirections and `[ … ]`.
+- Fixed: `cp /proc/version file` failed.
 - Fixed: `$(< file)` gave nothing. It now gives the contents of the file, as in bash.
 - Fixed: in a pipeline, the next command sees the end of its input as soon as the last program writing to it closes its output, as in bash. `( exec >&-; long work ) | cat`, `server-start.sh | cat` and `bash -c 'exec > log; …' | cat` used to wait until the first command ended.
 - Fixed: `ls -n` aligns the numbers of owners to the right, and `find -ls` widens the columns of long names, as in GNU.

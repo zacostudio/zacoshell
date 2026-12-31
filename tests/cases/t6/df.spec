@@ -15,11 +15,11 @@ C: N N N N% /c
 Filesystem Size Used Avail Use% Mounted on
 1
 Filesystem Type NK-blocks Used Available Use% Mounted on
-C: ntfs N N N N% /c
+C: extN N N N N% /c
 Filesystem N-blocks Used Available Capacity Mounted on
 C: N N N N% /c
 Filesystem Inodes IUsed IFree IUse% Mounted on
-C: - - - - /c
+C: N N N N% /c
 Filesystem Size Used Avail Use% Mounted on
 C: N N N N% /c
 total N N N N% -
@@ -40,6 +40,6 @@ rc=1
 C: N N N N% /c
 --- stderr
 df: missing: No such file or directory
-df: invalid -B argument 'z'
+df: invalid suffix in -B argument 'z'
 df: missing: No such file or directory
 

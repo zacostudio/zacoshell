@@ -265,6 +265,64 @@ pub fn kind_at(path: &str) -> &'static str {
     }
 }
 
+/// 파일 시스템의 번호(`st_dev`)로 본 종류 이름. 링크를 거쳐 온 것도 번호는 맞다.
+pub fn kind_of(device: u64) -> &'static str {
+    match device {
+        filesystem::PROCESSES => "proc",
+        filesystem::SYSTEM => "sysfs",
+        filesystem::TERMINALS => "devpts",
+        filesystem::SHARED_MEMORY => "tmpfs",
+        filesystem::DEVICES => "devtmpfs",
+        _ => DISK,
+    }
+}
+
+/// `statfs`가 답하는 블록 하나의 바이트 수.
+pub const BLOCK: u64 = 4096;
+
+/// 파일 시스템의 자리 (`statfs`): 블록의 수와 파일의 수.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Room {
+    pub blocks: u64,
+    pub free: u64,
+    /// 비어 있는 것 가운데 이 사용자가 쓸 수 있는 것.
+    pub available: u64,
+    pub files: u64,
+    pub free_files: u64,
+}
+
+/// `path`(링크를 모두 푼 경로)가 있는 파일 시스템의 자리. `volume`은 Windows의 볼륨이면 그 바이트 수(전체, 빈 것,
+/// 쓸 수 있는 것)를 답한다. 알 수 없으면 넉넉하다고 한다.
+///
+/// Windows는 파일을 몇 개까지 만들 수 있는지 알려 주지 않는다. 설치 프로그램들이 모자란다고 하지 않게 넉넉한 수를 준다.
+pub fn room(path: &str, volume: impl FnOnce() -> Option<(u64, u64, u64)>) -> Room {
+    let many = Room {
+        files: 1 << 24,
+        free_files: 1 << 23,
+        ..Room::default()
+    };
+    match kind_at(path) {
+        "proc" | "sysfs" | "devpts" => Room::default(),
+        // 장치 폴더에는 내용이 들지 않는다.
+        "devtmpfs" => Room {
+            blocks: 1024,
+            free: 1024,
+            available: 1024,
+            ..many
+        },
+        _ => {
+            let (total, free, available) =
+                volume().unwrap_or((BLOCK << 28, BLOCK << 27, BLOCK << 27));
+            Room {
+                blocks: total / BLOCK,
+                free: free / BLOCK,
+                available: available / BLOCK,
+                ..many
+            }
+        }
+    }
+}
+
 /// `path`가 있는 파일 시스템의 종류를 나타내는 수 (`statfs`의 `f_type`). [`Mount::kind`]와 짝이다.
 pub fn magic(path: &str) -> u64 {
     if under(path, "/proc").is_some() {
@@ -324,6 +382,21 @@ mod tests {
             ("/home/한글", (ROOT, false)),
         ] {
             assert_eq!(mount_of(path, &mounts), wanted, "{path}");
+        }
+    }
+
+    #[test]
+    fn only_volumes_and_memory_have_room() {
+        let volume = || Some((40_960, 8_192, 4_096));
+        let told = room("/home", volume);
+        assert_eq!((told.blocks, told.free, told.available), (10, 2, 1));
+        assert_eq!(room("/dev/shm/x", volume), told);
+        assert_eq!(room("/dev", volume).blocks, 1024);
+        assert_eq!(room("/dev/pts/0", volume), Room::default());
+        assert_eq!(room("/proc", volume), Room::default());
+        assert_eq!(room("/", || None).blocks, 1 << 28);
+        for path in ["/", "/dev", "/dev/pts", "/dev/shm"] {
+            assert_eq!(kind_of(device(path).unwrap_or(0x1234)), kind_at(path));
         }
     }
 

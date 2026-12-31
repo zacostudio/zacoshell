@@ -6,6 +6,7 @@
 //! - 유닉스 전용 속성 검사(`-b -p -S -g -u -k`)는 늘 거짓이다.
 //! - `-ef`는 두 경로를 절대 경로로 바꿔 대소문자 구분 없이 비교한다.
 
+use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::pattern::Pattern;
 use zacosh_kernel::domain::permission::{self, Wish};
 use zacosh_kernel::domain::regex::Regex;
@@ -139,6 +140,24 @@ fn info(operand: &str, state: &ShellState, files: &dyn FileSystem) -> Option<Fil
         .filter(|info| info.is_directory || !names_directory(operand))
 }
 
+/// 링크가 가리키는 것을 보는 검사인가.
+fn is_about_a_file(op: &str) -> bool {
+    !matches!(op, "-L" | "-h" | "-z" | "-n" | "-t" | "-v" | "-o" | "-R")
+}
+
+/// 링크를 거쳐 `/dev`나 `/proc` 안에 이르는 이름이면 거기서의 이름.
+fn beyond(operand: &str, state: &ShellState) -> Option<String> {
+    if operand.is_empty() {
+        return None;
+    }
+    let there = links::beyond(&path::resolve(state.directory(), operand), true)?;
+    Some(if names_directory(operand) {
+        there + "/"
+    } else {
+        there
+    })
+}
+
 /// 끝에 `/`나 `/.`을 붙여 적은 이름은 디렉터리여야 하고, 링크면 가리키는 것이다.
 fn names_directory(operand: &str) -> bool {
     operand.ends_with(['/', '\\']) || operand.ends_with("/.")
@@ -146,6 +165,10 @@ fn names_directory(operand: &str) -> bool {
 
 /// 단항 검사. 모르는 연산자면 `None`.
 pub fn unary(op: &str, operand: &str, state: &ShellState, files: &dyn FileSystem) -> Option<bool> {
+    let there = is_about_a_file(op)
+        .then(|| beyond(operand, state))
+        .flatten();
+    let operand = there.as_deref().unwrap_or(operand);
     let info = || info(operand, state, files);
     let facts = || {
         info()?;

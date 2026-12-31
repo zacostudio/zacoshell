@@ -1366,7 +1366,7 @@ impl Printer<'_> {
         let kind = match metadata.kind {
             Kind::Link => return 0o120_777,
             Kind::Character => {
-                let device = zacosh_kernel::domain::devices::at(path);
+                let device = zacosh_kernel::domain::devices::reached(path);
                 return 0o020_000 | device.map_or(0o666, |device| device.mode);
             }
             Kind::Directory => 0o040_000,
@@ -1447,7 +1447,7 @@ impl Printer<'_> {
                     .metadata
                     .as_ref()
                     .filter(|metadata| metadata.kind == Kind::Character)
-                    .and_then(|_| zacosh_kernel::domain::devices::at(&item.path));
+                    .and_then(|_| zacosh_kernel::domain::devices::reached(&item.path));
                 let link = item
                     .metadata
                     .as_ref()
@@ -1796,13 +1796,16 @@ fn item(
         }
         _ => None,
     };
-    // 쓰일 때만 권한을 읽는다.
-    let wants_mode =
-        options.layout == Layout::Long || options.color || options.indicator != Indicator::None;
+    // 쓰일 때만 권한을 읽는다. 디렉터리의 표시는 권한과 상관없이 `/`다.
+    let is_directory = metadata.as_ref().is_some_and(Metadata::is_directory);
+    let wants_mode = options.layout == Layout::Long
+        || options.color
+        || options.indicator != Indicator::None && !is_directory;
     let mode = match &metadata {
         Some(metadata) if wants_mode => printer.mode(context, &path, name, metadata),
         // 가리키는 것을 보지 못한 링크.
         None if failed.is_some() => 0o120_777,
+        _ if is_directory => 0o040_000,
         _ => 0,
     };
     let links = match &metadata {
@@ -1835,12 +1838,12 @@ fn item(
     }
 }
 
-/// 디렉터리 하나를 나열한다. 읽지 못했으면 `false`다.
+/// 디렉터리 하나를 나열한다. 경로와 함께 이미 아는 번호를 받는다. 읽지 못했으면 `false`다.
 fn list_directory(
     context: &mut ToolContext<'_>,
     printer: &Printer<'_>,
     shown: &str,
-    path: &str,
+    (path, known): (&str, Option<FileIdentity>),
     header: bool,
     first: &mut bool,
     inside: &mut Vec<FileIdentity>,
@@ -1848,8 +1851,9 @@ fn list_directory(
     context.check()?;
     let options = printer.options;
     // 링크를 따라가다 자기를 담은 디렉터리로 돌아올 수 있다. GNU처럼 알리고 다시 나열하지 않는다.
+    // 위에서 나열하며 이미 안 것이면 다시 열어 묻지 않는다.
     let identity = if options.recursive {
-        context.files.identity(path, true).ok()
+        known.or_else(|| context.files.identity(path, true).ok())
     } else {
         None
     };
@@ -1951,15 +1955,18 @@ fn list_directory(
     if options.recursive {
         inside.extend(identity);
         for child in &items {
-            let is_directory = child.metadata.as_ref().is_some_and(Metadata::is_directory);
-            if !is_directory || child.name == "." || child.name == ".." {
+            let Some(metadata) = child.metadata.as_ref().filter(|found| found.is_directory())
+            else {
+                continue;
+            };
+            if child.name == "." || child.name == ".." {
                 continue;
             }
             complete &= list_directory(
                 context,
                 printer,
                 &child.shown_path,
-                &child.path,
+                (&child.path, metadata.marks.map(|marks| marks.identity)),
                 true,
                 first,
                 inside,
@@ -2080,7 +2087,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             context,
             &printer,
             shown,
-            path,
+            (path, None),
             header,
             &mut first,
             &mut Vec::new(),

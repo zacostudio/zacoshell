@@ -18,6 +18,8 @@ pub struct Win32FileSystem;
 
 /// 쉘이 볼 Windows 경로. 만들어 보여 주는 곳(`/proc`, `/sys`)의 링크가 진짜 파일을 가리키면 그 파일이다.
 fn real(path: &str) -> String {
+    let there = links::beyond(path, true);
+    let path = there.as_deref().unwrap_or(path);
     match made(path) {
         Some(Some(Err(target))) => vpath::mounts().to_windows(&target),
         // 링크는 장부를 따라간다. 도는 링크는 아무것도 가리키지 않는다.
@@ -29,6 +31,8 @@ fn real(path: &str) -> String {
 /// `path`가 `/proc`이나 `/sys` 안이면 거기서 보이는 것(링크는 따라가서)이고, 거기에 없으면 `Some(None)`이다.
 /// 링크가 진짜 파일을 가리키면 그 경로가 `Err`로 온다.
 fn made(path: &str) -> Option<Option<Result<Node, String>>> {
+    let there = links::beyond(path, true);
+    let path = there.as_deref().unwrap_or(path);
     zacosh_kernel::domain::procfs::covers(path)
         .then(|| zacosh_kernel::domain::procfs::shown_through(path))
 }
@@ -124,6 +128,8 @@ impl FileSystem for Win32FileSystem {
     }
 
     fn read_directory(&self, path: &str) -> io::Result<Vec<DirectoryEntry>> {
+        let there = links::beyond(path, true);
+        let path = there.as_deref().unwrap_or(path);
         if let Some(Some(Ok(Node::Directory(names)))) = made(path) {
             return Ok(names
                 .into_iter()
@@ -203,6 +209,8 @@ impl FileSystem for Win32FileSystem {
     }
 
     fn is_link(&self, path: &str) -> bool {
+        let there = links::beyond(path, false);
+        let path = there.as_deref().unwrap_or(path);
         if links::is_made(path) {
             return true;
         }

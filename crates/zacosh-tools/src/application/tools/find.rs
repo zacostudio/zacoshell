@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::calendar::DateTime;
 use zacosh_kernel::domain::io_text::describe;
+use zacosh_kernel::domain::mounts;
 use zacosh_kernel::domain::pattern::{Pattern, PatternPiece};
 use zacosh_kernel::domain::permission::{self, Facts, Wish};
 use zacosh_kernel::domain::protected::Guard;
@@ -234,6 +235,8 @@ enum PermissionTest {
 /// 술어 하나. 술어들을 잇는 연산자는 [`Node`]에 있다.
 enum Expr {
     Constant(bool),
+    /// 파일 시스템의 종류 (`-fstype`).
+    System(String),
     /// 주인(`-user`, `-uid`)이나 그룹(`-group`, `-gid`)의 번호가 맞는가.
     Owner {
         group: bool,
@@ -531,7 +534,11 @@ impl Parser<'_, '_> {
         };
         let account = |id: u64| if id < 100 { 0.99 } else { 0.2 };
         let (cost, rate, needs) = match test {
-            Expr::Constant(value) if name == "-fstype" && *value => (Cost::Stat, 0.7, known),
+            // 붙어 있는 적이 없는 종류면 볼 것도 없다.
+            Expr::System(kind) if mounts::kinds().split_whitespace().any(|one| one == kind) => {
+                (Cost::Stat, 0.7, known)
+            }
+            Expr::System(_) => (Cost::Nothing, 0.0, Needs::default()),
             Expr::Constant(value) => (Cost::Nothing, f32::from(u8::from(*value)), Needs::default()),
             Expr::Name(_) | Expr::Path(_) => {
                 (Cost::Nothing, pattern(argument, "*?["), Needs::default())
@@ -1056,8 +1063,7 @@ impl Parser<'_, '_> {
                 self.has_action = true;
                 Expr::List(self.target(name)?)
             }
-            // 파일 시스템은 모두 NTFS다.
-            "-fstype" => Expr::Constant(self.argument(name)? == "ntfs"),
+            "-fstype" => Expr::System(self.argument(name)?),
             "-context" => {
                 self.argument(name)?;
                 return Err("invalid predicate -context: SELinux is not enabled.".to_string());
@@ -1366,6 +1372,12 @@ struct Entry<'e> {
 }
 
 impl Entry<'_> {
+    /// 파일이 있는 파일 시스템의 종류.
+    fn system(&self, context: &ToolContext<'_>) -> &'static str {
+        let path = context.resolve(self.path);
+        mounts::kind_of(super::unix::device_of(context, &path, self.metadata))
+    }
+
     fn inode(&self, context: &ToolContext<'_>) -> u64 {
         super::unix::inode_of(context, &context.resolve(self.path), self.metadata)
     }
@@ -1604,6 +1616,7 @@ impl Finder<'_> {
     ) -> io::Result<bool> {
         Ok(match expr {
             Expr::Constant(value) => *value,
+            Expr::System(kind) => entry.system(context) == kind,
             Expr::Name(pattern) => pattern.matches(&base_name(entry.path)),
             Expr::Path(pattern) => pattern.matches(entry.path),
             Expr::LinkName(pattern) => {
@@ -2134,7 +2147,7 @@ impl Finder<'_> {
                     }
                 }
                 'n' => text.push_str(&entry.links(context).to_string()),
-                'F' => text.push_str("ntfs"),
+                'F' => text.push_str(entry.system(context)),
                 'D' => {
                     let path = context.resolve(entry.path);
                     let device = super::unix::device_of(context, &path, entry.metadata);

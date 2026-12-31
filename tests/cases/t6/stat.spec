@@ -25,12 +25,12 @@ a 6 8 81a4 1000 1000
 a	6
 %AA
          6|6         |0000000006|  644|0644|-rw|?
-. 255 ntfs 4096 4096 5346544e
+. 255 ext2/ext3 4096 4096 ef53
  File: "."
- ID: 0 Namelen: N Type: ntfs
+ ID: 0 Namelen: N Type: ext2/ext3
 Block size: N Fundamental block size: N
 Blocks: Total: N Free: N Available: N
-Inodes: Total: 0 Free: 0
+Inodes: Total: N Free: N
 /c
 444 -r--r--r--
 a

@@ -4,11 +4,14 @@
 //! 디렉터리와 실행 파일(`PATHEXT`의 확장자)은 실행할 수 있다. 사용자는 쉘을 쓰는 사람(번호 1000)과 `root`다.
 //! 파일이 누구 것인가는 경로로 정한다 (`zacosh_kernel::domain::account`).
 
+use std::io;
 use std::time::SystemTime;
 
 use zacosh_kernel::domain::account::Identity;
-use zacosh_kernel::domain::{account, devices, permission, vpath};
+use zacosh_kernel::domain::mounts::{self, Room};
+use zacosh_kernel::domain::{account, devices, links, permission, vpath};
 
+use super::realpath::{Existence, Links, canonicalize};
 use crate::application::ToolContext;
 use crate::domain::port::{Kind, Metadata};
 
@@ -21,7 +24,7 @@ const SOCKET: u32 = 0o140_000;
 
 /// 글자 장치의 번호 (큰 번호, 작은 번호). Linux의 것 그대로다.
 pub(crate) fn device_numbers(path: &str) -> (u32, u32) {
-    devices::at(path).map_or((1, 3), |device| (device.major, device.minor))
+    devices::reached(path).map_or((1, 3), |device| (device.major, device.minor))
 }
 
 /// 실행 파일로 보는 확장자들 (소문자, 점 포함).
@@ -109,9 +112,11 @@ pub(crate) struct Seen {
 /// 파일을 유닉스의 눈으로 본다. 권한이 파일에 적혀 있으면 그것을, 아니면 Windows의 속성에서 지어낸 값을 쓴다.
 pub(crate) fn seen(path: &str, metadata: &Metadata, name: &str, extensions: &[String]) -> Seen {
     let plain = mode(metadata, name, extensions);
+    let there = links::beyond(path, metadata.kind != Kind::Link);
+    let path = there.as_deref().unwrap_or(path);
     // 장치는 `root`의 것이다.
     if metadata.kind == Kind::Character {
-        let device = devices::at(path);
+        let device = devices::reached(path);
         return Seen {
             user: device.map_or(account::ROOT, |device| device.user),
             group: device.map_or(account::ROOT, |device| device.group),
@@ -302,6 +307,21 @@ pub(super) fn device_of(context: &ToolContext<'_>, path: &str, metadata: &Metada
     }
     let found = context.files.identity(path, !metadata.is_link());
     found.map_or(0, |found| found.device)
+}
+
+/// 링크를 모두 푼 이름. 어느 파일 시스템에 있는지는 이것으로 안다. 풀 수 없으면 준 그대로다.
+pub(super) fn whole(context: &ToolContext<'_>, path: &str) -> String {
+    canonicalize(context, path, Existence::All, Links::Resolve).unwrap_or_else(|_| path.to_string())
+}
+
+/// `path`가 있는 파일 시스템의 자리 (`statfs`).
+pub(super) fn room(context: &ToolContext<'_>, path: &str) -> io::Result<Room> {
+    let whole = whole(context, path);
+    context.files.metadata(&whole)?;
+    Ok(mounts::room(&whole, || {
+        let space = context.files.space(&whole).ok()?;
+        Some((space.total, space.free, space.available))
+    }))
 }
 
 /// 유닉스 시간의 초와 나노초.

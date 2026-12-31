@@ -412,7 +412,7 @@ pub(crate) fn copy(
     if options.preserve && !metadata.is_link() && !options.symbolic_link && !options.hard_link {
         keep_attributes(context, &source_path, &target_path);
         // 장치의 권한과 시각은 파일에 적혀 있지 않다.
-        if let Some(device) = zacosh_kernel::domain::devices::at(&source_path) {
+        if let Some(device) = zacosh_kernel::domain::devices::reached(&source_path) {
             let world = zacosh_kernel::domain::permission::world();
             let _ = world.set_mode(&target_path, device.mode);
             let _ = files.set_times(

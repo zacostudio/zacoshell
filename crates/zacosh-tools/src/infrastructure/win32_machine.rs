@@ -207,6 +207,7 @@ impl Machine for Win32Machine {
             inherit: &[],
             // 창 없는 콘솔을 따로 가진다: 터미널을 닫아도 남고, 그 아래의 콘솔 프로그램이 창을 띄우지 않는다.
             windowless: true,
+            breakaway: false,
         })
         .map_err(io::Error::other)?;
         Ok(child.id())

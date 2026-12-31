@@ -107,6 +107,9 @@ pub struct Executor<'e> {
     /// 백그라운드로 시작한 단순 명령이 외부 프로세스를 띄우면 그 ID를 여기로 알린다 (`$!`).
     /// 띄우지 않게 되면 버린다. 그러면 기다리던 쪽이 가짜 번호를 쓴다.
     job_report: Option<Sender<u32>>,
+    /// 이 프로세스가 `nohup 명령` 하나만 하려고 뜬 서브쉘이다 (`nohup 명령 &`을 넘겨받았거나
+    /// `( nohup 명령 ) &`). bash에서는 그 서브쉘이 곧 `nohup`이 된다.
+    sole_nohup: bool,
     /// 도는 중인 명령들의 리디렉션이 건드린 fd와 그 전의 값 (`None`은 닫혀 있었다). 명령이 끝나면
     /// [`Self::undo`]가 제 것을 꺼내 되돌린다.
     undos: Vec<Vec<(u32, Option<Descriptor>)>>,
@@ -278,6 +281,7 @@ pub fn resume(
             {
                 executor.state.root_depth += 1;
                 wrapped = true;
+                executor.sole_nohup = holds_only_nohup(&node.first.commands[0]);
             }
             executor.run_and_or(&node)
         }
@@ -286,15 +290,14 @@ pub fn resume(
             lookup,
             arrays,
         } if !arguments.is_empty() => {
-            // 이 프로세스 안에서 도는 `nohup`(도구 폴더 없이 `zacosh.exe`만 있을 때): 이 서브쉘이 곧
-            // `nohup`이므로, 이 프로세스가 SIGHUP을 무시해야 한다.
-            if arguments[0] == "nohup"
-                && !(lookup.functions && executor.state.functions.contains_key("nohup"))
-                && executor.host.tools.has("nohup")
-            {
-                let ignore = ["trap", "", "HUP"].map(str::to_string);
-                let _ = executor.dispatch(&ignore, line, Lookup::ALL);
-            }
+            let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
+            executor.sole_nohup = match words.as_slice() {
+                ["nohup", ..] => {
+                    !(lookup.functions && executor.state.functions.contains_key("nohup"))
+                }
+                ["command", "nohup", ..] => true,
+                _ => false,
+            };
             executor.argument_arrays = arrays;
             executor.dispatch(&arguments, line, lookup)
         }
@@ -309,6 +312,43 @@ pub fn resume(
     let status = executor.conclude(result);
     super::finish_background(&mut state);
     status
+}
+
+/// `( nohup 명령 )`인가: 괄호 안에 단순 명령 하나뿐이고 그 이름이 `nohup`이다 (`command nohup`도).
+fn holds_only_nohup(command: &Command) -> bool {
+    let Command::Compound(CompoundCommand::Subshell(items), redirects, _) = command else {
+        return false;
+    };
+    let [item] = items.as_slice() else {
+        return false;
+    };
+    let pipeline = &item.and_or.first;
+    if !redirects.is_empty()
+        || item.background
+        || !item.and_or.rest.is_empty()
+        || pipeline.negated
+        || pipeline.timed.is_some()
+    {
+        return false;
+    }
+    let [Command::Simple(simple)] = pipeline.commands.as_slice() else {
+        return false;
+    };
+    fn literal(word: &CommandWord) -> Option<&str> {
+        match word {
+            CommandWord::Word(word) => match word.parts.as_slice() {
+                [WordPart::Literal(text)] => Some(text.as_str()),
+                _ => None,
+            },
+            CommandWord::Assignment(_) => None,
+        }
+    }
+    let mut names = simple.words.iter().map(literal);
+    match names.next().flatten() {
+        Some("nohup") => true,
+        Some("command") => names.next().flatten() == Some("nohup"),
+        _ => false,
+    }
 }
 
 /// 명령 이름을 어디에서 찾을지.
@@ -697,6 +737,7 @@ impl<'e> Executor<'e> {
             fixed_line: None,
             argument_arrays: Vec::new(),
             job_report: None,
+            sole_nohup: false,
             undos: Vec::new(),
         }
     }
@@ -1663,6 +1704,7 @@ impl<'e> Executor<'e> {
                 let mut executor = Executor::new(&mut state, self.host, self.name, self.depth);
                 executor.line = self.line;
                 executor.fixed_line = self.fixed_line;
+                executor.sole_nohup = std::mem::take(&mut self.sole_nohup);
                 let result = executor.run_list(items);
                 Ok(executor.conclude(result))
             }
@@ -2681,6 +2723,17 @@ impl<'e> Executor<'e> {
                 }
                 // 쉘 안에서 돈다: `$!`를 기다리는 쪽을 놓아 준다.
                 self.job_report = None;
+                if name == "nohup" && std::mem::take(&mut self.sole_nohup) {
+                    // 이 프로세스가 곧 `nohup`이다: SIGHUP을 무시하고, 이것이 끝나면 명령도 끝난다.
+                    let ignore = ["trap", "", "HUP"].map(str::to_string);
+                    let _ = self.dispatch(&ignore, line, Lookup::ALL);
+                    let release = self.host.launcher.leash();
+                    let status = self.run_tool(arguments);
+                    if let Some(release) = release {
+                        release();
+                    }
+                    return status;
+                }
                 return self.run_tool(arguments);
             }
         }

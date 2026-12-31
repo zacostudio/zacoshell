@@ -103,7 +103,10 @@ fn own_image_for(
 
 impl ProcessLauncher for Win32ProcessLauncher {
     fn new_group(&self) -> Option<Arc<dyn ProcessGroup>> {
-        let group: Arc<dyn ProcessGroup> = Arc::new(Win32ProcessGroup(JobObject::new().ok()?));
+        let job = JobObject::new().ok()?;
+        // SIGHUP을 무시하고 도는 명령은 작업의 묶음 밖에 만든다 (아래 `spawn_with`).
+        let _ = job.allow_breakaway();
+        let group: Arc<dyn ProcessGroup> = Arc::new(Win32ProcessGroup(job));
         Some(group)
     }
 
@@ -153,6 +156,15 @@ impl ProcessLauncher for Win32ProcessLauncher {
                 zacosh_win32::jobstate::stop_tree(*process_id, SIGTSTP);
             }
         }
+    }
+
+    fn leash(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        let job = JobObject::new().ok()?;
+        job.set_kill_on_close(true).ok()?;
+        job.join_self().ok()?;
+        Some(Box::new(move || {
+            let _ = job.set_kill_on_close(false);
+        }))
     }
 
     fn tool_program(&self, name: &str) -> Option<String> {
@@ -399,6 +411,10 @@ fn spawn_with(
             new_process_group: group.is_some(),
             inherit,
             windowless: false,
+            // SIGHUP을 무시하고 도는 명령(`nohup 명령`, `trap '' HUP` 아래의 명령)은 작업의 묶음 밖에 둔다.
+            // 작업을 이끄는 서브쉘이 SIGHUP으로 끝나 묶음의 나머지를 끝낼 때에도 이 명령은 남는다. 묶음에
+            // 넣으라고 한 것(작업의 프로세스 자신)은 그대로 묶음에 든다.
+            breakaway: exit_status::ignored(&request.environment) & (1 << 1) != 0,
         })?;
         if heeds {
             await_mailbox(&child);

@@ -1405,3 +1405,36 @@ fn nohup_in_the_background_survives_a_hangup_without_a_tools_folder() {
     );
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// 묶음 안의 `nohup`: 묶음을 실행하던 서브쉘은 SIGHUP에 끝나고(129) 명령은 남는다. `( nohup 명령 ) &`과
+/// `command nohup 명령 &`에서는 그 서브쉘이 곧 `nohup`이라 끝나지 않고(0), SIGTERM에는 명령과 함께 끝난다.
+#[test]
+fn nohup_inside_a_group_keeps_its_command_after_a_hangup() {
+    let folder = background_folder("nohup-group");
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .env("SH", env!("CARGO_BIN_EXE_zacosh"))
+        .args([
+            "-c",
+            "run() { sleep 0.7; kill -$1 $!; wait $!; rc=$?; sleep 2.5; \
+             echo \"$2: rc=$rc $(cat out.txt 2>/dev/null || echo dead)\"; rm -f out.txt; }\n\
+             { nohup \"$SH\" -c 'sleep 2; echo alive > out.txt' >/dev/null 2>&1; } &\n\
+             run HUP brace\n\
+             ( nohup \"$SH\" -c 'sleep 2; echo alive > out.txt' >/dev/null 2>&1 ) &\n\
+             run HUP paren\n\
+             command nohup \"$SH\" -c 'sleep 2; echo alive > out.txt' >/dev/null 2>&1 &\n\
+             run HUP command\n\
+             f() { nohup \"$SH\" -c 'sleep 2; echo alive > out.txt' >/dev/null 2>&1; }; f &\n\
+             run HUP function\n\
+             ( nohup \"$SH\" -c 'sleep 2; echo alive > out.txt' >/dev/null 2>&1 ) &\n\
+             run TERM paren",
+        ])
+        .current_dir(&folder)
+        .output()
+        .unwrap();
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "brace: rc=129 alive\nparen: rc=0 alive\ncommand: rc=0 alive\nfunction: rc=129 alive\n\
+         paren: rc=143 dead\n"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}

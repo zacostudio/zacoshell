@@ -538,6 +538,13 @@ pub trait ProcessLauncher: Sync {
 
     // ---- 작업 제어 ----
 
+    /// 이 프로세스가 어떻게든 끝나면 이제부터 띄우는 프로그램도 끝나게 한다. 돌려주는 것을 부르면 푼다.
+    /// 이 프로세스가 곧 `nohup`일 때 쓴다: 유닉스의 `nohup`은 명령으로 바뀌므로(`exec`) `nohup`을 끝내면
+    /// 명령이 끝난다.
+    fn leash(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
+
     /// 쉘에 든 도구 `name`을 따로 띄울 때 실행할 프로그램. 띄울 수 없으면 `None`이다.
     fn tool_program(&self, _name: &str) -> Option<String> {
         None

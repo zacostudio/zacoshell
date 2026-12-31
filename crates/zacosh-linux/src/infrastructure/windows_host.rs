@@ -1799,6 +1799,7 @@ impl Host for WindowsHost {
             new_process_group: false,
             inherit: &inherit,
             windowless: false,
+            breakaway: false,
         };
         // 터미널을 통째로 쓰는 Windows 프로그램은 가상 콘솔에 띄운다. 글쇠를 이 프로세스가 먼저 받는다.
         let keeps = environment

@@ -60,6 +60,8 @@ pub struct SpawnRequest<'a> {
     pub inherit: &'a [BorrowedHandle<'a>],
     /// 자식에게 창 없는 콘솔을 따로 준다 (`CREATE_NO_WINDOW`). 터미널과 상관없이 뒤에서 도는 것에 쓴다.
     pub windowless: bool,
+    /// 부른 쪽이 든 묶음 밖에 만든다 (묶음이 허락할 때만. 허락하지 않으면 안에 만든다).
+    pub breakaway: bool,
 }
 
 /// 실행 중이거나 끝난 자식 프로세스.
@@ -612,6 +614,9 @@ fn create(request: &SpawnRequest<'_>, console: Option<HANDLE>) -> Result<Child, 
         // 부른 쪽이 닫히면 함께 끝나는 묶음(ssh 세션, 일부 터미널) 안에 있어도 남도록 묶음에서 벗어난다.
         flags |= CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB;
     }
+    if request.breakaway {
+        flags |= CREATE_BREAKAWAY_FROM_JOB;
+    }
     // Job Object에 넣기 전에 자식이 자손을 만들지 못하게, 멈춘 채로 만들어 넣은 뒤에 깨운다.
     if request.job.is_some() {
         flags |= CREATE_SUSPENDED;
@@ -886,6 +891,7 @@ mod tests {
             new_process_group: false,
             inherit: &[],
             windowless: false,
+            breakaway: false,
         })
         .unwrap();
         drop(writer);
@@ -923,6 +929,7 @@ mod tests {
             new_process_group: true,
             inherit: &[],
             windowless: false,
+            breakaway: false,
         })
         .unwrap();
         assert_eq!(child.try_wait().unwrap(), None);
@@ -954,6 +961,7 @@ mod tests {
             new_process_group: false,
             inherit: &[],
             windowless: false,
+            breakaway: false,
         })
         .unwrap_err();
         assert_eq!(error.code(), 3); // ERROR_PATH_NOT_FOUND

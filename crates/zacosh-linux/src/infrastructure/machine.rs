@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use zacosh_kernel::domain::procfs::{self, Interface, Machine, Mount, Own, Running, Traffic};
+use zacosh_kernel::domain::mounts::{self, Mount};
+use zacosh_kernel::domain::procfs::{self, Interface, Machine, Own, Running, Traffic};
 use zacosh_kernel::domain::{account, vpath};
 
 use zacosh_win32::command_line::split_command_line;
@@ -301,14 +302,19 @@ fn own() -> Own {
         path.ok()
             .map(|path| vpath::mounts().to_virtual(&path.to_string_lossy()))
     };
+    let standard = super::windows_host::standard_details();
     Own {
         id: std::process::id(),
         user: account::USER,
         executable: shown(std::env::current_exe()),
         directory: shown(std::env::current_dir()),
-        // 표준 입출력. 어디에 이어져 있는지는 묻지 않는다.
-        descriptors: (0..3)
-            .map(|number| (number, "/dev/tty".to_string()))
+        descriptors: standard
+            .iter()
+            .map(|(number, target, _)| (*number, target.clone()))
+            .collect(),
+        details: standard
+            .iter()
+            .map(|(number, _, details)| (*number, *details))
             .collect(),
     }
 }
@@ -331,27 +337,12 @@ pub fn booted() -> i64 {
     (now.as_millis() as u64).saturating_sub(zacosh_win32::time::uptime()) as i64 / 1000
 }
 
-/// 붙어 있는 파일 시스템들: 루트와 드라이브들.
+/// 붙어 있는 파일 시스템들. 쉘의 도구와 Linux 프로그램이 모두 이것을 본다.
 pub fn mounts() -> Vec<Mount> {
-    let root = vpath::mounts().to_windows("/");
-    let device = match root.as_bytes() {
-        [letter, b':', ..] => format!("{}:", (*letter as char).to_ascii_uppercase()),
-        _ => "none".to_string(),
-    };
-    let mut mounts = vec![Mount {
-        device,
-        point: "/".to_string(),
-        kind: "ntfs".to_string(),
-    }];
-    for drive in zacosh_win32::io::logical_drives() {
-        let point = vpath::mounts().to_virtual(&format!("{drive}:/"));
-        mounts.push(Mount {
-            device: format!("{drive}:"),
-            point: point.trim_end_matches('/').to_string(),
-            kind: "ntfs".to_string(),
-        });
-    }
-    mounts
+    let letters = zacosh_win32::io::logical_drives();
+    mounts::table(vpath::mounts(), &letters, |native| {
+        super::windows_host::volume_device(native)
+    })
 }
 
 #[cfg(test)]

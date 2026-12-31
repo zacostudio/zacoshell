@@ -16,7 +16,7 @@ use super::procfs::{self, Node};
 use super::signals::{Info, SIGPIPE, Woke};
 use crate::domain::errno::Errno;
 use crate::domain::port::{
-    Entry, File, Kind, Open, Passed, Status, Whence, device_number, filesystem,
+    Entry, File, Kind, Mount, Open, Passed, Status, Whence, device_number, filesystem,
 };
 
 /// `AT_FDCWD`.
@@ -3317,7 +3317,7 @@ impl Kernel {
         }
         // 드라이브들은 `/mnt` 폴더에 들어 있지 않다. 비어 있는 드라이브는 붙어 있지 않은 것이라 보이지 않는다.
         if path == "/mnt" {
-            for letter in mounts::drives(&self.mounted()) {
+            for letter in self.mounted().iter().filter_map(Mount::letter) {
                 if !entries.iter().any(|entry| entry.name == letter.to_string())
                     && let Ok(status) = self.status_of(&format!("/mnt/{letter}"))
                 {

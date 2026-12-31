@@ -15,7 +15,7 @@ use super::mounts;
 use crate::domain::errno::Errno;
 use crate::domain::port::{Entry, File, Kind, Machine, Passed, Status, Whence, filesystem};
 
-pub(crate) use shared::{Node, covers};
+pub(crate) use shared::{Node, covers, is_private};
 
 /// 상태를 이만큼(100분의 1초) 동안은 다시 묻지 않는다. 프로그램은 프로세스마다 파일 여럿을 잇달아 읽는다.
 const FRESH: u64 = 30;
@@ -86,21 +86,6 @@ pub(crate) fn device(path: &str) -> u64 {
     } else {
         filesystem::PROCESSES
     }
-}
-
-/// 끈적이 비트가 있는 공용 폴더(`/tmp`)에서 남이 놓아 둔 것에 속지 않게 하는 규칙들. 배포판(Red Hat)이 켜 두는 값이고
-/// 바꿀 수 없다: 링크는 [`Kernel::may_follow`], 하드 링크는 `Kernel::may_link`, 나머지는 `Kernel::may_reuse`가 지킨다.
-const PROTECTIONS: [&str; 4] = [
-    "protected_fifos",
-    "protected_hardlinks",
-    "protected_regular",
-    "protected_symlinks",
-];
-
-/// `root`만 읽는 것인가.
-pub(crate) fn is_private(path: &str) -> bool {
-    path.strip_prefix("/proc/sys/fs/")
-        .is_some_and(|name| PROTECTIONS.contains(&name))
 }
 
 /// 만든 것 `path`의 `stat`.
@@ -307,25 +292,23 @@ impl Kernel {
         place
     }
 
-    /// `/proc/self/fdinfo/번호`.
-    fn descriptor_facts(&mut self, number: u32) -> Option<String> {
+    /// `/proc/self/fdinfo/번호`에 적을 것.
+    fn descriptor_details(&mut self, number: u32) -> Option<shared::Details> {
         let descriptor = self.descriptor(u64::from(number)).ok()?;
         let close = u64::from(descriptor.close_on_exec) * 0x8_0000;
         let opened = Arc::clone(&descriptor.opened);
         let mut opened = opened.try_lock().ok()?;
-        let at = opened.file.seek(0, Whence::Current).unwrap_or(0);
         let status = opened.file.status().ok()?;
-        let mount = mounts::mount_of(&opened.path, permission::world().mounts).0;
-        Some(format!(
-            "pos:\t{at}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n",
-            opened.flags | close,
-            if opened.path.starts_with('/') {
-                mount
+        Some(shared::Details {
+            position: opened.file.seek(0, Whence::Current).unwrap_or(0),
+            flags: opened.flags | close,
+            mount: if opened.path.starts_with('/') {
+                mounts::mount_of(&opened.path, permission::world().mounts).0
             } else {
                 status.device
             },
-            status.inode,
-        ))
+            inode: status.inode,
+        })
     }
 
     /// 경로가 이 프로세스가 열어 둔 파일을 가리키면(`/proc/self/fd/3`) 그 번호.
@@ -343,14 +326,15 @@ impl Kernel {
     /// 붙어 있는 파일 시스템들과 열어 둔 파일들은 `path`가 그것을 보여 주는 것일 때만 알아 온다.
     fn viewed<T>(&mut self, path: &str, work: impl FnOnce(&View<'_>) -> T) -> T {
         let machine = self.machine();
-        let mounts = if path.ends_with("/mounts") {
-            mounts::listed(&self.mounted())
-        } else if path.ends_with("/filesystems") {
-            // 많은 프로그램이 시작하면서 읽는다. 종류만 있으면 되므로 드라이브를 들여다보지 않는다.
-            mounts::kinds()
+        let mounts = if shared::wants_mounts(path) {
+            self.mounted()
         } else {
-            Vec::new()
+            Arc::default()
         };
+        let details = path
+            .rsplit_once("/fdinfo/")
+            .and_then(|(_, number)| number.parse().ok())
+            .and_then(|number| Some((number, self.descriptor_details(number)?)));
         let own = Own {
             id: self.process,
             user: self.user,
@@ -364,6 +348,7 @@ impl Kernel {
             } else {
                 Vec::new()
             },
+            details: details.into_iter().collect(),
         };
         work(&View {
             machine: &machine,
@@ -401,9 +386,6 @@ impl Kernel {
             (None, None) => inside && path != "/proc/self",
             _ => false,
         };
-        if let Some(node) = self.made_here(path) {
-            return Ok(node);
-        }
         let mut node = self
             .viewed(path, |view| shared::node(path, view))
             .ok_or(Errno::ENOENT)?;
@@ -417,63 +399,10 @@ impl Kernel {
         if path.ends_with("/cwd") && matches!(node, Node::Link(_)) {
             return self.real_directory().map(Node::Link);
         }
-        if let Node::Directory(names) = &mut node {
-            if path == "/proc/sys" {
-                names.push(("fs".to_string(), shared::Kind::Directory));
-            }
-            let process = path.strip_prefix("/proc/").unwrap_or("");
-            if own(process) || process.parse::<u32>().is_ok() {
-                names.push(("mountinfo".to_string(), shared::Kind::Regular));
-            }
-            if rooted {
-                names.push(("root".to_string(), shared::Kind::Link));
-                names.push(("fdinfo".to_string(), shared::Kind::Directory));
-            }
+        if rooted && let Node::Directory(names) = &mut node {
+            names.push(("root".to_string(), shared::Kind::Link));
         }
         Ok(node)
-    }
-
-    /// 쉘의 도구에는 없고 Linux 프로그램에만 보이는 것: `/proc/번호/mountinfo`, `/proc/self/fdinfo`,
-    /// `/proc/sys/fs`.
-    fn made_here(&mut self, path: &str) -> Option<Node> {
-        if path == "/proc/sys/fs" {
-            return Some(Node::Directory(
-                PROTECTIONS
-                    .iter()
-                    .map(|name| (name.to_string(), shared::Kind::Regular))
-                    .collect(),
-            ));
-        }
-        if is_private(path) {
-            return Some(Node::Text("1\n".to_string()));
-        }
-        let (process, rest) = path.strip_prefix("/proc/")?.split_once('/')?;
-        let own = process == "self" || process.parse() == Ok(self.process);
-        if rest == "mountinfo" {
-            let above = format!("/proc/{process}");
-            if !own
-                && self
-                    .viewed(&above, |view| shared::node(&above, view))
-                    .is_none()
-            {
-                return None;
-            }
-            return Some(Node::Text(mounts::describe(&self.mounted())));
-        }
-        if !own {
-            return None;
-        }
-        if rest == "fdinfo" {
-            let names = self.files.iter().enumerate();
-            return Some(Node::Directory(
-                names
-                    .filter(|(_, descriptor)| descriptor.is_some())
-                    .map(|(number, _)| (number.to_string(), shared::Kind::Regular))
-                    .collect(),
-            ));
-        }
-        let number = rest.strip_prefix("fdinfo/")?.parse().ok()?;
-        self.descriptor_facts(number).map(Node::Text)
     }
 
     /// 열어 둔 채 처음부터 다시 읽는 파일이면 내용을 새로 만든다 (`top`이 `/proc/stat`을 그렇게 읽는다).

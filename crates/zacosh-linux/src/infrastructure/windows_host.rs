@@ -382,6 +382,48 @@ fn device_of(volume: u64) -> u64 {
     ((mixed >> 32) % 0xfff + 1) << 8 | mixed >> 56
 }
 
+/// Windows의 폴더 `native`가 있는 볼륨의 장치 번호. 볼 수 없으면(빈 드라이브) 없다.
+pub(super) fn volume_device(native: &str) -> Option<u64> {
+    let look = Look::at(native, true).ok()?;
+    Some(look.facts.map_or(2, |facts| device_of(facts.volume)))
+}
+
+/// 이 프로세스의 표준 입출력: 번호, 가리키는 것, `fdinfo`에 적을 것.
+pub(super) fn standard_details() -> Vec<(u32, String, zacosh_kernel::domain::procfs::Details)> {
+    use zacosh_kernel::domain::{mounts, procfs::Details};
+    (0..3)
+        .filter_map(|number| {
+            let handle = standard_handle(number)?;
+            let mut stream = if handle.is_terminal() {
+                None
+            } else {
+                inherited(number)
+            }
+            .unwrap_or_else(|| Stream {
+                file: Box::new(Standard { number }),
+                path: "/dev/pts/0".to_string(),
+                flags: 2,
+            });
+            let status = stream.file.status().ok()?;
+            let (mount, target) = if stream.path.is_empty() {
+                (status.device, format!("pipe:[{}]", status.inode))
+            } else {
+                (
+                    mounts::mount_of(&stream.path, vpath::mounts()).0,
+                    stream.path,
+                )
+            };
+            let details = Details {
+                position: stream.file.seek(0, Whence::Current).unwrap_or(0),
+                flags: stream.flags,
+                mount,
+                inode: status.inode,
+            };
+            Some((number, target, details))
+        })
+        .collect()
+}
+
 /// 경로를 한 번만 열어 알아낸 것.
 pub(super) struct Look {
     metadata: fs::Metadata,

@@ -7,6 +7,7 @@ pub mod account;
 pub mod calendar;
 pub mod io_text;
 pub mod links;
+pub mod mounts;
 pub mod pack;
 pub mod pattern;
 pub mod permission;

@@ -3,6 +3,7 @@
 //! 내용은 Windows가 알려 주는 것을 Linux의 꼴로 적은 것이다. 쉘의 도구와 Linux 프로그램이 같은 것을 본다.
 //! 여기에는 꼴을 만드는 일만 있다. 상태를 알아 오는 것은 부르는 쪽이 한다.
 
+use super::mounts::Mount;
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 
@@ -98,14 +99,6 @@ pub struct Machine {
     pub processes: Vec<Running>,
 }
 
-/// 붙어 있는 파일 시스템 하나 (`/proc/mounts`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Mount {
-    pub device: String,
-    pub point: String,
-    pub kind: String,
-}
-
 /// 들여다보는 프로세스 자신. `/proc/self`가 가리키는 것이다.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Own {
@@ -116,6 +109,39 @@ pub struct Own {
     pub directory: Option<String>,
     /// 열어 둔 파일들: 번호와 그것이 가리키는 것 (`fd` 안의 링크).
     pub descriptors: Vec<(u32, String)>,
+    /// 물은 파일에 대해 더 아는 것 (`fdinfo`).
+    pub details: Vec<(u32, Details)>,
+}
+
+/// 열어 둔 파일 하나의 `/proc/self/fdinfo/번호`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Details {
+    pub position: u64,
+    /// 열린 방식 (`O_WRONLY`, `O_APPEND` 등).
+    pub flags: u64,
+    /// 그 파일이 있는 붙은 자리의 번호.
+    pub mount: u64,
+    pub inode: u64,
+}
+
+/// `path`를 보여 주는 데 붙어 있는 것들의 표가 드는가. 표를 만들려면 드라이브마다 물어야 하므로 필요할 때만 만든다.
+pub fn wants_mounts(path: &str) -> bool {
+    path.ends_with("/mounts") || path.ends_with("/mountinfo")
+}
+
+/// 끈적이 비트가 있는 공용 폴더(`/tmp`)에서 남이 놓아 둔 것에 속지 않게 하는 규칙들. 배포판(Red Hat)이 켜 두는 값이고
+/// 바꿀 수 없다.
+const PROTECTIONS: [&str; 4] = [
+    "protected_fifos",
+    "protected_hardlinks",
+    "protected_regular",
+    "protected_symlinks",
+];
+
+/// `root`만 읽는 것인가.
+pub fn is_private(path: &str) -> bool {
+    path.strip_prefix("/proc/sys/fs/")
+        .is_some_and(|name| PROTECTIONS.contains(&name))
 }
 
 /// 보여 줄 것을 만드는 데 드는 것들.
@@ -188,7 +214,12 @@ pub fn shown_at(path: &str) -> Option<Node> {
         return None;
     }
     let source = SOURCE.get()?;
-    let (machine, mounts, own) = ((source.machine)(), (source.mounts)(), (source.own)());
+    let (machine, own) = ((source.machine)(), (source.own)());
+    let mounts = if wants_mounts(&path) {
+        (source.mounts)()
+    } else {
+        Vec::new()
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() as i64);
@@ -217,7 +248,8 @@ pub fn shown_through(path: &str) -> Option<Result<Node, String>> {
     None
 }
 
-/// `/dev` 안의 이름 가운데 열어 둔 파일을 가리키는 것을 `/proc/self/fd`의 이름으로 바꾼다.
+/// `/dev` 안의 이름 가운데 열어 둔 파일을 가리키는 것을 `/proc/self/fd`의 이름으로 바꾼다. 붙어 있는 것들의 표를 가리키는
+/// 링크(`/etc/mtab`)도 바꾼다.
 pub fn aliased(path: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     match path {
@@ -225,6 +257,7 @@ pub fn aliased(path: &str) -> std::borrow::Cow<'_, str> {
         "/dev/stdout" => Cow::Borrowed("/proc/self/fd/1"),
         "/dev/stderr" => Cow::Borrowed("/proc/self/fd/2"),
         "/dev/fd" => Cow::Borrowed("/proc/self/fd"),
+        "/etc/mtab" => Cow::Borrowed("/proc/self/mounts"),
         _ => match path.strip_prefix("/dev/fd/") {
             Some(rest) => Cow::Owned(format!("/proc/self/fd/{rest}")),
             None => Cow::Borrowed(path),
@@ -363,34 +396,6 @@ pub fn loadavg(machine: &Machine) -> String {
         .load
         .map(|load| format!("{}.{:02}", load / 100, load % 100));
     format!("{one} {five} {fifteen} 1/{threads} {}\n", last.unwrap_or(1))
-}
-
-/// `/proc/mounts`.
-pub fn mounts(mounts: &[Mount]) -> String {
-    let mut text: String = mounts
-        .iter()
-        .map(|mount| {
-            format!(
-                "{} {} {} rw,relatime 0 0\n",
-                mount.device, mount.point, mount.kind
-            )
-        })
-        .collect();
-    text += "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n";
-    text += "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n";
-    text
-}
-
-/// `/proc/filesystems`.
-pub fn filesystems(mounts: &[Mount]) -> String {
-    let mut kinds: Vec<&str> = mounts.iter().map(|mount| mount.kind.as_str()).collect();
-    kinds.sort_unstable();
-    kinds.dedup();
-    let mut text = "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\n".to_string();
-    for kind in kinds {
-        text += &format!("\t{kind}\n");
-    }
-    text
 }
 
 /// 프로세스의 짧은 이름 (`comm`): 15바이트까지다.
@@ -591,7 +596,7 @@ fn proc_node(parts: &[&str], view: &View<'_>) -> Option<Node> {
         ["cpuinfo"] => cpuinfo(machine),
         ["uptime"] => uptime(machine),
         ["loadavg"] => loadavg(machine),
-        ["filesystems"] => filesystems(view.mounts),
+        ["filesystems"] => super::mounts::kinds(),
         ["version"] => "Linux version 6.6.0-zacosh (zacosh) #1 SMP zacosh\n".to_string(),
         // 쪽을 들이고 낸 횟수는 Windows가 같은 꼴로 세지 않는다.
         ["vmstat"] => {
@@ -600,7 +605,14 @@ fn proc_node(parts: &[&str], view: &View<'_>) -> Option<Node> {
         ["net"] => return Some(files(&["dev", "route"])),
         ["net", "dev"] => network_devices(machine),
         ["net", "route"] => routes(machine),
-        ["sys"] => return Some(directory(&[("kernel", Kind::Directory)])),
+        ["sys"] => {
+            return Some(directory(&[
+                ("fs", Kind::Directory),
+                ("kernel", Kind::Directory),
+            ]));
+        }
+        ["sys", "fs"] => return Some(files(&PROTECTIONS)),
+        ["sys", "fs", name] if PROTECTIONS.contains(name) => "1\n".to_string(),
         ["sys", "kernel"] => return Some(files(&["hostname", "osrelease", "ostype", "pid_max"])),
         ["sys", "kernel", "hostname"] => format!("{}\n", machine.host),
         ["sys", "kernel", "osrelease"] => "6.6.0-zacosh\n".to_string(),
@@ -631,11 +643,15 @@ fn process_node(id: u32, inside: &[&str], view: &View<'_>) -> Option<Node> {
                 ("cmdline", Kind::Regular),
                 ("comm", Kind::Regular),
                 ("fd", Kind::Directory),
+                ("mountinfo", Kind::Regular),
                 ("mounts", Kind::Regular),
                 ("stat", Kind::Regular),
                 ("statm", Kind::Regular),
                 ("status", Kind::Regular),
             ];
+            if own {
+                names.push(("fdinfo", Kind::Directory));
+            }
             if own && view.own.directory.is_some() {
                 names.push(("cwd", Kind::Link));
             }
@@ -679,7 +695,25 @@ fn process_node(id: u32, inside: &[&str], view: &View<'_>) -> Option<Node> {
                     .collect()
             }
         }
-        ["mounts"] => mounts(view.mounts),
+        ["mounts"] => super::mounts::listed(view.mounts),
+        ["mountinfo"] => super::mounts::described(view.mounts),
+        ["fdinfo"] if own => {
+            return Some(Node::Directory(
+                view.own
+                    .descriptors
+                    .iter()
+                    .map(|(number, _)| (number.to_string(), Kind::Regular))
+                    .collect(),
+            ));
+        }
+        ["fdinfo", number] if own => {
+            let number: u32 = number.parse().ok()?;
+            let (_, found) = view.own.details.iter().find(|(at, _)| *at == number)?;
+            format!(
+                "pos:\t{}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n",
+                found.position, found.flags, found.mount, found.inode
+            )
+        }
         _ => return None,
     };
     Some(Node::Text(text))
@@ -944,29 +978,6 @@ mod tests {
         assert!(text.contains("VmRSS:\t    8192 kB\nThreads:\t7\n"));
     }
 
-    #[test]
-    fn mounts_and_their_kinds_are_listed() {
-        let list = [
-            Mount {
-                device: "C:".to_string(),
-                point: "/".to_string(),
-                kind: "ntfs".to_string(),
-            },
-            Mount {
-                device: "D:".to_string(),
-                point: "/d".to_string(),
-                kind: "ntfs".to_string(),
-            },
-        ];
-        assert!(
-            mounts(&list).starts_with("C: / ntfs rw,relatime 0 0\nD: /d ntfs rw,relatime 0 0\n")
-        );
-        assert_eq!(
-            filesystems(&list),
-            "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\n\tntfs\n"
-        );
-    }
-
     fn view<'a>(machine: &'a Machine, mounts: &'a [Mount], own: &'a Own) -> View<'a> {
         View {
             machine,
@@ -993,6 +1004,15 @@ mod tests {
                 executable: Some("/usr/bin/prog".to_string()),
                 directory: Some("/home/me".to_string()),
                 descriptors: vec![(0, "/dev/pts/0".to_string()), (5, "/tmp/x".to_string())],
+                details: vec![(
+                    5,
+                    Details {
+                        position: 7,
+                        flags: 0o100_002,
+                        mount: 21,
+                        inode: 9,
+                    },
+                )],
             },
         );
         let view = view(&machine, &[], &own);
@@ -1008,6 +1028,12 @@ mod tests {
             Some(Node::Link("/tmp/x".to_string()))
         );
         assert_eq!(node("/proc/self/fd/7", &view), None);
+        assert_eq!(
+            text("/proc/self/fdinfo/5", &view),
+            "pos:\t7\nflags:\t0100002\nmnt_id:\t21\nino:\t9\n"
+        );
+        assert_eq!(text("/proc/sys/fs/protected_regular", &view), "1\n");
+        assert_eq!(node("/proc/sys/fs/none", &view), None);
         // 같은 폴더에 닿는 다른 적기도 만들어 보여 주는 곳이다. 그 이름으로는 아무것도 없다.
         for path in ["/PROC/x", "/proc\\x", "/tmp/../Sys", "/a/./../proc//x"] {
             assert!(covers(path), "{path}");

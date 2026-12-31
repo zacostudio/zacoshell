@@ -114,7 +114,7 @@ pub struct Kernel {
     /// 방금 알아본 컴퓨터의 상태와 그때 (`/proc`).
     pub(crate) machine: Option<(u64, Arc<crate::domain::port::Machine>)>,
     /// 방금 알아본, 붙어 있는 파일 시스템들과 그때.
-    pub(crate) mounted: Option<(u64, Arc<Vec<super::mounts::Mounted>>)>,
+    pub(crate) mounted: Option<(u64, Arc<Vec<crate::domain::port::Mount>>)>,
     /// `brk`로 늘리는 힙: 시작과 지금의 끝.
     pub(crate) heap: (u64, u64),
     /// 새 `mmap`은 이 주소 아래에 놓는다 (스택 아래).

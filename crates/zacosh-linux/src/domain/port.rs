@@ -194,19 +194,8 @@ impl Status {
     }
 }
 
-/// 파일 시스템의 장치 번호. Linux처럼 디스크에 없는 것의 주 번호는 0이고, 부 번호만 다르다.
-/// 디스크의 것([`Status::device`])은 주 번호가 0이 아니라서 겹치지 않는다.
-pub mod filesystem {
-    pub const DEVICES: u64 = 5;
-    pub const SOCKETS: u64 = 8;
-    pub const PIPES: u64 = 12;
-    /// `eventfd`, `epoll`처럼 이름이 없는 것.
-    pub const ANONYMOUS: u64 = 14;
-    pub const PROCESSES: u64 = 21;
-    pub const SYSTEM: u64 = 22;
-    pub const TERMINALS: u64 = 23;
-    pub const SHARED_MEMORY: u64 = 24;
-}
+/// 파일 시스템의 장치 번호.
+pub use zacosh_kernel::domain::mounts::filesystem;
 
 /// 장치 번호를 `st_dev`, `st_rdev`에 적는 꼴로 (주 번호 12비트, 부 번호 8비트까지).
 pub const fn device_number(major: u64, minor: u64) -> u64 {
@@ -541,7 +530,8 @@ pub enum Outside {
     Resize,
 }
 
-pub use zacosh_kernel::domain::procfs::{Machine, Mount, Running};
+pub use zacosh_kernel::domain::mounts::Mount;
+pub use zacosh_kernel::domain::procfs::{Machine, Running};
 
 /// 디렉터리의 한 항목.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1485,6 +1485,7 @@ impl Kernel {
                         sender,
                         signal & !exit_status::TO_GROUP,
                         Info::from_kernel(),
+                        None,
                     );
                     return;
                 }

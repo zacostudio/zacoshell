@@ -656,6 +656,14 @@ impl Member {
         self.session == self.process || self.session == self.known_as
     }
 
+    /// `target`에게 `signal`을 보낼 수 있는가: `root`이거나 같은 사용자다. 같은 세션이면 다시 돌리는 신호도 된다.
+    pub fn may_signal(&self, target: &Self, signal: u32) -> bool {
+        const SIGCONT: u32 = 18;
+        self.user == zacosh_kernel::domain::account::ROOT
+            || self.user == target.user
+            || signal == SIGCONT && self.session == target.session
+    }
+
     /// 제어 터미널이 번역 계층이 만든 것인가.
     pub fn has_pseudo(&self) -> bool {
         self.terminal != 0 && self.terminal != CONSOLE
@@ -752,8 +760,22 @@ pub trait Courier: Send + Sync {
         false
     }
 
-    /// 그룹의 모두에게(`except`는 빼고) 신호를 보낸다. 받은 것이 있으면 `true`다.
-    fn signal_group(&self, _group: u32, _signal: u32, _info: &Info, _except: u32) -> bool {
+    /// 그룹의 모두에게(`except`는 빼고) 신호를 보낸다. `sender`가 보내는 것이면 보낼 수 있는 것에게만 가고
+    /// ([`Member::may_signal`]), 커널이 내는 것(터미널, 고아가 된 그룹)이면 `None`이다. 보낸 것이 없으면 까닭이 `Err`이다:
+    /// 보낼 수 있는 것이 없으면 `EPERM`, 그룹이 비었으면 `ESRCH`.
+    fn signal_group(
+        &self,
+        _group: u32,
+        _signal: u32,
+        _info: &Info,
+        _except: u32,
+        _sender: Option<&Member>,
+    ) -> Result<(), Errno> {
+        Err(Errno::ESRCH)
+    }
+
+    /// 다른 루트 폴더에서 도는 Linux 프로세스인가. 이 컴퓨터에는 없는 것이다.
+    fn is_stranger(&self, _process: u32) -> bool {
         false
     }
 

@@ -5,7 +5,7 @@
 
 use std::io;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, INVALID_HANDLE_VALUE};
@@ -22,8 +22,29 @@ use crate::fifo::{Held, event, held, hold, owned, set, wide};
 /// 돌 때까지 기다리게 된다.
 static GATE: RwLock<()> = RwLock::new(());
 
+/// 이름들이 통하는 범위를 알아 오는 길 ([`scope_by`]).
+static SCOPE: OnceLock<fn() -> Option<u64>> = OnceLock::new();
+
+/// 이름들이 통하는 범위를 정한다: `ask`의 답이 같은 프로세스끼리만 서로의 덩이, 표시, 종을 본다. Linux의 루트 폴더마다
+/// 다른 컴퓨터이므로 그것으로 가른다. 아직 모르면 `None`이고, 그때는 다음에 다시 묻는다.
+pub fn scope_by(ask: fn() -> Option<u64>) {
+    let _ = SCOPE.set(ask);
+}
+
+/// 이 프로세스의 이름들이 통하는 범위. 정한 적이 없으면 0이다.
+pub fn scope() -> u64 {
+    static KNOWN: OnceLock<u64> = OnceLock::new();
+    if let Some(known) = KNOWN.get() {
+        return *known;
+    }
+    match SCOPE.get().and_then(|ask| ask()) {
+        Some(scope) => *KNOWN.get_or_init(|| scope),
+        None => 0,
+    }
+}
+
 fn path(name: &str) -> String {
-    format!("Local\\zacosh-{name}")
+    format!("Local\\zacosh-{:x}-{name}", scope())
 }
 
 /// 이 프로세스의 어느 스레드도 덩이를 쥐고 있지 않은 동안. 스스로 멈추기 직전에 얻는다.
@@ -47,8 +68,8 @@ unsafe impl Send for Block {}
 unsafe impl Sync for Block {}
 
 impl Block {
-    fn attach(name: &str, section: OwnedHandle, size: usize) -> io::Result<Self> {
-        let mutex = wide(&path(&format!("{name}-m")));
+    fn attach(path: &str, section: OwnedHandle, size: usize) -> io::Result<Self> {
+        let mutex = wide(&format!("{path}-m"));
         // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다. 처음부터 쥐지는 않는다.
         let mutex = owned(unsafe { CreateMutexW(std::ptr::null(), 0, mutex.as_ptr()) })?;
         // SAFETY: 살아 있는 섹션 핸들이다. 섹션이 `size`보다 작으면 붙이기가 실패한다.
@@ -67,7 +88,16 @@ impl Block {
 
     /// 그 이름의 덩이를 연다. 없으면 0으로 채워 만들고, 그랬으면 `true`를 함께 준다.
     pub fn create(name: &str, size: usize) -> io::Result<(Self, bool)> {
-        let wide = wide(&path(&format!("{name}-s")));
+        Self::at(&path(name), size)
+    }
+
+    /// [`Block::create`]이되 범위([`scope_by`])를 가리지 않고 모두가 보는 덩이. 무엇이 누구의 것인지는 부르는 쪽이 적고 가린다.
+    pub fn everywhere(name: &str, size: usize) -> io::Result<(Self, bool)> {
+        Self::at(&format!("Local\\zacosh-{name}"), size)
+    }
+
+    fn at(path: &str, size: usize) -> io::Result<(Self, bool)> {
+        let wide = wide(&format!("{path}-s"));
         let length = u32::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?;
         // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다. 파일 핸들 자리의 값은 "쪽 파일로 받친다"는
         // 뜻의 약속된 값이다.
@@ -83,20 +113,21 @@ impl Block {
         };
         // SAFETY: 이 스레드의 마지막 오류를 읽기만 한다. 바로 앞의 호출이 정한 값이다.
         let fresh = unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
-        Ok((Self::attach(name, owned(section)?, size)?, fresh))
+        Ok((Self::attach(path, owned(section)?, size)?, fresh))
     }
 
     /// 이미 있는 덩이를 연다. 없으면 `None`이다.
     pub fn existing(name: &str, size: usize) -> Option<Self> {
-        let wide = wide(&path(&format!("{name}-s")));
+        let path = path(name);
+        let wide = wide(&format!("{path}-s"));
         // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다.
         let section = owned(unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, wide.as_ptr()) });
-        Self::attach(name, section.ok()?, size).ok()
+        Self::attach(&path, section.ok()?, size).ok()
     }
 
     /// 부모가 물려준 섹션으로 다시 붙인다.
     pub fn adopt(name: &str, section: OwnedHandle, size: usize) -> io::Result<Self> {
-        Self::attach(name, section, size)
+        Self::attach(&path(name), section, size)
     }
 
     /// 자식에게 넘길 섹션.

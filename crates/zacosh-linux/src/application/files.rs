@@ -3695,6 +3695,11 @@ impl Kernel {
                     .try_into()
                     .map_err(|_| Errno::EFAULT)?;
                 let group = u32::from_le_bytes(bytes);
+                // 다른 세션의 그룹은 앞에 세우지 못한다. 명부에 없는 그룹은 쉘의 것일 수 있다.
+                let session = self.courier.session_of(group);
+                if session.is_some_and(|session| session != self.member().session) {
+                    return Err(Errno::EPERM);
+                }
                 // 쉘이 띄운 자식도 제 그룹을 앞에 세우려고 부른다. 그때 작업을 다루는 쉘은 그 부모다.
                 let shell = if group == self.member().group && self.courier.signal(self.parent, 0) {
                     self.parent

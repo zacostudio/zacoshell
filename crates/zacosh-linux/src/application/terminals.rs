@@ -360,7 +360,9 @@ impl Kernel {
             match self.courier.member(who) {
                 Some(member) => member,
                 // 쉘 같은 Windows 프로그램이다. 저마다 제 그룹이라고 본다.
-                None if self.courier.signal(who, 0) => return Ok(u64::from(who)),
+                None if !self.courier.is_stranger(who) && self.courier.signal(who, 0) => {
+                    return Ok(u64::from(who));
+                }
                 None => return Err(Errno::ESRCH),
             }
         };
@@ -418,11 +420,17 @@ impl Kernel {
         }
         self.courier.forget_terminal(me.session, me.terminal);
         if front != 0 {
-            self.courier
-                .signal_group(front, SIGHUP, &Info::from_kernel(), me.process);
-            if !leaving {
+            let _ =
                 self.courier
-                    .signal_group(front, SIGCONT, &Info::from_kernel(), me.process);
+                    .signal_group(front, SIGHUP, &Info::from_kernel(), me.process, None);
+            if !leaving {
+                let _ = self.courier.signal_group(
+                    front,
+                    SIGCONT,
+                    &Info::from_kernel(),
+                    me.process,
+                    None,
+                );
             }
         }
     }
@@ -478,7 +486,7 @@ impl Kernel {
         if !self.courier.may_stop(self.process) {
             return Err(Errno::EIO);
         }
-        let _ = self.kill_group(me.group, signal, Info::from_kernel());
+        let _ = self.kill_group(me.group, signal, Info::from_kernel(), None);
         Err(Errno::ERESTARTSYS)
     }
 
@@ -802,8 +810,9 @@ impl Kernel {
         if front == 0 {
             return;
         }
-        self.courier
-            .signal_group(front, signal, &Info::from_kernel(), self.process);
+        let _ = self
+            .courier
+            .signal_group(front, signal, &Info::from_kernel(), self.process, None);
         if self.member().group == front {
             self.raise(signal, Info::from_kernel(), None);
         }

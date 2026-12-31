@@ -284,7 +284,7 @@ impl Typist {
             self.terminal.set(before);
         }
         if let Some(state) = self.terminal.state() {
-            roster::signal_group(state.group, SIGTSTP, &Info::from_kernel(), 0);
+            let _ = roster::signal_group(state.group, SIGTSTP, &Info::from_kernel(), 0, None);
         }
     }
 

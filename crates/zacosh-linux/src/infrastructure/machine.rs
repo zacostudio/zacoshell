@@ -72,7 +72,10 @@ fn gather(known: &mut Known) -> Machine {
     let (model, speed) = system::processor_model();
     static OWN: OnceLock<Option<String>> = OnceLock::new();
     let own = OWN.get_or_init(privilege::user_sid);
-    let all = system::process_use();
+    let mut all = system::process_use();
+    // 루트 폴더가 다르면 다른 컴퓨터다: 거기서 도는 Linux 프로그램은 보이지 않는다.
+    let strangers = super::roster::strangers(None);
+    all.retain(|process| !strangers.contains(&process.id));
     let alive: std::collections::HashSet<(u32, u64)> = all
         .iter()
         .map(|process| (process.id, process.started))
@@ -365,6 +368,9 @@ fn own() -> Own {
 
 /// 쉘과 그 도구도 `/proc`과 `/sys`를 보고 링크의 장부를 쓰게, 상태를 알아 오는 길을 알려 둔다. 프로그램이 뜰 때 한 번 부른다.
 pub fn install() {
+    // 함께 보는 표들의 이름은 루트 폴더마다 다르다.
+    zacosh_win32::shared::scope_by(scope);
+    system::hide_by(|| super::roster::strangers(None));
     procfs::install(procfs::Source {
         machine,
         mounts,
@@ -372,6 +378,17 @@ pub fn install() {
         locks: super::lock_table::listed,
     });
     zacosh_kernel::domain::links::install(Box::new(super::disk::WindowsDisk));
+}
+
+/// 루트 폴더를 가리키는 값: 어느 이름으로 가리켜도(링크, 짧은 이름, 대소문자) 같다. 배치를 아직 정하지 않았으면 `None`이다.
+fn scope() -> Option<u64> {
+    let root = &vpath::mounts().root;
+    if root.is_empty() {
+        return None;
+    }
+    let real = std::fs::canonicalize(root)
+        .map_or_else(|_| root.clone(), |real| real.to_string_lossy().into_owned());
+    Some(zacosh_kernel::domain::links::hashed(&real))
 }
 
 /// 컴퓨터가 켜진 때 (1970년부터의 초).

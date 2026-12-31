@@ -1,6 +1,7 @@
 //! 이 컴퓨터와 돌고 있는 프로세스들에 대한 정보.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Console::GetConsoleProcessList;
@@ -48,7 +49,15 @@ pub struct ProcessDetail {
     pub path: Option<String>,
 }
 
-/// 지금 돌고 있는 프로세스들.
+/// 보이지 않아야 할 프로세스들을 알아 오는 길 ([`hide_by`]).
+static HIDDEN: OnceLock<fn() -> Vec<u32>> = OnceLock::new();
+
+/// [`processes`]에서 뺄 것을 알아 오는 길을 정한다: 다른 루트 폴더에서 도는 Linux 프로그램. 정하지 않으면 모두 보인다.
+pub fn hide_by(ask: fn() -> Vec<u32>) {
+    let _ = HIDDEN.set(ask);
+}
+
+/// 지금 돌고 있는 프로세스들. [`hide_by`]로 정한 것은 뺀다.
 pub fn processes() -> Vec<ProcessInfo> {
     let mut found = Vec::new();
     // SAFETY: 인자는 값 둘뿐이다.
@@ -76,6 +85,10 @@ pub fn processes() -> Vec<ProcessInfo> {
         });
         // SAFETY: 위와 같다.
         more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
+    }
+    if let Some(hidden) = HIDDEN.get() {
+        let hidden = hidden();
+        found.retain(|process| !hidden.contains(&process.id));
     }
     found
 }

@@ -284,7 +284,7 @@ impl File for End {
             Ok((line.write(bytes), Vec::new(), 0))
         })??;
         for signal in signals {
-            roster::signal_group(group, signal, &Info::from_kernel(), 0);
+            let _ = roster::signal_group(group, signal, &Info::from_kernel(), 0, None);
         }
         if count == 0 {
             return Err(Errno::EAGAIN);

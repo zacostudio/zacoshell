@@ -324,8 +324,19 @@ impl Courier for Mailman {
         roster::take_pending(process)
     }
 
-    fn signal_group(&self, group: u32, signal: u32, info: &Info, except: u32) -> bool {
-        roster::signal_group(group, signal, info, except)
+    fn signal_group(
+        &self,
+        group: u32,
+        signal: u32,
+        info: &Info,
+        except: u32,
+        sender: Option<&Member>,
+    ) -> Result<(), Errno> {
+        roster::signal_group(group, signal, info, except, sender)
+    }
+
+    fn is_stranger(&self, process: u32) -> bool {
+        !roster::strangers(Some(process)).is_empty()
     }
 
     fn forget_terminal(&self, session: u32, terminal: u32) {

@@ -19,8 +19,8 @@ use super::signals::Woke;
 use crate::domain::errno::Errno;
 use crate::domain::layout::Layout;
 use crate::domain::port::{
-    FAILED, File, Host, Memory, Passed, Program, READABLE, Registers, Socket, Spawn, Thread,
-    WRITABLE,
+    FAILED, File, Host, Member, Memory, Passed, Program, READABLE, Registers, Socket, Spawn,
+    Thread, WRITABLE,
 };
 
 /// 자식이 부모의 인계 자료를 찾는 데 쓰는 환경 변수: `프로세스:주소:길이`.
@@ -1088,13 +1088,14 @@ impl Kernel {
             return Ok(0);
         }
         if target == -1 {
-            // 보낼 수 있는 모두에게. 부른 프로세스 자신은 뺀다.
-            let mut found = false;
+            // 보낼 수 있는 모두에게. 부른 프로세스 자신은 뺀다. 커널처럼, 보낼 수 없는 것만 있었으면 실패가 아니다.
+            let (me, mut found) = (self.member(), false);
             for other in self.courier.members() {
-                if other.known_as != self.process
-                    && (self.user == account::ROOT || other.user == self.user)
-                {
-                    found |= self.send(other.known_as, signal, &info).is_ok();
+                if other.known_as != self.process {
+                    found = true;
+                    if me.may_signal(&other, signal) {
+                        let _ = self.send(other.known_as, signal, &info);
+                    }
                 }
             }
             return if found { Ok(0) } else { Err(Errno::ESRCH) };
@@ -1105,38 +1106,47 @@ impl Kernel {
             } else {
                 target.unsigned_abs()
             };
-            return self.kill_group(group, signal, info);
+            let me = self.member();
+            return self.kill_group(group, signal, info, Some(&me));
         }
         // 남의 프로세스에게는 보내지 못한다. 같은 세션이면 다시 돌리는 신호는 보낼 수 있다.
-        if self.user != account::ROOT
-            && let Some(other) = self.courier.member(target as u32)
-            && other.user != self.user
-            && !(signal == 18 && other.session == self.member().session)
-        {
-            return Err(Errno::EPERM);
+        match self.courier.member(target as u32) {
+            Some(other) if !self.member().may_signal(&other, signal) => return Err(Errno::EPERM),
+            None if self.courier.is_stranger(target as u32) => return Err(Errno::ESRCH),
+            _ => {}
         }
         self.send(target as u32, signal, &info)
     }
 
-    /// 프로세스 그룹에 신호를 보낸다: 명부에서 그 그룹에 든 모두에게.
-    pub(crate) fn kill_group(&mut self, group: u32, signal: u32, info: Info) -> Outcome {
+    /// 프로세스 그룹에 신호를 보낸다: 명부에서 그 그룹에 든 모두에게. 프로그램이 보내는 것이면 `sender`가 보낼 수 있는 것에게만
+    /// 가고, 커널이 내는 것이면 `None`이다.
+    pub(crate) fn kill_group(
+        &mut self,
+        group: u32,
+        signal: u32,
+        info: Info,
+        sender: Option<&Member>,
+    ) -> Outcome {
         const SIGCONT: u32 = 18;
         if signal == SIGCONT {
             let courier = Arc::clone(&self.courier);
-            self.resume_children(|child| courier.group_of(child) == Some(group));
+            self.resume_children(|child| {
+                courier.group_of(child) == Some(group)
+                    && sender.is_none_or(|sender| {
+                        courier
+                            .member(child)
+                            .is_none_or(|child| sender.may_signal(&child, signal))
+                    })
+            });
         }
-        let found = self
+        let reached = self
             .courier
-            .signal_group(group, signal, &info, self.process);
+            .signal_group(group, signal, &info, self.process, sender);
         if self.member().group == group {
             self.raise(signal, info, None);
             return Ok(0);
         }
-        if found || self.courier.session_of(group).is_some() {
-            Ok(0)
-        } else {
-            Err(Errno::ESRCH)
-        }
+        reached.map(|()| 0)
     }
 
     /// 다른 프로세스에게 신호를 보낸다. Linux 프로그램이면 그 프로그램이 받고, Windows 프로그램인 자식이면

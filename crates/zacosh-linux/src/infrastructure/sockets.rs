@@ -154,7 +154,8 @@ pub(super) fn gate_name(address: &Address) -> Option<String> {
 /// 파일이 아닌 이름을 이름으로 쓸 수 있는 글자로 적은 것. 길어야 107바이트이므로 겹치지 않게 그대로 적는다.
 fn spelled(name: &[u8]) -> String {
     let digits: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("abstract-{digits}")
+    // 파일이 아닌 이름은 루트 폴더마다 따로다.
+    format!("abstract-{:x}-{digits}", zacosh_win32::shared::scope())
 }
 
 /// 파일이 아닌 이름을 차지한다. 문 앞이 곧 이름의 임자이고, 쥔 프로세스가 모두 끝나면 저절로 없어진다.

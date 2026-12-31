@@ -5,16 +5,17 @@
 
 use std::sync::OnceLock;
 
-use zacosh_win32::shared::{Block, Grip};
+use zacosh_win32::shared::{Block, Grip, scope};
 use zacosh_win32::{jobstate, process};
 
+use crate::domain::errno::Errno;
 use crate::domain::port::{CONSOLE, Courier, Member};
 use crate::domain::signals::{Info, bit};
 
 const MOST: usize = 2048;
 /// 머리말: 쓰인 줄의 수.
 const HEADER: usize = 16;
-const ROW: usize = 88;
+const ROW: usize = 96;
 /// 멈춘 프로세스에게 온 신호들에 딸린 정보. 줄마다: 받을 이, 신호, 정보, 0.
 const NOTES: usize = HEADER + MOST * ROW;
 const NOTE: usize = 32;
@@ -45,6 +46,8 @@ struct Row {
     usage: (u64, u64),
     /// 스스로 지은 짧은 이름 (`PR_SET_NAME`). 없으면 모두 0이다.
     name: [u8; 16],
+    /// 어느 루트 폴더의 것인가 ([`scope`]). 루트 폴더마다 다른 컴퓨터이므로 다른 것의 줄은 없는 것으로 본다.
+    root: u64,
 }
 
 impl Row {
@@ -74,7 +77,8 @@ impl Row {
             let at = 40 + index * 8;
             bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
         }
-        bytes[72..].copy_from_slice(&self.name);
+        bytes[72..88].copy_from_slice(&self.name);
+        bytes[88..].copy_from_slice(&self.root.to_le_bytes());
         bytes
     }
 
@@ -102,7 +106,13 @@ impl Row {
             handle: long(12),
             usage: (long(14), long(16)),
             name: std::array::from_fn(|index| bytes[72 + index]),
+            root: long(22),
         }
+    }
+
+    /// 이 프로세스와 같은 루트 폴더의 것인가.
+    fn is_near(&self) -> bool {
+        self.root == scope()
     }
 
     fn is(&self, id: u32) -> bool {
@@ -117,12 +127,15 @@ impl Row {
 }
 
 /// 덩이의 이름. 줄의 꼴을 바꾸면 끝의 수를 올린다: 판이 다른 쉘이 함께 돌 때 서로의 줄을 잘못 읽지 않게 한다.
-const NAME: &str = "roster-3";
+///
+/// 명부는 모든 루트 폴더가 함께 쓴다. 다른 루트의 Linux 프로세스도 Windows의 프로세스로는 보이므로, 그것을 알아보고 가리려면
+/// ([`strangers`]) 적혀 있어야 한다. 그 밖의 일은 모두 [`rows`]와 [`edit`]이 골라 준 이 루트의 줄만 본다.
+const NAME: &str = "roster-4";
 
 fn block() -> Option<&'static Block> {
     static BLOCK: OnceLock<Option<Block>> = OnceLock::new();
     BLOCK
-        .get_or_init(|| Block::create(NAME, SIZE).ok().map(|(block, _)| block))
+        .get_or_init(|| Block::everywhere(NAME, SIZE).ok().map(|(block, _)| block))
         .as_ref()
 }
 
@@ -147,7 +160,15 @@ fn store(grip: &Grip<'_>, rows: &[Row]) {
     grip.write(0, &(rows.len() as u32).to_le_bytes());
 }
 
+/// 이 루트의 줄들.
 fn rows() -> Vec<Row> {
+    let mut rows = all_rows();
+    rows.retain(Row::is_near);
+    rows
+}
+
+/// 모든 루트의 줄들.
+fn all_rows() -> Vec<Row> {
     block()
         .and_then(|block| block.hold().ok())
         .map(|grip| load(&grip))
@@ -217,8 +238,21 @@ fn take_notes(known_as: u32) -> Vec<(u32, Info)> {
         .collect()
 }
 
-/// 명부를 쥐고 고친다.
+/// 명부를 쥐고 이 루트의 줄들을 고친다.
 fn edit<T>(work: impl FnOnce(&mut Vec<Row>) -> T) -> Option<T> {
+    let grip = block()?.hold().ok()?;
+    let (mut rows, others): (Vec<Row>, Vec<Row>) = load(&grip).into_iter().partition(Row::is_near);
+    let before = rows.clone();
+    let result = work(&mut rows);
+    if rows != before {
+        rows.extend(others);
+        store(&grip, &rows);
+    }
+    Some(result)
+}
+
+/// 명부를 쥐고 모든 루트의 줄들을 고친다.
+fn edit_all<T>(work: impl FnOnce(&mut Vec<Row>) -> T) -> Option<T> {
     let grip = block()?.hold().ok()?;
     let mut rows = load(&grip);
     let before = rows.clone();
@@ -232,7 +266,8 @@ fn edit<T>(work: impl FnOnce(&mut Vec<Row>) -> T) -> Option<T> {
 /// 이 프로세스를 적는다. `execve`로 자리를 이은 것이면 그 줄을 이어받는다: 그사이 부모가 그룹을 옮겼을 수 있다.
 pub(super) fn join(mut member: Member) -> Member {
     let born = process::created(member.process).unwrap_or(0);
-    edit(|rows| {
+    // 갑자기 죽은 것의 줄은 어느 루트의 것이든 치운다. 물려받는 것은 이 루트의 줄에서만이다.
+    edit_all(|rows| {
         // `execve`로 프로세스가 바뀌는 사이에 온 신호는 새 프로세스가 받는다.
         let (mut pending, mut reaper, mut orphan) = (0, false, false);
         let before = rows.iter().position(|row| {
@@ -240,7 +275,7 @@ pub(super) fn join(mut member: Member) -> Member {
         });
         if let Some(at) = before {
             let row = rows.remove(at);
-            if !row.gone && row.is_alive() {
+            if !row.gone && row.is_near() && row.is_alive() {
                 member.group = row.member.group;
                 member.session = row.member.session;
                 member.terminal = row.member.terminal;
@@ -269,7 +304,7 @@ pub(super) fn join(mut member: Member) -> Member {
         // `fork`로 태어났으면 부모의 이름을 물려받는다. `execve`를 하면 지어 둔 이름은 없어진다.
         let name = rows
             .iter()
-            .find(|row| before.is_none() && !row.gone && row.is(member.parent))
+            .find(|row| before.is_none() && !row.gone && row.is_near() && row.is(member.parent))
             .map_or([0; 16], |row| row.name);
         rows.push(Row {
             member,
@@ -278,10 +313,21 @@ pub(super) fn join(mut member: Member) -> Member {
             pending,
             reaper,
             orphan,
+            root: scope(),
             ..Row::default()
         });
     });
     member
+}
+
+/// 다른 루트 폴더에서 돌고 있는 Linux 프로세스들의 번호. `id`가 있으면 그것만 본다.
+pub(super) fn strangers(id: Option<u32>) -> Vec<u32> {
+    all_rows()
+        .iter()
+        .filter(|row| !row.gone && !row.is_near())
+        .filter(|row| id.is_none_or(|id| row.is(id)) && row.is_alive())
+        .flat_map(|row| [row.member.process, row.member.known_as])
+        .collect()
 }
 
 pub(super) fn member(id: u32) -> Option<Member> {
@@ -615,8 +661,8 @@ pub(super) fn depart(id: u32, usage: (u64, u64)) {
             row.member.group == group && jobstate::stopped(row.member.known_as).is_some()
         });
         if stopped {
-            signal_group(group, SIGHUP, &Info::from_kernel(), 0);
-            signal_group(group, SIGCONT, &Info::from_kernel(), 0);
+            let _ = signal_group(group, SIGHUP, &Info::from_kernel(), 0, None);
+            let _ = signal_group(group, SIGCONT, &Info::from_kernel(), 0, None);
         }
     }
 }
@@ -736,19 +782,34 @@ pub(super) fn signal(id: u32, signal: u32, info: &Info) -> bool {
         .is_some_and(|row| send(row, signal, info))
 }
 
-/// 그룹의 모두에게(`except`는 빼고). 받은 것이 있으면 `true`다.
-pub(super) fn signal_group(group: u32, signal: u32, info: &Info, except: u32) -> bool {
+/// 그룹의 모두에게(`except`는 빼고). `sender`가 보내는 것이면 하나하나 보낼 수 있는지 본다 ([`Courier::signal_group`]).
+pub(super) fn signal_group(
+    group: u32,
+    signal: u32,
+    info: &Info,
+    except: u32,
+    sender: Option<&Member>,
+) -> Result<(), Errno> {
     if group == 0 {
-        return false;
+        return Err(Errno::ESRCH);
     }
     let rows = rows();
-    let of_group = |row: &&Row| !row.gone && row.member.group == group;
-    let mut found = false;
-    for row in rows.iter().filter(of_group) {
-        if row.is(except) || !row.is_alive() {
+    let allowed = |row: &Row| sender.is_none_or(|sender| sender.may_signal(&row.member, signal));
+    let of_group = |row: &&Row| !row.gone && row.member.group == group && allowed(row);
+    let mut reached = Err(Errno::ESRCH);
+    for row in rows.iter().filter(|row| row.member.group == group) {
+        // 끝났지만 거두지 않은 것도 그룹에 든다. 받지는 못한다.
+        if row.is(except) || !(row.gone || row.is_alive()) {
             continue;
         }
-        found = true;
+        if !allowed(row) {
+            reached = reached.or(Err(Errno::EPERM));
+            continue;
+        }
+        reached = Ok(());
+        if row.gone {
+            continue;
+        }
         // 멈추는 프로세스는 제가 띄운 것들도 함께 멈춘다. 그것들에게 따로 보내면 다시 돌 때 또 멈춘다.
         let follows = (19..=22).contains(&signal)
             && rows
@@ -759,7 +820,7 @@ pub(super) fn signal_group(group: u32, signal: u32, info: &Info, except: u32) ->
             send(row, signal, info);
         }
     }
-    found
+    reached
 }
 
 /// 세션이 터미널을 잃었다.
@@ -827,8 +888,71 @@ mod tests {
             handle: 0x1_0000_0004,
             usage: (7, 0x2_0000_0009),
             name: *b"a name, 15 long\0",
+            root: 0xfedc_ba98_7654_3211,
         };
         assert_eq!(Row::decode(&row.encode()), row);
+    }
+
+    #[test]
+    fn rows_of_another_root_are_out_of_reach() {
+        let own = process::own_id();
+        // 다른 루트의 살아 있는 프로세스: 테스트가 띄운 것.
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let id = child.id();
+        let row = |root, user| Row {
+            member: Member {
+                process: id,
+                known_as: id,
+                group: id,
+                session: id,
+                user,
+                ..Member::default()
+            },
+            born: process::created(id).unwrap(),
+            root,
+            ..Row::default()
+        };
+        let info = Info::from_kernel();
+        edit_all(|rows| rows.push(row(scope() ^ 1, 1000)));
+        assert_eq!(member(id), None);
+        assert_eq!(session_of(id), None);
+        assert!(!signal(id, 0, &info));
+        assert!(members().iter().all(|member| member.process != id));
+        assert!(!running().contains(&id));
+        assert_eq!(signal_group(id, 0, &info, own, None), Err(Errno::ESRCH));
+        assert_eq!(strangers(Some(id)), [id, id]);
+        // 이 루트의 줄을 고쳐도 남의 줄은 그대로다.
+        edit(|rows| rows.retain(|row| !row.is(id)));
+        assert_eq!(strangers(Some(id)), [id, id]);
+
+        // 같은 루트의 `root`의 그룹에는 그 사용자나 `root`만 보낸다. 다시 돌리는 신호는 같은 세션에서도 된다.
+        edit_all(|rows| {
+            rows.retain(|row| !row.is(id));
+            rows.push(row(scope(), 0));
+        });
+        let sender = |user, session| Member {
+            user,
+            session,
+            ..Member::default()
+        };
+        let send = |signal, user, session| {
+            signal_group(id, signal, &info, own, Some(&sender(user, session)))
+        };
+        assert_eq!(strangers(Some(id)), []);
+        assert_eq!(send(0, 1000, id), Err(Errno::EPERM));
+        assert_eq!(send(SIGKILL, 1000, 1), Err(Errno::EPERM));
+        assert_eq!(send(SIGCONT, 1000, 1), Err(Errno::EPERM));
+        assert_eq!(send(SIGCONT, 1000, id), Ok(()));
+        assert_eq!(send(0, 0, 1), Ok(()));
+        assert!(child.try_wait().unwrap().is_none());
+        edit_all(|rows| rows.retain(|row| !row.is(id)));
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

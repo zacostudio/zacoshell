@@ -7,9 +7,13 @@ use std::sync::Arc;
 
 use zacosh_kernel::domain::procfs::{self as shared, Own, View};
 
-use super::kernel::Kernel;
+use zacosh_kernel::domain::permission;
+
+use super::devices::Device;
+use super::kernel::{Kernel, Opened};
+use super::mounts;
 use crate::domain::errno::Errno;
-use crate::domain::port::{Entry, File, Kind, Machine, Passed, Status, Whence};
+use crate::domain::port::{Entry, File, Kind, Machine, Passed, Status, Whence, filesystem};
 
 pub(crate) use shared::{Node, covers};
 
@@ -75,26 +79,23 @@ pub(crate) fn number(path: &str, process: u32) -> u64 {
     (hash ^ hash >> 32) & 0xffff_ffff | 1
 }
 
-/// 만들어 보여 주는 곳의 장치 번호. 실제 파일 시스템의 것과 겹치지 않는다.
-pub(crate) const DEVICE: u64 = 21;
-
-/// 만든 것의 `stat`.
-pub(crate) fn status(kind: Kind, inode: u64) -> Status {
-    Status {
-        kind,
-        permissions: match kind {
-            Kind::Directory => 0o555,
-            Kind::Link => 0o777,
-            _ => 0o444,
-        },
-        size: 0,
-        links: 1,
-        inode,
-        device: DEVICE,
-        modified: (0, 0),
-        accessed: (0, 0),
-        changed: (0, 0),
+/// 만들어 보여 주는 곳(`/proc`, `/sys`)에 있는 `path`의 장치 번호.
+pub(crate) fn device(path: &str) -> u64 {
+    if path.starts_with("/sys") {
+        filesystem::SYSTEM
+    } else {
+        filesystem::PROCESSES
     }
+}
+
+/// 만든 것 `path`의 `stat`.
+pub(crate) fn status(kind: Kind, path: &str, inode: u64) -> Status {
+    let permissions = match kind {
+        Kind::Directory => 0o555,
+        Kind::Link => 0o777,
+        _ => 0o444,
+    };
+    Status::plain(kind, permissions, inode, device(path)).at(mounts::booted())
 }
 
 impl File for Made {
@@ -151,7 +152,7 @@ impl File for Made {
         } else {
             Kind::Regular
         };
-        Ok(status(kind, self.inode))
+        Ok(status(kind, &self.path, self.inode))
     }
 
     fn is_terminal(&self) -> bool {
@@ -207,37 +208,108 @@ impl Kernel {
         machine
     }
 
-    /// 열어 둔 파일마다 그것이 가리키는 것: 파일의 경로, 터미널, 이름 없는 파이프나 소켓.
-    fn descriptor_targets(&self) -> Vec<(u32, String)> {
+    /// 열어 둔 파일마다 그것이 가리키는 것: 파일의 경로, 터미널, 이름 없는 파이프나 소켓. 그사이 이름이 바뀌었거나
+    /// 지워졌는지는 `wanted`번만 알아본다.
+    fn descriptor_targets(&mut self, wanted: Option<u32>) -> Vec<(u32, String)> {
+        let open: Vec<_> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(|(number, descriptor)| {
+                let descriptor = descriptor.as_ref()?;
+                Some((
+                    number as u32,
+                    Arc::clone(&descriptor.opened),
+                    descriptor.poller.is_some(),
+                ))
+            })
+            .collect();
         let mut targets = Vec::new();
-        for (number, descriptor) in self.files.iter().enumerate() {
-            let Some(descriptor) = descriptor else {
-                continue;
-            };
-            // Linux처럼 `fstat`이 답하는 inode 번호를 적는다.
-            let inode = |opened: &mut crate::application::kernel::Opened| {
-                opened
-                    .file
-                    .status()
-                    .map_or(number as u64, |status| status.inode)
-            };
-            let target = if descriptor.socket.is_some() {
-                match descriptor.opened.try_lock() {
-                    Ok(mut opened) => format!("socket:[{}]", inode(&mut opened)),
-                    Err(_) => format!("socket:[{number}]"),
+        for (number, opened, poller) in open {
+            // 다른 스레드가 읽으며 쥐고 있으면 기다리지 않는다.
+            let target = match opened.try_lock() {
+                Ok(opened) if opened.file.is_terminal() && opened.path.is_empty() => {
+                    TERMINAL.to_string()
                 }
-            } else {
-                // 다른 스레드가 읽으며 쥐고 있으면 기다리지 않는다.
-                match descriptor.opened.try_lock() {
-                    Ok(opened) if opened.file.is_terminal() => TERMINAL.to_string(),
-                    Ok(opened) if !opened.path.is_empty() => opened.path.clone(),
-                    Ok(mut opened) => format!("pipe:[{}]", inode(&mut opened)),
+                Ok(mut opened) if opened.path.starts_with('/') => {
+                    let path = opened.path.clone();
+                    if wanted == Some(number) {
+                        self.whereabouts(&mut opened)
+                            .unwrap_or_else(|| format!("{path} (deleted)"))
+                    } else {
+                        path
+                    }
+                }
+                Ok(mut opened) => match opened.file.status() {
+                    // Linux처럼 `fstat`이 답하는 inode 번호를 적는다.
+                    Ok(status) => match status.kind {
+                        Kind::Socket => format!("socket:[{}]", status.inode),
+                        Kind::Pipe => format!("pipe:[{}]", status.inode),
+                        _ if poller => "anon_inode:[eventpoll]".to_string(),
+                        _ => "anon_inode:[eventfd]".to_string(),
+                    },
                     Err(_) => format!("anon_inode:[{number}]"),
-                }
+                },
+                Err(_) => format!("anon_inode:[{number}]"),
             };
-            targets.push((number as u32, target));
+            targets.push((number, target));
         }
         targets
+    }
+
+    /// 열어 둔 파일의 지금 경로. 이름이 바뀌었으면 바뀐 것이고, 지워졌으면 `None`이다.
+    pub(crate) fn whereabouts(&mut self, opened: &mut Opened) -> Option<String> {
+        let path = opened.path.clone();
+        if covers(&path) || Device::at(&path, || 0).is_some() || opened.file.is_terminal() {
+            return Some(path);
+        }
+        let place = opened.file.whereabouts();
+        if place
+            .as_ref()
+            .is_some_and(|place| place.as_ref() == Some(&path))
+        {
+            return Some(path);
+        }
+        let there = self.host.status(&path, false);
+        let Some(place) = place else {
+            return (there != Err(Errno::ENOENT)).then_some(path);
+        };
+        // 하드 링크가 여럿이어도 연 이름이 그대로 있으면 그 이름이다.
+        let same = there.is_ok_and(|there| {
+            opened
+                .file
+                .status()
+                .is_ok_and(|status| (status.device, status.inode) == (there.device, there.inode))
+        });
+        if same {
+            return Some(path);
+        }
+        // 바뀐 이름을 적어 둔다. 나중에 지워지면 그 이름으로 보인다.
+        if let Some(place) = &place {
+            opened.path.clone_from(place);
+        }
+        place
+    }
+
+    /// `/proc/self/fdinfo/번호`.
+    fn descriptor_facts(&mut self, number: u32) -> Option<String> {
+        let descriptor = self.descriptor(u64::from(number)).ok()?;
+        let close = u64::from(descriptor.close_on_exec) * 0x8_0000;
+        let opened = Arc::clone(&descriptor.opened);
+        let mut opened = opened.try_lock().ok()?;
+        let at = opened.file.seek(0, Whence::Current).unwrap_or(0);
+        let status = opened.file.status().ok()?;
+        let mount = mounts::mount_of(&opened.path, permission::world().mounts).0;
+        Some(format!(
+            "pos:\t{at}\nflags:\t0{:o}\nmnt_id:\t{}\nino:\t{}\n",
+            opened.flags | close,
+            if opened.path.starts_with('/') {
+                mount
+            } else {
+                status.device
+            },
+            status.inode,
+        ))
     }
 
     /// 경로가 이 프로세스가 열어 둔 파일을 가리키면(`/proc/self/fd/3`) 그 번호.
@@ -256,7 +328,10 @@ impl Kernel {
     fn viewed<T>(&mut self, path: &str, work: impl FnOnce(&View<'_>) -> T) -> T {
         let machine = self.machine();
         let mounts = if path.ends_with("/mounts") {
-            self.host.mounts()
+            mounts::listed(&self.mounted())
+        } else if path.ends_with("/filesystems") {
+            // 많은 프로그램이 시작하면서 읽는다. 종류만 있으면 되므로 드라이브를 들여다보지 않는다.
+            mounts::kinds()
         } else {
             Vec::new()
         };
@@ -266,7 +341,10 @@ impl Kernel {
             executable: (!self.executable.is_empty()).then(|| self.executable.clone()),
             directory: Some(self.directory.clone()),
             descriptors: if path.contains("/fd") {
-                self.descriptor_targets()
+                self.descriptor_targets(
+                    path.rsplit_once("/fd/")
+                        .and_then(|(_, number)| number.parse().ok()),
+                )
             } else {
                 Vec::new()
             },
@@ -292,13 +370,14 @@ impl Kernel {
             Node::Directory(_) => Kind::Directory,
             Node::Text(_) => Kind::Regular,
         };
-        Ok(status(kind, number(path, self.process)))
+        Ok(status(kind, path, number(path, self.process)))
     }
 
     /// `path`에 만들어 보여 줄 것. [`covers`]가 참인 경로에만 부른다.
     pub(crate) fn made(&mut self, path: &str) -> Result<Node, Errno> {
         // `root`: 이 프로세스가 보는 최상위 디렉터리로 가는 링크. 바꿀 수 없으므로 언제나 `/`다.
-        let own = |name: &str| name == "self" || name.parse() == Ok(self.process);
+        let this = self.process;
+        let own = |name: &str| name == "self" || name.parse() == Ok(this);
         let mut parts = path.strip_prefix("/proc/").unwrap_or("").split('/');
         let inside = parts.next().is_some_and(own);
         let rooted = match (parts.next(), parts.next()) {
@@ -306,6 +385,9 @@ impl Kernel {
             (None, None) => inside && path != "/proc/self",
             _ => false,
         };
+        if let Some(node) = self.made_here(path) {
+            return Ok(node);
+        }
         let mut node = self
             .viewed(path, |view| shared::node(path, view))
             .ok_or(Errno::ENOENT)?;
@@ -319,10 +401,48 @@ impl Kernel {
         if path.ends_with("/cwd") && matches!(node, Node::Link(_)) {
             return self.real_directory().map(Node::Link);
         }
-        if rooted && let Node::Directory(names) = &mut node {
-            names.push(("root".to_string(), shared::Kind::Link));
+        if let Node::Directory(names) = &mut node {
+            let process = path.strip_prefix("/proc/").unwrap_or("");
+            if own(process) || process.parse::<u32>().is_ok() {
+                names.push(("mountinfo".to_string(), shared::Kind::Regular));
+            }
+            if rooted {
+                names.push(("root".to_string(), shared::Kind::Link));
+                names.push(("fdinfo".to_string(), shared::Kind::Directory));
+            }
         }
         Ok(node)
+    }
+
+    /// 쉘의 도구에는 없고 Linux 프로그램에만 보이는 것: `/proc/번호/mountinfo`, `/proc/self/fdinfo`.
+    fn made_here(&mut self, path: &str) -> Option<Node> {
+        let (process, rest) = path.strip_prefix("/proc/")?.split_once('/')?;
+        let own = process == "self" || process.parse() == Ok(self.process);
+        if rest == "mountinfo" {
+            let above = format!("/proc/{process}");
+            if !own
+                && self
+                    .viewed(&above, |view| shared::node(&above, view))
+                    .is_none()
+            {
+                return None;
+            }
+            return Some(Node::Text(mounts::describe(&self.mounted())));
+        }
+        if !own {
+            return None;
+        }
+        if rest == "fdinfo" {
+            let names = self.files.iter().enumerate();
+            return Some(Node::Directory(
+                names
+                    .filter(|(_, descriptor)| descriptor.is_some())
+                    .map(|(number, _)| (number.to_string(), shared::Kind::Regular))
+                    .collect(),
+            ));
+        }
+        let number = rest.strip_prefix("fdinfo/")?.parse().ok()?;
+        self.descriptor_facts(number).map(Node::Text)
     }
 
     /// 열어 둔 채 처음부터 다시 읽는 파일이면 내용을 새로 만든다 (`top`이 `/proc/stat`을 그렇게 읽는다).

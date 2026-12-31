@@ -910,7 +910,7 @@ impl Kernel {
                 arguments: &line,
                 environment: Some(&environment),
                 directory: &self.directory,
-                standard: [Some(&STANDARD[0]), Some(&STANDARD[1]), Some(&STANDARD[2])],
+                standard: [standard(0), standard(1), standard(2)],
                 inherit: &passed,
                 tied: true,
                 terminal: None,
@@ -940,6 +940,9 @@ impl Kernel {
         self.become_proxy(id);
         self.write_back(0, u64::MAX, true);
         self.files.clear();
+        for number in 0..3 {
+            self.host.let_go(number);
+        }
         if self.threads.len() == 1 {
             let mappings: Vec<(u64, u64)> = self
                 .layout

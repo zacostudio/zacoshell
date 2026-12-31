@@ -113,6 +113,8 @@ pub struct Kernel {
     pub(crate) executable: String,
     /// 방금 알아본 컴퓨터의 상태와 그때 (`/proc`).
     pub(crate) machine: Option<(u64, Arc<crate::domain::port::Machine>)>,
+    /// 방금 알아본, 붙어 있는 파일 시스템들과 그때.
+    pub(crate) mounted: Option<(u64, Arc<Vec<super::mounts::Mounted>>)>,
     /// `brk`로 늘리는 힙: 시작과 지금의 끝.
     pub(crate) heap: (u64, u64),
     /// 새 `mmap`은 이 주소 아래에 놓는다 (스택 아래).
@@ -205,13 +207,19 @@ impl Kernel {
         directory: String,
         process: u32,
     ) -> Self {
+        super::mounts::set_booted(host.booted());
         let files = (0..3)
             .map(|number| {
+                let stream = host.standard(number);
+                let device = super::devices::Device::at(&stream.path, || 0);
                 Some(Descriptor {
                     opened: Arc::new(Mutex::new(Opened {
-                        file: host.standard(number),
-                        path: String::new(),
-                        flags: if number == 0 { 0 } else { 1 },
+                        file: match device {
+                            Some(device) => Box::new(device),
+                            None => stream.file,
+                        },
+                        path: stream.path,
+                        flags: stream.flags,
                         entries: None,
                         entry_at: 0,
                     })),
@@ -235,6 +243,7 @@ impl Kernel {
             plain: HashMap::new(),
             executable: String::new(),
             machine: None,
+            mounted: None,
             heap: (0, 0),
             map_ceiling,
             process,
@@ -746,14 +755,23 @@ impl Kernel {
                 self.file_system(&path, a[1])
             }
             138 => {
-                let path = {
-                    let opened = self.descriptor(a[0])?.opened.clone();
-                    let opened = opened
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    opened.path.clone()
-                };
-                self.file_system(&path, a[1])
+                use crate::domain::port::Kind as FileKind;
+                let (status, path) = self.status_open(a[0])?;
+                if path.starts_with('/') {
+                    self.file_system(&path, a[1])
+                } else {
+                    // 이름이 없는 것들의 파일 시스템.
+                    self.write_file_system(
+                        a[1],
+                        match status.kind {
+                            FileKind::Pipe => 0x5049_5045,
+                            FileKind::Socket => 0x534f_434b,
+                            FileKind::Character if status.special != 0 => 0x1cd1,
+                            _ => 0x0904_1934,
+                        },
+                        [0; 5],
+                    )
+                }
             }
             157 => self.process_control(a[0], a[1]),
             // getpriority: 커널은 20에서 nice 값을 뺀 것을 준다. 우선순위는 언제나 보통(0)이다.
@@ -997,46 +1015,51 @@ impl Kernel {
         }
     }
 
-    /// `statfs`: `path`가 있는 파일 시스템의 크기. 종류는 ext4라고 답하고, 크기를 알 수 없으면 넉넉하다고 한다.
+    /// `statfs`: `path`가 있는 파일 시스템의 크기. Windows의 볼륨은 ext4라고 답하고, 크기를 알 수 없으면 넉넉하다고 한다.
     fn file_system(&mut self, path: &str, address: u64) -> Outcome {
-        let mut bytes = [0u8; 120];
-        let (kind, total, free, available) = if super::procfs::covers(path) {
-            (
-                if path.starts_with("/sys") {
-                    0x6265_6572
+        const FILES: [u64; 2] = [1 << 24, 1 << 23];
+        let magic = super::mounts::magic(path);
+        let room = match magic {
+            // 장치 폴더에는 내용이 들지 않는다.
+            _ if path == "/dev" || path.starts_with("/dev/") && !path.starts_with("/dev/shm") => {
+                if magic == 0x1cd1 {
+                    [0; 5]
                 } else {
-                    0x9fa0
-                },
-                0,
-                0,
-                0,
-            )
-        } else {
-            let space = path
-                .starts_with('/')
-                .then(|| self.host.space(path))
-                .flatten();
-            match space {
-                Some((total, free, available)) => {
-                    (0xEF53, total / 4096, free / 4096, available / 4096)
+                    [1024, 1024, 1024, FILES[0], FILES[1]]
                 }
-                None => (0xEF53, 1 << 28, 1 << 27, 1 << 27),
             }
+            0xEF53 | 0x0102_1994 => {
+                let space = path.starts_with('/').then(|| self.host.space(path));
+                let (total, free, available) = match space.flatten() {
+                    Some((total, free, available)) => (total / 4096, free / 4096, available / 4096),
+                    None => (1 << 28, 1 << 27, 1 << 27),
+                };
+                [total, free, available, FILES[0], FILES[1]]
+            }
+            _ => [0; 5],
         };
-        let fields: [(usize, u64); 8] = [
-            (0, kind),
+        self.write_file_system(address, magic, room)
+    }
+
+    /// `struct statfs`. `room`은 블록의 수(전체, 빈 것, 쓸 수 있는 것)와 파일의 수(전체, 빈 것)다.
+    fn write_file_system(&mut self, address: u64, magic: u64, room: [u64; 5]) -> Outcome {
+        let mut bytes = [0u8; 120];
+        let fields: [(usize, u64); 10] = [
+            (0, magic),
             (8, 4096),
-            (16, total),
-            (24, free),
-            (32, available),
-            (40, 1 << 24),
-            (48, 1 << 23),
+            (16, room[0]),
+            (24, room[1]),
+            (32, room[2]),
+            (40, room[3]),
+            (48, room[4]),
             (64, 255),
+            (72, 4096),
+            // ST_VALID, ST_RELATIME: `/proc/mounts`의 `rw,relatime`과 같다.
+            (80, 0x1020),
         ];
         for (at, value) in fields {
             bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
         }
-        bytes[72..80].copy_from_slice(&4096u64.to_le_bytes());
         self.write_bytes(address, &bytes)?;
         Ok(0)
     }

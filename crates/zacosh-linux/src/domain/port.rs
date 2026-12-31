@@ -151,10 +151,66 @@ pub struct Status {
     pub links: u64,
     pub inode: u64,
     pub device: u64,
+    /// 장치 파일이면 그것이 가리키는 장치의 번호 (`st_rdev`). 아니면 0이다.
+    pub special: u64,
+    /// 디스크에서 차지하는 바이트 수.
+    pub room: u64,
     /// 초와 나노초.
     pub modified: (i64, u32),
     pub accessed: (i64, u32),
     pub changed: (i64, u32),
+    /// 만들어진 때. 그런 것이 적히지 않는 것(파이프, `/proc`)이면 없다.
+    pub born: Option<(i64, u32)>,
+}
+
+impl Status {
+    /// 디스크에 없는 것(장치, 파이프, `/proc` 등)의 상태. 크기도 시각도 없다.
+    pub const fn plain(kind: Kind, permissions: u32, inode: u64, device: u64) -> Self {
+        Self {
+            kind,
+            permissions,
+            size: 0,
+            links: 1,
+            inode,
+            device,
+            special: 0,
+            room: 0,
+            modified: (0, 0),
+            accessed: (0, 0),
+            changed: (0, 0),
+            born: None,
+        }
+    }
+
+    /// 세 시각을 모두 `time`으로 한 것.
+    #[must_use]
+    pub const fn at(self, time: (i64, u32)) -> Self {
+        Self {
+            modified: time,
+            accessed: time,
+            changed: time,
+            ..self
+        }
+    }
+}
+
+/// 파일 시스템의 장치 번호. Linux처럼 디스크에 없는 것의 주 번호는 0이고, 부 번호만 다르다.
+/// 디스크의 것([`Status::device`])은 주 번호가 0이 아니라서 겹치지 않는다.
+pub mod filesystem {
+    pub const DEVICES: u64 = 5;
+    pub const SOCKETS: u64 = 8;
+    pub const PIPES: u64 = 12;
+    /// `eventfd`, `epoll`처럼 이름이 없는 것.
+    pub const ANONYMOUS: u64 = 14;
+    pub const PROCESSES: u64 = 21;
+    pub const SYSTEM: u64 = 22;
+    pub const TERMINALS: u64 = 23;
+    pub const SHARED_MEMORY: u64 = 24;
+}
+
+/// 장치 번호를 `st_dev`, `st_rdev`에 적는 꼴로 (주 번호 12비트, 부 번호 8비트까지).
+pub const fn device_number(major: u64, minor: u64) -> u64 {
+    major << 8 | minor
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -231,6 +287,8 @@ pub enum Passed {
         paired: bool,
         /// 묶인 경로 (유닉스 소켓). 없으면 빈 글.
         name: String,
+        /// inode 번호. 어느 프로세스에서 보아도 같다.
+        inode: u64,
         /// 이 끝으로 지금까지 보내고 받은 양 (`socketpair`로 만든 것만 센다). 딸려 보낸 파일이 어느
         /// 자리의 것인지 맞추는 데 쓴다.
         sent: u64,
@@ -335,6 +393,8 @@ pub trait Socket: Send + Sync {
     fn connect(&self, address: &Address) -> Result<(), Errno>;
     fn listen(&self, backlog: i32) -> Result<(), Errno>;
     fn accept(&self) -> Result<(std::sync::Arc<dyn Socket>, Address), Errno>;
+    /// `fstat`이 답하는 inode 번호.
+    fn inode(&self) -> u64;
     fn send(&self, bytes: &[u8], to: Option<&Address>) -> Result<usize, Errno>;
     /// 받는다. `peek`이면 꺼내지 않고 보기만 한다. 보낸 쪽을 모르면 [`Address::None`]이다.
     fn receive(&self, buffer: &mut [u8], peek: bool) -> Result<(usize, Address), Errno>;
@@ -567,6 +627,17 @@ pub trait File {
     /// 디렉터리면 그 안의 항목들 (`.`과 `..` 포함).
     fn entries(&mut self) -> Result<Vec<Entry>, Errno>;
     fn truncate(&mut self, length: u64) -> Result<(), Errno>;
+    /// 같은 것을 새로 연다 (`/proc/self/fd/3`을 여는 것): 자리와 깃발을 나눠 쓰지 않는다. `EBADF`면 이쪽 끝으로는
+    /// 그렇게 열 수 없는 파이프다. 소켓처럼 이름으로 열 수 없는 것은 `ENXIO`다.
+    fn again(&self, _options: Open) -> Result<Box<dyn File + Send>, Errno> {
+        Err(Errno::ENXIO)
+    }
+    /// 쓸 때마다 끝에 덧붙일 것인가 (`F_SETFL`의 `O_APPEND`).
+    fn set_append(&mut self, _on: bool) {}
+    /// 디스크의 파일이면 지금 그 파일의 경로. 지워졌으면 `Some(None)`이고, 디스크의 파일이 아니면 `None`이다.
+    fn whereabouts(&self) -> Option<Option<String>> {
+        None
+    }
     /// 보통 파일이면 그 파일이 누구인지 알려 주는 수 둘. 어느 이름으로, 어느 프로세스가 열어도 같다.
     /// 여러 프로세스가 같은 파일을 메모리에 붙여 함께 볼 때 쓴다.
     fn identity(&self) -> Option<(u64, u64)> {
@@ -583,6 +654,15 @@ pub trait File {
     }
 }
 
+/// 물려받은 표준 입출력 하나.
+pub struct Stream {
+    pub file: Box<dyn File + Send>,
+    /// 파일이나 장치면 그 경로. 아니면 빈 글이다.
+    pub path: String,
+    /// 열린 방식 (`O_WRONLY`, `O_APPEND` 등).
+    pub flags: u64,
+}
+
 /// 파이프의 두 끝: (읽는 쪽, 쓰는 쪽).
 pub type Ends = (Box<dyn File + Send>, Box<dyn File + Send>);
 
@@ -594,8 +674,15 @@ pub trait Host {
         options: Open,
         permissions: u32,
     ) -> Result<Box<dyn File + Send>, Errno>;
+    /// 컴퓨터가 켜진 때 (1970년부터의 초). 장치 파일과 `/proc`의 시각으로 보인다.
+    fn booted(&self) -> i64 {
+        0
+    }
     /// 물려받은 표준 입출력 (0, 1, 2).
-    fn standard(&mut self, number: u32) -> Box<dyn File + Send>;
+    fn standard(&mut self, number: u32) -> Stream;
+    /// 손님이 표준 입출력 `number`를 닫거나 다른 것으로 바꿨다: 이 프로세스가 물려받은 파이프나 파일을 따로 쥐고 있지 않게
+    /// 한다. 쥐고 있으면 저쪽은 이 프로세스가 끝날 때까지 끝(EOF)을 보지 못한다.
+    fn let_go(&mut self, _number: u32) {}
     fn status(&mut self, path: &str, follow: bool) -> Result<Status, Errno>;
     fn read_link(&mut self, path: &str) -> Result<String, Errno>;
     fn unlink(&mut self, path: &str) -> Result<(), Errno>;

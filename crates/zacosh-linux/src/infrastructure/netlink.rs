@@ -16,6 +16,7 @@ const ROUTE: u32 = 0;
 
 pub(crate) struct Netlink {
     kind: u32,
+    inode: u64,
     state: Mutex<State>,
 }
 
@@ -36,6 +37,7 @@ impl Netlink {
         }
         Ok(Self {
             kind,
+            inode: super::sockets::fresh_inode(),
             state: Mutex::new(State {
                 port: 0,
                 answers: VecDeque::new(),
@@ -173,6 +175,10 @@ impl Socket for Netlink {
         0
     }
 
+    fn inode(&self) -> u64 {
+        self.inode
+    }
+
     fn pass(&self) -> Result<Passed, Errno> {
         // 물음과 답이 한 프로세스 안에서 끝난다. 자식에게는 넘기지 않는다.
         Err(Errno::EOPNOTSUPP)
@@ -182,7 +188,17 @@ impl Socket for Netlink {
 /// 유닉스 데이터그램 소켓의 껍데기. Windows에는 이런 소켓이 없어 주고받지는 못하지만, 프로그램은 이것을
 /// 네트워크 장치를 묻는 `ioctl`의 손잡이로 만들곤 한다 (`if_nametoindex`). 기록 서비스(`/dev/log`)에
 /// 이으려는 것은 "거기 아무도 없다"로 끝난다.
-pub(crate) struct Hollow;
+pub(crate) struct Hollow {
+    inode: u64,
+}
+
+impl Hollow {
+    pub(crate) fn new() -> Self {
+        Self {
+            inode: super::sockets::fresh_inode(),
+        }
+    }
+}
 
 impl Socket for Hollow {
     fn bind(&self, _address: &Address) -> Result<(), Errno> {
@@ -259,6 +275,10 @@ impl Socket for Hollow {
 
     fn token(&self) -> u64 {
         0
+    }
+
+    fn inode(&self) -> u64 {
+        self.inode
     }
 
     fn pass(&self) -> Result<Passed, Errno> {

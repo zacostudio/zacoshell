@@ -93,6 +93,8 @@ struct State {
 
 pub(crate) struct WinSocket {
     socket: win::Socket,
+    /// `fstat`이 답하는 번호. 자식에게 넘길 때 함께 준다.
+    inode: u64,
     domain: u32,
     kind: u32,
     protocol: u32,
@@ -159,7 +161,7 @@ pub(crate) fn create(domain: u32, kind: u32, protocol: u32) -> Result<Arc<dyn So
         return Ok(Arc::new(super::netlink::Netlink::create(kind, protocol)?));
     }
     if domain == UNIX && kind == DATAGRAM && protocol == 0 {
-        return Ok(Arc::new(super::netlink::Hollow));
+        return Ok(Arc::new(super::netlink::Hollow::new()));
     }
     let family = match domain {
         UNIX => 1,
@@ -252,6 +254,7 @@ pub(crate) fn adopt(passed: &Passed) -> Result<Arc<dyn Socket>, Errno> {
         protocol,
         paired,
         name,
+        inode,
         sent,
         received,
         secret,
@@ -265,6 +268,7 @@ pub(crate) fn adopt(passed: &Passed) -> Result<Arc<dyn Socket>, Errno> {
     if secret.len() == 32 && secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         adopted.secret = secret.clone();
     }
+    adopted.inode = *inode;
     adopted.sent.store(*sent, Ordering::SeqCst);
     adopted.received.store(*received, Ordering::SeqCst);
     adopted.state().name = (!name.is_empty()).then(|| name.clone());
@@ -394,10 +398,22 @@ fn choice(level: u32, name: u32) -> Choice {
     }
 }
 
+/// 새 소켓에 붙일 번호. 다른 프로세스의 소켓과도 겹치지 않게 난수로 한다. Linux처럼 32비트 안에 둔다.
+pub(super) fn fresh_inode() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(1);
+    let mut random = [0u8; 4];
+    if zacosh_win32::random::fill(&mut random) {
+        u64::from(u32::from_le_bytes(random)) | 1 << 16
+    } else {
+        u64::from(std::process::id()) << 16 | LAST.fetch_add(1, Ordering::Relaxed) & 0xffff
+    }
+}
+
 impl WinSocket {
     fn new(socket: win::Socket, domain: u32, kind: u32, protocol: u32, paired: bool) -> Self {
         Self {
             socket,
+            inode: fresh_inode(),
             domain,
             kind,
             protocol,
@@ -888,6 +904,10 @@ impl Socket for WinSocket {
         self.socket.token()
     }
 
+    fn inode(&self) -> u64 {
+        self.inode
+    }
+
     fn pass(&self) -> Result<Passed, Errno> {
         Ok(Passed::Socket {
             handle: self.socket.inheritable().map_err(errno)?,
@@ -896,6 +916,7 @@ impl Socket for WinSocket {
             protocol: self.protocol,
             paired: self.paired,
             name: self.state().name.clone().unwrap_or_default(),
+            inode: self.inode,
             sent: self.sent.load(Ordering::SeqCst),
             received: self.received.load(Ordering::SeqCst),
             secret: self.secret.clone(),

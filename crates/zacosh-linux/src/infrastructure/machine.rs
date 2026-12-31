@@ -323,6 +323,14 @@ pub fn install() {
     zacosh_kernel::domain::links::install(Box::new(super::disk::WindowsDisk));
 }
 
+/// 컴퓨터가 켜진 때 (1970년부터의 초).
+pub fn booted() -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    (now.as_millis() as u64).saturating_sub(zacosh_win32::time::uptime()) as i64 / 1000
+}
+
 /// 붙어 있는 파일 시스템들: 루트와 드라이브들.
 pub fn mounts() -> Vec<Mount> {
     let root = vpath::mounts().to_windows("/");

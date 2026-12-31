@@ -20,7 +20,7 @@ use super::{fifo, guarded};
 use crate::domain::errno::Errno;
 use crate::domain::port::{
     Children, Courier, Ends, Entry, File, Host, Kind, Machine, Mount, Open, Outside, Passed,
-    Program, Ready, Socket, Spawn, Status, Waiter, Whence,
+    Program, Ready, Socket, Spawn, Status, Stream, Waiter, Whence, device_number, filesystem,
 };
 
 #[derive(Default)]
@@ -259,13 +259,66 @@ fn lend(handles: Vec<OwnedHandle>) {
     }
 }
 
-/// 이 프로세스의 표준 입출력 핸들. 없으면 `None`이다.
+/// 물려받은 표준 입출력이 파일이나 파이프, `NUL`이면 그것으로 다룬다. 그래야 `stat`과 자리 옮기기, `/dev/stdin`으로 다시
+/// 여는 것이 Linux와 같다. 터미널이거나 알 수 없는 것이면 `None`이다.
+fn inherited(number: u32) -> Option<Stream> {
+    use zacosh_win32::io::HandleKind;
+    let handle = standard_handle(number)?;
+    // FILE_READ_DATA, FILE_WRITE_DATA, FILE_APPEND_DATA.
+    let access = zacosh_win32::io::access_of(handle).unwrap_or(if number == 0 { 1 } else { 2 });
+    let (reads, writes) = (access & 1 != 0, access & 6 != 0);
+    let owned = || handle.try_clone_to_owned().ok().map(fs::File::from);
+    match zacosh_win32::io::handle_kind(handle) {
+        HandleKind::Disk => {
+            let native = zacosh_win32::io::current_path(handle).unwrap_or_default();
+            // 끝에 덧붙일 권한만 있으면 `>>`로 연 것이다.
+            let append = access & 6 == 4;
+            let flags = match (reads, writes) {
+                (true, true) => 2,
+                (false, true) => 1,
+                _ => 0,
+            } | if append { 0x8400 } else { 0x8000 };
+            Some(Stream {
+                path: if native.is_empty() {
+                    String::new()
+                } else {
+                    vpath::mounts().to_virtual(&native)
+                },
+                file: Box::new(Regular::new(owned()?, native, append)),
+                flags,
+            })
+        }
+        HandleKind::Pipe => {
+            zacosh_win32::io::pipe_number(handle)?;
+            // 두 쪽으로 다 쓸 수 있는 파이프면 번호가 정한다.
+            let writer = if reads && writes { number != 0 } else { writes };
+            Some(Stream {
+                file: Box::new(Pipe::new(owned()?, writer)),
+                path: String::new(),
+                flags: u64::from(writer),
+            })
+        }
+        HandleKind::Character => Some(Stream {
+            file: Box::new(Standard { number }),
+            path: "/dev/null".to_string(),
+            flags: if reads && writes {
+                2
+            } else {
+                u64::from(writes)
+            },
+        }),
+        HandleKind::Unknown => None,
+    }
+}
+
+/// 이 프로세스의 표준 입출력 핸들. 없으면 `None`이다. 번호가 [`CONTROLLING`]이면 터미널의 화면이다.
 fn standard_handle(number: u32) -> Option<BorrowedHandle<'static>> {
     static STREAMS: OnceLock<(io::Stdin, io::Stdout, io::Stderr)> = OnceLock::new();
     let (input, output, error) = STREAMS.get_or_init(|| (io::stdin(), io::stdout(), io::stderr()));
     let (raw, handle) = match number {
         0 => (input.as_raw_handle(), input.as_handle()),
         1 => (output.as_raw_handle(), output.as_handle()),
+        CONTROLLING => return console_output().map(AsHandle::as_handle),
         _ => (error.as_raw_handle(), error.as_handle()),
     };
     (!raw.is_null() && raw as isize != -1).then_some(handle)
@@ -336,6 +389,22 @@ pub(super) struct Look {
     facts: Option<FileFacts>,
     /// 재분석 지점이면 그 태그.
     tag: u32,
+    /// 속성까지 쳐서 마지막으로 바뀐 때. 파일 시스템이 적지 않으면 없다.
+    changed: Option<(i64, u32)>,
+    /// 디스크에서 차지하는 바이트 수.
+    room: u64,
+}
+
+/// NTFS가 시각을 적는 꼴(1601년부터 100나노초로 센 것)을 1970년부터의 초와 나노초로. 0은 적히지 않은 것이다.
+fn from_ticks(ticks: i64) -> Option<(i64, u32)> {
+    const BEFORE: i64 = 116_444_736_000_000_000;
+    (ticks > 0).then(|| {
+        let ticks = ticks - BEFORE;
+        (
+            ticks.div_euclid(10_000_000),
+            ticks.rem_euclid(10_000_000) as u32 * 100,
+        )
+    })
 }
 
 impl Look {
@@ -361,9 +430,11 @@ impl Look {
                     fs::symlink_metadata(native)?
                 };
                 Ok(Self {
+                    room: metadata.len(),
                     metadata,
                     facts: listed_facts(native),
                     tag: 0,
+                    changed: None,
                 })
             }
             Err(error) => Err(error),
@@ -377,10 +448,21 @@ impl Look {
         } else {
             0
         };
+        // 구멍이 있는 파일(0x200)은 크기보다 적게 차지한다.
+        let room = if metadata.file_attributes() & 0x200 != 0 {
+            zacosh_win32::io::allocated_size(file.as_handle())
+                .map_or(metadata.len(), |taken| taken.min(metadata.len()))
+        } else {
+            metadata.len()
+        };
         Ok(Self {
             metadata,
             facts: zacosh_win32::io::file_facts(file.as_handle()).ok(),
             tag,
+            changed: zacosh_win32::io::change_time(file.as_handle())
+                .ok()
+                .and_then(from_ticks),
+            room,
         })
     }
 
@@ -442,7 +524,18 @@ fn runs(path: &str, length: u64) -> bool {
         return false;
     }
     let mut head = [0u8; 4];
-    let Ok(count) = fs::File::open(path).and_then(|mut file| file.read(&mut head)) else {
+    // 상태를 묻는 것만으로 접근 시각이 바뀌면 안 된다. 0x80: FILE_READ_ATTRIBUTES, 0x100: FILE_WRITE_ATTRIBUTES.
+    let quiet = fs::OpenOptions::new()
+        .access_mode(0x1 | 0x80 | 0x100)
+        .open(path)
+        .inspect(|file| {
+            let _ = zacosh_win32::io::keep_access_time(file.as_handle());
+        });
+    // 속성을 고칠 권한이 없는 파일(Windows 폴더의 것)은 그냥 읽는다.
+    let Ok(count) = quiet
+        .or_else(|_| fs::File::open(path))
+        .and_then(|mut file| file.read(&mut head))
+    else {
         return false;
     };
     let head = &head[..count];
@@ -491,9 +584,17 @@ pub(super) fn status(path: &str, look: &Look) -> Status {
             .filter(|index| *index != 0)
             .unwrap_or_else(|| hashed(path)),
         device: look.facts.map_or(2, |facts| device_of(facts.volume)),
+        special: 0,
+        room: match kind {
+            Kind::Directory => 4096,
+            Kind::Regular => look.room,
+            // 링크의 글은 inode 안에 들어 있고, 나머지는 내용이 없다.
+            _ => 0,
+        },
         modified: time(metadata.modified()),
         accessed: time(metadata.accessed()),
-        changed: time(metadata.modified()),
+        changed: look.changed.unwrap_or_else(|| time(metadata.modified())),
+        born: metadata.created().ok().map(since_1970),
     }
 }
 
@@ -504,6 +605,10 @@ fn with_times(status: Status, times: Option<links::Times>) -> Status {
             modified: times.modified,
             accessed: times.accessed,
             changed: times.changed,
+            // 예전 장부에는 만들어진 때가 없다.
+            born: Some(times.born)
+                .filter(|born| *born != (0, 0))
+                .or(status.born),
             ..status
         },
         None => status,
@@ -517,18 +622,59 @@ struct Regular {
     file: fs::File,
     path: String,
     append: bool,
+    /// 파일이 적어도 이만큼은 길다. 이 안에 쓰는 것은 구멍을 내지 않는다.
+    reached: u64,
+    /// 자리를 옮긴 뒤로 아직 쓰지 않았으면 그 자리.
+    moved: Option<u64>,
+}
+
+impl Regular {
+    fn new(file: fs::File, path: String, append: bool) -> Self {
+        Self {
+            file,
+            path,
+            append,
+            reached: 0,
+            moved: None,
+        }
+    }
+
+    /// `offset`부터 쓰기 전에: 파일의 끝을 건너뛰어 쓰는 것이면, 건너뛴 자리가 디스크를 차지하지 않게 한다.
+    fn leave_hole(&mut self, offset: u64) {
+        if offset <= self.reached {
+            return;
+        }
+        if let Ok(metadata) = self.file.metadata() {
+            self.reached = metadata.len();
+            if offset > self.reached {
+                // 그런 것을 모르는 파일 시스템(FAT)에서는 0으로 채워진다.
+                let _ = zacosh_win32::io::make_sparse(self.file.as_handle());
+            }
+        }
+    }
+}
+
+/// 읽기와 쓰기의 오류. ERROR_ACCESS_DENIED는 그 일을 할 수 있게 열지 않은 것이다: Linux는 `EBADF`로 답한다.
+fn misused(error: io::Error) -> Errno {
+    if error.raw_os_error() == Some(5) {
+        Errno::EBADF
+    } else {
+        errno(error)
+    }
 }
 
 impl File for Regular {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Errno> {
-        self.file.read(buffer).map_err(errno)
+        self.file.read(buffer).map_err(misused)
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
         if self.append {
             self.file.seek(SeekFrom::End(0)).map_err(errno)?;
+        } else if let Some(at) = self.moved.take() {
+            self.leave_hole(at);
         }
-        self.file.write(bytes).map_err(errno)
+        self.file.write(bytes).map_err(misused)
     }
 
     fn seek(&mut self, offset: i64, whence: Whence) -> Result<u64, Errno> {
@@ -537,7 +683,9 @@ impl File for Regular {
             Whence::Current => SeekFrom::Current(offset),
             Whence::End => SeekFrom::End(offset),
         };
-        self.file.seek(to).map_err(|_| Errno::EINVAL)
+        let at = self.file.seek(to).map_err(|_| Errno::EINVAL)?;
+        self.moved = Some(at);
+        Ok(at)
     }
 
     fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, Errno> {
@@ -549,19 +697,24 @@ impl File for Regular {
             Ok(count) => Ok(count),
             // 파일 끝을 넘어 읽으면 Windows는 오류로 알린다.
             Err(error) if error.raw_os_error() == Some(38) => Ok(0),
-            Err(error) => Err(errno(error)),
+            Err(error) => Err(misused(error)),
         }
     }
 
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<usize, Errno> {
+        self.leave_hole(offset);
         let before = self.file.stream_position().map_err(errno)?;
         let count = self.file.seek_write(bytes, offset);
         self.file.seek(SeekFrom::Start(before)).map_err(errno)?;
-        count.map_err(errno)
+        count.map_err(misused)
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
         Ok(status(&self.path, &Look::of(&self.file).map_err(errno)?))
+    }
+
+    fn set_append(&mut self, on: bool) {
+        self.append = on;
     }
 
     fn identity(&self) -> Option<(u64, u64)> {
@@ -610,7 +763,38 @@ impl File for Regular {
     }
 
     fn truncate(&mut self, length: u64) -> Result<(), Errno> {
-        self.file.set_len(length).map_err(errno)
+        self.reached = 0;
+        self.leave_hole(length);
+        self.reached = 0;
+        match self.file.set_len(length) {
+            // 덧붙이기로만 열린 것(쉘의 `>>`)도 Linux에서는 줄이고 늘릴 수 있다. 0x4000_0000: GENERIC_WRITE.
+            Err(error) if self.append && error.raw_os_error() == Some(5) => {
+                let file = zacosh_win32::io::reopen(self.file.as_handle(), 0x4000_0000)
+                    .map_err(|_| Errno::EACCES)?;
+                fs::File::from(file).set_len(length)
+            }
+            result => result,
+        }
+        .map_err(errno)
+    }
+
+    fn again(&self, options: Open) -> Result<Box<dyn File + Send>, Errno> {
+        let access =
+            (u32::from(options.read) * 0x8000_0000) | (u32::from(options.write) * 0x4000_0000);
+        let file = zacosh_win32::io::reopen(self.file.as_handle(), access)
+            .map_err(|error| errno(io::Error::from(error)))?;
+        let mut again = Self::new(fs::File::from(file), self.path.clone(), options.append);
+        if options.truncate && options.write {
+            again.truncate(0)?;
+        }
+        Ok(Box::new(again))
+    }
+
+    fn whereabouts(&self) -> Option<Option<String>> {
+        Some(
+            zacosh_win32::io::current_path(self.file.as_handle())
+                .map(|path| vpath::mounts().to_virtual(&path)),
+        )
     }
 }
 
@@ -810,19 +994,26 @@ fn console_input() -> Option<&'static fs::File> {
         .as_ref()
 }
 
+/// 터미널의 화면. 표준 출력과 오류가 다른 데로 돌려져 있어도 터미널이다.
+fn console_output() -> Option<&'static fs::File> {
+    static OUTPUT: OnceLock<Option<fs::File>> = OnceLock::new();
+    OUTPUT
+        .get_or_init(|| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("CONOUT$")
+                .ok()
+        })
+        .as_ref()
+}
+
 /// 터미널의 `stat`. 터미널에 이어진 것은 모두 같게 답한다: 프로그램이 그것으로 같은 터미널인지 가린다
 /// (`ttyname`).
 fn terminal_status() -> Status {
     Status {
-        kind: Kind::Character,
-        permissions: 0o620,
-        size: 0,
-        links: 1,
-        inode: 3,
-        device: 5,
-        modified: (0, 0),
-        accessed: (0, 0),
-        changed: (0, 0),
+        special: device_number(136, 0),
+        ..Status::plain(Kind::Character, 0o620, 3, filesystem::TERMINALS)
     }
 }
 
@@ -1068,17 +1259,12 @@ impl File for Standard {
         if self.is_terminal() {
             return Ok(terminal_status());
         }
-        Ok(Status {
-            kind: Kind::Pipe,
-            permissions: 0o620,
-            size: 0,
-            links: 1,
-            inode: u64::from(self.number) + 4,
-            device: 5,
-            modified: (0, 0),
-            accessed: (0, 0),
-            changed: (0, 0),
-        })
+        Ok(Status::plain(
+            Kind::Pipe,
+            0o600,
+            u64::from(self.number) + 4,
+            filesystem::PIPES,
+        ))
     }
 
     fn may_block(&self) -> bool {
@@ -1183,6 +1369,18 @@ impl File for Standard {
 struct Pipe {
     file: fs::File,
     writer: bool,
+    /// 이 프로세스가 이것을 처음 본 때. 파이프의 시각으로 답한다.
+    since: (i64, u32),
+}
+
+impl Pipe {
+    fn new(file: fs::File, writer: bool) -> Self {
+        Self {
+            file,
+            writer,
+            since: since_1970(SystemTime::now()),
+        }
+    }
 }
 
 impl File for Pipe {
@@ -1228,17 +1426,23 @@ impl File for Pipe {
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
-        Ok(Status {
-            kind: Kind::Pipe,
-            permissions: 0o600,
-            size: 0,
-            links: 1,
-            inode: self.file.as_raw_handle() as usize as u64,
-            device: 12,
-            modified: (0, 0),
-            accessed: (0, 0),
-            changed: (0, 0),
-        })
+        // 두 끝이 같고, 다른 프로세스에서 보아도 같은 번호.
+        let number = zacosh_win32::io::pipe_number(self.file.as_handle())
+            .unwrap_or(self.file.as_raw_handle() as usize as u64);
+        Ok(Status::plain(Kind::Pipe, 0o600, number, filesystem::PIPES).at(self.since))
+    }
+
+    fn again(&self, options: Open) -> Result<Box<dyn File + Send>, Errno> {
+        if options.read && options.write {
+            return Err(Errno::ENXIO);
+        }
+        if options.write != self.writer {
+            return Err(Errno::EBADF);
+        }
+        Ok(Box::new(Self {
+            file: self.file.try_clone().map_err(errno)?,
+            ..*self
+        }))
     }
 
     fn ready(&mut self) -> Ready {
@@ -1318,15 +1522,9 @@ impl File for Made {
 
     fn status(&mut self) -> Result<Status, Errno> {
         Ok(Status {
-            kind: Kind::Regular,
-            permissions: 0o444,
             size: self.bytes.len() as u64,
-            links: 1,
-            inode: 3,
-            device: 2,
-            modified: (0, 0),
-            accessed: (0, 0),
-            changed: (0, 0),
+            room: self.bytes.len() as u64,
+            ..Status::plain(Kind::Regular, 0o444, 3, 2)
         })
     }
 
@@ -1438,15 +1636,20 @@ impl Host for WindowsHost {
         if options.create && !links::is_empty() {
             links::settle_links(links::Which::To(path));
         }
-        Ok(Box::new(Regular {
-            file,
-            path: native,
-            append: options.append,
-        }))
+        Ok(Box::new(Regular::new(file, native, options.append)))
     }
 
-    fn standard(&mut self, number: u32) -> Box<dyn File + Send> {
+    fn booted(&self) -> i64 {
+        super::machine::booted()
+    }
+
+    fn standard(&mut self, number: u32) -> Stream {
         let standard = Standard { number };
+        if !standard.is_terminal()
+            && let Some(stream) = inherited(number)
+        {
+            return stream;
+        }
         // Linux 프로그램은 터미널이 가상 터미널 순서(색, 커서 옮기기)를 해석한다고 여긴다.
         if number == 1
             && standard.is_terminal()
@@ -1454,7 +1657,28 @@ impl Host for WindowsHost {
         {
             let _ = console.enable_virtual_terminal();
         }
-        Box::new(standard)
+        Stream {
+            file: Box::new(standard),
+            path: String::new(),
+            flags: u64::from(number != 0),
+        }
+    }
+
+    fn let_go(&mut self, number: u32) {
+        let own = standard_handle(number).is_some_and(|handle| {
+            !handle.is_terminal()
+                && match zacosh_win32::io::handle_kind(handle) {
+                    zacosh_win32::io::HandleKind::Disk => true,
+                    // 소켓이면 [`Standard`]가 아직 이 핸들로 읽고 쓴다.
+                    zacosh_win32::io::HandleKind::Pipe => {
+                        zacosh_win32::io::pipe_number(handle).is_some()
+                    }
+                    _ => false,
+                }
+        });
+        if own {
+            process::drop_standard(number);
+        }
     }
 
     fn status(&mut self, path: &str, follow: bool) -> Result<Status, Errno> {
@@ -1514,6 +1738,7 @@ impl Host for WindowsHost {
                     size: shown.length,
                     links: shown.names,
                     inode: shown.number,
+                    room: 0,
                     ..status(&native, &look)
                 };
                 self.last_owner = Some((path.to_string(), shown.owner));
@@ -1534,15 +1759,14 @@ impl Host for WindowsHost {
                     && let Some(shown) = links::shown(path, None) =>
             {
                 let found = Status {
-                    kind: Kind::Link,
-                    permissions: 0o777,
                     size: shown.length,
                     links: shown.names,
-                    inode: shown.number,
-                    device: shown.volume.map_or(2, device_of),
-                    modified: (0, 0),
-                    accessed: (0, 0),
-                    changed: (0, 0),
+                    ..Status::plain(
+                        Kind::Link,
+                        0o777,
+                        shown.number,
+                        shown.volume.map_or(2, device_of),
+                    )
                 };
                 self.last_owner = Some((path.to_string(), shown.owner));
                 Ok(with_times(found, shown.times))
@@ -1936,14 +2160,8 @@ impl Host for WindowsHost {
     fn pipe(&mut self) -> Result<Ends, Errno> {
         let (reader, writer) = io::pipe().map_err(errno)?;
         Ok((
-            Box::new(Pipe {
-                file: fs::File::from(OwnedHandle::from(reader)),
-                writer: false,
-            }),
-            Box::new(Pipe {
-                file: fs::File::from(OwnedHandle::from(writer)),
-                writer: true,
-            }),
+            Box::new(Pipe::new(fs::File::from(OwnedHandle::from(reader)), false)),
+            Box::new(Pipe::new(fs::File::from(OwnedHandle::from(writer)), true)),
         ))
     }
 
@@ -1955,15 +2173,14 @@ impl Host for WindowsHost {
                 handle,
                 path,
                 append,
-            } => Box::new(Regular {
-                file: fs::File::from(own(*handle)?),
-                path: path.clone(),
-                append: *append,
-            }),
-            Passed::Pipe { handle, writer } => Box::new(Pipe {
-                file: fs::File::from(own(*handle)?),
-                writer: *writer,
-            }),
+            } => Box::new(Regular::new(
+                fs::File::from(own(*handle)?),
+                path.clone(),
+                *append,
+            )),
+            Passed::Pipe { handle, writer } => {
+                Box::new(Pipe::new(fs::File::from(own(*handle)?), *writer))
+            }
             Passed::Directory { path } => Box::new(Directory { path: path.clone() }),
             Passed::Fifo { .. } => Box::new(fifo::Named::adopt(passed)?),
             Passed::Device { .. } | Passed::Made { .. } | Passed::Socket { .. } => {
@@ -2107,6 +2324,9 @@ impl Host for WindowsHost {
         }
         let standard = |index: usize| -> Option<BorrowedHandle<'_>> {
             match request.standard[index] {
+                Some(Passed::Standard(CONTROLLING)) if index == 0 => {
+                    console_input().map(AsHandle::as_handle)
+                }
                 Some(Passed::Standard(number)) => standard_handle(*number),
                 Some(Passed::Device { .. }) => null[index].as_ref().map(AsHandle::as_handle),
                 Some(Passed::Fifo { .. }) => relayed[index].as_ref().map(AsHandle::as_handle),

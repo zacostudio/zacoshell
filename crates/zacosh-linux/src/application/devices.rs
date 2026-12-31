@@ -1,14 +1,22 @@
 //! 번역 계층이 만들어 보여 주는 장치 파일: `/dev/null`, `/dev/zero`, `/dev/urandom`.
 
 use crate::domain::errno::Errno;
-use crate::domain::port::{Entry, File, Kind, Passed, Ready, Status, Whence};
+use crate::domain::port::{
+    Entry, File, Kind, Passed, Ready, Status, Whence, device_number, filesystem,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Device {
     Null,
     Zero,
+    /// 읽으면 0이고, 쓰면 언제나 자리가 없다 (`/dev/full`).
+    Full,
     /// 씨앗에서 뽑아내는 난수.
-    Random(u64),
+    Random {
+        state: u64,
+        /// `/dev/urandom`인가 (`/dev/random`이 아니라).
+        plenty: bool,
+    },
     /// `eventfd`: 쓰면 더해지고 읽으면 꺼내지는 수. `semaphore`면 하나씩 꺼낸다.
     Counter {
         count: u64,
@@ -24,7 +32,11 @@ impl Device {
         Some(match path {
             "/dev/null" => Self::Null,
             "/dev/zero" => Self::Zero,
-            "/dev/urandom" | "/dev/random" => Self::Random(seed() | 1),
+            "/dev/full" => Self::Full,
+            "/dev/random" | "/dev/urandom" => Self::Random {
+                state: seed() | 1,
+                plenty: path == "/dev/urandom",
+            },
             _ => return None,
         })
     }
@@ -34,7 +46,11 @@ impl Device {
         Some(match kind {
             0 => Self::Null,
             1 => Self::Zero,
-            2 => Self::Random(state | 1),
+            2 | 5 => Self::Random {
+                state: state | 1,
+                plenty: kind == 5,
+            },
+            4 => Self::Full,
             3 => Self::Counter {
                 count: state >> 1,
                 semaphore: state & 1 != 0,
@@ -44,31 +60,25 @@ impl Device {
         })
     }
 
-    /// 장치마다 다른 번호를 붙인 상태.
+    /// 장치 파일의 상태. 번호는 Linux가 그 장치에 정해 둔 것이다.
     pub(crate) fn shown(&self) -> Status {
+        let minor = match self {
+            Self::Null => 3,
+            Self::Zero => 5,
+            Self::Full => 7,
+            Self::Random { plenty: false, .. } => 8,
+            Self::Random { plenty: true, .. } => 9,
+            Self::Counter { .. } => return Self::anonymous(),
+        };
         Status {
-            inode: match self {
-                Self::Null => 11,
-                Self::Zero => 12,
-                Self::Random(_) => 13,
-                Self::Counter { .. } => 1,
-            },
-            ..Self::status()
+            special: device_number(1, minor),
+            ..Status::plain(Kind::Character, 0o666, minor + 8, filesystem::DEVICES)
         }
     }
 
-    pub(crate) fn status() -> Status {
-        Status {
-            kind: Kind::Character,
-            permissions: 0o666,
-            size: 0,
-            links: 1,
-            inode: 1,
-            device: 5,
-            modified: (0, 0),
-            accessed: (0, 0),
-            changed: (0, 0),
-        }
+    /// 이름 없는 것(`eventfd`, `epoll`)의 상태. Linux에서는 모두 같은 번호를 쓴다.
+    pub(crate) fn anonymous() -> Status {
+        Status::plain(Kind::Character, 0o600, 1, filesystem::ANONYMOUS)
     }
 }
 
@@ -76,11 +86,11 @@ impl File for Device {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Errno> {
         match self {
             Self::Null => Ok(0),
-            Self::Zero => {
+            Self::Zero | Self::Full => {
                 buffer.fill(0);
                 Ok(buffer.len())
             }
-            Self::Random(state) => {
+            Self::Random { state, .. } => {
                 for chunk in buffer.chunks_mut(8) {
                     // splitmix64.
                     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -110,6 +120,9 @@ impl File for Device {
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
+        if matches!(self, Self::Full) && !bytes.is_empty() {
+            return Err(Errno::ENOSPC);
+        }
         if let Self::Counter { count, writes, .. } = self {
             let added = bytes
                 .get(..8)
@@ -155,7 +168,7 @@ impl File for Device {
     }
 
     fn write_at(&mut self, _offset: u64, bytes: &[u8]) -> Result<usize, Errno> {
-        Ok(bytes.len())
+        self.write(bytes)
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
@@ -167,8 +180,9 @@ impl File for Device {
             Self::Null => Passed::Device { kind: 0, state: 0 },
             Self::Zero => Passed::Device { kind: 1, state: 0 },
             // 자식은 다른 난수를 보아야 한다.
-            Self::Random(state) => Passed::Device {
-                kind: 2,
+            Self::Full => Passed::Device { kind: 4, state: 0 },
+            Self::Random { state, plenty } => Passed::Device {
+                kind: if *plenty { 5 } else { 2 },
                 state: state.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15,
             },
             // 자식은 그때의 값을 따로 가진다 (프로세스 사이에 나눠 쓰지는 못한다).

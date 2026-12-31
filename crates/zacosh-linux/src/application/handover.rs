@@ -152,6 +152,7 @@ fn put_file(out: &mut Writer, file: &PassedFile) {
             protocol,
             paired,
             name,
+            inode,
             sent,
             received,
             secret,
@@ -163,6 +164,7 @@ fn put_file(out: &mut Writer, file: &PassedFile) {
             out.number(u64::from(*protocol));
             out.number(u64::from(*paired));
             out.text(name);
+            out.number(*inode);
             out.number(*sent);
             out.number(*received);
             out.text(secret);
@@ -210,6 +212,7 @@ fn take_file(input: &mut Reader<'_>) -> Option<PassedFile> {
             protocol: input.number()? as u32,
             paired: input.number()? != 0,
             name: input.text()?,
+            inode: input.number()?,
             sent: input.number()?,
             received: input.number()?,
             secret: input.text()?,
@@ -432,6 +435,7 @@ mod tests {
                     protocol: 0,
                     paired: true,
                     name: String::new(),
+                    inode: 77,
                     sent: 320,
                     received: 16,
                     secret: "0f".repeat(16),

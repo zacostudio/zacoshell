@@ -73,10 +73,7 @@ impl File for PollerFile {
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
-        Ok(Status {
-            permissions: 0o600,
-            ..Device::status()
-        })
+        Ok(Device::anonymous())
     }
 
     fn is_terminal(&self) -> bool {

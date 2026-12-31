@@ -294,6 +294,40 @@ fn invalid_parameter<E>(_: E) -> Win32Error {
     Win32Error::from_code(ERROR_INVALID_PARAMETER)
 }
 
+/// 이 프로세스의 표준 입출력 `number`(0, 1, 2)를 닫는다. 그 뒤로 표준 라이브러리로 쓰는 것은 버려지고, 읽으면 바로 끝이다.
+///
+/// 그 핸들을 빌려 쥐고 있는 곳이 없을 때만 부른다.
+pub fn drop_standard(number: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    const ALL: [u32; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+    let Some(which) = ALL.get(number as usize) else {
+        return;
+    };
+    // SAFETY: 이 프로세스의 표준 핸들 값을 묻기만 한다.
+    let handle = unsafe { GetStdHandle(*which) };
+    if handle.is_null() || handle as isize == -1 {
+        return;
+    }
+    // SAFETY: 표준 핸들의 자리를 비운다. 넘기는 포인터가 없다.
+    if unsafe { SetStdHandle(*which, std::ptr::null_mut()) } == 0 {
+        return;
+    }
+    // 출력과 오류가 한 핸들일 수 있다. 다른 자리가 아직 쓰면 닫지 않는다.
+    let shared = ALL.iter().any(|other| {
+        // SAFETY: 이 프로세스의 표준 핸들 값을 묻기만 한다.
+        let other = unsafe { GetStdHandle(*other) };
+        other == handle
+    });
+    if !shared {
+        // SAFETY: 방금까지 표준 핸들이던 유효한 핸들이고, 어느 자리에도 남아 있지 않다. 빌려 쥔 곳이 없다고 부르는 쪽이
+        // 약속했다.
+        unsafe { CloseHandle(handle) };
+    }
+}
+
 /// 핸들을 자식이 상속할 수 있는 사본으로 복제한다. 자식에게는 [`SpawnRequest::inherit`]로 넘긴다.
 pub fn inheritable(handle: BorrowedHandle<'_>) -> Result<OwnedHandle, Win32Error> {
     duplicate_inheritable(handle)

@@ -10,11 +10,14 @@ use zacosh_kernel::domain::permission;
 
 use super::devices::Device;
 use super::kernel::{Descriptor, FileLocks, Kernel, Opened, Outcome};
+use super::mounts;
 use super::process::Watch;
 use super::procfs::{self, Node};
 use super::signals::{Info, SIGPIPE, Woke};
 use crate::domain::errno::Errno;
-use crate::domain::port::{Entry, File, Kind, Open, Passed, Status, Whence};
+use crate::domain::port::{
+    Entry, File, Kind, Open, Passed, Status, Whence, device_number, filesystem,
+};
 
 /// `AT_FDCWD`.
 const HERE: u64 = -100i64 as u64;
@@ -230,6 +233,18 @@ fn merged(path: &str) -> Option<String> {
     (mounts.to_windows(path) == mounts.to_windows(&real)).then_some(real)
 }
 
+/// 붙어 있는 파일 시스템들의 표. 배포판이 링크를 놓아 두지 않았어도 있는 것으로 보인다.
+const MOUNT_TABLE: &str = "/etc/mtab";
+const MOUNT_TABLE_TEXT: &str = "../proc/self/mounts";
+
+/// 언제나 있는 링크의 상태.
+fn open_link(text: &str, inode: u64) -> Status {
+    Status {
+        size: text.len() as u64,
+        ..Status::plain(Kind::Link, 0o777, inode, filesystem::DEVICES).at(mounts::booted())
+    }
+}
+
 /// [`merged`]인 링크에 적힌 글.
 fn merged_text(real: &str) -> &str {
     if real.starts_with("/usr/") {
@@ -252,6 +267,10 @@ enum Wish {
 }
 
 fn mode(status: &Status) -> u32 {
+    // 이름 없는 것(`eventfd`, `epoll`)에는 종류가 없다.
+    if status.device == filesystem::ANONYMOUS {
+        return status.permissions & 0o7777;
+    }
     let kind = match status.kind {
         Kind::Regular => 0o100_000,
         Kind::Directory => 0o040_000,
@@ -263,12 +282,17 @@ fn mode(status: &Status) -> u32 {
     kind | (status.permissions & 0o7777)
 }
 
-/// 차지하는 블록(512바이트)의 수. 링크의 글은 inode 안에 들어 있어 블록을 쓰지 않는다.
+/// 차지하는 블록(512바이트)의 수. 파일 시스템은 4096바이트씩 내준다.
 fn blocks(status: &Status) -> u64 {
-    if status.kind == Kind::Link {
-        0
+    status.room.div_ceil(4096) * 8
+}
+
+/// 입출력에 알맞은 크기 (`st_blksize`).
+fn unit(status: &Status) -> u64 {
+    if status.device == filesystem::PROCESSES {
+        1024
     } else {
-        status.size.div_ceil(512)
+        4096
     }
 }
 
@@ -284,8 +308,9 @@ fn stat_bytes(status: &Status, owner: Owner) -> [u8; 144] {
     put(16, status.links);
     put(24, u64::from(mode(status)) | (u64::from(owner.0) << 32));
     put(32, u64::from(owner.1));
+    put(40, status.special);
     put(48, status.size);
-    put(56, 4096);
+    put(56, unit(status));
     put(64, blocks(status));
     put(72, status.accessed.0 as u64);
     put(80, u64::from(status.accessed.1));
@@ -296,26 +321,42 @@ fn stat_bytes(status: &Status, owner: Owner) -> [u8; 144] {
     bytes
 }
 
-/// `struct statx` (256바이트).
-fn statx_bytes(status: &Status, owner: Owner) -> [u8; 256] {
+/// `struct statx` (256바이트). `mount`는 붙은 자리의 번호와, 이것이 바로 그 자리인지다. `wanted`는 손님이 달라고 한 항목들이다.
+fn statx_bytes(status: &Status, owner: Owner, mount: (u64, bool), wanted: u64) -> [u8; 256] {
+    /// `STATX_BASIC_STATS`, `STATX_BTIME`, `STATX_MNT_ID`.
+    const BASIC: u32 = 0x7ff;
+    const BORN: u32 = 0x800;
+    const MOUNT: u32 = 0x1000;
+    /// `STATX_ATTR_MOUNT_ROOT`.
+    const MOUNT_ROOT: u64 = 0x2000;
+    /// 어느 파일 시스템이나 답할 수 있는 속성(AUTOMOUNT, MOUNT_ROOT, DAX)과 ext4가 더 답하는 것.
+    const COMMON: u64 = 0x20_3000;
+    const DISK: u64 = 0x10_0874;
+    // 만들어진 때는 달라고 했고 적혀 있을 때만 준다.
+    let born = status.born.filter(|_| wanted & u64::from(BORN) != 0);
     let mut bytes = [0; 256];
     let mut put32 = |at: usize, value: u32| bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    // 기본 항목을 모두 채웠다 (`STATX_BASIC_STATS`).
-    put32(0, 0x7ff);
-    put32(4, 4096);
+    put32(0, BASIC | MOUNT | if born.is_some() { BORN } else { 0 });
+    put32(4, unit(status) as u32);
     put32(16, status.links as u32);
     put32(20, owner.0);
     put32(24, owner.1);
     put32(28, mode(status) & 0xffff);
-    put32(136, (status.device >> 8) as u32);
-    put32(140, (status.device & 0xff) as u32);
+    for (at, device) in [(128, status.special), (136, status.device)] {
+        put32(at, (device >> 8) as u32);
+        put32(at + 4, (device & 0xff) as u32);
+    }
     let mut put = |at: usize, value: u64| bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    put(8, if mount.1 { MOUNT_ROOT } else { 0 });
     put(32, status.inode);
     put(40, status.size);
     put(48, blocks(status));
+    // 주 번호가 0이 아니면 디스크의 것이다.
+    put(56, COMMON | if status.device > 0xff { DISK } else { 0 });
+    put(144, mount.0);
     for (at, time) in [
         (64, status.accessed),
-        (80, status.changed),
+        (80, born.unwrap_or((0, 0))),
         (96, status.changed),
         (112, status.modified),
     ] {
@@ -323,6 +364,33 @@ fn statx_bytes(status: &Status, owner: Owner) -> [u8; 256] {
         put(at + 8, u64::from(time.1));
     }
     bytes
+}
+
+/// `/dev` 안의 것(`path`)이면 Linux에서 거기 붙어 있는 파일 시스템의 것으로 보인다.
+fn placed(path: &str, status: Status) -> Status {
+    let Some(device) = mounts::device(path) else {
+        return status;
+    };
+    if path == "/dev/tty" {
+        return Status {
+            special: device_number(5, 0),
+            ..Status::plain(Kind::Character, 0o666, 20, device).at(mounts::booted())
+        };
+    }
+    Status {
+        device,
+        // 메모리에 있는 파일 시스템의 폴더는 블록을 차지하지 않는다.
+        room: if status.kind == Kind::Directory {
+            0
+        } else {
+            status.room
+        },
+        ..if status.modified == (0, 0) {
+            status.at(mounts::booted())
+        } else {
+            status
+        }
+    }
 }
 
 /// `O_PATH`로 연 것: 열지 않고 자리만 가리킨다. 상태는 물을 때마다 그 자리에서 다시 본다.
@@ -673,7 +741,8 @@ impl Kernel {
             if ends
                 && loose
                 && (procfs::covers(&next)
-                    || merged(&next).is_none()
+                    || next != MOUNT_TABLE
+                        && merged(&next).is_none()
                         && Device::at(&next, || 0).is_none()
                         && self.host.kind(&next) != Ok(Kind::Link))
             {
@@ -898,7 +967,10 @@ impl Kernel {
                 _ => Err(Errno::EINVAL),
             };
         }
-        let target = self.host.read_link(path)?;
+        let target = match self.host.read_link(path) {
+            Err(Errno::ENOENT) if path == MOUNT_TABLE => MOUNT_TABLE_TEXT.to_string(),
+            target => target?,
+        };
         // 드라이브 글자가 없는 볼륨이나 네트워크로 가는 링크.
         let foreign = target.starts_with("//")
             || ["Volume{", "UNC/"]
@@ -922,6 +994,15 @@ impl Kernel {
     fn found_open(&mut self, number: u64, name: String) -> Result<Found, Errno> {
         let (status, path) = self.status_open(number)?;
         let opened = self.opened(number)?;
+        // 그사이 이름이 바뀐 파일은 바뀐 이름으로 연다. 지워진 것은 열어 둔 것에서만 다시 열 수 있다.
+        let path = if status.kind == Kind::Regular && path.starts_with('/') {
+            let mut opened = opened
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.whereabouts(&mut opened).unwrap_or_default()
+        } else {
+            path
+        };
         let terminal = opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -940,7 +1021,7 @@ impl Kernel {
     }
 
     /// 열어 둔 파일의 상태와 경로.
-    fn status_open(&mut self, number: u64) -> Result<(Status, String), Errno> {
+    pub(crate) fn status_open(&mut self, number: u64) -> Result<(Status, String), Errno> {
         let opened = self.opened(number)?;
         let mut opened = opened
             .lock()
@@ -950,7 +1031,7 @@ impl Kernel {
             drop(opened);
             return Ok((self.status_of(&path)?, path));
         }
-        Ok((opened.file.status()?, path))
+        Ok((placed(&path, opened.file.status()?), path))
     }
 
     /// 현재 디렉터리의 진짜 경로 (`getcwd`, `/proc/self/cwd`). 쉘이 링크를 지나 들어온 이름을 줄 수도 있다.
@@ -1047,21 +1128,37 @@ impl Kernel {
         Ok(opened.path.clone())
     }
 
+    /// 루트 폴더에 `/dev`의 폴더를 만든다. 루트 폴더가 없는 배치에서는 만들지 않는다.
+    fn make_standing(&mut self, path: &str) -> Result<(), Errno> {
+        if permission::world().mounts.root.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        if path != "/dev" {
+            self.status_of("/dev")?;
+        }
+        match self.host.make_directory(path, 0o755) {
+            Ok(()) => {
+                let mode = if path == "/dev/shm" { 0o1777 } else { 0o755 };
+                permission::world().created(&Identity::of(account::ROOT), path, mode, true);
+                Ok(())
+            }
+            // 다른 프로세스가 먼저 만들었다.
+            Err(Errno::EEXIST) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// 그 이름의 상태. 링크면 따라가지 않고 링크라고 답한다.
     pub(crate) fn status_of(&mut self, path: &str) -> Result<Status, Errno> {
         if let Some(device) = Device::at(path, || 0) {
-            return Ok(device.shown());
+            return Ok(placed(path, device.shown()));
         }
         if procfs::covers(path) {
             return self.made_status(path);
         }
         if let Some(real) = merged(path) {
             if procfs::covers(&real) {
-                return Ok(Status {
-                    size: real.len() as u64,
-                    device: Device::status().device,
-                    ..procfs::status(Kind::Link, procfs::number(path, self.process))
-                });
+                return Ok(open_link(&real, procfs::number(path, self.process)));
             }
             let status = self.host.status(&real, true)?;
             return Ok(Status {
@@ -1074,11 +1171,23 @@ impl Kernel {
                 ..status
             });
         }
-        let status = self.host.status(path, false)?;
+        let status = match self.host.status(path, false) {
+            Err(Errno::ENOENT) if path == MOUNT_TABLE => {
+                let mut status = open_link(MOUNT_TABLE_TEXT, procfs::number(path, self.process));
+                status.device = self.host.status("/etc", true)?.device;
+                return Ok(status);
+            }
+            // Linux에는 언제나 있는 폴더들이다.
+            Err(Errno::ENOENT) if matches!(path, "/dev" | "/dev/pts" | "/dev/shm") => {
+                self.make_standing(path)?;
+                self.host.status(path, false)?
+            }
+            status => status?,
+        };
         if status.kind == Kind::Link && is_mount(path) {
             return self.host.status(path, true);
         }
-        Ok(status)
+        Ok(placed(path, status))
     }
 
     pub(crate) fn open(
@@ -1185,10 +1294,10 @@ impl Kernel {
         if creates && kind == Some(Kind::Directory) {
             return Err(Errno::EISDIR);
         }
-        // 다시 열 수 없는 것(파이프, 터미널, 소켓)을 가리키는 이름(`/dev/stdin`, `/dev/fd/3`)이면 그 파일을 하나 더
-        // 가리킨다. 경로가 있는 것은 Linux처럼 새로 연다(자리와 깃발을 나눠 쓰지 않고, 권한도 다시 본다).
+        // 경로로 다시 찾아갈 수 없는 것(파이프, 터미널, 지워진 파일)을 가리키는 이름(`/dev/stdin`, `/dev/fd/3`)이면 그것에서
+        // 새로 연다. 경로가 있는 것은 Linux처럼 새로 연다(자리와 깃발을 나눠 쓰지 않고, 권한도 다시 본다).
         if !path_only && let Some(number) = self.descriptor_named(&path) {
-            return self.duplicate(number, None, flags & 0x8_0000 != 0);
+            return self.open_again(number, flags);
         }
         // 자리만 가리킨다 (`O_PATH`): 그것을 읽을 권한은 없어도 된다.
         if path_only {
@@ -1265,6 +1374,72 @@ impl Kernel {
         self.install_opened(file, path, flags)
     }
 
+    /// 열어 둔 것 `number`를 `/proc/self/fd/번호`로 새로 연다. 경로가 있는 파일은 여기 오지 않는다(경로로 연다).
+    fn open_again(&mut self, number: u64, flags: u64) -> Outcome {
+        let options = Open {
+            read: flags & 3 != 1,
+            write: flags & 3 != 0,
+            truncate: flags & 0x200 != 0,
+            append: flags & 0x400 != 0,
+            ..Open::default()
+        };
+        let opened = self.opened(number)?;
+        let (terminal, held, path) = {
+            let opened = opened
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                opened.file.is_terminal(),
+                opened.flags & 3,
+                opened.path.clone(),
+            )
+        };
+        if terminal {
+            return match self.host.open(procfs::TERMINAL, options, 0) {
+                Ok(file) => self.install_opened(file, procfs::TERMINAL.to_string(), flags),
+                // 화면에 바로 이어지지 않은 터미널(파이프로 흉내 낸 것)은 새로 열 곳이 없다.
+                Err(_) => self.duplicate(number, None, flags & 0x8_0000 != 0),
+            };
+        }
+        let (status, _) = self.status_open(number)?;
+        // 지워진 파일의 권한은 물어볼 자리가 없다: 이미 연 방식으로만 다시 열어 준다.
+        if status.kind == Kind::Regular
+            && self.user != account::ROOT
+            && (options.read && held == 1 || options.write && held == 0)
+        {
+            return Err(Errno::EACCES);
+        }
+        let again = |opened: &Arc<Mutex<Opened>>| {
+            opened
+                .try_lock()
+                .map_err(|_| Errno::EBADF)
+                .and_then(|opened| opened.file.again(options))
+        };
+        let mut file = again(&opened);
+        // 파이프의 다른 쪽 끝: 이 프로세스가 그것도 쥐고 있으면 거기서 연다.
+        if matches!(file, Err(Errno::EBADF)) {
+            let others: Vec<_> = self
+                .files
+                .iter()
+                .flatten()
+                .map(|descriptor| Arc::clone(&descriptor.opened))
+                .collect();
+            file = others
+                .iter()
+                .filter(|other| {
+                    other.try_lock().is_ok_and(|mut other| {
+                        other.path.is_empty()
+                            && other.file.status().is_ok_and(|other| {
+                                (other.device, other.inode) == (status.device, status.inode)
+                            })
+                    })
+                })
+                .find_map(|other| again(other).ok())
+                .ok_or(Errno::ENXIO);
+        }
+        self.install_opened(file?, path, flags)
+    }
+
     /// 이름 붙은 파이프를 연다. `O_NONBLOCK`이 아니면 상대 쪽이 열릴 때까지 기다린다.
     fn open_fifo(&mut self, path: String, flags: u64) -> Outcome {
         let (read, write) = (flags & 3 != 1, flags & 3 != 0);
@@ -1298,7 +1473,13 @@ impl Kernel {
             opened: Arc::new(Mutex::new(Opened {
                 file,
                 path,
-                flags: flags & !0x8_0000,
+                // Linux처럼 여는 순간에만 뜻이 있는 깃발(O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC, O_CLOEXEC)은 남기지 않고,
+                // 64비트 프로그램이 연 파일에는 O_LARGEFILE을 붙인다.
+                flags: if flags & PATH_ONLY != 0 {
+                    flags & !0x8_0000
+                } else {
+                    flags & !0x8_03c0 & !0x200 | 0x8000
+                },
                 entries: None,
                 entry_at: 0,
             })),
@@ -1315,6 +1496,9 @@ impl Kernel {
             self.drop_locks(&opened);
         }
         self.files[number as usize] = None;
+        if number < 3 {
+            self.host.let_go(number as u32);
+        }
         Ok(0)
     }
 
@@ -1335,6 +1519,9 @@ impl Kernel {
                     self.files.resize(index + 1, None);
                 }
                 self.files[index] = Some(descriptor);
+                if index < 3 {
+                    self.host.let_go(index as u32);
+                }
                 Ok(to)
             }
         }
@@ -1373,6 +1560,7 @@ impl Kernel {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 opened.flags = opened.flags & !CHANGEABLE | argument & CHANGEABLE;
+                opened.file.set_append(argument & 0x400 != 0);
                 Ok(0)
             }
             // F_SETOWN, F_GETOWN: SIGIO를 받을 프로세스. 그 신호는 보내지 않으므로 받아만 둔다.
@@ -2151,9 +2339,18 @@ impl Kernel {
     /// 파일의 주인과 그룹을 정하고 권한을 입힌다: 파일에 적힌 것, 없으면 경로로 정한 것.
     /// 경로가 없는 것(파이프, 소켓)은 지금 사용자의 것이다.
     fn owned(&mut self, mut status: Status, path: &str) -> (Status, Owner) {
-        if procfs::covers(path) && status.device == procfs::DEVICE {
+        if procfs::covers(path) && status.device == procfs::device(path) {
             let user = self.made_owner(path);
             return (status, (user, user));
+        }
+        // 터미널은 그것을 쓰는 사람의 것이고, 그룹은 `tty`(5)다.
+        match path {
+            "/dev/tty" => return (status, (account::ROOT, 5)),
+            procfs::TERMINAL => return (status, (self.user, 5)),
+            _ => {}
+        }
+        if !path.starts_with('/') && status.device == filesystem::TERMINALS {
+            return (status, (self.user, 5));
         }
         if !path.starts_with('/') {
             let who = self.who();
@@ -2200,7 +2397,7 @@ impl Kernel {
         directory: u64,
         path: u64,
         flags: u64,
-    ) -> Result<(Status, Owner), Errno> {
+    ) -> Result<(Status, Owner, String), Errno> {
         let text = if path == 0 && flags & 0x1000 != 0 {
             String::new()
         } else {
@@ -2216,7 +2413,8 @@ impl Kernel {
             } else {
                 self.status_open(directory)?
             };
-            return Ok(self.owned(status, &path));
+            let (status, owner) = self.owned(status, &path);
+            return Ok((status, owner, path));
         }
         let found = self.locate(directory, &text, flags & AT_NO_FOLLOW == 0)?;
         let status = self.status_of_found(&found)?;
@@ -2227,14 +2425,15 @@ impl Kernel {
             // 링크가 아니면 따라가서 본 것과 같다.
             self.seen = Some((text, status.kind != Kind::Link || flags & AT_NO_FOLLOW == 0));
         }
-        Ok(self.owned(status, &path))
+        let (status, owner) = self.owned(status, &path);
+        Ok((status, owner, path))
     }
 
     pub(crate) fn stat(&mut self, directory: u64, path: u64, address: u64, flags: u64) -> Outcome {
         if flags & !STATUS_FLAGS != 0 {
             return Err(Errno::EINVAL);
         }
-        let (status, owner) = self.status_at(directory, path, flags)?;
+        let (status, owner, _) = self.status_at(directory, path, flags)?;
         self.write_bytes(address, &stat_bytes(&status, owner))?;
         Ok(0)
     }
@@ -2251,8 +2450,13 @@ impl Kernel {
         if flags & !STATUS_FLAGS != 0 || flags & 0x6000 == 0x6000 || mask & 0x8000_0000 != 0 {
             return Err(Errno::EINVAL);
         }
-        let (status, owner) = self.status_at(directory, path, flags)?;
-        self.write_bytes(address, &statx_bytes(&status, owner))?;
+        let (status, owner, path) = self.status_at(directory, path, flags)?;
+        let mount = if path.starts_with('/') {
+            mounts::mount_of(&path, permission::world().mounts)
+        } else {
+            (status.device, false)
+        };
+        self.write_bytes(address, &statx_bytes(&status, owner, mount, mask))?;
         Ok(0)
     }
 
@@ -2537,7 +2741,10 @@ impl Kernel {
         } else if let Some(real) = merged(&path) {
             merged_text(&real).to_string()
         } else {
-            self.host.read_link(&path)?
+            match self.host.read_link(&path) {
+                Err(Errno::ENOENT) if path == MOUNT_TABLE => MOUNT_TABLE_TEXT.to_string(),
+                target => target?,
+            }
         };
         let bytes = &target.as_bytes()[..target.len().min(size as usize)];
         self.write_bytes(address, bytes)?;
@@ -3028,8 +3235,11 @@ impl Kernel {
         if path == "/dev" {
             let devices = [
                 ("fd", Kind::Link),
+                ("full", Kind::Character),
                 ("null", Kind::Character),
+                ("pts", Kind::Directory),
                 ("random", Kind::Character),
+                ("shm", Kind::Directory),
                 ("stderr", Kind::Link),
                 ("stdin", Kind::Link),
                 ("stdout", Kind::Link),
@@ -3048,11 +3258,32 @@ impl Kernel {
                 }
             }
         }
+        if path == "/dev/pts"
+            && !entries.iter().any(|entry| entry.name == "0")
+            && self.host.open(procfs::TERMINAL, Open::default(), 0).is_ok()
+            && let Ok(status) = self.status_of(procfs::TERMINAL)
+        {
+            entries.push(Entry {
+                name: "0".to_string(),
+                kind: Kind::Character,
+                inode: status.inode,
+            });
+        }
         // 다른 곳이 붙은 자리의 `..`은 Windows의 위 폴더가 아니라 가상 경로의 위다.
         if path == "/" || is_mount(path) {
             self.point_above(path, &mut entries);
         }
         let mut entries = self.host.complete(path, entries);
+        if path == "/etc"
+            && !entries.iter().any(|entry| entry.name == "mtab")
+            && let Ok(status) = self.status_of(MOUNT_TABLE)
+        {
+            entries.push(Entry {
+                name: "mtab".to_string(),
+                kind: Kind::Link,
+                inode: status.inode,
+            });
+        }
         if path != "/" {
             return entries;
         }
@@ -3317,16 +3548,19 @@ mod tests {
     #[test]
     fn stat_has_the_kernel_layout() {
         let status = Status {
-            kind: Kind::Regular,
-            permissions: 0o644,
-            size: 1000,
-            links: 1,
-            inode: 7,
-            device: 9,
+            size: 5000,
+            room: 5000,
+            special: device_number(1, 3),
             modified: (100, 5),
             accessed: (200, 6),
             changed: (300, 7),
+            born: Some((50, 4)),
+            ..Status::plain(Kind::Regular, 0o644, 7, 0x1234)
         };
+        let u64_at =
+            |bytes: &[u8], at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let u32_at =
+            |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         let bytes = stat_bytes(&status, (1000, 1000));
         assert_eq!(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), 7);
         assert_eq!(
@@ -3334,15 +3568,27 @@ mod tests {
             0o100_644
         );
         assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 1000);
-        assert_eq!(u64::from_le_bytes(bytes[48..56].try_into().unwrap()), 1000);
-        assert_eq!(u64::from_le_bytes(bytes[64..72].try_into().unwrap()), 2);
-        assert_eq!(u64::from_le_bytes(bytes[88..96].try_into().unwrap()), 100);
-        let bytes = statx_bytes(&status, (1000, 1000));
+        assert_eq!(u64_at(&bytes, 40), 0x103);
+        assert_eq!(u64_at(&bytes, 48), 5000);
+        assert_eq!(u64_at(&bytes, 64), 16);
+        assert_eq!(u64_at(&bytes, 88), 100);
+        let bytes = statx_bytes(&status, (1000, 1000), (21, true), 0xfff);
         assert_eq!(
             u16::from_le_bytes(bytes[28..30].try_into().unwrap()),
             0o100_644
         );
-        assert_eq!(u64::from_le_bytes(bytes[40..48].try_into().unwrap()), 1000);
-        assert_eq!(u64::from_le_bytes(bytes[112..120].try_into().unwrap()), 100);
+        assert_eq!(u32_at(&bytes, 0), 0x1fff);
+        assert_eq!(u64_at(&bytes, 8), 0x2000);
+        assert_eq!(u64_at(&bytes, 40), 5000);
+        assert_eq!(u64_at(&bytes, 48), 16);
+        assert_eq!(u64_at(&bytes, 80), 50);
+        assert_eq!(u64_at(&bytes, 96), 300);
+        assert_eq!(u64_at(&bytes, 112), 100);
+        assert_eq!((u32_at(&bytes, 128), u32_at(&bytes, 132)), (1, 3));
+        assert_eq!((u32_at(&bytes, 136), u32_at(&bytes, 140)), (0x12, 0x34));
+        assert_eq!(u64_at(&bytes, 144), 21);
+        // 달라고 하지 않은 만들어진 때는 주지 않는다.
+        let bytes = statx_bytes(&status, (1000, 1000), (21, true), 0x7ff);
+        assert_eq!((u32_at(&bytes, 0), u64_at(&bytes, 80)), (0x17ff, 0));
     }
 }

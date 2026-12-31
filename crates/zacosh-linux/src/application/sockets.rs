@@ -9,6 +9,7 @@ use super::kernel::{Descriptor, Kernel, Opened, Outcome};
 use crate::domain::errno::Errno;
 use crate::domain::port::{
     Address, Entry, File, Kind, Passed, READABLE, Ready, Socket, Status, WRITABLE, Whence,
+    filesystem,
 };
 
 const HERE: u64 = -100i64 as u64;
@@ -49,17 +50,12 @@ impl File for SocketFile {
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
-        Ok(Status {
-            kind: Kind::Socket,
-            permissions: 0o777,
-            size: 0,
-            links: 1,
-            inode: self.0.token() | 1,
-            device: 8,
-            modified: (0, 0),
-            accessed: (0, 0),
-            changed: (0, 0),
-        })
+        Ok(Status::plain(
+            Kind::Socket,
+            0o777,
+            self.0.inode(),
+            filesystem::SOCKETS,
+        ))
     }
 
     fn is_terminal(&self) -> bool {

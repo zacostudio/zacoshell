@@ -7,6 +7,7 @@ mod files;
 mod handover;
 mod kernel;
 mod memory;
+mod mounts;
 mod process;
 mod procfs;
 mod signals;

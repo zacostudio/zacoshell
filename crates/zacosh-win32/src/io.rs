@@ -1,6 +1,6 @@
 //! 입출력을 기다리는 다른 스레드를 깨우고, 디렉터리를 정션으로 만든다.
 
-use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 
 use windows_sys::Win32::Storage::FileSystem::{
@@ -479,6 +479,199 @@ pub fn file_facts(file: BorrowedHandle<'_>) -> Result<FileFacts, Win32Error> {
     })
 }
 
+/// 파일의 속성이나 내용, 이름이 마지막으로 바뀐 때 (Linux의 `ctime`). 1601년부터 100나노초로 센 것이다.
+pub fn change_time(file: BorrowedHandle<'_>) -> Result<i64, Win32Error> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FileBasicInfo};
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, `info`는 적은 크기만큼 쓸 수 있는 지역 변수다.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(info.ChangeTime)
+}
+
+/// 쓰지 않은 자리가 디스크를 차지하지 않는 파일로 만든다. Linux의 파일은 언제나 그렇다.
+pub fn make_sparse(file: BorrowedHandle<'_>) -> Result<(), Win32Error> {
+    /// `FSCTL_SET_SPARSE`.
+    const SET_SPARSE: u32 = 0x0009_00C4;
+    let mut returned = 0u32;
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이다. 입력과 출력 버퍼는 없고, `returned`는 쓰기 가능한 지역 변수다.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            SET_SPARSE,
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            0,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
+/// 이 핸들로 읽어도 파일의 접근 시각이 바뀌지 않게 한다. 핸들은 속성을 쓸 권한(`FILE_WRITE_ATTRIBUTES`)으로 연 것이어야
+/// 한다.
+pub fn keep_access_time(file: BorrowedHandle<'_>) -> Result<(), Win32Error> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Storage::FileSystem::SetFileTime;
+    // 모든 비트가 1이면 "이 핸들로 하는 일은 그 시각을 바꾸지 않는다"는 뜻이다.
+    let never = FILETIME {
+        dwLowDateTime: u32::MAX,
+        dwHighDateTime: u32::MAX,
+    };
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, `never`는 이 호출 동안 살아 있는 지역 변수다. 나머지는 "그대로
+    // 둔다"는 뜻의 빈 포인터다.
+    let ok = unsafe { SetFileTime(file.as_raw_handle(), ptr::null(), &never, ptr::null()) };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
+/// 같은 파일을 새로 연다: 자리와 접근 방식이 따로다. 이름이 바뀌었거나 지워진 파일도 된다. `access`는 `GENERIC_READ` 등이다.
+pub fn reopen(file: BorrowedHandle<'_>, access: u32) -> Result<OwnedHandle, Win32Error> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::ReOpenFile;
+    // 7: 다른 쪽이 읽고 쓰고 지우는 것을 막지 않는다.
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이다. 실패하면 `INVALID_HANDLE_VALUE`를 돌려준다.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), access, 7, 0) };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(Win32Error::last());
+    }
+    // SAFETY: 방금 만든 핸들이고 다른 소유자가 없다.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// `IO_STATUS_BLOCK`.
+#[repr(C)]
+#[derive(Default)]
+struct Outcome {
+    status: usize,
+    information: usize,
+}
+
+// SAFETY: ntdll이 내보내는 함수의 선언이다. 인자의 뜻은 Windows 드라이버 문서(ZwQueryInformationFile)와 같다.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationFile(
+        file: std::os::windows::io::RawHandle,
+        outcome: *mut Outcome,
+        information: *mut core::ffi::c_void,
+        length: u32,
+        class: i32,
+    ) -> i32;
+}
+
+/// 파이프의 번호. 두 끝이 같고, 어느 프로세스에서 물어도 같고, 살아 있는 다른 파이프와 다르다. 파이프가 아니면 `None`이다.
+pub fn pipe_number(pipe: BorrowedHandle<'_>) -> Option<u64> {
+    /// `FileInternalInformation`.
+    const INTERNAL: i32 = 6;
+    if handle_kind(pipe) != HandleKind::Pipe {
+        return None;
+    }
+    let mut outcome = Outcome::default();
+    let mut number = 0u64;
+    // SAFETY: `pipe`는 부른 쪽이 살려 둔 유효한 핸들이다. `outcome`과 `number`는 쓸 수 있는 지역 변수이고, 답은 `number`의
+    // 크기(8바이트)만큼이다.
+    let status = unsafe {
+        NtQueryInformationFile(
+            pipe.as_raw_handle(),
+            &raw mut outcome,
+            (&raw mut number).cast(),
+            size_of::<u64>() as u32,
+            INTERNAL,
+        )
+    };
+    (status >= 0 && outcome.information == size_of::<u64>()).then_some(number)
+}
+
+/// 그 핸들로 할 수 있는 일 (`FILE_READ_DATA` 1, `FILE_WRITE_DATA` 2, `FILE_APPEND_DATA` 4 등).
+pub fn access_of(file: BorrowedHandle<'_>) -> Option<u32> {
+    /// `FileAccessInformation`.
+    const ACCESS: i32 = 8;
+    let mut outcome = Outcome::default();
+    let mut access = 0u32;
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이다. `outcome`과 `access`는 쓸 수 있는 지역 변수이고, 답은 `access`의
+    // 크기(4바이트)만큼이다.
+    let status = unsafe {
+        NtQueryInformationFile(
+            file.as_raw_handle(),
+            &raw mut outcome,
+            (&raw mut access).cast(),
+            size_of::<u32>() as u32,
+            ACCESS,
+        )
+    };
+    (status >= 0 && outcome.information == size_of::<u32>()).then_some(access)
+}
+
+/// 핸들이 가리키는 것의 종류.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HandleKind {
+    Disk,
+    /// 콘솔이나 `NUL` 같은 장치.
+    Character,
+    /// 파이프나 소켓.
+    Pipe,
+    Unknown,
+}
+
+pub fn handle_kind(file: BorrowedHandle<'_>) -> HandleKind {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
+    };
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이다.
+    match unsafe { GetFileType(file.as_raw_handle()) } {
+        FILE_TYPE_DISK => HandleKind::Disk,
+        FILE_TYPE_CHAR => HandleKind::Character,
+        FILE_TYPE_PIPE => HandleKind::Pipe,
+        _ => HandleKind::Unknown,
+    }
+}
+
+/// 열린 파일의 지금 경로 (`C:/폴더/파일`). 지워졌거나 경로로 적을 수 없는 볼륨에 있으면 `None`이다.
+pub fn current_path(file: BorrowedHandle<'_>) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+    let mut buffer = vec![0u16; 512];
+    loop {
+        // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, 버퍼는 적은 길이만큼 쓸 수 있다.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        if length == 0 {
+            return None;
+        }
+        if length > buffer.len() && buffer.len() < 1 << 16 {
+            buffer = vec![0u16; length];
+            continue;
+        }
+        let text = String::from_utf16_lossy(buffer.get(..length)?).replace('\\', "/");
+        let text = match text.strip_prefix("//?/UNC/") {
+            Some(rest) => format!("//{rest}"),
+            None => text.strip_prefix("//?/").unwrap_or(&text).to_string(),
+        };
+        return (!text.contains("/$Extend/$Deleted/")).then_some(text);
+    }
+}
+
 /// 디렉터리 목록의 한 항목.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Listed {
@@ -710,6 +903,48 @@ mod tests {
             .custom_flags(0x0220_0000)
             .open(path)
             .unwrap()
+    }
+
+    #[test]
+    fn both_ends_of_a_pipe_have_one_number() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let (other, _keep) = std::io::pipe().unwrap();
+        let number = pipe_number(reader.as_handle()).unwrap();
+        assert_eq!(pipe_number(writer.as_handle()), Some(number));
+        assert_ne!(pipe_number(other.as_handle()), Some(number));
+        assert_eq!(access_of(reader.as_handle()).unwrap() & 3, 1);
+        assert_eq!(access_of(writer.as_handle()).unwrap() & 3, 2);
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(pipe_number(file.as_handle()), None);
+    }
+
+    #[test]
+    fn an_open_file_can_be_opened_again_after_it_is_removed() {
+        use std::io::{Read, Write};
+        let path = std::env::temp_dir().join(format!("zacosh-win32-again-{}", std::process::id()));
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(b"still").unwrap();
+        let shown = current_path(file.as_handle()).unwrap();
+        assert!(shown.ends_with(path.file_name().unwrap().to_str().unwrap()));
+        let before = change_time(file.as_handle()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(current_path(file.as_handle()), None);
+        assert!(change_time(file.as_handle()).unwrap() >= before);
+        let mut again = std::fs::File::from(reopen(file.as_handle(), 0x8000_0000).unwrap());
+        let mut text = String::new();
+        again.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "still");
+    }
+
+    #[test]
+    fn a_sparse_file_takes_no_room() {
+        let path = std::env::temp_dir().join(format!("zacosh-win32-sparse-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        make_sparse(file.as_handle()).unwrap();
+        file.set_len(1 << 20).unwrap();
+        assert_eq!(allocated_size(file.as_handle()).unwrap(), 0);
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

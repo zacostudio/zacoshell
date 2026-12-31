@@ -27,7 +27,7 @@ GitHubでは、`v0.1.9`のようなタグをプッシュすると、ワークフ
  ███╔╝  ██╔══██║██║     ██║   ██║
 ███████╗██║  ██║╚██████╗╚██████╔╝
 ╚══════╝╚═╝  ╚═╝ ╚═════╝ ╚═════╝ 
-Shell v0.1.24 · setup
+Shell v0.1.25 · setup
 
   Install to:        C:\Users\名前\AppData\Local\Programs\zacosh
   Add to user PATH:  yes

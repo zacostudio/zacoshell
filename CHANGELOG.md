@@ -2,7 +2,7 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.25 (unreleased)
+## 0.1.25 (2026-12-31)
 
 - Fixed: GNU `tar` (`sudo dnf install tar`) could not write a compressed archive. `tar czf file.tar.gz folder/` failed with "Cannot open: Function not implemented". The Linux `creat` system call was missing.
 - Note: without that package, `tar` is the `tar.exe` that comes with Windows. It fails on a folder written with a slash at the end (`tar czf x.tar.gz ./folder/` says "Couldn't visit directory"), in PowerShell as well. Leave the slash out, or install GNU tar.

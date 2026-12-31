@@ -6,10 +6,9 @@ use std::ptr;
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
     FILE_STANDARD_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileStandardInfo,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, LockFileEx,
-    SetFileInformationByHandle, UnlockFileEx,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
 };
-use windows_sys::Win32::System::IO::{CancelSynchronousIo, DeviceIoControl, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelSynchronousIo, DeviceIoControl};
 
 use crate::error::Win32Error;
 
@@ -295,67 +294,6 @@ pub fn allocated_size(file: BorrowedHandle<'_>) -> Result<u64, Win32Error> {
     Ok(u64::try_from(info.AllocationSize).unwrap_or(0))
 }
 
-fn range_at(start: u64) -> OVERLAPPED {
-    // SAFETY: 모든 비트가 0이어도 되는 구조체다. 그 위에 자리만 적는다.
-    let mut place: OVERLAPPED = unsafe { std::mem::zeroed() };
-    place.Anonymous.Anonymous.Offset = start as u32;
-    place.Anonymous.Anonymous.OffsetHigh = (start >> 32) as u32;
-    place
-}
-
-/// 파일의 `[start, start + length)`를 잠근다. 기다리지 않는다: 다른 쪽이 잠가 두었으면 `Ok(false)`다.
-/// `exclusive`가 아니면 여럿이 함께 잠글 수 있다.
-pub fn lock_range(
-    file: BorrowedHandle<'_>,
-    start: u64,
-    length: u64,
-    exclusive: bool,
-) -> Result<bool, Win32Error> {
-    let mut place = range_at(start);
-    // 1: 기다리지 않는다. 2: 혼자 잠근다.
-    let flags = if exclusive { 1 | 2 } else { 1 };
-    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, `place`는 부르는 동안 살아 있는 지역 변수다.
-    let ok = unsafe {
-        LockFileEx(
-            file.as_raw_handle(),
-            flags,
-            0,
-            length as u32,
-            (length >> 32) as u32,
-            &raw mut place,
-        )
-    };
-    if ok != 0 {
-        return Ok(true);
-    }
-    let error = Win32Error::last();
-    // 33: 잠금 위반. 997: 기다려야 한다.
-    if matches!(error.code(), 33 | 997) {
-        Ok(false)
-    } else {
-        Err(error)
-    }
-}
-
-/// [`lock_range`]로 잠근 범위를 푼다. 잠근 것과 똑같은 범위여야 한다.
-pub fn unlock_range(file: BorrowedHandle<'_>, start: u64, length: u64) -> Result<(), Win32Error> {
-    let mut place = range_at(start);
-    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, `place`는 부르는 동안 살아 있는 지역 변수다.
-    let ok = unsafe {
-        UnlockFileEx(
-            file.as_raw_handle(),
-            0,
-            length as u32,
-            (length >> 32) as u32,
-            &raw mut place,
-        )
-    };
-    if ok == 0 {
-        return Err(Win32Error::last());
-    }
-    Ok(())
-}
-
 /// 디렉터리 안에서 이름의 대소문자를 가리게 한다 (`File.txt`와 `file.txt`가 다른 파일이 된다).
 /// 그 뒤에 그 안에 만드는 디렉터리도 그렇게 된다. `directory`는 속성을 쓸 수 있게 연 디렉터리여야 한다.
 /// Windows가 이 기능을 켜 두지 않았으면 실패한다.
@@ -450,6 +388,45 @@ pub fn delete_running(path: &std::path::Path) -> Result<(), Win32Error> {
 /// 파일이 누구인지: (볼륨의 일련번호, 볼륨 안의 파일 번호). 같은 파일이면 어느 이름으로 열어도 같다.
 pub fn file_identity(file: BorrowedHandle<'_>) -> Result<(u64, u64), Win32Error> {
     file_facts(file).map(|facts| (facts.volume, facts.index))
+}
+
+/// 열린 파일의 길이.
+pub fn length(file: BorrowedHandle<'_>) -> Result<u64, Win32Error> {
+    let mut size = 0i64;
+    // SAFETY: 유효한 핸들이고, `size`는 이 호출 동안 살아 있는 쓰기 가능한 자리다.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetFileSizeEx(file.as_raw_handle(), &raw mut size)
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(size.max(0) as u64)
+}
+
+/// 파일이나 디렉터리에 쓴 것을 디스크까지 내린다. 디스크 자체의 버퍼까지 비운다.
+///
+/// Windows는 쓸 수 있게 연 핸들로만 내리게 해 준다. 읽으려고 연 것이면 쓸 수 있게 다시 연다. 그럴 권한도 없으면
+/// `Ok(false)`다: 이 핸들로는 쓴 것이 없다.
+pub fn flush(file: BorrowedHandle<'_>) -> Result<bool, Win32Error> {
+    use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
+    const ACCESS_DENIED: u32 = 5;
+    // SAFETY: 부른 쪽이 살려 둔 유효한 핸들이다.
+    if unsafe { FlushFileBuffers(file.as_raw_handle()) } != 0 {
+        return Ok(true);
+    }
+    let error = Win32Error::last();
+    if error.code() != ACCESS_DENIED {
+        return Err(error);
+    }
+    // 0x4: FILE_APPEND_DATA (디렉터리에서는 FILE_ADD_SUBDIRECTORY).
+    let Ok(writable) = reopen_any(file, 0x4) else {
+        return Ok(false);
+    };
+    // SAFETY: 방금 연 핸들이다.
+    if unsafe { FlushFileBuffers(writable.as_raw_handle()) } == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(true)
 }
 
 /// 열린 파일이 누구이고 이름이 몇 개인지.
@@ -684,13 +661,27 @@ pub fn keep_access_time(file: BorrowedHandle<'_>) -> Result<(), Win32Error> {
     Ok(())
 }
 
+/// [`reopen`]과 같되 디렉터리도 된다.
+fn reopen_any(file: BorrowedHandle<'_>, access: u32) -> Result<OwnedHandle, Win32Error> {
+    reopen_with(file, access, 0x0200_0000)
+}
+
 /// 같은 파일을 새로 연다: 자리와 접근 방식이 따로다. 이름이 바뀌었거나 지워진 파일도 된다. `access`는 `GENERIC_READ` 등이다.
 pub fn reopen(file: BorrowedHandle<'_>, access: u32) -> Result<OwnedHandle, Win32Error> {
+    reopen_with(file, access, 0)
+}
+
+/// `flags`는 `CreateFile`의 깃발이다 (0x0200_0000: 디렉터리도 연다).
+fn reopen_with(
+    file: BorrowedHandle<'_>,
+    access: u32,
+    flags: u32,
+) -> Result<OwnedHandle, Win32Error> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::ReOpenFile;
     // 7: 다른 쪽이 읽고 쓰고 지우는 것을 막지 않는다.
     // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이다. 실패하면 `INVALID_HANDLE_VALUE`를 돌려준다.
-    let handle = unsafe { ReOpenFile(file.as_raw_handle(), access, 7, 0) };
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), access, 7, flags) };
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return Err(Win32Error::last());
     }

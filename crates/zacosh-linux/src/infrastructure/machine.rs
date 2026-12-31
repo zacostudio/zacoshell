@@ -335,6 +335,7 @@ pub fn install() {
         machine,
         mounts,
         own,
+        locks: super::lock_table::listed,
     });
     zacosh_kernel::domain::links::install(Box::new(super::disk::WindowsDisk));
 }

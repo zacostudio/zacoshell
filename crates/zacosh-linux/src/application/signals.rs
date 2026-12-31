@@ -14,7 +14,9 @@ use zacosh_kernel::domain::exit_status;
 
 use super::kernel::{Kernel, Outcome};
 use crate::domain::errno::Errno;
-use crate::domain::port::{ASKED, CONSOLE, Children, Courier, Outside, Registers, Thread};
+use crate::domain::port::{
+    ASKED, CONSOLE, Children, Courier, Outside, Registers, Repair, SHED, Thread,
+};
 
 pub(crate) const SIGHUP: u32 = 1;
 pub(crate) const SIGINT: u32 = 2;
@@ -735,14 +737,33 @@ impl Kernel {
     }
 
     /// 손님 코드가 저지른 잘못(`SIGSEGV` 등)을 처리기에게 넘긴다. 처리기가 없거나 막혀 있으면 `false`다.
-    pub(crate) fn fault(&mut self, signal: u32, address: u64, thread: &mut dyn Thread) -> bool {
+    pub(crate) fn fault(
+        &mut self,
+        signal: u32,
+        address: u64,
+        write: bool,
+        thread: &mut dyn Thread,
+    ) -> u32 {
+        const SIGBUS: u32 = 7;
+        const SIGSEGV: u32 = 11;
+        // 메모리의 잘못이면 `si_code`는 자리가 없는 것(1)과 권한이 없는 것(2)을 가린다. 파일의 끝을 넘은 것은 2다.
+        let (signal, code) = match signal {
+            SIGSEGV | SIGBUS => match self.memory.repair(address, write) {
+                // 하던 명령을 다시 한다.
+                Repair::Retry => return 0,
+                Repair::Beyond => (SIGBUS, 2),
+                Repair::Fault if self.layout.access_at(address).is_some() => (SIGSEGV, 2),
+                Repair::Fault => (signal, 1),
+            },
+            _ => (signal, 1),
+        };
         let id = thread.id();
         let (handler, ..) = self.handler_of(signal);
         if handler == DEFAULT || handler == IGNORE || self.signals_of(id).mask & bit(signal) != 0 {
-            return false;
+            return signal;
         }
         let info = Info {
-            code: 1,
+            code,
             first: address as u32,
             second: (address >> 32) as u32,
             third: 0,
@@ -750,7 +771,7 @@ impl Kernel {
         let saved = thread.registers();
         let flags = thread.flags();
         self.push_frame(thread, signal, info, &saved, flags);
-        true
+        0
     }
 
     /// 그만둔 시스템 콜을 다시 하게 하는 코드 조각: 시스템 콜을 받는 문으로 뛰는 명령 하나.
@@ -1384,7 +1405,16 @@ impl Kernel {
                     return;
                 }
                 if signal & exit_status::TO_GROUP == 0 && signal & ASKED != 0 {
-                    self.tell_files(sender, signal & !ASKED);
+                    let question = signal & !ASKED;
+                    if question & SHED != 0 {
+                        let question = question & !SHED;
+                        if let Some(identity) = self.courier.shed_question(sender, question) {
+                            self.memory.shed(identity);
+                            self.courier.answer(sender, question, &[]);
+                        }
+                    } else {
+                        self.tell_files(sender, question);
+                    }
                     return;
                 }
                 if signal & exit_status::TO_GROUP != 0 {

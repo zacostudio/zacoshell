@@ -352,7 +352,6 @@ pub fn adopt_handle(value: u64) -> Option<OwnedHandle> {
 ///
 /// 그쪽이 "가져가라"고 알려 준 값에만 쓴다 (소켓에 딸려 보낸 파일).
 pub fn take_handle(owner: u32, value: u64) -> Result<u64, Win32Error> {
-    const PROCESS_DUP_HANDLE: u32 = 0x0040;
     const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
     if owner == std::process::id() {
         return Ok(value);
@@ -384,6 +383,9 @@ pub fn take_handle(owner: u32, value: u64) -> Result<u64, Win32Error> {
     Ok(duplicate as usize as u64)
 }
 
+/// 그 프로세스의 핸들을 베낄 권한.
+const PROCESS_DUP_HANDLE: u32 = 0x0040;
+
 /// 다른 프로세스의 메모리를 읽으려고 연 것.
 #[derive(Debug)]
 pub struct Foreign(OwnedHandle);
@@ -392,7 +394,7 @@ impl Foreign {
     pub fn open(process_id: u32) -> Result<Self, Win32Error> {
         open(
             process_id,
-            PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_VM_READ | PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
         )
         .map(Self)
     }

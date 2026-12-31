@@ -9,7 +9,7 @@
 mod arena;
 mod trap;
 
-pub use arena::{Access, Arena, NamedSignal, Section};
+pub use arena::{Access, Arena, Backing, FileView, NamedSignal, PAGE, Repair, Sharing};
 pub use trap::{
     Registers, Supervisor, adopt_system_calls, cancel_io, current_thread, enter, fast_gate,
     interrupt, pull, read, register_system_calls, resume, system_calls, write,

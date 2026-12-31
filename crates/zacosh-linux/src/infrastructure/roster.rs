@@ -339,6 +339,17 @@ pub(super) fn take_pending(id: u32) -> u64 {
     .unwrap_or(0)
 }
 
+/// 돌고 있는(멈춰 있지 않은) 프로세스들의 번호.
+pub(super) fn running() -> Vec<u32> {
+    rows()
+        .iter()
+        .filter(|row| {
+            !row.gone && row.is_alive() && jobstate::stopped(row.member.known_as).is_none()
+        })
+        .map(|row| row.member.process)
+        .collect()
+}
+
 /// 한 프로세스에게.
 pub(super) fn signal(id: u32, signal: u32) -> bool {
     rows()

@@ -1,6 +1,6 @@
 //! 손님 프로세스 하나의 상태와 시스템 콜의 갈림길.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -11,7 +11,7 @@ use zacosh_kernel::domain::account;
 use super::signals::{self, Info, Pump, Signals, Wake, Woke};
 use crate::domain::elf;
 use crate::domain::errno::Errno;
-use crate::domain::layout::Layout;
+use crate::domain::layout::{Layout, Spans};
 use crate::domain::port::{
     Children, Courier, Entry, File, Host, Kicker, Memory, Signal, Socket, SystemCalls, Thread,
 };
@@ -66,31 +66,14 @@ impl fmt::Display for LoadError {
     }
 }
 
-/// 여러 프로세스가 함께 보는 메모리 하나 (`mmap`의 `MAP_SHARED`).
-pub(crate) struct SharedMapping {
-    pub(crate) end: u64,
-    pub(crate) access: crate::domain::port::Access,
-    /// 프로세스들이 같은 메모리를 찾는 이름.
-    pub(crate) name: String,
-    /// 파일을 붙인 것이면: 고친 내용을 되적을 파일, 파일 안의 자리, 바이트 수.
-    pub(crate) file: Option<(Arc<Mutex<Opened>>, u64, u64)>,
-}
-
-/// 이 프로세스가 파일 하나에 걸어 둔 잠금들 (`fcntl`의 `F_SETLK`).
-pub(crate) struct FileLocks {
-    /// 잠금을 쥔 열린 파일. 그 파일의 잠금은 모두 이 핸들로 건다: 그래야 같은 프로세스 안에서는 부딪치지 않는다.
-    pub(crate) opened: Arc<Mutex<Opened>>,
-    /// (시작, 끝, 혼자 잠갔는가). 서로 겹치지 않는다.
-    pub(crate) held: Vec<(u64, u64, bool)>,
-}
-
 pub struct Kernel {
-    /// 파일마다 걸어 둔 잠금들. 파일은 [`File::identity`]로 가린다.
-    pub(crate) locks: HashMap<(u64, u64), FileLocks>,
-    /// `flock`으로 잠근 열린 파일들: (그 파일, 혼자 잠갔는가).
-    pub(crate) flocks: Vec<(Weak<Mutex<Opened>>, bool)>,
-    /// 함께 보는 메모리들 (시작 주소로 찾는다).
-    pub(crate) shared: BTreeMap<u64, SharedMapping>,
+    /// 이 프로세스가 잠근 적이 있는 파일들 (`F_SETLK`). 그 가운데 하나를 닫으면 잠금을 푼다.
+    pub(crate) locked: HashSet<(u64, u64)>,
+    /// 혼자 쓰는 메모리 가운데 파일로 채운 범위.
+    pub(crate) from_files: Spans,
+    /// `fork`의 자식에게 주지 않을 범위와, 자식에게서 0으로 만들 범위 (`madvise`).
+    pub(crate) not_forked: Spans,
+    pub(crate) wiped: Spans,
     /// 함께 보는 메모리의 futex를 깨우는 신호들.
     pub(crate) wakers: HashMap<String, Arc<dyn Signal>>,
     /// 이름 없는 함께 보는 메모리에 붙일 번호.
@@ -260,10 +243,11 @@ impl Kernel {
             threads: HashMap::from([(process, 0)]),
             next_thread: process.wrapping_add(1),
             sleepers: HashMap::new(),
-            shared: BTreeMap::new(),
+            from_files: Spans::default(),
+            not_forked: Spans::default(),
+            wiped: Spans::default(),
             wakers: HashMap::new(),
-            locks: HashMap::new(),
-            flocks: Vec::new(),
+            locked: HashSet::new(),
             shared_count: 0,
             pending: None,
             parent: 1,
@@ -536,10 +520,10 @@ impl SystemCalls for Shared {
         kernel.settle_stopped(thread);
     }
 
-    fn fault(&self, signal: u32, address: u64, thread: &mut dyn Thread) -> bool {
+    fn fault(&self, signal: u32, address: u64, write: bool, thread: &mut dyn Thread) -> u32 {
         let mut kernel = self.lock();
         kernel.enter(thread.id());
-        kernel.fault(signal, address, thread)
+        kernel.fault(signal, address, write, thread)
     }
 }
 
@@ -635,13 +619,18 @@ impl Kernel {
                 let limit = self.select_limit(a[4], true)?;
                 self.select(a[0], [a[1], a[2], a[3]], limit)
             }
-            // msync: 함께 보는 메모리에 쓴 것을 파일에 되적는다.
-            26 => {
-                self.write_back(a[0], a[0].saturating_add(a[1]), false);
-                Ok(0)
-            }
-            // sched_yield, madvise, fsync, fdatasync, sync, set_robust_list: 할 일이 없다.
-            24 | 28 | 74 | 75 | 162 | 273 => Ok(0),
+            // sched_yield: 할 일이 없다.
+            24 => Ok(0),
+            25 => self.remap(a[0], a[1], a[2], a[3], a[4]),
+            26 => self.sync_memory(a[0], a[1], a[2]),
+            28 => self.advise_memory(a[0], a[1], a[2]),
+            // fsync, fdatasync.
+            74 | 75 => self.sync_file(a[0]),
+            162 => self.sync_all(),
+            306 => self.sync_system(a[0]),
+            277 => self.sync_range(a[0], a[1] as i64, a[2] as i64, a[3]),
+            // set_robust_list: 할 일이 없다.
+            273 => Ok(0),
             // 권한과 소유자는 파일에 적어 둔다.
             // chmod, fchmod, fchmodat, fchmodat2.
             90 => self.change_mode(HERE, Some(a[0]), a[1], 0),
@@ -762,8 +751,6 @@ impl Kernel {
             126 => Ok(0),
             // setrlimit, sched_setaffinity: 받아 주기만 한다.
             160 | 203 => Ok(0),
-            // mremap: 못 한다고 하면 프로그램이 새로 잡아 옮긴다.
-            25 => Err(Errno::ENOMEM),
             32 => self.duplicate(a[0], None, false),
             33 => self.duplicate(a[0], Some(a[1]), false),
             35 => self.sleep(a[0]),
@@ -889,6 +876,7 @@ impl Kernel {
             292 => self.duplicate(a[0], Some(a[1]), a[2] & 0x8_0000 != 0),
             302 => self.limit(a[1], a[3]),
             318 => self.random(a[0], a[1]),
+            319 => self.memory_file(a[0], a[1]),
             332 => self.extended_stat(a[0], a[1], a[2] as u32 as u64, a[3], a[4]),
             206 => self.aio_setup(a[0], a[1]),
             207 => self.aio_destroy(a[0]),
@@ -1220,7 +1208,6 @@ impl Kernel {
     /// 프로세스를 끝낸다. 열린 파일을 먼저 닫는다: 소켓을 연 채로 끝나면 Windows는 보내던 것을 버리고
     /// 연결을 끊어 버려서(RST), 상대가 마지막 글을 받지 못한다.
     pub(crate) fn leave(&mut self, status: i32) -> ! {
-        self.write_back(0, u64::MAX, false);
         self.depart();
         self.files.clear();
         self.host.exit(status)
@@ -1303,12 +1290,6 @@ impl Kernel {
         }))
     }
 
-    /// `address`가 함께 보는 메모리 안이면 그 자리의 이름. 어느 프로세스에서 보아도 같다.
-    fn shared_key(&self, address: u64) -> Option<String> {
-        let (start, mapping) = self.shared.range(..=address).next_back()?;
-        (address < mapping.end).then(|| format!("{}+{:x}", mapping.name, address - start))
-    }
-
     fn signal(&mut self, key: &str) -> Option<Arc<dyn Signal>> {
         if let Some(signal) = self.wakers.get(key) {
             return Some(Arc::clone(signal));
@@ -1360,7 +1341,7 @@ impl Kernel {
         if address % 4 != 0 {
             return Err(Errno::EINVAL);
         }
-        if let Some(key) = self.shared_key(address) {
+        if let Some(key) = self.memory.shared_key(address) {
             match operation & 0x7f {
                 0 | 9 => {
                     let limit = if extra == 0 {

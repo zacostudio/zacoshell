@@ -9,13 +9,14 @@ use zacosh_kernel::domain::links::normalize;
 use zacosh_kernel::domain::permission;
 
 use super::devices::Device;
-use super::kernel::{Descriptor, FileLocks, Kernel, Opened, Outcome};
+use super::kernel::{Descriptor, Kernel, Opened, Outcome};
 use super::mounts;
 use super::process::Watch;
 use super::procfs::{self, Node};
-use super::signals::{Info, SIGPIPE, Woke};
+use super::signals::{Info, SIGPIPE};
 use super::terminals::{Named, terminal_in};
 use crate::domain::errno::Errno;
+use crate::domain::locks::Family;
 use crate::domain::port::{
     Allocate, Entry, File, Kind, Mount, Open, Passed, Status, Whence, device_number, filesystem,
 };
@@ -26,6 +27,20 @@ const HERE: u64 = -100i64 as u64;
 pub(crate) const NON_BLOCKING: u64 = 0x800;
 /// `O_PATH`: 파일을 열지 않고 자리만 가리킨다.
 pub(crate) const PATH_ONLY: u64 = 0x20_0000;
+
+/// 파일에 적힌 주인, 그룹, `st_mode`.
+type Marks = (u32, u32, u32);
+
+/// 주인이 `owner`인 파일을 `who`가 `user`와 `group`의 것으로 바꿀 수 있는가.
+fn may_give(who: &account::Identity, owner: Owner, user: Option<u32>, group: Option<u32>) -> bool {
+    who.is_root()
+        || owner.0 == who.user
+            && user.is_none_or(|user| user == owner.0)
+            && group.is_none_or(|group| group == owner.1 || who.groups.contains(&group))
+}
+
+/// `O_DSYNC`. `O_SYNC`에도 들어 있다.
+pub(crate) const SYNCHRONOUS: u64 = 0x1000;
 /// `*at` 시스템 콜의 깃발들: `AT_SYMLINK_NOFOLLOW`, `AT_SYMLINK_FOLLOW`, `AT_EMPTY_PATH`.
 const AT_NO_FOLLOW: u64 = 0x100;
 const AT_FOLLOW: u64 = 0x400;
@@ -34,14 +49,8 @@ const AT_EMPTY: u64 = 0x1000;
 const STATUS_FLAGS: u64 = AT_NO_FOLLOW | AT_EMPTY | 0x800 | 0x6000;
 /// 한 번의 읽기나 쓰기에서 옮기는 가장 큰 덩어리.
 pub(crate) const CHUNK: usize = 1 << 20;
-/// 잠글 수 있는 범위의 끝. "파일 끝까지"는 여기까지다.
-const LOCK_LIMIT: u64 = 1 << 62;
-/// `flock`이 잠그는 자리. `fcntl`의 잠금이 닿지 않는 곳이다.
-const FLOCK_AT: u64 = 1 << 62;
 /// 이름 붙은 파이프의 상대가 갑자기 죽었는지, 신호가 왔는지 다시 보는 사이.
 pub(crate) const FIFO_WAIT: Duration = Duration::from_millis(20);
-/// 잠금이 풀리기를 기다릴 때 다시 해 보는 사이.
-const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// `termios`의 `c_lflag` 비트: Ctrl+C를 신호로, 줄 단위 입력, 메아리.
 const ISIG: u32 = 0x1;
@@ -1090,6 +1099,40 @@ impl Kernel {
         Ok((placed(&path, opened.file.status()?), path))
     }
 
+    /// 연 파일과, 그 파일 자신에 적힌 주인과 권한.
+    fn look_open(&mut self, number: u64) -> Result<(Option<Marks>, Status, String), Errno> {
+        let marked = self.marks_open(number);
+        let (status, path) = self.status_open(number)?;
+        Ok((marked, status, path))
+    }
+
+    fn marks_open(&mut self, number: u64) -> Option<Marks> {
+        let opened = self.opened(number).ok()?;
+        let opened = opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (opened.flags & PATH_ONLY == 0)
+            .then(|| opened.file.marks())
+            .flatten()
+    }
+
+    /// 연 파일 자신에 주인과 권한을 적는다.
+    fn mark_open(&mut self, number: u64, (user, group, mode): Marks) -> Result<(), Errno> {
+        let opened = self.opened(number)?;
+        let mut opened = opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(seals) = opened.file.seals()
+            && seals & crate::domain::seals::EXEC != 0
+            && let Some((_, _, old)) = opened.file.marks()
+            && (old ^ mode) & 0o111 != 0
+        {
+            return Err(Errno::EPERM);
+        }
+        opened.file.set_marks(user, group, mode);
+        Ok(())
+    }
+
     /// 현재 디렉터리의 진짜 경로 (`getcwd`, `/proc/self/cwd`). 쉘이 링크를 지나 들어온 이름을 줄 수도 있다.
     pub(crate) fn real_directory(&mut self) -> Result<String, Errno> {
         let path = self.directory.clone();
@@ -1476,6 +1519,16 @@ impl Kernel {
                         made = true;
                         self.host.open(&path, options, mode)?
                     }
+                    // 메모리에 붙어 있는 파일은 열면서 비우지 못한다.
+                    Err(Errno::ETXTBSY) if options.truncate => {
+                        let plain = Open {
+                            truncate: false,
+                            ..plain
+                        };
+                        let mut file = self.host.open(&path, plain, mode)?;
+                        self.shrinking(file.as_mut(), |file| file.truncate(0))?;
+                        file
+                    }
                     file => file?,
                 }
             }
@@ -1531,14 +1584,19 @@ impl Kernel {
         {
             return Err(Errno::EACCES);
         }
-        let again = |opened: &Arc<Mutex<Opened>>| {
-            opened
-                .try_lock()
-                .map_err(|_| Errno::EBADF)
-                .and_then(|opened| opened.file.again(options))
+        // 비우는 것은 따로 한다: 메모리에 붙어 있는 파일일 수 있다.
+        let plain = Open {
+            truncate: false,
+            ..options
         };
-        let file = again(&opened);
-        self.install_opened(file?, path, flags)
+        let mut file = opened
+            .try_lock()
+            .map_err(|_| Errno::EBADF)
+            .and_then(|opened| opened.file.again(plain))?;
+        if options.truncate && options.write {
+            self.shrinking(file.as_mut(), |file| file.truncate(0))?;
+        }
+        self.install_opened(file, path, flags)
     }
 
     /// 이름 붙은 파이프를 연다. `O_NONBLOCK`이 아니면 상대 쪽이 열릴 때까지 기다린다.
@@ -1571,10 +1629,16 @@ impl Kernel {
 
     pub(crate) fn install_opened(
         &mut self,
-        file: Box<dyn File + Send>,
+        mut file: Box<dyn File + Send>,
         path: String,
         flags: u64,
     ) -> Outcome {
+        if flags & SYNCHRONOUS != 0 {
+            file.set_synchronous();
+        }
+        if path.starts_with(super::memfd::PREFIX) {
+            file.mind_seals();
+        }
         let descriptor = Descriptor {
             opened: Arc::new(Mutex::new(Opened {
                 file,
@@ -1598,7 +1662,7 @@ impl Kernel {
 
     pub(crate) fn close(&mut self, number: u64) -> Outcome {
         let opened = Arc::clone(&self.descriptor(number)?.opened);
-        if !self.locks.is_empty() {
+        if !self.locked.is_empty() {
             self.drop_locks(&opened);
         }
         self.files[number as usize] = None;
@@ -1673,252 +1737,15 @@ impl Kernel {
             8 => Ok(0),
             9 => Ok(0),
             // F_GETLK, F_SETLK, F_SETLKW와 열린 파일에 거는 것들(F_OFD_*): 파일의 한 범위를 잠근다.
-            5 | 36 => self.test_lock(&descriptor.opened, argument),
-            6 | 7 | 37 | 38 => {
-                self.record_lock(&descriptor.opened, argument, matches!(command, 7 | 38))
-            }
+            5 => self.test_lock(&descriptor.opened, argument, Family::Process),
+            36 => self.test_lock(&descriptor.opened, argument, Family::Open),
+            6 | 7 => self.record_lock(&descriptor.opened, argument, Family::Process, command == 7),
+            37 | 38 => self.record_lock(&descriptor.opened, argument, Family::Open, command == 38),
+            // F_ADD_SEALS, F_GET_SEALS
+            1033 => self.add_seals(number, argument),
+            1034 => self.seals(number),
             _ => Err(Errno::EINVAL),
         }
-    }
-
-    /// 손님의 `struct flock`을 읽는다: (종류, 시작, 끝). 끝은 그 바이트를 포함하지 않는다.
-    fn read_lock(
-        &mut self,
-        opened: &Arc<Mutex<Opened>>,
-        address: u64,
-    ) -> Result<(u16, u64, u64), Errno> {
-        let bytes = self.read_bytes(address, 24)?;
-        let kind = u16::from_le_bytes([bytes[0], bytes[1]]);
-        let whence = u16::from_le_bytes([bytes[2], bytes[3]]);
-        let number = |at: usize| {
-            let mut field = [0; 8];
-            field.copy_from_slice(&bytes[at..at + 8]);
-            i64::from_le_bytes(field)
-        };
-        let (offset, length) = (number(8), number(16));
-        let base = {
-            let mut opened = opened
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match whence {
-                0 => 0,
-                1 => opened.file.seek(0, Whence::Current)? as i64,
-                2 => opened.file.status()?.size as i64,
-                _ => return Err(Errno::EINVAL),
-            }
-        };
-        let start = base.checked_add(offset).ok_or(Errno::EINVAL)?;
-        let (start, end) = match length {
-            0 => (start, LOCK_LIMIT as i64),
-            length if length > 0 => (start, start.saturating_add(length)),
-            length => (start.saturating_add(length), start),
-        };
-        if kind > 2 || start < 0 || end <= start {
-            return Err(Errno::EINVAL);
-        }
-        Ok((kind, start as u64, (end as u64).min(LOCK_LIMIT)))
-    }
-
-    /// `F_GETLK`: 그 잠금을 걸 수 있는지 알아본다. 걸 수 있으면 종류를 `F_UNLCK`으로 고쳐 준다.
-    fn test_lock(&mut self, opened: &Arc<Mutex<Opened>>, address: u64) -> Outcome {
-        let (kind, start, end) = self.read_lock(opened, address)?;
-        let identity = opened
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .file
-            .identity();
-        let mut free = true;
-        if let Some(identity) = identity
-            && kind != 2
-        {
-            // 이 프로세스가 이미 쥔 범위는 뺀다. 나머지를 잠가 보고 바로 푼다.
-            let (holder, held) = match self.locks.get(&identity) {
-                Some(locks) => (Arc::clone(&locks.opened), locks.held.clone()),
-                None => (Arc::clone(opened), Vec::new()),
-            };
-            let mut gaps = vec![(start, end)];
-            for (low, high, _) in held {
-                gaps = gaps
-                    .into_iter()
-                    .flat_map(|(from, to)| {
-                        [(from, to.min(low)), (from.max(high), to)]
-                            .into_iter()
-                            .filter(|(from, to)| from < to)
-                    })
-                    .collect();
-            }
-            let mut file = holder
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (from, to) in gaps {
-                match file.file.lock(from, to - from, kind == 1) {
-                    Ok(()) => {
-                        let _ = file.file.unlock(from, to - from);
-                    }
-                    Err(_) => {
-                        free = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if free {
-            self.write_bytes(address, &2u16.to_le_bytes())?;
-        } else {
-            // 누가 쥐고 있는지는 알 수 없다. 번호는 0으로 둔다.
-            self.write_bytes(address + 24, &0u32.to_le_bytes())?;
-        }
-        Ok(0)
-    }
-
-    /// `F_SETLK`, `F_SETLKW`: 범위를 잠그거나(읽기, 쓰기) 푼다.
-    fn record_lock(&mut self, opened: &Arc<Mutex<Opened>>, address: u64, waits: bool) -> Outcome {
-        let (kind, start, end) = self.read_lock(opened, address)?;
-        let identity = opened
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .file
-            .identity();
-        // 보통 파일이 아니면 다툴 상대가 없다.
-        let Some(identity) = identity else {
-            return Ok(0);
-        };
-        let locks = self.locks.entry(identity).or_insert_with(|| FileLocks {
-            opened: Arc::clone(opened),
-            held: Vec::new(),
-        });
-        let holder = Arc::clone(&locks.opened);
-        let mut file = holder
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Windows의 잠금은 건 범위 그대로만 풀 수 있다. 겹치는 것을 모두 풀고, 범위 밖에 남는 부분을 다시 건다.
-        let (inside, outside): (Vec<_>, Vec<_>) = locks
-            .held
-            .iter()
-            .copied()
-            .partition(|(low, high, _)| *low < end && start < *high);
-        locks.held = outside;
-        for (low, high, _) in &inside {
-            let _ = file.file.unlock(*low, high - low);
-        }
-        for (low, high, exclusive) in &inside {
-            for (from, to) in [(*low, start.min(*high)), (end.max(*low), *high)] {
-                if from < to && file.file.lock(from, to - from, *exclusive).is_ok() {
-                    locks.held.push((from, to, *exclusive));
-                }
-            }
-        }
-        if kind == 2 {
-            if locks.held.is_empty() {
-                drop(file);
-                self.locks.remove(&identity);
-            }
-            return Ok(0);
-        }
-        let exclusive = kind == 1;
-        if file.file.lock(start, end - start, exclusive).is_ok() {
-            locks.held.push((start, end, exclusive));
-            return Ok(0);
-        }
-        // 걸지 못했다. 범위 안에 쥐고 있던 것을 되돌려 놓는다.
-        for (low, high, old) in &inside {
-            let (from, to) = ((*low).max(start), (*high).min(end));
-            if from < to && file.file.lock(from, to - from, *old).is_ok() {
-                locks.held.push((from, to, *old));
-            }
-        }
-        drop(file);
-        if !waits {
-            return Err(Errno::EAGAIN);
-        }
-        // 잠금이 풀리기를 기다린다: 조금 쉬고 다시 해 본다. 신호가 오면 그만둔다.
-        let opened = Arc::clone(opened);
-        let deadline = self.deadline(Some(LOCK_RETRY));
-        let wake = Arc::clone(&self.current);
-        self.block(Box::new(move || {
-            let woke = wake.wait(deadline, || false);
-            Box::new(move |kernel: &mut Kernel| match woke {
-                Woke::Kicked => Err(Errno::ERESTARTSYS),
-                _ => kernel.record_lock(&opened, address, true),
-            })
-        }))
-    }
-
-    /// 닫는 파일에 이 프로세스가 걸어 둔 잠금을 모두 푼다 (POSIX의 규칙: 그 파일을 가리키는 번호를 어느 것이든
-    /// 닫으면 풀린다).
-    fn drop_locks(&mut self, opened: &Arc<Mutex<Opened>>) {
-        let identity = opened
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .file
-            .identity();
-        if let Some(locks) = identity.and_then(|identity| self.locks.remove(&identity)) {
-            let mut file = locks
-                .opened
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (low, high, _) in locks.held {
-                let _ = file.file.unlock(low, high - low);
-            }
-        }
-    }
-
-    /// `flock`: 열린 파일을 통째로 잠근다. `fcntl`의 잠금과는 따로 논다.
-    pub(crate) fn flock(&mut self, number: u64, operation: u64) -> Outcome {
-        const NON_BLOCKING_LOCK: u64 = 4;
-        let opened = self.opened(number)?;
-        self.flocks.retain(|(file, _)| file.strong_count() > 0);
-        let at = self.flocks.iter().position(|(file, _)| {
-            file.upgrade()
-                .is_some_and(|file| Arc::ptr_eq(&file, &opened))
-        });
-        let held = at.map(|at| self.flocks[at].1);
-        let wanted = match operation & !NON_BLOCKING_LOCK {
-            1 => Some(false),
-            2 => Some(true),
-            8 => None,
-            _ => return Err(Errno::EINVAL),
-        };
-        if held == wanted {
-            return Ok(0);
-        }
-        let mut file = opened
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if file.file.identity().is_none() {
-            return Ok(0);
-        }
-        if held.is_some() {
-            let _ = file.file.unlock(FLOCK_AT, 1);
-        }
-        if let Some(at) = at {
-            self.flocks.remove(at);
-        }
-        let Some(exclusive) = wanted else {
-            return Ok(0);
-        };
-        if file.file.lock(FLOCK_AT, 1, exclusive).is_ok() {
-            self.flocks.push((Arc::downgrade(&opened), exclusive));
-            return Ok(0);
-        }
-        if let Some(old) = held
-            && file.file.lock(FLOCK_AT, 1, old).is_ok()
-        {
-            self.flocks.push((Arc::downgrade(&opened), old));
-        }
-        drop(file);
-        if operation & NON_BLOCKING_LOCK != 0 {
-            return Err(Errno::EAGAIN);
-        }
-        let deadline = self.deadline(Some(LOCK_RETRY));
-        let wake = Arc::clone(&self.current);
-        self.block(Box::new(move || {
-            let woke = wake.wait(deadline, || false);
-            Box::new(move |kernel: &mut Kernel| match woke {
-                Woke::Kicked => Err(Errno::ERESTARTSYS),
-                _ => kernel.flock(number, operation),
-            })
-        }))
     }
 
     pub(crate) fn read(&mut self, number: u64, address: u64, length: u64) -> Outcome {
@@ -2315,7 +2142,13 @@ impl Kernel {
         let mut opened = opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        opened.file.truncate(length)?;
+        if (length as i64) < 0
+            || opened.flags & 3 == 0
+            || opened.file.status()?.kind != Kind::Regular
+        {
+            return Err(Errno::EINVAL);
+        }
+        self.shrinking(opened.file.as_mut(), |file| file.truncate(length))?;
         Ok(0)
     }
 
@@ -2366,8 +2199,16 @@ impl Kernel {
     }
 
     pub(crate) fn fstat(&mut self, number: u64, address: u64) -> Outcome {
-        let (status, path) = self.status_open(number)?;
-        let (status, owner) = self.owned(status, &path);
+        // 파일 자신에 적혀 있으면 경로로 다시 찾지 않는다. 그사이에 이름이 바뀌거나 지워졌을 수도 있다.
+        let (marked, status, path) = self.look_open(number)?;
+        let (status, owner) = match marked {
+            Some((user, group, mode)) => {
+                let mut status = status;
+                status.permissions = mode & 0o7777;
+                (status, (user, group))
+            }
+            None => self.owned(status, &path),
+        };
         self.write_bytes(address, &stat_bytes(&status, owner))?;
         Ok(0)
     }
@@ -2826,6 +2667,17 @@ impl Kernel {
         if flags & !(AT_NO_FOLLOW | AT_EMPTY) != 0 {
             return Err(Errno::EINVAL);
         }
+        // 연 파일이면 그 파일 자신에 적는다: 이름이 바뀌거나 지워졌을 수 있다.
+        if path.is_none()
+            && let Some((user, group, old)) = self.marks_open(directory)
+        {
+            if self.user != account::ROOT && user != self.user {
+                return Err(Errno::EPERM);
+            }
+            let mode = mode as u32 & 0o7777 | old & 0o170_000;
+            self.mark_open(directory, (user, group, mode))?;
+            return Ok(0);
+        }
         let (path, status) = self.target(directory, path, flags)?;
         // `/proc`의 권한은 바꾸지 못한다.
         if procfs::covers(&path) {
@@ -2867,10 +2719,24 @@ impl Kernel {
         if flags & !(AT_NO_FOLLOW | AT_EMPTY) != 0 {
             return Err(Errno::EINVAL);
         }
-        let (path, status) = self.target(directory, path, flags)?;
-        let follow = !matches!(status.kind, Kind::Link | Kind::Pipe | Kind::Socket);
         let pick = |value: u64| (value as u32 != u32::MAX).then_some(value as u32);
         let (user, group) = (pick(user), pick(group));
+        if path.is_none()
+            && let Some((owner, owners, mode)) = self.marks_open(directory)
+        {
+            let who = self.who();
+            if !may_give(&who, (owner, owners), user, group) {
+                return Err(Errno::EPERM);
+            }
+            if user.is_some() || group.is_some() {
+                let mode = mode & !(permission::SET_USER | permission::SET_GROUP);
+                let marks = (user.unwrap_or(owner), group.unwrap_or(owners), mode);
+                self.mark_open(directory, marks)?;
+            }
+            return Ok(0);
+        }
+        let (path, status) = self.target(directory, path, flags)?;
+        let follow = !matches!(status.kind, Kind::Link | Kind::Pipe | Kind::Socket);
         if procfs::covers(&path) {
             // 바꾸는 것이 없으면 된다고 한다.
             return if user.is_none() && group.is_none() {
@@ -2882,11 +2748,8 @@ impl Kernel {
         let world = permission::world();
         let who = self.who();
         if !who.is_root() {
-            let (owner, owners) = self.owner_of(&path, status.kind);
-            let allowed = owner == who.user
-                && user.is_none_or(|user| user == owner)
-                && group.is_none_or(|group| group == owners || who.groups.contains(&group));
-            if !allowed {
+            let owner = self.owner_of(&path, status.kind);
+            if !may_give(&who, owner, user, group) {
                 return Err(Errno::EPERM);
             }
         }
@@ -3296,7 +3159,8 @@ impl Kernel {
             write: true,
             ..Open::default()
         };
-        self.host.open(&path, options, 0)?.truncate(length)?;
+        let mut file = self.host.open(&path, options, 0)?;
+        self.shrinking(file.as_mut(), |file| file.truncate(length))?;
         Ok(0)
     }
 

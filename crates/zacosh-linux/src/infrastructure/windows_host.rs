@@ -18,7 +18,9 @@ use zacosh_win32::process::{self, Child, SpawnRequest};
 use super::pipe::Pipe;
 use super::{fifo, guarded, roster, tty};
 
+use super::lock_table::{self, Keeper};
 use crate::domain::errno::Errno;
+use crate::domain::locks::Lock;
 use crate::domain::port::TERMINAL_VARIABLE;
 use crate::domain::port::{
     Allocate, Children, Courier, Ends, Entry, File, Host, Kind, Machine, Member, Mount, Open,
@@ -33,6 +35,8 @@ pub struct WindowsHost {
     ties: Vec<zacosh_win32::job::JobObject>,
     /// 방금 상태를 알아본 링크와 장부에 적힌 그 주인. 바로 이어서 묻는 주인을 장부에서 또 찾지 않는다.
     last_owner: Option<(String, Option<(u32, u32)>)>,
+    /// 이 프로세스가 쥔 파일 잠금의 임자.
+    keeper: Option<Keeper>,
 }
 
 /// 이 프로세스가 만든 자식들.
@@ -186,6 +190,14 @@ impl Courier for Mailman {
 
     fn answer(&self, asker: u32, question: u32, files: &[(u32, String)]) {
         super::inquiry::answer(asker, question, files);
+    }
+
+    fn shed_elsewhere(&self, identity: (u64, u64)) {
+        super::inquiry::shed_elsewhere(identity);
+    }
+
+    fn shed_question(&self, asker: u32, question: u32) -> Option<(u64, u64)> {
+        super::inquiry::shed_question(asker, question)
     }
 
     fn deliver(&self, process: u32, signal: u32) -> bool {
@@ -621,6 +633,34 @@ fn listed_facts(native: &str) -> Option<FileFacts> {
     })
 }
 
+/// 새로 만든 디렉터리 `path`가 이름의 대소문자를 가리게 한다. 위의 디렉터리가 이미 그러면 저절로 그렇게 되지만, Windows
+/// 프로그램이 만든 것 안에서는 그렇지 않다. Windows 드라이브(`/mnt`)는 그대로 둔다: Windows 프로그램이 함께 쓴다.
+fn distinguish_case(path: &str, native: &str) {
+    if path.starts_with("/mnt/") {
+        return;
+    }
+    // 0x100: 속성을 쓴다. 0x0200_0000: 디렉터리를 연다.
+    let folder = fs::OpenOptions::new()
+        .access_mode(0x100)
+        .custom_flags(0x0200_0000)
+        .open(native);
+    // 그 기능이 없는 파일 시스템이면 그냥 둔다.
+    if let Ok(folder) = folder {
+        let _ = zacosh_win32::io::set_case_sensitive(folder.as_handle());
+    }
+}
+
+/// Linux 프로그램이 도는 프로세스의 Windows 현재 폴더. 프로그램의 현재 디렉터리를 쓰지 않는다: Windows는 어느 프로세스의
+/// 현재 폴더인 것을 지우거나 옮기지 못하게 한다.
+fn aside() -> PathBuf {
+    std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\"), PathBuf::from)
+}
+
+/// 쉘이 띄워 준 폴더에서 비켜난다. 현재 디렉터리는 커널이 이미 적어 두었다.
+pub(super) fn step_aside() {
+    let _ = std::env::set_current_dir(aside());
+}
+
 /// 목록을 읽을 수 있게 디렉터리를 연다.
 fn open_directory(native: &str) -> io::Result<fs::File> {
     // 1: FILE_LIST_DIRECTORY. 0x0200_0000: 디렉터리를 연다.
@@ -752,9 +792,6 @@ fn with_times(status: Status, times: Option<links::Times>) -> Status {
     }
 }
 
-/// 잠금을 두는 자리의 시작. 파일의 내용은 여기까지 오지 않는다.
-const LOCK_BASE: u64 = 1 << 62;
-
 struct Regular {
     file: fs::File,
     path: String,
@@ -763,6 +800,28 @@ struct Regular {
     reached: u64,
     /// 자리를 옮긴 뒤로 아직 쓰지 않았으면 그 자리.
     moved: Option<u64>,
+    /// `sync`가 내릴 파일로 적어 두었는가.
+    noted: std::cell::RefCell<zacosh_win32::unsynced::Noted>,
+    /// 쓸 때마다 디스크까지 내린다 (`O_SYNC`).
+    synchronous: bool,
+    /// 봉인할 수 있는 파일이다 (`memfd_create`).
+    sealable: bool,
+    keeper: Kept,
+}
+
+/// 이 열린 파일이 쥔 잠금의 임자. 잠그거나 다른 프로세스에게 넘길 때 만든다.
+type Kept = std::cell::RefCell<Option<Keeper>>;
+
+/// 잠금의 임자와, 다른 프로세스에게 넘길 꼴.
+fn kept(keeper: &Kept) -> Option<(u64, impl Fn() -> (u64, u64) + '_)> {
+    let mut slot = keeper.borrow_mut();
+    if slot.is_none() {
+        *slot = Keeper::new();
+    }
+    let owner = slot.as_ref()?.owner();
+    Some((owner, move || {
+        keeper.borrow().as_ref().map_or((0, 0), Keeper::pass)
+    }))
 }
 
 impl Regular {
@@ -773,7 +832,31 @@ impl Regular {
             append,
             reached: 0,
             moved: None,
+            noted: std::cell::RefCell::default(),
+            synchronous: false,
+            sealable: false,
+            keeper: Kept::default(),
         }
+    }
+
+    /// 봉인이 `[from, end)`에 쓰는 것을 막는가. 봉인할 수 있는 파일일 때만 부른다.
+    fn check_seals(&self, from: u64, end: u64) -> Result<(), Errno> {
+        use crate::domain::seals::{FUTURE_WRITE, GROW, WRITE};
+        let seals = File::seals(self).unwrap_or(0);
+        let size = self.file.metadata().map_err(errno)?.len();
+        if from < end && (seals & (WRITE | FUTURE_WRITE) != 0 || seals & GROW != 0 && end > size) {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
+    }
+
+    /// 방금 썼다.
+    fn written(&mut self) -> Result<(), Errno> {
+        if self.synchronous {
+            return File::sync(self);
+        }
+        self.noted.borrow_mut().write(self.file.as_handle());
+        Ok(())
     }
 
     /// `offset`부터 쓰기 전에: 파일의 끝을 건너뛰어 쓰는 것이면, 건너뛴 자리가 디스크를 차지하지 않게 한다.
@@ -866,7 +949,13 @@ impl File for Regular {
         } else if let Some(at) = self.moved.take() {
             self.leave_hole(at);
         }
-        self.file.write(bytes).map_err(misused)
+        if self.sealable {
+            let at = self.file.stream_position().map_err(errno)?;
+            self.check_seals(at, at + bytes.len() as u64)?;
+        }
+        let count = self.file.write(bytes).map_err(misused)?;
+        self.written()?;
+        Ok(count)
     }
 
     fn seek(&mut self, offset: i64, whence: Whence) -> Result<u64, Errno> {
@@ -894,11 +983,16 @@ impl File for Regular {
     }
 
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<usize, Errno> {
+        if self.sealable {
+            self.check_seals(offset, offset.saturating_add(bytes.len() as u64))?;
+        }
         self.leave_hole(offset);
         let before = self.file.stream_position().map_err(errno)?;
         let count = self.file.seek_write(bytes, offset);
         self.file.seek(SeekFrom::Start(before)).map_err(errno)?;
-        count.map_err(misused)
+        let count = count.map_err(misused)?;
+        self.written()?;
+        Ok(count)
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
@@ -928,6 +1022,15 @@ impl File for Regular {
 
     fn allocate(&mut self, how: Allocate, keep: bool, from: u64, end: u64) -> Result<(), Errno> {
         let size = self.file.metadata().map_err(errno)?.len();
+        if self.sealable {
+            use crate::domain::seals::{FUTURE_WRITE, GROW, WRITE};
+            let seals = File::seals(self).unwrap_or(0);
+            if how != Allocate::Room && seals & (WRITE | FUTURE_WRITE) != 0
+                || !keep && end > size && seals & GROW != 0
+            {
+                return Err(Errno::EPERM);
+            }
+        }
         // 파일의 길이 안쪽에 드는 만큼.
         let within = end.min(size);
         if how == Allocate::Hole {
@@ -957,28 +1060,69 @@ impl File for Regular {
         self.append = on;
     }
 
+    fn sync(&mut self) -> Result<(), Errno> {
+        zacosh_win32::io::flush(self.file.as_handle())
+            .map(|_| ())
+            .map_err(|_| Errno::EIO)
+    }
+
+    fn set_synchronous(&mut self) {
+        self.synchronous = true;
+    }
+
+    fn marks(&self) -> Option<(u32, u32, u32)> {
+        match zacosh_win32::attributes::read(self.file.as_handle()) {
+            Ok((Some(user), Some(group), Some(mode))) => Some((user, group, mode)),
+            _ => None,
+        }
+    }
+
+    fn set_marks(&mut self, user: u32, group: u32, mode: u32) -> bool {
+        use zacosh_win32::attributes::{WRITE_ACCESS, write};
+        write(self.file.as_handle(), user, group, mode).is_ok()
+            || zacosh_win32::io::reopen(self.file.as_handle(), WRITE_ACCESS)
+                .and_then(|file| write(file.as_handle(), user, group, mode))
+                .is_ok()
+    }
+
+    fn seals(&self) -> Option<u32> {
+        use zacosh_win32::attributes::{READ_ACCESS, read_seals};
+        if !self.sealable {
+            return None;
+        }
+        // 쓰기만 하려고 연 것으로는 읽지 못한다.
+        read_seals(self.file.as_handle())
+            .or_else(|_| {
+                zacosh_win32::io::reopen(self.file.as_handle(), READ_ACCESS)
+                    .and_then(|file| read_seals(file.as_handle()))
+            })
+            .ok()
+            .flatten()
+    }
+
+    fn set_seals(&mut self, seals: u32) -> Result<(), Errno> {
+        self.sealable = true;
+        zacosh_win32::attributes::write_seals(self.file.as_handle(), seals)
+            .map_err(|error| errno(io::Error::from(error)))
+    }
+
+    fn mind_seals(&mut self) {
+        self.sealable = true;
+    }
+
+    fn backing(&self) -> Option<crate::domain::port::Backing> {
+        let file = self.file.as_handle();
+        self.noted.borrow_mut().write(file);
+        let backing = zacosh_win32::guest::Backing::new(file).ok()?;
+        Some(Box::new(backing))
+    }
+
     fn identity(&self) -> Option<(u64, u64)> {
         zacosh_win32::io::file_identity(self.file.as_handle()).ok()
     }
 
-    fn lock(&mut self, start: u64, length: u64, exclusive: bool) -> Result<(), Errno> {
-        // Windows의 잠금은 그 범위의 읽기와 쓰기까지 막는다. 파일의 내용이 닿지 않는 먼 자리를 잠가서
-        // Linux처럼 약속으로만 지키는 잠금이 되게 한다.
-        match zacosh_win32::io::lock_range(
-            self.file.as_handle(),
-            LOCK_BASE + start,
-            length,
-            exclusive,
-        ) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Errno::EAGAIN),
-            Err(_) => Err(Errno::EINVAL),
-        }
-    }
-
-    fn unlock(&mut self, start: u64, length: u64) -> Result<(), Errno> {
-        zacosh_win32::io::unlock_range(self.file.as_handle(), LOCK_BASE + start, length)
-            .map_err(|_| Errno::EINVAL)
+    fn lock_owner(&self) -> Option<u64> {
+        kept(&self.keeper).map(|(owner, _)| owner)
     }
 
     fn pass(&self) -> Result<Passed, Errno> {
@@ -987,6 +1131,7 @@ impl File for Regular {
             handle: handle.into_raw_handle() as usize as u64,
             path: self.path.clone(),
             append: self.append,
+            keeper: kept(&self.keeper).map_or((0, 0), |(_, pass)| pass()),
         })
     }
 
@@ -1003,6 +1148,14 @@ impl File for Regular {
     }
 
     fn truncate(&mut self, length: u64) -> Result<(), Errno> {
+        if self.sealable {
+            use crate::domain::seals::{GROW, SHRINK};
+            let seals = File::seals(self).unwrap_or(0);
+            let size = self.file.metadata().map_err(errno)?.len();
+            if length < size && seals & SHRINK != 0 || length > size && seals & GROW != 0 {
+                return Err(Errno::EPERM);
+            }
+        }
         self.reached = 0;
         self.leave_hole(length);
         self.reached = 0;
@@ -1105,6 +1258,7 @@ fn entries_of(path: &str) -> Result<Vec<Entry>, Errno> {
 /// 열어 둔 디렉터리. Windows에서는 디렉터리를 파일처럼 열 수 없어서 경로만 쥐고 있는다.
 struct Directory {
     path: String,
+    keeper: Kept,
 }
 
 impl File for Directory {
@@ -1138,7 +1292,17 @@ impl File for Directory {
     fn pass(&self) -> Result<Passed, Errno> {
         Ok(Passed::Directory {
             path: self.path.clone(),
+            keeper: kept(&self.keeper).map_or((0, 0), |(_, pass)| pass()),
         })
+    }
+
+    fn identity(&self) -> Option<(u64, u64)> {
+        let folder = open_directory(&self.path).ok()?;
+        zacosh_win32::io::file_identity(folder.as_handle()).ok()
+    }
+
+    fn lock_owner(&self) -> Option<u64> {
+        kept(&self.keeper).map(|(owner, _)| owner)
     }
 
     fn is_terminal(&self) -> bool {
@@ -1151,6 +1315,14 @@ impl File for Directory {
 
     fn entries(&mut self) -> Result<Vec<Entry>, Errno> {
         entries_of(&self.path)
+    }
+
+    fn sync(&mut self) -> Result<(), Errno> {
+        // 그 안에 이름이 생기고 없어진 것까지 디스크로 내린다.
+        let folder = open_directory(&self.path).map_err(errno)?;
+        zacosh_win32::io::flush(folder.as_handle())
+            .map(|_| ())
+            .map_err(|_| Errno::EIO)
     }
 
     fn truncate(&mut self, _length: u64) -> Result<(), Errno> {
@@ -1776,10 +1948,31 @@ impl Host for WindowsHost {
                         Errno::EISDIR
                     });
                 }
-                return Ok(Box::new(Directory { path: native }));
+                return Ok(Box::new(Directory {
+                    path: native,
+                    keeper: Kept::default(),
+                }));
             }
             Ok(_) if options.directory => return Err(Errno::ENOTDIR),
             _ => {}
+        }
+        // 읽기만 하려고 열면서 만들 수도 있다 (`flock`이 잠글 파일을 이렇게 연다). Windows의 만들기는 쓰기를 바란다.
+        let mut options = options;
+        if options.create && !options.write {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&native)
+            {
+                Err(error) if options.exclusive || error.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(errno(error));
+                }
+                _ => {}
+            }
+            if !links::is_empty() {
+                links::settle_links(links::Which::To(path));
+            }
+            options.create = false;
         }
         let file = fs::OpenOptions::new()
             .read(options.read)
@@ -2023,7 +2216,9 @@ impl Host for WindowsHost {
     }
 
     fn make_directory(&mut self, path: &str, _permissions: u32) -> Result<(), Errno> {
-        fs::create_dir(windows(path)).map_err(errno)?;
+        let native = windows(path);
+        fs::create_dir(&native).map_err(errno)?;
+        distinguish_case(path, &native);
         if !links::is_empty() {
             links::settle_links(links::Which::To(path));
         }
@@ -2396,13 +2591,20 @@ impl Host for WindowsHost {
                 handle,
                 path,
                 append,
-            } => Box::new(Regular::new(
-                fs::File::from(own(*handle)?),
-                path.clone(),
-                *append,
-            )),
+                keeper,
+            } => {
+                let file = fs::File::from(own(*handle)?);
+                Box::new(Regular {
+                    keeper: Kept::new(Keeper::adopt(*keeper)),
+                    ..Regular::new(file, path.clone(), *append)
+                })
+            }
             Passed::Pipe { .. } => Box::new(Pipe::adopt(passed)?),
-            Passed::Directory { path } => Box::new(Directory { path: path.clone() }),
+            Passed::Directory { path, keeper } => Box::new(Directory {
+                path: path.clone(),
+                keeper: Kept::new(Keeper::adopt(*keeper)),
+            }),
+            Passed::Keeper { .. } => return Err(Errno::EBADF),
             Passed::Fifo { .. } => Box::new(fifo::Named::adopt(passed)?),
             Passed::Terminal { .. } => Box::new(tty::End::adopt(passed)?),
             Passed::Device { .. } | Passed::Made { .. } | Passed::Socket { .. } => {
@@ -2414,6 +2616,8 @@ impl Host for WindowsHost {
     fn release(&mut self, passed: &Passed) {
         match passed {
             Passed::Regular { .. }
+            | Passed::Directory { .. }
+            | Passed::Keeper { .. }
             | Passed::Pipe { .. }
             | Passed::Fifo { .. }
             | Passed::Terminal { .. } => {
@@ -2521,7 +2725,11 @@ impl Host for WindowsHost {
             }
             environment.push(("ZACOSH_CALLER".to_string(), "linux".to_string()));
         }
-        let directory = PathBuf::from(windows(request.directory));
+        let directory = match request.program {
+            // Linux 프로그램은 현재 디렉터리를 따로 넘겨받는다.
+            Program::Translator => aside(),
+            Program::Windows(_) => PathBuf::from(windows(request.directory)),
+        };
         // 넘길 핸들을 잠깐 쥔다. 닫는 것은 `release`가 한다.
         let mut extra: Vec<OwnedHandle> = Vec::new();
         for passed in request.inherit {
@@ -2667,6 +2875,37 @@ impl Host for WindowsHost {
             .and_then(|foreign| foreign.read(address, &mut bytes))
             .map_err(|_| Errno::EFAULT)?;
         Ok(bytes)
+    }
+
+    fn locks(&self, work: &mut dyn FnMut(&mut Vec<Lock>)) -> Result<(), Errno> {
+        lock_table::with(work)
+    }
+
+    fn is_lock_owner(&self, owner: u64) -> bool {
+        lock_table::is_alive(owner)
+    }
+
+    fn lock_owner(&mut self) -> Option<u64> {
+        if self.keeper.is_none() {
+            self.keeper = Keeper::new();
+        }
+        self.keeper.as_ref().map(Keeper::owner)
+    }
+
+    fn pass_lock_owner(&self) -> (u64, u64) {
+        self.keeper.as_ref().map_or((0, 0), Keeper::pass)
+    }
+
+    fn adopt_lock_owner(&mut self, keeper: (u64, u64)) {
+        self.keeper = Keeper::adopt(keeper);
+    }
+
+    fn drop_lock_owner(&mut self) {
+        self.keeper = None;
+    }
+
+    fn sync(&mut self) -> Result<(), Errno> {
+        zacosh_win32::unsynced::sync().map_err(|_| Errno::EIO)
     }
 
     fn courier(&self) -> Arc<dyn Courier> {

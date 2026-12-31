@@ -7,14 +7,18 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::io;
+use std::os::windows::io::{AsHandle, BorrowedHandle};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS, GetLastError,
+    INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, UnmapViewOfFile2,
-    VirtualAlloc2, VirtualFree, VirtualProtect,
+    CreateFileMappingW, FlushViewOfFile, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, UnmapViewOfFile2, VirtualAlloc2, VirtualFree, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, SetEvent, WaitForSingleObject,
@@ -75,6 +79,192 @@ struct Piece {
     committed: bool,
     /// 섹션을 붙인 것이다 (여러 프로세스가 함께 본다). 통째로만 뗄 수 있다.
     shared: bool,
+}
+
+/// 메모리에 붙이는 파일. 연 파일의 핸들을 따로 쥐고 있어서, 파일을 닫거나 지워도 붙인 것은 남는다.
+#[derive(Debug)]
+pub struct Backing {
+    file: OwnedHandle,
+    /// 볼륨과 파일 번호.
+    identity: (u64, u64),
+}
+
+impl Backing {
+    pub fn new(file: BorrowedHandle<'_>) -> io::Result<Self> {
+        Ok(Self {
+            identity: crate::io::file_identity(file)?,
+            file: file.try_clone_to_owned()?,
+        })
+    }
+
+    /// 프로세스 `source`가 쥔 핸들 `value`를 베껴 온다 (`fork`의 자식).
+    fn pull(source: &crate::process::Foreign, value: u64) -> io::Result<Self> {
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: `source`는 핸들을 베낄 수 있게 연 프로세스다. 저쪽의 핸들 값이 틀리면 호출이 실패할 뿐이다.
+        let copied = unsafe {
+            DuplicateHandle(
+                source.handle(),
+                value as usize as *mut c_void,
+                GetCurrentProcess(),
+                &mut handle,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if copied == 0 || handle.is_null() {
+            return Err(Win32Error::last().into());
+        }
+        // SAFETY: 방금 받은, 우리만 가진 핸들이다.
+        let file = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Ok(Self {
+            identity: crate::io::file_identity(file.as_handle())?,
+            file,
+        })
+    }
+
+    fn size(&self) -> u64 {
+        crate::io::length(self.file.as_handle()).unwrap_or(0)
+    }
+
+    /// 파일의 지금 길이만 한 섹션.
+    fn section(&self, writable: bool, executable: bool) -> io::Result<OwnedHandle> {
+        // 실행할 수 있게 붙이려면 파일을 그렇게 열었어야 한다. 0x2000_0000: GENERIC_EXECUTE.
+        let reopened = executable
+            .then(|| {
+                crate::io::reopen(
+                    self.file.as_handle(),
+                    0xA000_0000 | (u32::from(writable) * 0x4000_0000),
+                )
+            })
+            .transpose()?;
+        let file = reopened.as_ref().unwrap_or(&self.file);
+        // SAFETY: 살아 있는 파일 핸들이다. 길이 0은 "파일의 지금 길이"라는 뜻이다. 이름은 없다.
+        let handle = unsafe {
+            CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                view_protection(writable, executable),
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            return Err(Win32Error::last().into());
+        }
+        // SAFETY: 방금 받은, 우리만 가진 핸들이다.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    /// 고친 때를 지금으로. 파일을 연 핸들로 바꾸면 그 핸들로 쓸 때 Windows가 시각을 고치지 않게 되므로, 따로 열어 바꾼다.
+    fn touch(&self) {
+        // 0x100: FILE_WRITE_ATTRIBUTES.
+        if let Ok(file) = crate::io::reopen(self.file.as_handle(), 0x100) {
+            let _ = std::fs::File::from(file).set_modified(std::time::SystemTime::now());
+        }
+    }
+}
+
+fn view_protection(writable: bool, executable: bool) -> u32 {
+    match (writable, executable) {
+        (false, false) => 0x02,
+        (true, false) => 0x04,
+        (false, true) => 0x20,
+        (true, true) => 0x40,
+    }
+}
+
+/// 함께 보는 메모리의 뒤를 받치는 것.
+#[derive(Debug, Clone)]
+enum Source {
+    /// 이름 붙인 섹션과 그 길이.
+    Named(Arc<Section>, Arc<str>, u64),
+    File(Arc<Backing>),
+}
+
+impl Source {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Named(_, _, size) => *size,
+            Self::File(backing) => backing.size(),
+        }
+    }
+}
+
+/// 섹션이나 파일을 붙인 범위 하나. 그 안의 쪽은 모두 권한이 같다. 파일의 끝을 넘은 쪽은 비어 있다가, 파일이 자란 뒤에
+/// 건드리면 그때 붙는다 ([`Arena::repair`]).
+#[derive(Debug, Clone)]
+struct Region {
+    end: u64,
+    source: Source,
+    /// 이 범위의 시작이 파일의 어디인가.
+    offset: u64,
+    access: Access,
+    /// 파일을 쓸 수 있게 열었는가. 아니면 쓰기 권한을 줄 수 없다.
+    writable: bool,
+    /// 실행 권한을 준 적이 있는가.
+    executable: bool,
+    /// 혼자 쓰는 메모리에 붙인 파일의, 붙일 때 파일의 끝을 넘어 있던 부분. 채우고 나면 보통 메모리가 된다.
+    private: bool,
+    /// 쓴 적이 있는가. 처음 쓸 때 파일의 고친 때를 바꿔야 하므로, 그 전에는 읽기만 되게 붙여 둔다.
+    dirty: bool,
+}
+
+impl Region {
+    /// 쪽에 지금 줄 권한.
+    fn effective(&self) -> Access {
+        if self.access.write && !self.dirty && matches!(self.source, Source::File(_)) {
+            Access {
+                read: true,
+                write: false,
+                ..self.access
+            }
+        } else {
+            self.access
+        }
+    }
+
+    fn file(&self) -> Option<&Arc<Backing>> {
+        match &self.source {
+            Source::File(backing) => Some(backing),
+            Source::Named(..) => None,
+        }
+    }
+}
+
+/// 파일을 붙이는 방법 ([`Arena::map_file`]).
+#[derive(Debug)]
+pub struct FileView {
+    pub backing: Arc<Backing>,
+    pub offset: u64,
+    pub writable: bool,
+    pub private: bool,
+}
+
+/// 함께 보는 메모리 하나를 `fork`의 자식에게 알려 주는 말.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sharing {
+    pub start: u64,
+    pub end: u64,
+    pub access: Access,
+    pub offset: u64,
+    pub writable: bool,
+    pub private: bool,
+    /// 이름 붙인 섹션이면 그 이름과 길이. 파일이면 빈 글과 이 프로세스가 쥔 파일의 핸들.
+    pub name: String,
+    pub value: u64,
+}
+
+/// [`Arena::repair`]가 한 일.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repair {
+    /// 이제 된다. 하던 명령을 다시 하면 된다.
+    Retry,
+    /// 붙인 파일의 끝을 넘었다 (`SIGBUS`).
+    Beyond,
+    /// 고칠 것이 없다: 정말 잘못이다.
+    Fault,
 }
 
 fn wide_name(name: &str) -> Vec<u16> {
@@ -181,8 +371,8 @@ pub struct Arena {
     base: u64,
     size: u64,
     pieces: BTreeMap<u64, Piece>,
-    /// 붙여 둔 섹션들 (붙인 주소로 찾는다). 핸들을 쥐고 있어야 다른 프로세스가 이름으로 열 수 있다.
-    views: BTreeMap<u64, Section>,
+    /// 함께 보거나 파일을 붙인 범위들 (시작 주소로 찾는다). 섹션의 핸들을 쥐고 있어야 다른 프로세스가 이름으로 열 수 있다.
+    regions: BTreeMap<u64, Region>,
 }
 
 fn invalid(what: &str) -> io::Error {
@@ -231,7 +421,7 @@ impl Arena {
             base,
             size,
             pieces,
-            views: BTreeMap::new(),
+            regions: BTreeMap::new(),
         })
     }
 
@@ -299,6 +489,9 @@ impl Arena {
     /// 범위 안의 메모리를 버리고 자리 표시로 되돌린다.
     pub fn unmap(&mut self, address: u64, length: u64) -> io::Result<()> {
         let end = self.check(address, length)?;
+        self.split_regions(address, end);
+        self.regions
+            .retain(|start, _| !(address..end).contains(start));
         for (at, piece) in self.overlapping(address, end) {
             if !piece.committed {
                 continue;
@@ -325,19 +518,20 @@ impl Arena {
         Ok(())
     }
 
-    /// 붙여 둔 섹션 `[at, piece.end)`를 뗀다. 섹션은 통째로만 뗄 수 있으므로, `[low, high)` 밖에 남는
-    /// 부분은 내용을 베껴 혼자 쓰는 메모리로 바꾼다 (그 부분은 더는 다른 프로세스와 이어져 있지 않다).
+    /// 붙여 둔 섹션 `[at, piece.end)`를 뗀다. 섹션은 통째로만 뗄 수 있으므로, `[low, high)` 밖에 남는 부분은 다시 붙인다.
+    /// 그사이에 거기를 건드린 다른 스레드는 [`Arena::repair`]를 거쳐 하던 일을 다시 한다.
     fn drop_view(&mut self, at: u64, piece: Piece, low: u64, high: u64) -> io::Result<()> {
-        let mut kept: Vec<(u64, Vec<u8>)> = Vec::new();
+        self.detach(at, piece)?;
         for (start, end) in [(at, low), (high, piece.end)] {
             if start < end {
-                let mut bytes = vec![0u8; (end - start) as usize];
-                if !super::read(start, &mut bytes) {
-                    bytes.fill(0);
-                }
-                kept.push((start, bytes));
+                self.attach(start, end)?;
             }
         }
+        Ok(())
+    }
+
+    /// 붙여 둔 섹션을 떼고 자리 표시로 되돌린다.
+    fn detach(&mut self, at: u64, piece: Piece) -> io::Result<()> {
         // SAFETY: `at`은 우리가 붙인 섹션의 시작 주소다. 자리 표시를 남기므로 주소는 계속 우리 것이다.
         let dropped = unsafe {
             UnmapViewOfFile2(
@@ -351,7 +545,6 @@ impl Arena {
         if dropped == 0 {
             return Err(Win32Error::last().into());
         }
-        self.views.remove(&at);
         self.pieces.insert(
             at,
             Piece {
@@ -360,43 +553,97 @@ impl Arena {
                 shared: false,
             },
         );
-        for (start, bytes) in kept {
-            let access = Access {
-                read: true,
-                write: true,
-                execute: false,
-            };
-            self.commit(start, start + bytes.len() as u64, access)?;
-            // SAFETY: 방금 읽고 쓸 수 있게 잡은 `bytes.len()` 바이트의 메모리다.
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), start as *mut u8, bytes.len());
-            }
-        }
         Ok(())
     }
 
-    /// 범위에 섹션을 붙인다. 겹치는 것은 버린다. 섹션은 범위보다 작지 않아야 한다.
-    pub fn map_section(
+    /// `[start, end)`와 겹치는 범위들의 (시작, 범위).
+    fn regions_in(&self, start: u64, end: u64) -> Vec<(u64, Region)> {
+        if self.regions.is_empty() {
+            return Vec::new();
+        }
+        let first = self
+            .regions
+            .range(..=start)
+            .next_back()
+            .map_or(start, |(at, _)| *at);
+        self.regions
+            .range(first..end)
+            .filter(|(_, region)| region.end > start)
+            .map(|(at, region)| (*at, region.clone()))
+            .collect()
+    }
+
+    /// `start`와 `end`가 범위의 가운데에 오지 않게 쪼갠다.
+    fn split_regions(&mut self, start: u64, end: u64) {
+        for cut in [start, end] {
+            let Some((at, region)) = self
+                .regions
+                .range_mut(..cut)
+                .next_back()
+                .filter(|(_, region)| region.end > cut)
+            else {
+                continue;
+            };
+            let mut rest = region.clone();
+            rest.offset += cut - at;
+            region.end = cut;
+            self.regions.insert(cut, rest);
+        }
+    }
+
+    /// 자리 표시뿐인 `[start, end)`에서 섹션이나 파일이 닿는 만큼을 붙인다. 붙인 것이 있으면 `true`다.
+    fn attach(&mut self, start: u64, end: u64) -> io::Result<bool> {
+        let mut any = false;
+        for (at, region) in self.regions_in(start, end) {
+            // 붙일 수 있는 끝: 파일의 마지막 쪽까지.
+            let size = region.source.size();
+            let pages = size.next_multiple_of(PAGE).saturating_sub(region.offset);
+            let reach = at + pages.min(region.end - at);
+            let (low, high) = (at.max(start), end.min(reach));
+            if low < high {
+                let offset = region.offset + (low - at);
+                // 섹션의 길이를 넘겨 달라고 하면 Windows가 거절한다. 마지막 쪽의 남는 자리는 알아서 채운다.
+                let bytes = (size - offset).min(high - low);
+                self.attach_part((low, high), offset, bytes, &region)?;
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
+    fn attach_part(
         &mut self,
-        address: u64,
-        length: u64,
-        section: Section,
-        access: Access,
+        (low, high): (u64, u64),
+        offset: u64,
+        bytes: u64,
+        region: &Region,
     ) -> io::Result<()> {
-        let end = self.check(address, length)?;
-        self.unmap(address, length)?;
-        self.isolate(address, end)?;
-        let protection = if access.write { 0x04 } else { 0x02 };
-        // SAFETY: `[address, end)`는 방금 떼어 낸 자리 표시 하나와 정확히 같고, 섹션 핸들은 살아 있다.
+        self.isolate(low, high)?;
+        let made;
+        let section = match &region.source {
+            Source::Named(section, ..) => section.handle.as_handle(),
+            Source::File(backing) => {
+                made = backing.section(
+                    region.writable && !region.private,
+                    region.executable && !region.private,
+                )?;
+                made.as_handle()
+            }
+        };
+        let named = matches!(region.source, Source::Named(..));
+        // SAFETY: `[low, high)`는 방금 떼어 낸 자리 표시 하나와 정확히 같고, 섹션 핸들은 살아 있다.
         let got = unsafe {
             MapViewOfFile3(
-                section.handle.as_raw_handle(),
+                section.as_raw_handle(),
                 GetCurrentProcess(),
-                address as *const c_void,
-                0,
-                length as usize,
+                low as *const c_void,
+                offset,
+                bytes as usize,
                 MEM_REPLACE_PLACEHOLDER,
-                protection,
+                view_protection(
+                    named || region.writable && !region.private,
+                    region.executable && !region.private,
+                ),
                 std::ptr::null_mut(),
                 0,
             )
@@ -404,19 +651,310 @@ impl Arena {
         if got.Value.is_null() {
             return Err(Win32Error::last().into());
         }
-        self.pieces.insert(
-            address,
-            Piece {
-                end,
-                committed: true,
-                shared: true,
-            },
-        );
-        self.views.insert(address, section);
-        if access.is_none() {
-            self.protect(address, length, access)?;
+        let piece = Piece {
+            end: high,
+            committed: true,
+            shared: true,
+        };
+        self.pieces.insert(low, piece);
+        if region.private {
+            // 혼자 쓰는 메모리: 내용을 베끼고 보통 메모리로 바꾼다.
+            let mut bytes = vec![0u8; (high - low) as usize];
+            let read = super::read(low, &mut bytes);
+            self.detach(low, piece)?;
+            self.split_regions(low, high);
+            self.regions.remove(&low);
+            self.commit(low, high, Access::READ_WRITE)?;
+            if !read || !super::write(low, &bytes) {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            return self.set_protection(low, high, region.access);
+        }
+        self.set_protection(low, high, region.effective())
+    }
+
+    /// 새 범위를 적고 붙인다. 겹치는 것은 버린다.
+    fn place(&mut self, address: u64, length: u64, region: Region) -> io::Result<()> {
+        let end = self.check(address, length)?;
+        self.unmap(address, length)?;
+        self.regions.insert(address, region);
+        if let Err(error) = self.attach(address, end) {
+            let _ = self.unmap(address, length);
+            return Err(error);
         }
         Ok(())
+    }
+
+    /// 이름이 `name`인 섹션(길이 `size`)의 `offset`부터를 범위에 붙인다. 그런 섹션이 없으면 0으로 채워 만든다.
+    pub fn map_section(
+        &mut self,
+        address: u64,
+        length: u64,
+        name: &str,
+        size: u64,
+        offset: u64,
+        access: Access,
+    ) -> io::Result<()> {
+        let section = Section::open_or_create(name, size)?.0;
+        let region = Region {
+            end: address + length,
+            source: Source::Named(Arc::new(section), name.into(), size),
+            offset,
+            access,
+            writable: true,
+            executable: false,
+            private: false,
+            dirty: true,
+        };
+        self.place(address, length, region)
+    }
+
+    /// 파일의 `offset`부터를 범위에 붙인다. 쓴 것은 곧 파일에 쓴 것이다. `private`이면 파일의 끝을 넘은 부분만을 맡는다
+    /// ([`Region`]).
+    pub fn map_file(
+        &mut self,
+        address: u64,
+        length: u64,
+        view: FileView,
+        access: Access,
+    ) -> io::Result<()> {
+        let region = Region {
+            end: address + length,
+            source: Source::File(view.backing),
+            offset: view.offset,
+            access,
+            writable: view.writable,
+            executable: access.execute,
+            private: view.private,
+            dirty: false,
+        };
+        self.place(address, length, region)
+    }
+
+    /// `address`에 하려던 일(쓰기이면 `write`)이 막혔다. 이제 될 수 있게 고친다.
+    pub fn repair(&mut self, address: u64, write: bool) -> Repair {
+        let page = address & !(PAGE - 1);
+        let Some((at, region)) = self.regions_in(page, page + PAGE).into_iter().next() else {
+            return allowed(page, write);
+        };
+        let wanted = region.access;
+        if wanted.is_none() || write && !wanted.write {
+            return Repair::Fault;
+        }
+        let empty = |arena: &Self| {
+            arena
+                .overlapping(page, page + PAGE)
+                .first()
+                .is_none_or(|(_, piece)| !piece.committed)
+        };
+        if empty(self) {
+            // 떼어 둔 것이거나, 붙인 뒤에 파일이 자랐다.
+            for (low, piece) in self.overlapping(at, region.end) {
+                if !piece.committed {
+                    let _ = self.attach(low.max(at), piece.end.min(region.end));
+                }
+            }
+            if empty(self) {
+                return Repair::Beyond;
+            }
+        }
+        if write
+            && let Some(region) = self.regions.get_mut(&at)
+            && !region.dirty
+            && !region.private
+        {
+            region.dirty = true;
+            let (end, access) = (region.end, region.effective());
+            if let Some(backing) = region.file() {
+                backing.touch();
+            }
+            let _ = self.set_view_protection(at, end, access);
+        }
+        allowed(page, write)
+    }
+
+    /// `[start, end)`를 건드리려다 실패했다. 고친 것이 있으면 `true`다.
+    pub fn repair_range(&mut self, start: u64, end: u64, write: bool) -> bool {
+        let mut any = false;
+        for (at, region) in self.regions_in(start, end) {
+            let mut page = at.max(start & !(PAGE - 1));
+            while page < region.end.min(end) {
+                if allowed(page, write) != Repair::Retry {
+                    if self.repair(page, write) != Repair::Retry {
+                        return false;
+                    }
+                    any = true;
+                }
+                page += PAGE;
+            }
+        }
+        any
+    }
+
+    /// 파일 `identity`를 붙인 섹션을 모두 뗀다. 자리와 기록은 남으므로 다시 건드리면 붙는다. Windows는 섹션이 붙어 있는
+    /// 파일을 줄이지 못하게 한다. 뗀 것이 있으면 `true`다.
+    pub fn shed(&mut self, identity: (u64, u64)) -> bool {
+        let mut any = false;
+        for (at, piece) in self.overlapping(self.base, self.base + self.size) {
+            let ours = piece.shared
+                && self
+                    .regions_in(at, piece.end)
+                    .first()
+                    .and_then(|(_, region)| region.file().cloned())
+                    .is_some_and(|backing| backing.identity == identity);
+            if ours {
+                any |= self.detach(at, piece).is_ok();
+            }
+        }
+        any
+    }
+
+    /// 파일 `identity`를 함께 쓸 수 있게 붙인 것이 있는가.
+    pub fn is_written(&self, identity: (u64, u64)) -> bool {
+        self.regions.values().any(|region| {
+            region.writable
+                && !region.private
+                && region
+                    .file()
+                    .is_some_and(|backing| backing.identity == identity)
+        })
+    }
+
+    pub fn has_regions(&self) -> bool {
+        !self.regions.is_empty()
+    }
+
+    /// 범위에 쓴 것을 디스크까지 내린다.
+    pub fn flush(&mut self, address: u64, length: u64) -> io::Result<()> {
+        let end = self.check(address, length)?;
+        for (at, region) in self.regions_in(address, end) {
+            let Some(backing) = region.file().filter(|_| !region.private && region.writable) else {
+                continue;
+            };
+            for (low, piece) in self.overlapping(at.max(address), region.end.min(end)) {
+                if !piece.shared {
+                    continue;
+                }
+                let (low, high) = (low.max(at).max(address), piece.end.min(region.end).min(end));
+                // SAFETY: `[low, high)`는 우리가 붙인 섹션의 일부다.
+                if unsafe { FlushViewOfFile(low as *const c_void, (high - low) as usize) } == 0 {
+                    return Err(Win32Error::last().into());
+                }
+            }
+            crate::io::flush(backing.file.as_handle())?;
+            // 다음에 쓸 때 고친 때를 다시 바꾼다.
+            if region.dirty
+                && let Some(region) = self.regions.get_mut(&at)
+            {
+                region.dirty = false;
+                let (end, access) = (region.end, region.effective());
+                self.set_view_protection(at, end, access)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `address`가 여러 프로세스가 함께 보는 메모리 안이면 그 자리의 이름. 어느 프로세스에서 보아도 같다.
+    pub fn key(&self, address: u64) -> Option<String> {
+        let (at, region) = self.regions.range(..=address).next_back()?;
+        if address >= region.end || region.private {
+            return None;
+        }
+        let offset = region.offset + (address - at);
+        Some(match &region.source {
+            Source::Named(_, name, _) => format!("{name}+{offset:x}"),
+            Source::File(backing) => {
+                let (volume, number) = backing.identity;
+                format!("file-{volume:x}-{number:x}+{offset:x}")
+            }
+        })
+    }
+
+    /// 함께 보는 범위들 (`fork`의 자식에게 알려 준다).
+    pub fn sharings(&self) -> Vec<Sharing> {
+        self.regions
+            .iter()
+            .map(|(start, region)| {
+                let (name, value) = match &region.source {
+                    Source::Named(_, name, size) => (name.to_string(), *size),
+                    Source::File(backing) => {
+                        (String::new(), backing.file.as_raw_handle() as usize as u64)
+                    }
+                };
+                Sharing {
+                    start: *start,
+                    end: region.end,
+                    access: region.access,
+                    offset: region.offset,
+                    writable: region.writable,
+                    private: region.private,
+                    name,
+                    value,
+                }
+            })
+            .collect()
+    }
+
+    /// 부모 `source`의 함께 보는 범위들을 그대로 붙인다. 하나의 파일을 여러 번 붙인 것은 핸들 하나를 나눠 쓴다.
+    pub fn adopt(
+        &mut self,
+        source: &crate::process::Foreign,
+        sharings: &[Sharing],
+    ) -> io::Result<()> {
+        let mut files: BTreeMap<u64, Arc<Backing>> = BTreeMap::new();
+        for one in sharings {
+            let length = one.end - one.start;
+            if !one.name.is_empty() {
+                self.map_section(
+                    one.start, length, &one.name, one.value, one.offset, one.access,
+                )?;
+                continue;
+            }
+            let backing = match files.get(&one.value) {
+                Some(backing) => Arc::clone(backing),
+                None => {
+                    let backing = Arc::new(Backing::pull(source, one.value)?);
+                    files.insert(one.value, Arc::clone(&backing));
+                    backing
+                }
+            };
+            let view = FileView {
+                backing,
+                offset: one.offset,
+                writable: one.writable,
+                private: one.private,
+            };
+            self.map_file(one.start, length, view, one.access)?;
+        }
+        Ok(())
+    }
+
+    /// 함께 보는 범위 `address`를 `length`만큼의 새 자리 `to`에도 붙인다 (`mremap`). 그런 범위가 아니면 `false`다.
+    pub fn map_again(&mut self, address: u64, to: u64, length: u64) -> io::Result<bool> {
+        let Some((at, region)) = self.regions_in(address, address + PAGE).into_iter().next() else {
+            return Ok(false);
+        };
+        let region = Region {
+            end: to + length,
+            offset: region.offset + (address - at),
+            ..region
+        };
+        self.place(to, length, region)?;
+        Ok(true)
+    }
+
+    /// 범위가 쓸 수 없게 연 파일을 함께 보는 것인가.
+    pub fn is_read_only(&self, start: u64, end: u64) -> bool {
+        self.regions_in(start, end)
+            .iter()
+            .any(|(_, region)| !region.writable && !region.private)
+    }
+
+    /// 여러 프로세스가 함께 보는 범위인가.
+    pub fn is_shared(&self, start: u64, end: u64) -> bool {
+        self.regions_in(start, end)
+            .iter()
+            .any(|(_, region)| !region.private)
     }
 
     /// 범위를 0으로 채운 새 메모리로 붙인다. 겹치는 것은 버린다. 권한이 없는 범위는 자리만 비워 둔다.
@@ -513,28 +1051,83 @@ impl Arena {
         Ok(())
     }
 
+    /// 잡아 둔 메모리 `[low, high)`의 권한을 바꾼다. 한 번에 잡은 것의 일부여야 한다.
+    fn set_protection(&self, low: u64, high: u64, access: Access) -> io::Result<()> {
+        let mut old = 0;
+        // SAFETY: `[low, high)`는 한 번에 잡은 메모리나 붙인 섹션의 일부다.
+        let changed = unsafe {
+            VirtualProtect(
+                low as *const c_void,
+                (high - low) as usize,
+                access.protection(),
+                &mut old,
+            )
+        };
+        if changed == 0 {
+            return Err(Win32Error::last().into());
+        }
+        Ok(())
+    }
+
+    /// `[start, end)` 안에 붙어 있는 섹션들의 권한을 바꾼다.
+    fn set_view_protection(&self, start: u64, end: u64, access: Access) -> io::Result<()> {
+        for (at, piece) in self.overlapping(start, end) {
+            if piece.shared {
+                self.set_protection(at.max(start), piece.end.min(end), access)?;
+            }
+        }
+        Ok(())
+    }
+
     /// 범위의 권한을 바꾼다. 내용은 그대로다. 비워 둔 자리에 권한을 주면 0으로 채운 메모리가 생긴다.
     pub fn protect(&mut self, address: u64, length: u64, access: Access) -> io::Result<()> {
         let end = self.check(address, length)?;
+        // 섹션이나 파일을 붙인 범위: 기록을 고치고, 붙어 있는 만큼 권한을 바꾼다.
+        self.split_regions(address, end);
+        let mut covered = Vec::new();
+        for (at, _) in self.regions_in(address, end) {
+            let Some(region) = self.regions.get_mut(&at) else {
+                continue;
+            };
+            if access.write && !region.writable && !region.private {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            region.access = access;
+            let (stop, effective) = (region.end, region.effective());
+            covered.push((at, stop));
+            if access.execute && !region.executable {
+                // 실행할 수 있는 섹션으로 다시 붙인다.
+                region.executable = true;
+                for (low, piece) in self.overlapping(at, stop) {
+                    if piece.shared {
+                        self.detach(low, piece)?;
+                        self.attach(low, piece.end)?;
+                    }
+                }
+            }
+            self.set_view_protection(at, stop, effective)?;
+        }
         let mut gaps = Vec::new();
         for (at, piece) in self.overlapping(address, end) {
-            let (low, high) = (at.max(address), piece.end.min(end));
-            if !piece.committed {
-                gaps.push((low, high));
+            let (mut low, high) = (at.max(address), piece.end.min(end));
+            if piece.shared {
                 continue;
             }
-            let mut old = 0;
-            // SAFETY: `[low, high)`는 한 번에 잡은 메모리의 일부다.
-            let changed = unsafe {
-                VirtualProtect(
-                    low as *const c_void,
-                    (high - low) as usize,
-                    access.protection(),
-                    &mut old,
-                )
-            };
-            if changed == 0 {
-                return Err(Win32Error::last().into());
+            if piece.committed {
+                self.set_protection(low, high, access)?;
+                continue;
+            }
+            // 붙인 파일의 끝을 넘은 자리에는 메모리를 만들지 않는다.
+            for (start, stop) in &covered {
+                if *start < high && low < *stop {
+                    if low < *start {
+                        gaps.push((low, *start));
+                    }
+                    low = *stop;
+                }
+            }
+            if low < high {
+                gaps.push((low, high));
             }
         }
         if !access.is_none() {
@@ -551,6 +1144,32 @@ impl Arena {
             }
         }
         Ok(())
+    }
+}
+
+/// 쪽 `page`에 지금 그 일을 할 수 있는가. 할 수 있으면 막혔던 것은 다른 스레드가 자리를 고치던 순간이다.
+fn allowed(page: u64, write: bool) -> Repair {
+    let mut facts = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: `facts`는 이 호출 동안 살아 있는 쓰기 가능한 자리이고 크기를 그대로 넘긴다. 주소는 물을 뿐이다.
+    let got = unsafe {
+        VirtualQuery(
+            page as *const c_void,
+            &raw mut facts,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    let able = if write {
+        matches!(facts.Protect & 0xFF, 0x04 | 0x08 | 0x40 | 0x80)
+    } else {
+        matches!(
+            facts.Protect & 0xFF,
+            0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80
+        )
+    };
+    if got != 0 && facts.State == MEM_COMMIT && able {
+        Repair::Retry
+    } else {
+        Repair::Fault
     }
 }
 
@@ -662,32 +1281,117 @@ mod tests {
             write: true,
             execute: false,
         };
-        let (first, created) = Section::open_or_create(&name, 3 * PAGE).unwrap();
-        assert!(created);
-        let (second, created) = Section::open_or_create(&name, 3 * PAGE).unwrap();
-        assert!(!created);
         arena
-            .map_section(base + PAGE, 3 * PAGE, first, access)
+            .map_section(base + PAGE, 3 * PAGE, &name, 3 * PAGE, 0, access)
             .unwrap();
         arena
-            .map_section(base + 0x10_0000, 3 * PAGE, second, access)
+            .map_section(base + 0x10_0000, 3 * PAGE, &name, 3 * PAGE, 0, access)
             .unwrap();
-        assert!(crate::guest::write(base + PAGE + 5, b"shared"));
+        assert!(write(base + PAGE + 5, b"shared"));
         let mut seen = [0u8; 6];
-        assert!(crate::guest::read(base + 0x10_0000 + 5, &mut seen));
+        assert!(read(base + 0x10_0000 + 5, &mut seen));
         assert_eq!(&seen, b"shared");
-        // 가운데 쪽만 떼면 남은 쪽들은 내용을 지닌 채 혼자 쓰는 메모리가 된다.
+        // 가운데 쪽만 떼어도 남은 쪽들은 여전히 함께 본다.
         arena.unmap(base + 2 * PAGE, PAGE).unwrap();
-        assert!(crate::guest::read(base + PAGE + 5, &mut seen));
-        assert_eq!(&seen, b"shared");
-        assert!(crate::guest::write(base + PAGE + 5, b"apart!"));
-        assert!(crate::guest::read(base + 0x10_0000 + 5, &mut seen));
-        assert_eq!(&seen, b"shared");
+        assert!(!read(base + 2 * PAGE, &mut seen));
+        assert!(write(base + 3 * PAGE + 5, b"still!"));
+        assert!(read(base + 0x10_2000 + 5, &mut seen));
+        assert_eq!(&seen, b"still!");
+        assert_eq!(arena.key(base + 3 * PAGE + 8), arena.key(base + 0x10_2008));
         // 통째로 떼고 그 자리를 다시 쓸 수 있다.
         arena.unmap(base + 0x10_0000, 3 * PAGE).unwrap();
         arena.map(base + 0x10_0000, PAGE, access).unwrap();
-        assert!(crate::guest::read(base + 0x10_0000 + 5, &mut seen));
+        assert!(read(base + 0x10_0000 + 5, &mut seen));
         assert_eq!(seen, [0; 6]);
+    }
+
+    #[test]
+    fn a_mapped_file_is_the_file() {
+        use std::os::windows::fs::FileExt;
+        let mut arena = arena(41);
+        let base = arena.base();
+        let path = std::env::temp_dir().join(format!("zacosh-map-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        file.seek_write(&[b'a'; 5000], 0).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let backing = Arc::new(Backing::new(file.as_handle()).unwrap());
+        let identity = backing.identity;
+        // 파일은 두 쪽이고 네 쪽을 붙인다. 시작은 64KB 경계가 아니다.
+        arena
+            .map_file(
+                base + PAGE,
+                4 * PAGE,
+                FileView {
+                    backing,
+                    offset: 0,
+                    writable: true,
+                    private: false,
+                },
+                Access::READ_WRITE,
+            )
+            .unwrap();
+        let mut byte = [0u8; 2];
+        assert!(read(base + PAGE + 4999, &mut byte));
+        assert_eq!(byte, [b'a', 0]);
+        // 처음 쓸 때 고친 때가 바뀐다.
+        assert_eq!(arena.repair(base + PAGE, false), Repair::Retry);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
+        assert!(!write(base + PAGE, b"m"));
+        assert_eq!(arena.repair(base + PAGE, true), Repair::Retry);
+        assert!(write(base + PAGE, b"m"));
+        assert!(std::fs::metadata(&path).unwrap().modified().unwrap() > old);
+        let mut seen = [0u8; 1];
+        file.seek_read(&mut seen, 0).unwrap();
+        assert_eq!(&seen, b"m");
+        file.seek_write(b"w", 1).unwrap();
+        assert!(read(base + PAGE + 1, &mut seen));
+        assert_eq!(&seen, b"w");
+        // 파일의 끝을 넘은 쪽은 없다가, 파일이 자라면 생긴다.
+        let third = base + 3 * PAGE;
+        assert!(!read(third, &mut seen));
+        assert_eq!(arena.repair(third, false), Repair::Beyond);
+        file.seek_write(b"g", 2 * PAGE).unwrap();
+        assert_eq!(arena.repair(third, false), Repair::Retry);
+        assert!(read(third, &mut seen));
+        assert_eq!(&seen, b"g");
+        arena.flush(base + PAGE, 4 * PAGE).unwrap();
+        // 붙인 채로는 줄이지 못하고, 떼면 줄인다.
+        assert!(file.set_len(100).is_err());
+        assert!(arena.shed(identity));
+        file.set_len(100).unwrap();
+        assert_eq!(arena.repair(third, false), Repair::Beyond);
+        assert_eq!(arena.repair(base + PAGE, false), Repair::Retry);
+        assert!(read(base + PAGE, &mut seen));
+        assert_eq!(&seen, b"m");
+        // 가운데를 떼고, 읽기만 되게 바꾸고, 지워도 붙인 것은 남는다.
+        arena.unmap(base + 2 * PAGE, PAGE).unwrap();
+        arena
+            .protect(
+                base + PAGE,
+                PAGE,
+                Access {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(arena.repair(base + PAGE, true), Repair::Fault);
+        std::fs::remove_file(&path).unwrap();
+        assert!(read(base + PAGE, &mut seen));
+        assert!(!path.exists());
     }
 
     #[test]

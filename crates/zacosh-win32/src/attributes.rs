@@ -116,8 +116,29 @@ pub fn without_attributes(
 /// 파일에 적힌 소유자 번호, 그룹 번호, `st_mode`. 적히지 않은 것은 `None`이다.
 pub type Stored = (Option<u32>, Option<u32>, Option<u32>);
 
+/// 봉인(`F_ADD_SEALS`)을 적는 이름.
+const SEALS: &str = "ZACOSH.SEALS";
+
 /// 파일에 적힌 것을 읽는다. 확장 속성이 없거나 지원하지 않는 파일 시스템이면 셋 다 `None`이다.
 pub fn read(file: BorrowedHandle<'_>) -> Result<Stored, Win32Error> {
+    let [user, group, mode] = look(file, NAMES)?;
+    Ok((user, group, mode))
+}
+
+/// 파일에 적힌 봉인. 봉인할 수 있는 파일이 아니면 `None`이다.
+pub fn read_seals(file: BorrowedHandle<'_>) -> Result<Option<u32>, Win32Error> {
+    look(file, [SEALS]).map(|[seals]| seals)
+}
+
+pub fn write_seals(file: BorrowedHandle<'_>, seals: u32) -> Result<(), Win32Error> {
+    put(file, &[(SEALS, seals)])
+}
+
+/// `names`라는 이름의 4바이트 값들.
+fn look<const N: usize>(
+    file: BorrowedHandle<'_>,
+    names: [&str; N],
+) -> Result<[Option<u32>; N], Win32Error> {
     // 다른 프로그램이 적은 속성까지 담길 자리. 모자라면 우리 것이 없는 것으로 본다.
     let mut buffer = [0u32; 1024];
     let bytes = buffer.as_mut_ptr().cast::<u8>();
@@ -137,7 +158,7 @@ pub fn read(file: BorrowedHandle<'_>) -> Result<Stored, Win32Error> {
             1,
         )
     };
-    let mut found: Stored = (None, None, None);
+    let mut found = [None; N];
     if NONE.contains(&(status as u32)) {
         return Ok(found);
     }
@@ -169,12 +190,11 @@ pub fn read(file: BorrowedHandle<'_>) -> Result<Stored, Win32Error> {
                 filled[value_at + 3],
             ]);
             let name = &filled[at + 8..name_end];
-            if name.eq_ignore_ascii_case(NAMES[0].as_bytes()) {
-                found.0 = Some(value);
-            } else if name.eq_ignore_ascii_case(NAMES[1].as_bytes()) {
-                found.1 = Some(value);
-            } else if name.eq_ignore_ascii_case(NAMES[2].as_bytes()) {
-                found.2 = Some(value);
+            if let Some(at) = names
+                .iter()
+                .position(|wanted| name.eq_ignore_ascii_case(wanted.as_bytes()))
+            {
+                found[at] = Some(value);
             }
         }
         if next == 0 {
@@ -187,13 +207,19 @@ pub fn read(file: BorrowedHandle<'_>) -> Result<Stored, Win32Error> {
 
 /// 소유자 번호, 그룹 번호, `st_mode`를 적는다. 전에 적힌 것은 갈아 끼운다.
 pub fn write(file: BorrowedHandle<'_>, user: u32, group: u32, mode: u32) -> Result<(), Win32Error> {
+    put(
+        file,
+        &[(NAMES[0], user), (NAMES[1], group), (NAMES[2], mode)],
+    )
+}
+
+fn put(file: BorrowedHandle<'_>, entries: &[(&str, u32)]) -> Result<(), Win32Error> {
     let mut buffer: Vec<u8> = Vec::new();
-    let values = [user, group, mode];
-    for (index, name) in NAMES.iter().enumerate() {
+    for (index, (name, value)) in entries.iter().enumerate() {
         let start = buffer.len();
         // 머리 8바이트, 이름과 끝의 0, 값 4바이트. 다음 항목은 4바이트 경계에서 시작한다.
         let size = (8 + name.len() + 1 + 4 + 3) & !3;
-        let next = if index + 1 == NAMES.len() {
+        let next = if index + 1 == entries.len() {
             0
         } else {
             size as u32
@@ -204,7 +230,7 @@ pub fn write(file: BorrowedHandle<'_>, user: u32, group: u32, mode: u32) -> Resu
         buffer.extend_from_slice(&4u16.to_le_bytes());
         buffer.extend_from_slice(name.as_bytes());
         buffer.push(0);
-        buffer.extend_from_slice(&values[index].to_le_bytes());
+        buffer.extend_from_slice(&value.to_le_bytes());
         buffer.resize(start + size, 0);
     }
     let mut block = [0usize; 2];

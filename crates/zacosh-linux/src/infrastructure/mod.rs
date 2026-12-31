@@ -4,6 +4,7 @@ mod disk;
 mod fifo;
 mod guarded;
 mod inquiry;
+mod lock_table;
 pub mod machine;
 mod native;
 mod netlink;

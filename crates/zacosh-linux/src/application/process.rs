@@ -455,6 +455,13 @@ impl Kernel {
             }
             other => self.host.adopt(other).ok()?,
         };
+        let mut file = file;
+        if passed.flags & super::files::SYNCHRONOUS != 0 {
+            file.set_synchronous();
+        }
+        if passed.path.starts_with(super::memfd::PREFIX) {
+            file.mind_seals();
+        }
         let opened = Opened {
             file,
             path: passed.path.clone(),
@@ -529,6 +536,9 @@ impl Kernel {
         }
         self.user = handover.user;
         self.mask = u64::from(handover.mask);
+        self.directory.clone_from(&handover.directory);
+        self.host.adopt_lock_owner(handover.keeper);
+        self.locked = handover.locked.iter().copied().collect();
         self.blocked = handover.blocked;
         self.signals.inherit(handover.pending);
         // 무시하기로 한 신호는 새 프로그램에서도 무시한다. 처리기를 둔 것은 기본 동작으로 돌아간다.
@@ -569,6 +579,13 @@ impl Kernel {
             return Err(Errno::EAGAIN);
         };
         let me = self.member();
+        // 자식에게 주지 않기로 한 메모리는 뺀다 (`MADV_DONTFORK`).
+        let mut layout = self.layout.clone();
+        let mut shared = self.memory.sharings();
+        for (start, end) in self.not_forked.list() {
+            layout.remove(start, end);
+            shared.retain(|one| one.end <= start || end <= one.start);
+        }
         let (files, opened) = self.pass_files(false);
         let handover = Handover {
             parent: self.process,
@@ -578,6 +595,9 @@ impl Kernel {
             known_as: 0,
             user: self.user,
             mask: self.mask as u32,
+            directory: self.directory.clone(),
+            keeper: (0, 0),
+            locked: Vec::new(),
             files,
             opened,
             actions: self.actions.clone(),
@@ -585,18 +605,13 @@ impl Kernel {
             // 부모에게 와 있는 신호는 자식의 것이 아니다.
             pending: 0,
             fork: Some(Fork {
-                directory: self.directory.clone(),
                 executable: self.executable.clone(),
                 heap: self.heap,
                 map_ceiling: self.map_ceiling,
-                mappings: self.layout.mappings().collect(),
-                shared: self
-                    .shared
-                    .iter()
-                    .map(|(start, mapping)| {
-                        (*start, mapping.end, mapping.access, mapping.name.clone())
-                    })
-                    .collect(),
+                mappings: layout.mappings().collect(),
+                shared,
+                from_files: self.from_files.list(),
+                wiped: self.wiped.list(),
                 sites: self.memory.intercepted(),
                 stones: self
                     .stones
@@ -683,7 +698,7 @@ impl Kernel {
         let Some(fork) = &handover.fork else {
             return Err(Errno::EINVAL);
         };
-        let mut kernel = Self::new(memory, host, layout, fork.directory.clone(), process);
+        let mut kernel = Self::new(memory, host, layout, handover.directory.clone(), process);
         kernel.adopt_files(&handover);
         kernel.parent = parent;
         kernel.group = handover.group;
@@ -702,19 +717,15 @@ impl Kernel {
         kernel
             .memory
             .inherit(parent, &fork.mappings, &fork.sites, &fork.shared)?;
-        for (start, end, access, name) in &fork.shared {
-            kernel.shared.insert(
-                *start,
-                super::kernel::SharedMapping {
-                    end: *end,
-                    access: *access,
-                    name: name.clone(),
-                    file: None,
-                },
-            );
-        }
         for (start, end, access) in &fork.mappings {
             kernel.layout.insert(*start, *end, *access);
+        }
+        kernel.from_files = fork.from_files.iter().copied().collect();
+        kernel.wiped = fork.wiped.iter().copied().collect();
+        for (start, end) in &fork.wiped {
+            if let Some(access) = kernel.layout.access_at(*start) {
+                kernel.discard(*start, *end, access)?;
+            }
         }
         // 징검돌이 뛰어드는 문은 프로세스마다 주소가 다를 수 있다. 이 프로세스의 것으로 고쳐 적는다.
         for (start, end, next) in &fork.stones {
@@ -901,8 +912,29 @@ impl Kernel {
             let thread = self.current_thread;
             (self.signals_of(thread).mask, self.waiting_signals(thread))
         };
+        // `execve`로 닫히는 파일의 잠금은 풀린다.
+        if !self.locked.is_empty() {
+            let closing: Vec<_> = self
+                .files
+                .iter()
+                .flatten()
+                .filter(|descriptor| descriptor.close_on_exec)
+                .map(|descriptor| Arc::clone(&descriptor.opened))
+                .collect();
+            for opened in closing {
+                self.drop_locks(&opened);
+            }
+        }
         let (files, opened) = self.pass_files(true);
-        let passed: Vec<Passed> = opened.iter().map(|file| file.passed.clone()).collect();
+        let mut passed: Vec<Passed> = opened.iter().map(|file| file.passed.clone()).collect();
+        let keeper = if linux {
+            self.host.pass_lock_owner()
+        } else {
+            (0, 0)
+        };
+        if keeper.1 != 0 {
+            passed.push(Passed::Keeper { handle: keeper.1 });
+        }
         let standard = |number: u32| {
             files
                 .iter()
@@ -918,6 +950,9 @@ impl Kernel {
             known_as: self.known_as,
             user: self.user,
             mask: self.mask as u32,
+            directory: self.directory.clone(),
+            keeper,
+            locked: self.locked.iter().copied().collect(),
             files: files.clone(),
             opened,
             actions: self.actions.clone(),
@@ -976,8 +1011,10 @@ impl Kernel {
                 self.pump.forward(id, signal);
             }
         }
-        self.write_back(0, u64::MAX, true);
         self.files.clear();
+        if linux {
+            self.host.drop_lock_owner();
+        }
         for number in 0..3 {
             self.host.let_go(number);
         }

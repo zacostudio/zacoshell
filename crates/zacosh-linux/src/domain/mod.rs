@@ -3,7 +3,9 @@
 pub mod elf;
 pub mod errno;
 pub mod layout;
+pub mod locks;
 pub mod netlink;
 pub mod port;
+pub mod seals;
 pub mod terminal;
 pub mod x86;

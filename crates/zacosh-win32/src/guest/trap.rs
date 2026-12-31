@@ -30,9 +30,9 @@ pub trait Supervisor: Send + Sync {
     /// 손님 코드를 돌던 스레드를 [`interrupt`]로 멈춰 세웠다. 레지스터는 멈춘 그 순간의 것이고,
     /// 바꾸지 않으면 그 자리에서 그대로 이어 간다.
     fn interrupted(&self, registers: &mut Registers<'_>);
-    /// 손님 코드가 잘못을 저질렀다(`signal`은 Linux 신호 번호, `address`는 잘못된 주소). 처리했으면
-    /// (레지스터를 바꿔 처리기로 보냈으면) `true`다. `false`면 그 신호로 죽는다.
-    fn fault(&self, registers: &mut Registers<'_>, signal: u32, address: u64) -> bool;
+    /// 손님 코드가 잘못을 저질렀다(`signal`은 Linux 신호 번호, `address`는 잘못된 주소, `write`는 쓰려고 했는가).
+    /// 0을 돌려주면 레지스터가 가리키는 곳에서 이어 간다(바꾸지 않았으면 하던 명령을 다시 한다). 아니면 돌려준 신호로 죽는다.
+    fn fault(&self, registers: &mut Registers<'_>, signal: u32, address: u64, write: bool) -> u32;
 }
 
 /// 스레드마다 하나: 손님의 레지스터와 돌아갈 곳. 어셈블리가 자리(오프셋)로 읽으므로 순서를 바꾸면 안 된다.
@@ -59,6 +59,8 @@ struct Frame {
     /// 잘못을 저질러 들어왔을 때의 Linux 신호 번호와 잘못된 주소.
     fault_signal: u64,
     fault_address: u64,
+    /// 0이 아니면 쓰려다 난 잘못이다.
+    fault_write: u64,
 }
 
 /// [`interrupt`]로 멈춰 세웠다.
@@ -502,8 +504,10 @@ extern "win64" fn zacosh_guest_dispatch(frame: *mut Frame) -> u32 {
     if let Some(supervisor) = SUPERVISOR.get() {
         if interrupted == FAULTED {
             let (signal, address) = (frame.fault_signal as u32, frame.fault_address);
-            if !supervisor.fault(&mut Registers { frame }, signal, address) {
-                die(signal, address);
+            let write = frame.fault_write != 0;
+            let deadly = supervisor.fault(&mut Registers { frame }, signal, address, write);
+            if deadly != 0 {
+                die(deadly, address);
             }
         } else if interrupted == STOPPED {
             supervisor.interrupted(&mut Registers { frame });
@@ -671,6 +675,7 @@ unsafe extern "system" fn handler(pointers: *mut EXCEPTION_POINTERS) -> i32 {
                 return CONTINUE_EXECUTION;
             }
             let address = record.ExceptionInformation[1] as u64;
+            frame.fault_write = u64::from(record.ExceptionInformation[0] == 1);
             fault(
                 frame,
                 context,
@@ -874,6 +879,7 @@ fn run(registers: [u64; 16], resume: u64, fs_base: u64) -> std::io::Result<()> {
         interrupted: 0,
         fault_signal: 0,
         fault_address: 0,
+        fault_write: 0,
     });
     FRAME.set(&raw mut *frame);
     // 다른 스레드가 이 스레드를 멈춰 세울 수 있게 핸들을 적어 둔다.

@@ -34,6 +34,10 @@ impl Errno {
     pub const ENOSPC: Self = Self(28);
     pub const ESPIPE: Self = Self(29);
     pub const EROFS: Self = Self(30);
+    pub const EDEADLK: Self = Self(35);
+    pub const ENOLCK: Self = Self(37);
+    pub const ETXTBSY: Self = Self(26);
+    pub const EOVERFLOW: Self = Self(75);
     pub const EPIPE: Self = Self(32);
     pub const ERANGE: Self = Self(34);
     pub const ENAMETOOLONG: Self = Self(36);
@@ -110,6 +114,8 @@ impl Errno {
             _ if error.raw_os_error() == Some(995) => Self::EINTR,
             // ERROR_DIRECTORY.
             _ if error.raw_os_error() == Some(267) => Self::ENOTDIR,
+            // ERROR_USER_MAPPED_FILE: 메모리에 붙어 있어서 줄이지 못한다.
+            _ if error.raw_os_error() == Some(1224) => Self::ETXTBSY,
             _ => Self::EIO,
         }
     }

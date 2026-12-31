@@ -28,6 +28,7 @@ pub mod signal;
 pub mod socket;
 pub mod system;
 pub mod time;
+pub mod unsynced;
 pub mod wide;
 
 pub use error::Win32Error;

@@ -1,6 +1,6 @@
 //! 손님의 메모리를 이 프로세스의 주소 공간에 두고, 손님 코드를 그대로 실행한다.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::sync::Mutex;
 
@@ -8,7 +8,7 @@ use zacosh_win32::guest::{self, Arena, Registers, Supervisor};
 
 use crate::domain::errno::Errno;
 use crate::domain::layout::{Layout, Range};
-use crate::domain::port::{self, Access, Memory, SystemCalls, Thread};
+use crate::domain::port::{self, Access, FileView, Memory, Repair, Sharing, SystemCalls, Thread};
 
 /// 고정 주소 실행 파일이 올라가는 낮은 구역. Linux의 정적 실행 파일은 `0x400000`에서 시작한다.
 const LOW_BASE: u64 = 0x40_0000;
@@ -18,7 +18,8 @@ const HIGH_BASE: u64 = 0x7E00_0000_0000;
 const HIGH_SIZES: [u64; 3] = [0x40_0000_0000, 0x10_0000_0000, 0x1_0000_0000];
 
 pub struct NativeMemory {
-    arenas: Vec<Arena>,
+    /// 읽다가도 붙인 파일을 고쳐 붙일 수 있어야 한다 ([`Memory::repair`]).
+    arenas: RefCell<Vec<Arena>>,
 }
 
 /// 손님이 쓸 주소 구역을 예약한다. 프로세스가 시작하자마자 불러야 그 자리가 비어 있다.
@@ -50,7 +51,12 @@ pub fn reserve() -> io::Result<(NativeMemory, Layout)> {
     };
     let layout = Layout::new(low, range(&high));
     arenas.push(high);
-    Ok((NativeMemory { arenas }, layout))
+    Ok((
+        NativeMemory {
+            arenas: RefCell::new(arenas),
+        },
+        layout,
+    ))
 }
 
 /// 부모와 똑같은 주소 구역을 예약한다 (`fork`의 자식). 낮은 구역이 비어 있으면(`start == end`) 잡지 않는다.
@@ -60,16 +66,39 @@ pub fn reserve_exact(low: Range, high: Range) -> io::Result<(NativeMemory, Layou
         arenas.push(Arena::reserve(low.start, low.end - low.start)?);
     }
     arenas.push(Arena::reserve(high.start, high.end - high.start)?);
-    Ok((NativeMemory { arenas }, Layout::new(low, high)))
+    Ok((
+        NativeMemory {
+            arenas: RefCell::new(arenas),
+        },
+        Layout::new(low, high),
+    ))
 }
 
 impl NativeMemory {
     fn arena(&mut self, address: u64, length: u64) -> Result<&mut Arena, Errno> {
         let end = address.checked_add(length).ok_or(Errno::ENOMEM)?;
         self.arenas
+            .get_mut()
             .iter_mut()
             .find(|arena| arena.base() <= address && end <= arena.base() + arena.size())
             .ok_or(Errno::ENOMEM)
+    }
+
+    /// `address`부터 `length`바이트를 건드리지 못했다. 고친 것이 있으면 다시 해 볼 만하다.
+    fn mend(&self, address: u64, length: usize, write: bool) -> bool {
+        let end = address.saturating_add(length as u64);
+        self.arenas
+            .borrow_mut()
+            .iter_mut()
+            .any(|arena| arena.repair_range(address, end, write))
+    }
+
+    fn arena_at<T>(&self, address: u64, ask: impl FnOnce(&Arena) -> T) -> Option<T> {
+        self.arenas
+            .borrow()
+            .iter()
+            .find(|arena| (arena.base()..arena.base() + arena.size()).contains(&address))
+            .map(ask)
     }
 }
 
@@ -101,7 +130,9 @@ impl Memory for NativeMemory {
     }
 
     fn read(&self, address: u64, buffer: &mut [u8]) -> Result<(), Errno> {
-        if guest::read(address, buffer) {
+        if guest::read(address, buffer)
+            || self.mend(address, buffer.len(), false) && guest::read(address, buffer)
+        {
             Ok(())
         } else {
             Err(Errno::EFAULT)
@@ -109,7 +140,9 @@ impl Memory for NativeMemory {
     }
 
     fn write(&mut self, address: u64, bytes: &[u8]) -> Result<(), Errno> {
-        if guest::write(address, bytes) {
+        if guest::write(address, bytes)
+            || self.mend(address, bytes.len(), true) && guest::write(address, bytes)
+        {
             Ok(())
         } else {
             Err(Errno::EFAULT)
@@ -137,25 +170,51 @@ impl Memory for NativeMemory {
         source: u32,
         mappings: &[(u64, u64, Access)],
         sites: &[u64],
-        shared: &[(u64, u64, Access, String)],
+        sharings: &[Sharing],
     ) -> Result<(), Errno> {
         let foreign = zacosh_win32::process::Foreign::open(source).map_err(|_| Errno::ESRCH)?;
         for (start, end, access) in mappings {
             if *access == Access::NONE {
                 continue;
             }
-            let length = end - start;
-            self.map(*start, length, Access::READ_WRITE)?;
-            if !guest::pull(&foreign, *start, length) {
-                return Err(Errno::EFAULT);
-            }
-            if *access != Access::READ_WRITE {
-                self.protect(*start, length, *access)?;
+            // 함께 보거나 파일을 붙인 자리는 베끼지 않는다.
+            let mut at = *start;
+            let shared = sharings
+                .iter()
+                .filter(|one| one.start < *end && *start < one.end)
+                .map(|one| (one.start, one.end))
+                .chain(std::iter::once((*end, *end)));
+            for (stop, next) in shared {
+                if at < stop {
+                    let length = stop - at;
+                    self.map(at, length, Access::READ_WRITE)?;
+                    if !guest::pull(&foreign, at, length) {
+                        return Err(Errno::EFAULT);
+                    }
+                    if *access != Access::READ_WRITE {
+                        self.protect(at, length, *access)?;
+                    }
+                }
+                at = at.max(next);
             }
         }
-        // 함께 보는 것은 베낀 것을 버리고 같은 메모리를 붙인다. 붙일 수 없으면 베낀 것을 그대로 쓴다.
-        for (start, end, access, name) in shared {
-            let _ = self.map_shared(*start, end - start, *access, name);
+        for arena in self.arenas.get_mut() {
+            let (low, high) = (arena.base(), arena.base() + arena.size());
+            let ours: Vec<guest::Sharing> = sharings
+                .iter()
+                .filter(|one| low <= one.start && one.end <= high)
+                .map(|one| guest::Sharing {
+                    start: one.start,
+                    end: one.end,
+                    access: native(one.access),
+                    offset: one.offset,
+                    writable: one.writable,
+                    private: one.private,
+                    name: one.name.clone(),
+                    value: one.value,
+                })
+                .collect();
+            arena.adopt(&foreign, &ours).map_err(|_| Errno::ENOMEM)?;
         }
         guest::adopt_system_calls(sites);
         Ok(())
@@ -167,14 +226,122 @@ impl Memory for NativeMemory {
         length: u64,
         access: Access,
         name: &str,
-    ) -> Result<bool, Errno> {
-        let (section, created) =
-            guest::Section::open_or_create(&format!("Local\\zacosh-{name}"), length)
-                .map_err(|_| Errno::ENOMEM)?;
+    ) -> Result<(), Errno> {
         self.arena(address, length)?
-            .map_section(address, length, section, native(access))
-            .map_err(|_| Errno::ENOMEM)?;
-        Ok(created)
+            .map_section(
+                address,
+                length,
+                &format!("Local\\zacosh-{name}"),
+                length,
+                0,
+                native(access),
+            )
+            .map_err(|_| Errno::ENOMEM)
+    }
+
+    fn map_file(
+        &mut self,
+        address: u64,
+        length: u64,
+        access: Access,
+        view: FileView,
+    ) -> Result<(), Errno> {
+        let backing = view
+            .backing
+            .downcast::<guest::Backing>()
+            .map_err(|_| Errno::ENODEV)?;
+        self.arena(address, length)?
+            .map_file(
+                address,
+                length,
+                guest::FileView {
+                    backing: std::sync::Arc::from(backing),
+                    offset: view.offset,
+                    writable: view.writable,
+                    private: view.private,
+                },
+                native(access),
+            )
+            .map_err(|error| match Errno::from_io(&error) {
+                Errno::EACCES => Errno::EACCES,
+                _ => Errno::ENOMEM,
+            })
+    }
+
+    fn map_again(&mut self, address: u64, to: u64, length: u64) -> Result<bool, Errno> {
+        // 두 자리는 언제나 같은 구역이다: 새 자리는 높은 구역에서 고르고, 낮은 구역에는 프로그램만 있다.
+        let arena = self.arena(address, zacosh_win32::guest::PAGE)?;
+        arena
+            .map_again(address, to, length)
+            .map_err(|_| Errno::ENOMEM)
+    }
+
+    fn sharings(&self) -> Vec<Sharing> {
+        self.arenas
+            .borrow()
+            .iter()
+            .flat_map(Arena::sharings)
+            .map(|one| Sharing {
+                start: one.start,
+                end: one.end,
+                access: Access {
+                    read: one.access.read,
+                    write: one.access.write,
+                    execute: one.access.execute,
+                },
+                offset: one.offset,
+                writable: one.writable,
+                private: one.private,
+                name: one.name,
+                value: one.value,
+            })
+            .collect()
+    }
+
+    fn shared_key(&self, address: u64) -> Option<String> {
+        self.arena_at(address, |arena| arena.key(address))?
+    }
+
+    fn is_shared(&self, start: u64, end: u64) -> bool {
+        self.arena_at(start, |arena| arena.is_shared(start, end))
+            .unwrap_or(false)
+    }
+
+    fn is_written(&self, identity: (u64, u64)) -> bool {
+        self.arenas
+            .borrow()
+            .iter()
+            .any(|arena| arena.is_written(identity))
+    }
+
+    fn is_read_only(&self, start: u64, end: u64) -> bool {
+        self.arena_at(start, |arena| arena.is_read_only(start, end))
+            .unwrap_or(false)
+    }
+
+    fn repair(&mut self, address: u64, write: bool) -> Repair {
+        match self
+            .arena(address, 1)
+            .map(|arena| arena.repair(address, write))
+        {
+            Ok(guest::Repair::Retry) => Repair::Retry,
+            Ok(guest::Repair::Beyond) => Repair::Beyond,
+            Ok(guest::Repair::Fault) | Err(_) => Repair::Fault,
+        }
+    }
+
+    fn flush(&mut self, address: u64, length: u64) -> Result<(), Errno> {
+        self.arena(address, length)?
+            .flush(address, length)
+            .map_err(|_| Errno::EIO)
+    }
+
+    fn shed(&mut self, identity: (u64, u64)) -> bool {
+        let mut any = false;
+        for arena in self.arenas.get_mut() {
+            any |= arena.shed(identity);
+        }
+        any
     }
 }
 
@@ -300,8 +467,9 @@ impl Supervisor for Bridge {
         self.calls.interrupted(&mut Cpu(registers));
     }
 
-    fn fault(&self, registers: &mut Registers<'_>, signal: u32, address: u64) -> bool {
-        self.calls.fault(signal, address, &mut Cpu(registers))
+    fn fault(&self, registers: &mut Registers<'_>, signal: u32, address: u64, write: bool) -> u32 {
+        self.calls
+            .fault(signal, address, write, &mut Cpu(registers))
     }
 }
 
@@ -310,6 +478,7 @@ impl Supervisor for Bridge {
 /// 프로그램이 끝나면 프로세스도 끝난다. 다른 스레드를 남기고 첫 스레드만 끝났으면 `Ok`로 돌아온다.
 pub fn run(calls: Box<dyn SystemCalls>, entry: u64, stack: u64, id: u32) -> io::Result<()> {
     name_thread(id);
+    super::windows_host::step_aside();
     guest::enter(entry, stack, Box::new(Bridge { calls }))
 }
 

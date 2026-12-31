@@ -1,6 +1,7 @@
 //! 번역 계층이 바깥에 바라는 것: 손님의 메모리, 손님이 보는 파일과 시계.
 
 use crate::domain::errno::Errno;
+use crate::domain::locks::Lock;
 
 /// 쪽의 접근 권한 (`PROT_READ`, `PROT_WRITE`, `PROT_EXEC`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,26 +50,85 @@ pub trait Memory {
     fn intercepted(&self) -> Vec<u64>;
     /// 프로세스 `source`의 주소 공간을 그대로 옮겨 온다 (`fork`의 자식). `mappings`는 (시작, 끝, 권한)이고
     /// `sites`는 그 안에서 이미 바꿔 써 둔 `syscall` 자리들이다.
-    /// `shared`는 그 가운데 여러 프로세스가 함께 보는 것들이다: (시작, 끝, 권한, 이름). 이것들은 베끼지 않고
-    /// 같은 메모리를 붙인다.
+    /// `sharings`는 그 가운데 함께 보거나 파일을 붙인 것들이다 ([`Memory::sharings`]). 이것들은 베끼지 않고 같은 것을 붙인다.
     fn inherit(
         &mut self,
         source: u32,
         mappings: &[(u64, u64, Access)],
         sites: &[u64],
-        shared: &[(u64, u64, Access, String)],
+        sharings: &[Sharing],
     ) -> Result<(), Errno>;
-    /// 여러 프로세스가 함께 보는 메모리 `name`을 붙인다. 그런 메모리가 아직 없으면 0으로 채워 만들고 `true`를
-    /// 돌려준다(만든 쪽이 처음 내용을 채운다). 할 수 없으면 오류이고, 부르는 쪽은 혼자 쓰는 메모리로 대신한다.
+    /// 여러 프로세스가 함께 보는 메모리 `name`을 붙인다. 그런 메모리가 아직 없으면 0으로 채워 만든다.
     fn map_shared(
         &mut self,
-        _address: u64,
-        _length: u64,
-        _access: Access,
-        _name: &str,
-    ) -> Result<bool, Errno> {
-        Err(Errno::ENOSYS)
-    }
+        address: u64,
+        length: u64,
+        access: Access,
+        name: &str,
+    ) -> Result<(), Errno>;
+    /// 파일을 붙인다. 쓴 것은 곧 파일에 쓴 것이고, 파일이 바뀌면 바로 보인다.
+    fn map_file(
+        &mut self,
+        address: u64,
+        length: u64,
+        access: Access,
+        view: FileView,
+    ) -> Result<(), Errno>;
+    /// 함께 보는 메모리 `address`를 새 자리 `to`에도 붙인다. 그런 메모리가 아니면 `false`다.
+    fn map_again(&mut self, address: u64, to: u64, length: u64) -> Result<bool, Errno>;
+    /// 함께 보거나 파일을 붙인 것들 (`fork`의 자식에게 넘긴다).
+    fn sharings(&self) -> Vec<Sharing>;
+    /// `address`가 여러 프로세스가 함께 보는 메모리 안이면 그 자리의 이름. 어느 프로세스에서 보아도 같다.
+    fn shared_key(&self, address: u64) -> Option<String>;
+    fn is_shared(&self, start: u64, end: u64) -> bool;
+    /// 파일 `identity`를 함께 쓸 수 있게 붙인 것이 있는가.
+    fn is_written(&self, identity: (u64, u64)) -> bool;
+    /// 쓸 수 없게 연 파일을 함께 보는 것인가. 거기에는 쓰기 권한을 줄 수 없다.
+    fn is_read_only(&self, start: u64, end: u64) -> bool;
+    /// `address`에 하려던 일이 막혔다. 고칠 수 있으면 고친다.
+    fn repair(&mut self, address: u64, write: bool) -> Repair;
+    /// 붙인 파일에 쓴 것을 디스크까지 내린다.
+    fn flush(&mut self, address: u64, length: u64) -> Result<(), Errno>;
+    /// 파일 `identity`를 붙인 것을 잠시 뗀다. 다시 건드리면 붙는다. Windows는 붙어 있는 파일을 줄이지 못하게 한다.
+    /// 뗀 것이 있으면 `true`다.
+    fn shed(&mut self, identity: (u64, u64)) -> bool;
+}
+
+/// 메모리에 붙일 파일 ([`File::backing`]). 안은 붙이는 쪽만 안다.
+pub type Backing = Box<dyn std::any::Any + Send>;
+
+pub struct FileView {
+    pub backing: Backing,
+    pub offset: u64,
+    /// 파일을 쓸 수 있게 열었는가.
+    pub writable: bool,
+    /// 혼자 쓰는 메모리의, 파일의 끝을 넘은 부분. 파일이 자란 뒤에 건드리면 그 내용으로 채워진다.
+    pub private: bool,
+}
+
+/// [`Memory::repair`]가 한 일.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repair {
+    /// 이제 된다.
+    Retry,
+    /// 붙인 파일의 끝을 넘었다 (`SIGBUS`).
+    Beyond,
+    /// 고칠 것이 없다.
+    Fault,
+}
+
+/// 함께 보거나 파일을 붙인 메모리 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sharing {
+    pub start: u64,
+    pub end: u64,
+    pub access: Access,
+    pub offset: u64,
+    pub writable: bool,
+    pub private: bool,
+    /// 이름 없는 메모리의 이름과 길이. 파일이면 빈 글과, 알려 주는 프로세스가 쥔 파일의 핸들.
+    pub name: String,
+    pub value: u64,
 }
 
 /// 여러 프로세스가 함께 쓰는 신호. 함께 보는 메모리의 futex를 깨우는 데 쓴다.
@@ -84,9 +144,9 @@ pub trait SystemCalls: Send + Sync {
     fn system_call(&self, number: u64, arguments: [u64; 6], thread: &mut dyn Thread) -> u64;
     /// 손님 코드를 돌던 스레드를 멈춰 세웠다([`Kicker::interrupt`]). 전할 신호가 있으면 전한다.
     fn interrupted(&self, thread: &mut dyn Thread);
-    /// 손님 코드가 잘못을 저질렀다(`signal`은 `SIGSEGV` 등, `address`는 잘못된 주소). 프로그램의 처리기로
-    /// 보냈으면 `true`, 그 신호로 죽어야 하면 `false`다.
-    fn fault(&self, signal: u32, address: u64, thread: &mut dyn Thread) -> bool;
+    /// 손님 코드가 잘못을 저질렀다(`signal`은 `SIGSEGV` 등, `address`는 잘못된 주소, `write`는 쓰려고 했는가). 고쳤거나
+    /// 프로그램의 처리기로 보냈으면 0, 아니면 죽을 신호다.
+    fn fault(&self, signal: u32, address: u64, write: bool, thread: &mut dyn Thread) -> u32;
 }
 
 /// 다른 스레드를 건드리는 방법. 스레드는 [`Thread::id`]의 번호로 가리킨다.
@@ -249,6 +309,8 @@ pub enum Passed {
         handle: u64,
         path: String,
         append: bool,
+        /// 잠금을 쥔 쪽의 번호와, 그것이 있다는 표시의 핸들.
+        keeper: (u64, u64),
     },
     /// 파이프. 핸들은 읽는 쪽과 쓰는 쪽의 것이고 없는 쪽은 0이다.
     Pipe {
@@ -258,6 +320,11 @@ pub enum Passed {
     },
     Directory {
         path: String,
+        keeper: (u64, u64),
+    },
+    /// 프로세스가 잠금을 쥐고 있다는 표시.
+    Keeper {
+        handle: u64,
     },
     /// 이름 붙은 파이프. 핸들은 버퍼, 읽는 쪽, 쓰는 쪽의 것이고 없는 쪽은 0이다.
     Fifo {
@@ -321,7 +388,12 @@ impl Passed {
             }
         };
         match &mut passed {
-            Self::Regular { handle, .. } | Self::Socket { handle, .. } => put(handle),
+            Self::Regular { handle, keeper, .. } => {
+                put(handle);
+                put(&mut keeper.1);
+            }
+            Self::Socket { handle, .. } | Self::Keeper { handle } => put(handle),
+            Self::Directory { keeper, .. } => put(&mut keeper.1),
             Self::Pipe { reader, writer, .. } => {
                 put(reader);
                 put(writer);
@@ -340,10 +412,7 @@ impl Passed {
                 put(section);
                 put(end);
             }
-            Self::Standard(_)
-            | Self::Directory { .. }
-            | Self::Device { .. }
-            | Self::Made { .. } => {}
+            Self::Standard(_) | Self::Device { .. } | Self::Made { .. } => {}
         }
         passed
     }
@@ -351,7 +420,9 @@ impl Passed {
     /// 넘기려고 복제해 둔 핸들들.
     pub fn handles(&self) -> Vec<u64> {
         let handles = match self {
-            Self::Regular { handle, .. } | Self::Socket { handle, .. } => [*handle, 0, 0],
+            Self::Regular { handle, keeper, .. } => [*handle, keeper.1, 0],
+            Self::Socket { handle, .. } | Self::Keeper { handle } => [*handle, 0, 0],
+            Self::Directory { keeper, .. } => [keeper.1, 0, 0],
             Self::Pipe { reader, writer, .. } => [*reader, *writer, 0],
             Self::Fifo {
                 section,
@@ -360,10 +431,7 @@ impl Passed {
                 ..
             } => [*section, *reader, *writer],
             Self::Terminal { section, end, .. } => [*section, *end, 0],
-            Self::Standard(_)
-            | Self::Directory { .. }
-            | Self::Device { .. }
-            | Self::Made { .. } => [0; 3],
+            Self::Standard(_) | Self::Device { .. } | Self::Made { .. } => [0; 3],
         };
         handles.into_iter().filter(|handle| *handle != 0).collect()
     }
@@ -509,6 +577,8 @@ pub const TERMINAL_VARIABLE: &str = "ZACOSH_TERMINAL";
 
 /// 우편함의 신호 자리에 얹는 비트: 열어 둔 파일들을 알려 달라는 물음이다. 아래 비트들은 물음의 번호다.
 pub const ASKED: u32 = 0x2000_0000;
+/// [`ASKED`]와 함께: 열어 둔 파일을 묻는 것이 아니라, 붙인 파일을 잠시 떼어 달라는 부탁이다 ([`Memory::shed`]).
+pub const SHED: u32 = 0x1_0000;
 
 /// 터미널 번호 자리의 값: 이 쉘이 도는 Windows 콘솔.
 pub const CONSOLE: u32 = u32::MAX;
@@ -600,6 +670,14 @@ pub trait Courier: Send + Sync {
 
     /// 프로세스 `asker`의 물음 `question`에 [`Courier::files_of`]의 답을 준다.
     fn answer(&self, _asker: u32, _question: u32, _files: &[(u32, String)]) {}
+
+    /// 다른 Linux 프로세스들에게 파일 `identity`를 붙인 것을 잠시 떼어 달라고 하고, 뗄 때까지 기다린다.
+    fn shed_elsewhere(&self, _identity: (u64, u64)) {}
+
+    /// 프로세스 `asker`가 떼어 달라고 한 파일.
+    fn shed_question(&self, _asker: u32, _question: u32) -> Option<(u64, u64)> {
+        None
+    }
 
     /// 세션의 모두가 터미널을 잃는다.
     fn forget_terminal(&self, _session: u32, _terminal: u32) {}
@@ -744,6 +822,33 @@ pub trait File {
     /// 디렉터리면 그 안의 항목들 (`.`과 `..` 포함).
     fn entries(&mut self) -> Result<Vec<Entry>, Errno>;
     fn truncate(&mut self, length: u64) -> Result<(), Errno>;
+    /// 쓴 것을 디스크까지 내린다 (`fsync`). 그럴 수 없는 것(파이프, 장치)이면 `EINVAL`이다.
+    fn sync(&mut self) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+    /// 이제부터 쓸 때마다 디스크까지 내린다 (`O_SYNC`, `O_DSYNC`).
+    fn set_synchronous(&mut self) {}
+    /// 연 파일 자신에 적힌 주인, 그룹, `st_mode`. 이름이 바뀌거나 지워진 뒤에도 맞다. 적히지 않았으면 `None`이다.
+    fn marks(&self) -> Option<(u32, u32, u32)> {
+        None
+    }
+    /// 연 파일 자신에 적는다. 적을 수 없으면 `false`다.
+    fn set_marks(&mut self, _user: u32, _group: u32, _mode: u32) -> bool {
+        false
+    }
+    /// 봉인할 수 있는 파일(`memfd_create`)이면 그 봉인.
+    fn seals(&self) -> Option<u32> {
+        None
+    }
+    fn set_seals(&mut self, _seals: u32) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+    /// 봉인할 수 있는 파일을 다시 연 것이다: 고칠 때마다 봉인을 본다.
+    fn mind_seals(&mut self) {}
+    /// 메모리에 붙일 수 있는 파일이면 그 손잡이.
+    fn backing(&self) -> Option<Backing> {
+        None
+    }
     /// `offset`부터 처음 만나는, 내용이 있는 자리(`hole`이면 구멍)로 옮긴다 (`SEEK_DATA`, `SEEK_HOLE`).
     fn seek_extent(&mut self, _offset: i64, _hole: bool) -> Result<u64, Errno> {
         self.seek(0, Whence::Current)?;
@@ -775,14 +880,9 @@ pub trait File {
     fn identity(&self) -> Option<(u64, u64)> {
         None
     }
-    /// `[start, start + length)`를 잠근다. 기다리지 않는다: 다른 프로세스가 잠가 두었으면 `EAGAIN`이다.
-    /// 잠금은 읽기와 쓰기를 막지 않는다 (서로 약속으로만 지킨다).
-    fn lock(&mut self, _start: u64, _length: u64, _exclusive: bool) -> Result<(), Errno> {
-        Err(Errno::EINVAL)
-    }
-    /// [`File::lock`]으로 잠근 범위를 푼다. 잠근 것과 똑같은 범위여야 한다.
-    fn unlock(&mut self, _start: u64, _length: u64) -> Result<(), Errno> {
-        Err(Errno::EINVAL)
+    /// 이 열린 파일이 쥔 잠금에 적을 번호 (`flock`, `F_OFD_SETLK`). 잠글 수 없는 것이면 `None`이다.
+    fn lock_owner(&self) -> Option<u64> {
+        None
     }
 }
 
@@ -965,6 +1065,27 @@ pub trait Host {
     fn read_foreign(&mut self, process: u32, address: u64, length: usize)
     -> Result<Vec<u8>, Errno>;
     /// 다른 프로세스에게 신호를 보내는 길.
+    /// 모든 프로세스의 파일 잠금이 든 표를 쥐고 `work`를 한다.
+    fn locks(&self, _work: &mut dyn FnMut(&mut Vec<Lock>)) -> Result<(), Errno> {
+        Err(Errno::ENOLCK)
+    }
+    /// 잠금을 쥔 쪽이 아직 있는가.
+    fn is_lock_owner(&self, _owner: u64) -> bool {
+        true
+    }
+    /// 이 프로세스가 쥔 잠금에 적을 번호 (`F_SETLK`). `execve`를 해도 이어진다.
+    fn lock_owner(&mut self) -> Option<u64> {
+        None
+    }
+    /// `execve`로 잠금을 넘긴다: 번호와 핸들. 잠근 적이 없으면 둘 다 0이다.
+    fn pass_lock_owner(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    fn adopt_lock_owner(&mut self, _keeper: (u64, u64)) {}
+    /// 이제 잠금은 다른 프로세스의 것이다.
+    fn drop_lock_owner(&mut self) {}
+    /// 지금까지 쓴 모든 것을 디스크까지 내린다 (`sync`).
+    fn sync(&mut self) -> Result<(), Errno>;
     fn courier(&self) -> std::sync::Arc<dyn Courier>;
     /// 프로세스 밖에서 오는 일(다른 프로세스가 보낸 신호, 터미널의 Ctrl+C)을 `inbox`로 받기 시작한다.
     /// `inbox`는 다른 스레드에서 불린다.

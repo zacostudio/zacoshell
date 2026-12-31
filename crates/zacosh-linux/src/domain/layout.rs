@@ -213,6 +213,52 @@ impl Layout {
     }
 }
 
+/// 서로 겹치지 않는 주소 범위들.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Spans(BTreeMap<u64, u64>);
+
+impl Spans {
+    pub fn touches(&self, start: u64, end: u64) -> bool {
+        self.0
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, stop)| *stop > start)
+    }
+
+    pub fn remove(&mut self, start: u64, end: u64) {
+        while let Some((at, stop)) = self
+            .0
+            .range(..end)
+            .next_back()
+            .map(|(at, stop)| (*at, *stop))
+            .filter(|(_, stop)| *stop > start)
+        {
+            self.0.remove(&at);
+            if stop > end {
+                self.0.insert(end, stop);
+            }
+            if at < start {
+                self.0.insert(at, start);
+            }
+        }
+    }
+
+    pub fn add(&mut self, start: u64, end: u64) {
+        self.remove(start, end);
+        self.0.insert(start, end);
+    }
+
+    pub fn list(&self) -> Vec<(u64, u64)> {
+        self.0.iter().map(|(start, end)| (*start, *end)).collect()
+    }
+}
+
+impl FromIterator<(u64, u64)> for Spans {
+    fn from_iter<I: IntoIterator<Item = (u64, u64)>>(spans: I) -> Self {
+        Self(spans.into_iter().collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +277,22 @@ mod tests {
     }
 
     const RW: Access = Access::READ_WRITE;
+
+    #[test]
+    fn spans_are_cut_where_a_part_is_removed() {
+        let mut spans = Spans::default();
+        spans.add(0x1000, 0x5000);
+        spans.add(0x7000, 0x8000);
+        spans.remove(0x2000, 0x3000);
+        assert_eq!(
+            spans.list(),
+            [(0x1000, 0x2000), (0x3000, 0x5000), (0x7000, 0x8000)]
+        );
+        assert!(!spans.touches(0x2000, 0x3000));
+        assert!(spans.touches(0x4000, 0x9000));
+        spans.remove(0x1000, 0x7800);
+        assert_eq!(spans.list(), [(0x7800, 0x8000)]);
+    }
 
     #[test]
     fn free_space_is_found_from_the_top() {

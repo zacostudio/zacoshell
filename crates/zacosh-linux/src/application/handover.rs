@@ -2,7 +2,7 @@
 //!
 //! 부모가 이것을 바이트로 적어 자기 메모리에 두면, 자식이 부모의 메모리에서 읽어 간다.
 
-use crate::domain::port::{Access, Passed, Registers};
+use crate::domain::port::{Access, Passed, Registers, Sharing};
 
 pub(crate) struct PassedFile {
     pub(crate) passed: Passed,
@@ -14,14 +14,16 @@ pub(crate) struct PassedFile {
 }
 
 pub(crate) struct Fork {
-    pub(crate) directory: String,
     pub(crate) executable: String,
     pub(crate) heap: (u64, u64),
     pub(crate) map_ceiling: u64,
     /// (시작, 끝, 권한).
     pub(crate) mappings: Vec<(u64, u64, Access)>,
-    /// 그 가운데 여러 프로세스가 함께 보는 것들: (시작, 끝, 권한, 이름).
-    pub(crate) shared: Vec<(u64, u64, Access, String)>,
+    /// 그 가운데 함께 보거나 파일을 붙인 것들.
+    pub(crate) shared: Vec<Sharing>,
+    /// 파일로 채운 범위와, 자식에게서 0으로 만들 범위.
+    pub(crate) from_files: Vec<(u64, u64)>,
+    pub(crate) wiped: Vec<(u64, u64)>,
     /// 이미 바꿔 써 둔 `syscall` 자리들.
     pub(crate) sites: Vec<u64>,
     /// 징검돌을 둔 곳들: (시작, 끝, 다음 자리).
@@ -55,6 +57,11 @@ pub(crate) struct Handover {
     pub(crate) blocked: u64,
     /// 와 있지만 아직 받지 않은 신호들. `execve`를 해도 남는다.
     pub(crate) pending: u64,
+    /// 현재 디렉터리. Windows의 현재 폴더로 넘기지 않는다: 그러면 다른 프로세스가 그것을 지우지 못한다.
+    pub(crate) directory: String,
+    /// 이 프로세스가 쥔 잠금의 번호와 핸들, 그리고 잠근 파일들 (`execve`).
+    pub(crate) keeper: (u64, u64),
+    pub(crate) locked: Vec<(u64, u64)>,
     pub(crate) fork: Option<Fork>,
 }
 
@@ -112,11 +119,14 @@ fn put_file(out: &mut Writer, file: &PassedFile) {
             handle,
             path,
             append,
+            keeper,
         } => {
             out.number(1);
             out.number(*handle);
             out.text(path);
             out.number(u64::from(*append));
+            out.number(keeper.0);
+            out.number(keeper.1);
         }
         Passed::Pipe {
             reader,
@@ -128,9 +138,16 @@ fn put_file(out: &mut Writer, file: &PassedFile) {
             out.number(*writer);
             out.number(*number);
         }
-        Passed::Directory { path } => {
+        Passed::Keeper { handle } => {
+            // 파일이 아니다. 핸들만 물려준다.
+            out.number(9);
+            out.number(*handle);
+        }
+        Passed::Directory { path, keeper } => {
             out.number(3);
             out.text(path);
+            out.number(keeper.0);
+            out.number(keeper.1);
         }
         Passed::Fifo {
             section,
@@ -205,6 +222,10 @@ fn take_file(input: &mut Reader<'_>) -> Option<PassedFile> {
             handle: input.number()?,
             path: input.text()?,
             append: input.number()? != 0,
+            keeper: (input.number()?, input.number()?),
+        },
+        9 => Passed::Keeper {
+            handle: input.number()?,
         },
         2 => Passed::Pipe {
             reader: input.number()?,
@@ -213,6 +234,7 @@ fn take_file(input: &mut Reader<'_>) -> Option<PassedFile> {
         },
         3 => Passed::Directory {
             path: input.text()?,
+            keeper: (input.number()?, input.number()?),
         },
         4 => Passed::Device {
             kind: input.number()? as u8,
@@ -303,11 +325,18 @@ impl Handover {
         }
         out.number(self.blocked);
         out.number(self.pending);
+        out.text(&self.directory);
+        out.number(self.keeper.0);
+        out.number(self.keeper.1);
+        out.number(self.locked.len() as u64);
+        for (volume, number) in &self.locked {
+            out.number(*volume);
+            out.number(*number);
+        }
         match &self.fork {
             None => out.number(0),
             Some(fork) => {
                 out.number(1);
-                out.text(&fork.directory);
                 out.text(&fork.executable);
                 out.number(fork.heap.0);
                 out.number(fork.heap.1);
@@ -319,11 +348,21 @@ impl Handover {
                     out.number(access_bits(*access));
                 }
                 out.number(fork.shared.len() as u64);
-                for (start, end, access, name) in &fork.shared {
-                    out.number(*start);
-                    out.number(*end);
-                    out.number(access_bits(*access));
-                    out.text(name);
+                for one in &fork.shared {
+                    out.number(one.start);
+                    out.number(one.end);
+                    out.number(access_bits(one.access));
+                    out.number(one.offset);
+                    out.number(u64::from(one.writable) | (u64::from(one.private) << 1));
+                    out.text(&one.name);
+                    out.number(one.value);
+                }
+                for spans in [&fork.from_files, &fork.wiped] {
+                    out.number(spans.len() as u64);
+                    for (start, end) in spans {
+                        out.number(*start);
+                        out.number(*end);
+                    }
                 }
                 out.number(fork.sites.len() as u64);
                 for site in &fork.sites {
@@ -381,10 +420,15 @@ impl Handover {
         }
         let blocked = input.number()?;
         let pending = input.number()?;
+        let directory = input.text()?;
+        let keeper = (input.number()?, input.number()?);
+        let mut locked = Vec::new();
+        for _ in 0..input.count()? {
+            locked.push((input.number()?, input.number()?));
+        }
         let fork = match input.number()? {
             0 => None,
             _ => {
-                let directory = input.text()?;
                 let executable = input.text()?;
                 let heap = (input.number()?, input.number()?);
                 let map_ceiling = input.number()?;
@@ -397,8 +441,25 @@ impl Handover {
                 for _ in 0..input.count()? {
                     let (start, end) = (input.number()?, input.number()?);
                     let access = Access::from_bits(input.number()?);
-                    shared.push((start, end, access, input.text()?));
+                    let offset = input.number()?;
+                    let marks = input.number()?;
+                    shared.push(Sharing {
+                        start,
+                        end,
+                        access,
+                        offset,
+                        writable: marks & 1 != 0,
+                        private: marks & 2 != 0,
+                        name: input.text()?,
+                        value: input.number()?,
+                    });
                 }
+                let mut spans = || {
+                    (0..input.count()?)
+                        .map(|_| Some((input.number()?, input.number()?)))
+                        .collect::<Option<Vec<_>>>()
+                };
+                let (from_files, wiped) = (spans()?, spans()?);
                 let mut sites = Vec::new();
                 for _ in 0..input.count()? {
                     sites.push(input.number()?);
@@ -412,12 +473,13 @@ impl Handover {
                     *register = input.number()?;
                 }
                 Some(Fork {
-                    directory,
                     executable,
                     heap,
                     map_ceiling,
                     mappings,
                     shared,
+                    from_files,
+                    wiped,
                     sites,
                     stones,
                     registers: Registers {
@@ -445,6 +507,9 @@ impl Handover {
             actions,
             blocked,
             pending,
+            directory,
+            keeper,
+            locked,
             fork,
         })
     }
@@ -462,6 +527,7 @@ mod tests {
                     handle: 0x1234,
                     path: "C:/data/log.txt".to_string(),
                     append: true,
+                    keeper: (5, 0x2c0),
                 },
                 path: "/var/log/log.txt".to_string(),
                 flags: 0o2001,
@@ -526,6 +592,7 @@ mod tests {
                         handle: 0x1a4,
                         path: "C:/tmp/한글.txt".to_string(),
                         append: true,
+                        keeper: (5, 0x2c0),
                     },
                     path: "/tmp/한글.txt".to_string(),
                     flags: 0x401,
@@ -535,8 +602,10 @@ mod tests {
             actions: vec![[7; 32]; 3],
             blocked: 0x4000,
             pending: 0x200,
+            directory: "/home/user".to_string(),
+            keeper: (7, 0x2d0),
+            locked: vec![(1, 2)],
             fork: Some(Fork {
-                directory: "/home/user".to_string(),
                 executable: "/usr/bin/python3".to_string(),
                 heap: (0x1000, 0x3000),
                 map_ceiling: 0x7e00_0000_0000,
@@ -544,7 +613,18 @@ mod tests {
                     (0x1000, 0x2000, Access::READ_WRITE),
                     (0x8000, 0x9000, Access::NONE),
                 ],
-                shared: vec![(0x1000, 0x2000, Access::READ_WRITE, "anon-7-1".to_string())],
+                shared: vec![Sharing {
+                    start: 0x1000,
+                    end: 0x2000,
+                    access: Access::READ_WRITE,
+                    offset: 0x3000,
+                    writable: true,
+                    private: false,
+                    name: "anon-7-1".to_string(),
+                    value: 0x5000,
+                }],
+                from_files: vec![(0x8000, 0x9000)],
+                wiped: Vec::new(),
                 sites: vec![0x1234, 0x5678],
                 stones: vec![(0x9000, 0xa000, 0x9040)],
                 registers: Registers {
@@ -561,7 +641,10 @@ mod tests {
         let bytes = handover.encode();
         let back = Handover::decode(&bytes).unwrap();
         assert_eq!(back.encode(), bytes);
-        assert_eq!(back.fork.as_ref().unwrap().shared[0].3, "anon-7-1");
+        assert_eq!(
+            back.fork.as_ref().unwrap().shared,
+            handover.fork.as_ref().unwrap().shared
+        );
         assert_eq!(back.files, handover.files);
         assert_eq!(back.opened[1].passed, handover.opened[1].passed);
         assert_eq!(back.fork.as_ref().unwrap().mappings[1].2, Access::NONE);

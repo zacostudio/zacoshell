@@ -1,10 +1,10 @@
 //! 메모리를 다루는 시스템 콜과 프로그램 올리기.
 
-use super::kernel::{Kernel, LoadError, Outcome, SharedMapping, Start, Stones};
+use super::kernel::{Kernel, LoadError, Start, Stones};
 use crate::domain::elf::{self, Image, Kind};
 use crate::domain::errno::Errno;
 use crate::domain::layout::{PAGE, page_down, page_up};
-use crate::domain::port::{Access, File, Kind as FileKind, Open};
+use crate::domain::port::{Access, File, Open};
 use crate::domain::x86;
 
 /// 큰 프로그램의 `syscall` 바꿔 쓰기 계획을 적어 두는 곳.
@@ -57,13 +57,13 @@ impl Kernel {
     /// `[address, address + length)`의 기계어에서 `syscall`을 찾아 가로채게 한다. 그 쪽들은 지금 읽고 쓸 수 있어야 한다.
     ///
     /// 될 수 있으면 점프로 바꿔 쓴다: 손님의 스택을 건드리지 않고 빠르다. 그럴 수 없는 자리는 예외로 가로챈다.
-    fn intercept(&mut self, address: u64, length: u64) -> Result<(), Errno> {
+    pub(crate) fn intercept(&mut self, address: u64, length: u64) -> Result<(), Errno> {
         self.intercept_file(address, length, None)
     }
 
     /// 파일에서 올린 코드의 계획을 적어 둘 이름. 파일이 바뀌면(크기, 고친 시각) 이름도 바뀐다.
     /// `place`는 파일 안의 자리다. 작은 코드는 그때그때 세우는 쪽이 빠르다.
-    fn plan_name(file: &mut dyn File, place: u64, length: u64) -> Option<String> {
+    pub(crate) fn plan_name(file: &mut dyn File, place: u64, length: u64) -> Option<String> {
         const WORTH_KEEPING: u64 = 128 << 10;
         if length < WORTH_KEEPING {
             return None;
@@ -137,7 +137,7 @@ impl Kernel {
     }
 
     /// [`Kernel::intercept`]와 같되, 계획을 `name`에 적어 두고 다음에는 거기서 읽는다.
-    fn intercept_file(
+    pub(crate) fn intercept_file(
         &mut self,
         address: u64,
         length: u64,
@@ -214,269 +214,6 @@ impl Kernel {
         };
         bytes.resize(covered - patch.start, 0xCC);
         self.memory.write(start, &bytes).is_ok()
-    }
-
-    pub(crate) fn map(
-        &mut self,
-        hint: u64,
-        length: u64,
-        protection: u64,
-        flags: u64,
-        number: u64,
-        offset: u64,
-    ) -> Outcome {
-        const FIXED: u64 = 0x10;
-        const ANONYMOUS: u64 = 0x20;
-        const FIXED_NO_REPLACE: u64 = 0x10_0000;
-        let length = page_up(length)
-            .filter(|length| *length != 0)
-            .ok_or(Errno::EINVAL)?;
-        let access = Access::from_bits(protection);
-        let fits = |start: u64| {
-            start
-                .checked_add(length)
-                .filter(|end| self.layout.allows(start, *end))
-        };
-        let address = if flags & (FIXED | FIXED_NO_REPLACE) != 0 {
-            if !hint.is_multiple_of(PAGE) {
-                return Err(Errno::EINVAL);
-            }
-            let end = fits(hint).ok_or(Errno::ENOMEM)?;
-            if flags & FIXED_NO_REPLACE != 0 && !self.layout.is_free(hint, end) {
-                return Err(Errno::EEXIST);
-            }
-            hint
-        } else {
-            match fits(hint) {
-                Some(end)
-                    if hint != 0 && hint.is_multiple_of(PAGE) && self.layout.is_free(hint, end) =>
-                {
-                    hint
-                }
-                _ => self
-                    .layout
-                    .find_free(length, self.map_ceiling)
-                    .ok_or(Errno::ENOMEM)?,
-            }
-        };
-        // 이 자리에 함께 보는 메모리가 있었으면 쓴 것을 되적고 잊는다.
-        self.write_back(address, address + length, true);
-        // MAP_SHARED(1)와 MAP_SHARED_VALIDATE(3): 다른 프로세스와 함께 본다.
-        let together = flags & 1 != 0 && !access.execute && access != Access::NONE;
-        if flags & ANONYMOUS != 0 {
-            if together {
-                self.shared_count += 1;
-                let name = format!("anon-{}-{}", self.process, self.shared_count);
-                if self
-                    .memory
-                    .map_shared(address, length, access, &name)
-                    .is_ok()
-                {
-                    self.layout.insert(address, address + length, access);
-                    self.shared.insert(
-                        address,
-                        SharedMapping {
-                            end: address + length,
-                            access,
-                            name,
-                            file: None,
-                        },
-                    );
-                    return Ok(address);
-                }
-            }
-            self.memory.map(address, length, access)?;
-            self.layout.insert(address, address + length, access);
-            return Ok(address);
-        }
-        // 파일을 붙인다: 읽어서 채운다.
-        if !offset.is_multiple_of(PAGE) {
-            return Err(Errno::EINVAL);
-        }
-        let opened = std::sync::Arc::clone(&self.descriptor(number)?.opened);
-        if together && self.map_file_together(address, length, access, &opened, offset) {
-            return Ok(address);
-        }
-        self.memory.map(address, length, Access::READ_WRITE)?;
-        self.layout.insert(address, address + length, access);
-        let mut done = 0;
-        let mut buffer = vec![0; 1 << 16];
-        while done < length {
-            let want = ((length - done) as usize).min(buffer.len());
-            let count = opened
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .file
-                .read_at(offset + done, &mut buffer[..want])?;
-            if count == 0 {
-                break;
-            }
-            self.memory.write(address + done, &buffer[..count])?;
-            done += count as u64;
-        }
-        if access.execute {
-            let name = {
-                let mut opened = opened
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                Self::plan_name(opened.file.as_mut(), offset, length)
-            };
-            self.intercept_file(address, length, name)?;
-        }
-        if access != Access::READ_WRITE {
-            self.memory.protect(address, length, access)?;
-        }
-        Ok(address)
-    }
-
-    /// 보통 파일을 여러 프로세스가 함께 보게 붙인다. 그렇게 붙였으면 `true`다.
-    ///
-    /// 같은 파일의 같은 자리를 붙인 프로세스들은 같은 메모리를 본다. 그 메모리를 처음 만든 쪽이 파일을 읽어
-    /// 채우고, 쓴 것은 `msync`, `munmap`, 프로세스가 끝날 때 파일에 되적는다.
-    fn map_file_together(
-        &mut self,
-        address: u64,
-        length: u64,
-        access: Access,
-        opened: &std::sync::Arc<std::sync::Mutex<super::kernel::Opened>>,
-        offset: u64,
-    ) -> bool {
-        let (status, identity) = {
-            let mut opened = opened
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (opened.file.status(), opened.file.identity())
-        };
-        let (Ok(status), Some((volume, number))) = (status, identity) else {
-            return false;
-        };
-        if status.kind != FileKind::Regular || status.size <= offset {
-            return false;
-        }
-        let name = format!("file-{volume:x}-{number:x}-{offset:x}");
-        let Ok(created) = self
-            .memory
-            .map_shared(address, length, Access::READ_WRITE, &name)
-        else {
-            return false;
-        };
-        let bytes = length.min(status.size - offset);
-        if created {
-            let mut done = 0;
-            let mut buffer = vec![0; 1 << 16];
-            while done < bytes {
-                let want = ((bytes - done) as usize).min(buffer.len());
-                let count = opened
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .file
-                    .read_at(offset + done, &mut buffer[..want]);
-                match count {
-                    Ok(count) if count > 0 => {
-                        if self.memory.write(address + done, &buffer[..count]).is_err() {
-                            break;
-                        }
-                        done += count as u64;
-                    }
-                    _ => break,
-                }
-            }
-        }
-        if access != Access::READ_WRITE {
-            let _ = self.memory.protect(address, length, access);
-        }
-        self.layout.insert(address, address + length, access);
-        self.shared.insert(
-            address,
-            SharedMapping {
-                end: address + length,
-                access,
-                name,
-                file: access
-                    .write
-                    .then(|| (std::sync::Arc::clone(opened), offset, bytes)),
-            },
-        );
-        true
-    }
-
-    /// `[start, end)`와 겹치는 함께 보는 메모리에 쓴 것을 파일에 되적는다. `forget`이면 그 기록도 지운다
-    /// (그 자리가 떼어지거나 다른 것으로 덮일 때. 일부만 떼어도 남은 부분은 혼자 쓰는 메모리가 된다).
-    pub(crate) fn write_back(&mut self, start: u64, end: u64, forget: bool) {
-        let touched: Vec<u64> = self
-            .shared
-            .iter()
-            .filter(|(at, mapping)| **at < end && start < mapping.end)
-            .map(|(at, _)| *at)
-            .collect();
-        for at in touched {
-            if let Some(mapping) = self.shared.get(&at)
-                && let Some((opened, offset, bytes)) = &mapping.file
-                && mapping.access.read
-            {
-                let mut done = 0;
-                let mut buffer = vec![0; 1 << 16];
-                while done < *bytes {
-                    let want = ((*bytes - done) as usize).min(buffer.len());
-                    if self.memory.read(at + done, &mut buffer[..want]).is_err() {
-                        break;
-                    }
-                    let written = opened
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .file
-                        .write_at(offset + done, &buffer[..want]);
-                    if written.is_err() {
-                        break;
-                    }
-                    done += want as u64;
-                }
-            }
-            if forget {
-                self.shared.remove(&at);
-            }
-        }
-    }
-
-    pub(crate) fn unmap(&mut self, address: u64, length: u64) -> Outcome {
-        let length = page_up(length)
-            .filter(|length| *length != 0)
-            .ok_or(Errno::EINVAL)?;
-        let end = address.checked_add(length).ok_or(Errno::EINVAL)?;
-        if !address.is_multiple_of(PAGE) || !self.layout.allows(address, end) {
-            return Err(Errno::EINVAL);
-        }
-        self.write_back(address, end, true);
-        self.memory.unmap(address, length)?;
-        self.layout.remove(address, end);
-        Ok(0)
-    }
-
-    pub(crate) fn protect(&mut self, address: u64, length: u64, protection: u64) -> Outcome {
-        if !address.is_multiple_of(PAGE) {
-            return Err(Errno::EINVAL);
-        }
-        let Some(length) = page_up(length).filter(|length| *length != 0) else {
-            return Ok(0);
-        };
-        let end = address.checked_add(length).ok_or(Errno::ENOMEM)?;
-        if !self.layout.is_mapped(address, end) {
-            return Err(Errno::ENOMEM);
-        }
-        let access = Access::from_bits(protection);
-        // 실행 권한이 새로 생기는 쪽이 있으면 그 안의 `syscall`을 가로채게 한다.
-        let was_executable = self
-            .layout
-            .mappings()
-            .filter(|(start, stop, _)| *start < end && address < *stop)
-            .all(|(_, _, access)| access.execute);
-        if access.execute && !was_executable {
-            self.memory.protect(address, length, Access::READ_WRITE)?;
-            self.intercept(address, length)?;
-        }
-        self.memory.protect(address, length, access)?;
-        self.layout.protect(address, end, access);
-        Ok(0)
     }
 
     /// `brk`: 힙의 끝을 옮긴다. 옮기지 못하면 지금의 끝을 돌려준다.
@@ -628,6 +365,7 @@ impl Kernel {
                 .protect(start, end - start, access)
                 .map_err(LoadError::Memory)?;
             self.layout.insert(start, end, access);
+            self.from_files.add(start, end);
         }
         Ok((bias, high.wrapping_add(bias)))
     }

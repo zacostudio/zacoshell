@@ -14,6 +14,8 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - Drop-in files are read: `/etc/systemd/system/nginx.service.d/*.conf` changes a packaged unit without editing it. `systemctl status` and `systemctl cat` show them.
 - An enabled timer (`systemctl enable backup.timer`) starts when you log in to Windows.
 - A script stuck in one long command (`exec sleep 300`, or waiting for input) now ends right after `kill` instead of waiting for that command, unless it has a `trap` for the signal.
+- `systemctl list-units` and `list-unit-files` take `--type=service`, `--type=timer` and so on.
+- Security: the list of files a Linux program sends over a socket pair could be forged by another program in the same Windows session. Its name is now secret to the two ends.
 
 ## 0.1.21 (2026-12-31)
 

@@ -68,6 +68,15 @@ pub fn install() -> Result<(), Win32Error> {
     Ok(())
 }
 
+/// 이 프로세스가 Ctrl+C를 무시하게 한다. 이 프로세스가 띄우는 것들도 물려받는다.
+pub fn ignore_interrupts() -> Result<(), Win32Error> {
+    // SAFETY: 처리기 자리에 NULL을 주고 TRUE를 넘기면 이 프로세스는 Ctrl+C를 무시한다.
+    if unsafe { SetConsoleCtrlHandler(None, 1) } == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
 /// 이 프로세스가 Ctrl+C를 다시 받게 한다.
 ///
 /// Ctrl+C를 무시하는 상태는 부모에게서 물려받고 자식에게 물려준다. 부모가 꺼 둔 채로 대화형 쉘을

@@ -78,6 +78,10 @@ fn heed_ignored_signals() {
     if mask != 0 {
         Win32Signals.guard(mask);
         win32_signals::listen();
+        // `SIGINT`를 무시하기로 했으면 터미널의 Ctrl+C에도 끝나지 않는다 (`trap '' INT; sleep 100`).
+        if mask & (1 << 2) != 0 {
+            win32_signals::ignore_interrupts();
+        }
     }
 }
 

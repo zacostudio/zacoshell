@@ -17,6 +17,11 @@ pub fn install() -> std::io::Result<()> {
     Ok(signal::install()?)
 }
 
+/// 터미널의 Ctrl+C를 무시한다 (`SIGINT`를 무시하는 채로 띄워진 도구).
+pub fn ignore_interrupts() {
+    let _ = signal::ignore_interrupts();
+}
+
 /// 다른 프로세스가 보낸 신호를 번호마다 센 것과 그 합.
 static POSTED: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
 static POSTED_TOTAL: AtomicU64 = AtomicU64::new(0);

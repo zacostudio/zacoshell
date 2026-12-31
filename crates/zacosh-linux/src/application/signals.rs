@@ -265,8 +265,8 @@ pub(crate) struct Pump {
     forwarders: Mutex<Option<Forwarders>>,
 }
 
-/// 신호를 넘기는 길, 자식들, 부모가 이 프로세스를 아는 번호, 부모.
-type Forwarders = (Arc<dyn Courier>, Arc<dyn Children>, u32, u32);
+/// 신호를 넘기는 길, 자식들, 부모가 이 프로세스를 아는 번호, 부모, 새 프로그램에 물려준 무시하는 신호들.
+type Forwarders = (Arc<dyn Courier>, Arc<dyn Children>, u32, u32, u64);
 
 impl Pump {
     pub(crate) fn new() -> Self {
@@ -286,10 +286,17 @@ impl Pump {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let Some((courier, children, known_as, parent)) = forwarders else {
+        let Some((courier, children, known_as, parent, ignored)) = forwarders else {
             return;
         };
         if courier.signal(target, signal) {
+            return;
+        }
+        // 받을 곳이 없다: 신호를 받지 못하는 프로그램(Windows 프로그램)이거나, 갓 떠서 아직 받을 채비를 못
+        // 한 프로그램이다. 물려준 대로 무시하는 신호면 어느 쪽이든 버리는 것이 옳다. Windows 프로그램은
+        // 스스로 무시하지 못하니 여기서 대신 무시하고, 갓 뜬 프로그램은 그 순간 무시하고 있다.
+        let number = signal & !(exit_status::TO_GROUP | exit_status::JOINED_GROUP);
+        if number < 64 && ignored & (1u64 << number) != 0 {
             return;
         }
         if signal & exit_status::TO_GROUP == 0 && signal & exit_status::JOINED_GROUP != 0 {
@@ -418,6 +425,7 @@ impl Kernel {
             Arc::clone(&self.children),
             self.known_as,
             self.parent,
+            self.ignored_signals(),
         ));
         self.pump.proxy.store(child, Ordering::SeqCst);
         self.pump.notify();

@@ -101,6 +101,21 @@ impl Mailbox {
     }
 }
 
+/// 그 이름의 우편함이 있는가. 글을 넣지 않고 본다.
+pub fn exists(name: &str) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    let Ok(path) = path(name) else {
+        return false;
+    };
+    // SAFETY: `path`는 0으로 끝나는 문자열이고 호출 동안 살아 있다. 그런 파이프가 없으면 기다리지 않고
+    // 바로 실패한다.
+    if unsafe { WaitNamedPipeW(path.as_ptr(), 1) } != 0 {
+        return true;
+    }
+    // 있지만 다른 이가 쓰는 중이면 시간이 다 되어 실패한다.
+    io::Error::last_os_error().raw_os_error() != Some(ERROR_FILE_NOT_FOUND as i32)
+}
+
 /// 그 이름의 우편함에 글 하나를 넣는다. 그런 우편함이 없으면 `NotFound`다.
 pub fn post(name: &str, bytes: &[u8]) -> io::Result<()> {
     post_checked(name, bytes, None)

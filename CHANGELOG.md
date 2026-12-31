@@ -5,6 +5,9 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 ## 0.1.27 (unreleased)
 
 - Linux programs now learn the name of the time zone (`Asia/Seoul`, `Europe/Berlin`). When the time zone data is installed (`dnf install tzdata`), `/etc/localtime` is a link to the file of the zone of Windows, as on Linux. Programs that read the name from that link find it, and the short names are the usual ones (`CET`, not `WEST`). Without the data, the file made from the rules of Windows is used as before.
+- Fixed: a program that should ignore a signal could still be ended by it when the signal came in the first moments after its start (a Linux program that starts a command and signals it at once). Seen 10 times out of 10 before, none now.
+- Fixed: `trap '' INT; command` at the prompt: Ctrl+C no longer ends a tool of ZacoShell started while SIGINT is ignored.
+- A Windows program now also survives a signal that was ignored when it was started, if the signal comes from the shell or the Linux program that started it. From elsewhere it still ends.
 - Fixed: `ls -l` of a Linux program printed "Function not implemented" for every symbolic link. `tar --xattrs` now works without a warning for each file.
 
 ## 0.1.26 (2026-12-31)

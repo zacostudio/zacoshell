@@ -64,6 +64,20 @@ impl ProcessGroup for Win32ProcessGroup {
     }
 }
 
+/// 갓 띄운 프로세스가 신호 우편함을 열 때까지 잠깐 기다린다. 끝났거나 끝내 열지 않으면 그만둔다.
+fn await_mailbox(child: &zacosh_win32::process::Child) {
+    let process = child.id();
+    for _ in 0..300 {
+        if zacosh_win32::mailbox::exists(&exit_status::shell_box(process))
+            || zacosh_win32::mailbox::exists(&exit_status::signal_box(process))
+            || !matches!(child.try_wait(), Ok(None))
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// `application`이 도구 폴더에 있는 도구나 쉘의 이름이면, 그 대신 실행할 이 프로세스의 실행 파일.
 fn own_image_for(
     mounts: &zacosh_kernel::domain::vpath::Mounts,
@@ -226,6 +240,15 @@ impl ProcessLauncher for Win32ProcessLauncher {
         // 쉘이 주는 경로는 가상 경로다.
         let mounts = zacosh_kernel::domain::vpath::mounts();
         let mut application = mounts.to_windows(&request.program).replace('/', "\\");
+        // 무시하는 신호를 물려받는 쉘·도구·Linux 프로그램은 뜨자마자 신호 우편함을 연다. 그 전에 온 신호는
+        // 프로세스를 끝내는 것으로 옮겨지므로, 우편함이 열릴 때까지 띄운 쪽이 기다려 준다 (아래).
+        let heeds = exit_status::ignored(&request.environment) != 0
+            && (own_image_for(mounts, &application).is_some()
+                || std::env::current_exe().is_ok_and(|own| {
+                    own.to_string_lossy()
+                        .replace('/', "\\")
+                        .eq_ignore_ascii_case(&application)
+                }));
         // 관리자 권한으로 도는 쉘은 도구와 쉘(`ls`, `sh`)을 도구 폴더의 파일이 아니라 자기 실행 파일로
         // 실행한다 (불린 이름은 그대로 넘긴다). 도구 폴더는 사용자가 고칠 수 있는 곳이라, 거기 놓인 파일을
         // 관리자 권한으로 실행하면 안 된다. 원래는 같은 파일의 다른 이름들이다.
@@ -278,6 +301,9 @@ impl ProcessLauncher for Win32ProcessLauncher {
             inherit: &[],
             windowless: false,
         })?;
+        if heeds {
+            await_mailbox(&child);
+        }
         Ok(Box::new(Win32Process(child)))
     }
 }

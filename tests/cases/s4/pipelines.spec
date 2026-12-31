@@ -149,3 +149,44 @@ outside
 hidden
 --- exit
 0
+
+=== a reader sees the end as soon as the last writer closes, not when the stage ends
+--- script
+cd "$SCRATCH"; log=order.txt; : > order.txt
+seen() { cat > /dev/null; echo "$1" >> $log; }
+(exec >&-; sleep 0.6; echo end >> $log) | seen subshell
+( (exec >&-; sleep 0.6; echo end >> $log) ) | seen nested
+(exec > /dev/null 2>&1; sleep 0.6; echo end >> $log) 2>&1 | seen redirected
+echo a | (cat; exec >&-; sleep 0.6; echo end >> $log) | seen middle
+{ sleep 0.6 > /dev/null | seen program; echo end >> $log; }
+{ sleep 0.6 > /dev/null; echo end >> $log; } | seen held
+echo $(cat order.txt)
+(exit 4) | (exit 5); echo "${PIPESTATUS[*]}"
+(no-such-command-here) 2>&1 | sed 's/.*: no/no/'
+(echo one; echo two) 2>&1 | (cat; echo three)
+--- stdout
+subshell end nested end redirected end middle end program end end held
+4 5
+no-such-command-here: command not found
+one
+two
+three
+
+=== $(< file) gives the contents of the file
+--- script
+cd "$SCRATCH"; printf 'a  b\nc\n\n' > given.txt; v=given.txt
+echo "[$(< given.txt)]" "[$(<$v)]" "[`< $v`]" $(< "$v"); x=$(0< $v); echo "$? ${#x}"
+x=$(< missing.txt); echo "$? [$x]"
+echo "[$(< $v; echo more)]" "[$(! < $v)]" "[$(< $v < $v)]" "[$(true < $v)]" "[$(< /dev/null)]"
+echo "[$(< <(echo from a command))]" "$(< $v)" | wc -l
+--- stdout
+[a  b
+c] [a  b
+c] [a  b
+c] a b c
+0 6
+1 []
+[more] [] [] [] []
+2
+--- stderr
+zacosh: line 3: missing.txt: No such file or directory

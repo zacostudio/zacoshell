@@ -130,6 +130,8 @@ pub struct ShellState {
     /// 이 프로세스의 맨 바깥 쉘이 도는 서브쉘 깊이. 보통 0이고, 백그라운드 서브쉘을 따로 띄운 프로세스에서는
     /// 그 서브쉘의 깊이다. 프로세스에 온 신호는 이 깊이의 쉘이 맡는다.
     pub root_depth: usize,
+    /// 이 프로세스가 곧 이 쉘이다. 쉘 안에서 돌리는 스크립트(`./스크립트`)는 아니다: 그 바깥에 다른 쉘이 있다.
+    pub owns_process: bool,
     /// 열려 있는 fd들.
     pub descriptors: FdTable,
     /// 정의된 함수들.
@@ -282,6 +284,7 @@ impl ShellState {
             process_id,
             real_process_id: process_id,
             root_depth: 0,
+            owns_process: false,
             descriptors: FdTable::default(),
             functions: BTreeMap::new(),
             function_depth: 0,
@@ -1025,6 +1028,7 @@ impl ShellState {
             process_id,
             real_process_id: _,
             root_depth: _,
+            owns_process: _,
             descriptors: _,
             functions,
             function_depth,

@@ -711,6 +711,8 @@ pub struct Invocation<'a> {
     /// 현재 디렉터리의 절대 경로.
     pub directory: String,
     pub process_id: u32,
+    /// 이 프로세스가 곧 이 쉘인가 ([`Startup::owns_process`]).
+    pub owns_process: bool,
     /// 표준 입력, 표준 출력, 표준 오류.
     pub stdio: [Descriptor; 3],
 }
@@ -734,6 +736,7 @@ pub fn run(mut invocation: Invocation<'_>) -> ExitStatus {
             environment: invocation.environment,
             directory: invocation.directory,
             process_id: invocation.process_id,
+            owns_process: invocation.owns_process,
             stdio: invocation.stdio,
         },
         Host {
@@ -796,6 +799,7 @@ pub fn run_captured(
                     environment,
                     directory,
                     process_id,
+                    owns_process: false,
                     stdio,
                 })
             })?;

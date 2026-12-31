@@ -113,6 +113,10 @@ pub struct Executor<'e> {
     /// 이 프로세스가 `nohup 명령` 하나만 하려고 뜬 서브쉘이다 (`nohup 명령 &`을 넘겨받았거나
     /// `( nohup 명령 ) &`). bash에서는 그 서브쉘이 곧 `nohup`이 된다.
     sole_nohup: bool,
+    /// 다음에 도는 명령이 파이프라인 단계(나 서브쉘)의 전부다. bash에서는 그 단계의 프로세스가 곧 그 명령이다.
+    whole: bool,
+    /// 지금 도는 명령이 단계의 전부다: 서브쉘이나 프로그램에 넘긴 뒤에는 스트림을 쥐고 있을 까닭이 없다.
+    hands_over: bool,
     /// 도는 중인 명령들의 리디렉션이 건드린 fd와 그 전의 값 (`None`은 닫혀 있었다). 명령이 끝나면
     /// [`Self::undo`]가 제 것을 꺼내 되돌린다.
     undos: Vec<Vec<(u32, Option<Descriptor>)>>,
@@ -402,7 +406,10 @@ pub(crate) fn capture_output(
             .stack_size(SUBSHELL_STACK_SIZE)
             .spawn_scoped(scope, move || {
                 let mut executor = Executor::new(&mut child, host, name, depth);
-                let result = executor.run_program(program);
+                let result = match only_reads_a_file(program) {
+                    Some(command) => executor.give_file(command),
+                    None => executor.run_program(program),
+                };
                 executor.conclude(result)
             });
         let bytes = read_to_end(&*reader);
@@ -416,6 +423,25 @@ pub(crate) fn capture_output(
         bytes.map_err(|error| format!("cannot read the command output: {}", describe(&error)))?;
     let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
     Ok((text.trim_end_matches('\n').to_string(), status))
+}
+
+/// `$(< 파일)`: 명령 없이 표준 입력만 돌린 것이면 그 명령. bash는 이때 파일의 내용을 준다.
+fn only_reads_a_file(program: &Program) -> Option<&SimpleCommand> {
+    if !is_one_command(&program.items) || program.items[0].and_or.first.negated {
+        return None;
+    }
+    let Command::Simple(command) = &program.items[0].and_or.first.commands[0] else {
+        return None;
+    };
+    let reads = matches!(
+        command.redirects.as_slice(),
+        [Redirect::File {
+            fd: None | Some(0),
+            op: RedirectOp::Input,
+            ..
+        }]
+    );
+    (reads && command.words.is_empty() && command.assignments.is_empty()).then_some(command)
 }
 
 /// 프로세스 치환이 만드는 임시 파일의 번호.
@@ -750,6 +776,8 @@ impl<'e> Executor<'e> {
             job_report: None,
             launched: None,
             sole_nohup: false,
+            whole: false,
+            hands_over: false,
             undos: Vec::new(),
         }
     }
@@ -1557,6 +1585,7 @@ impl<'e> Executor<'e> {
                         .spawn_scoped(scope, move || {
                             let mut executor = Executor::new(&mut state, host, name, depth);
                             executor.line = line;
+                            executor.whole = true;
                             let result = executor.run_command(command);
                             let status = executor.conclude(result);
                             // 단계가 쥔 파이프 끝을 먼저 닫는다. 그래야 남은 단계가 끝을 본다.
@@ -1686,6 +1715,8 @@ impl<'e> Executor<'e> {
     }
 
     fn dispatch_command(&mut self, command: &Command) -> Exec {
+        // 안쪽 명령은 단계의 전부가 아니다.
+        self.hands_over = std::mem::take(&mut self.whole);
         match command {
             Command::Simple(simple) => self.run_simple(simple),
             Command::Compound(compound, redirects, line) => {
@@ -1721,6 +1752,9 @@ impl<'e> Executor<'e> {
                 executor.line = self.line;
                 executor.fixed_line = self.fixed_line;
                 executor.sole_nohup = std::mem::take(&mut self.sole_nohup);
+                // `( 명령 )`처럼 명령이 하나면 그 서브쉘이 곧 그 명령이다.
+                executor.whole = is_one_command(items);
+                self.hand_over();
                 let result = executor.run_list(items);
                 Ok(executor.conclude(result))
             }
@@ -2206,6 +2240,56 @@ impl<'e> Executor<'e> {
         self.state.descriptors = Default::default();
     }
 
+    /// 단계의 전부인 명령에 스트림을 넘겼다: 이 스레드가 쥔 것을 놓는다. 터미널은 기다리는 이가 없고, 멈춘 작업을
+    /// 알리는 데 쓰므로 그대로 둔다.
+    fn hand_over(&mut self) {
+        if !self.hands_over || !self.state.process_files.is_empty() {
+            return;
+        }
+        self.undos.clear();
+        let held: Vec<u32> = self
+            .state
+            .descriptors
+            .iter()
+            .filter(|(_, stream)| !stream.is_terminal())
+            .map(|(fd, _)| fd)
+            .collect();
+        for fd in held {
+            self.state.descriptors.close(fd);
+        }
+    }
+
+    /// `$(< 파일)`의 파일을 표준 출력으로 옮긴다.
+    fn give_file(&mut self, command: &SimpleCommand) -> Exec {
+        let line = self.at_line(command.line);
+        if self.redirect(&command.redirects, line)?.is_none() {
+            return Ok(FAILURE);
+        }
+        let ends = [0, 1].map(|fd| self.state.descriptors.get(fd).cloned());
+        let [Some(input), Some(output)] = ends else {
+            return Ok(FAILURE);
+        };
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            match input.read(&mut buffer) {
+                Ok(0) => return Ok(ExitStatus::SUCCESS),
+                Ok(count) => {
+                    if write_all(&*output, &buffer[..count]).is_err() {
+                        return Ok(FAILURE);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                    return Ok(ExitStatus::SUCCESS);
+                }
+                Err(error) => {
+                    self.report(line, format_args!("read error: {}", describe(&error)));
+                    return Ok(FAILURE);
+                }
+            }
+        }
+    }
+
     /// 명령 앞의 할당이 실패한 것을 알린다. bash처럼 그 명령의 리디렉션을 하기 전의 표준 오류로 알린다
     /// (`읽기전용=x 2>/dev/null`에서도 보인다). `redirected`는 그 명령에 리디렉션이 있는가다.
     fn report_outside(&mut self, line: usize, message: impl std::fmt::Display, redirected: bool) {
@@ -2583,8 +2667,11 @@ impl<'e> Executor<'e> {
             return result;
         }
         let touched = self.keep(saved);
-        if self.state.root_depth > 0 && self.state.subshell_depth == self.state.root_depth {
-            // 새 프로세스로 띄워진 백그라운드 서브쉘이 표준 입출력을 아주 돌렸다 (`{ exec > 기록; … } &`).
+        // 파이프라인의 단계는 이 프로세스의 스레드일 뿐이라, 프로세스의 표준 핸들을 건드리지 않는다.
+        let outermost = self.state.subshell_depth == self.state.root_depth
+            && (self.state.root_depth > 0 || (self.state.owns_process && !self.state.stage));
+        if outermost {
+            // 이 프로세스의 쉘이 표준 입출력을 아주 돌렸다 (`exec > 기록`, `{ exec > 기록; … } &`).
             // 처음 받은 표준 핸들을 놓는다: 그것이 파이프면, 읽는 쪽이 이 서브쉘이 끝나기를 기다리지 않게 된다.
             for fd in touched.into_iter().filter(|fd| *fd < 3) {
                 self.host
@@ -2862,6 +2949,8 @@ impl<'e> Executor<'e> {
                 self.release_streams();
             }
         }
+        // 프로그램은 제 몫을 이미 물려받았다. 놓아야 프로그램이 출력을 닫았을 때 다음 단계가 끝을 본다.
+        self.hand_over();
         let outcome = match front {
             None => process.wait().map(Some),
             Some(front) => self.wait_in_front(process, &front, command, modes),
@@ -2975,6 +3064,10 @@ impl<'e> Executor<'e> {
 
     /// 쉘에 든 도구를 실행한다. `arguments`의 처음은 도구 이름이다.
     pub(crate) fn run_tool(&mut self, arguments: &[String]) -> Exec {
+        if self.hands_over {
+            // 단계의 전부라 되돌릴 리디렉션이 없다. 적어 둔 것이 파이프를 쥐고 있다 (`도구 > 파일 | …`).
+            self.undos.clear();
+        }
         let environment = self.state.environment();
         let descriptor = |fd: u32| self.state.descriptors.get(fd).cloned();
         let (input, output) = (descriptor(0), descriptor(1));
@@ -3346,15 +3439,25 @@ impl<'e> Executor<'e> {
         child.umask = mask;
         child.job = self.state.job.clone();
         child.inherit_signals_seen(self.state, self.host.signals);
+        self.hand_over();
         let status = run_source::run_file(file, &mut child, self.host, self.depth + 1);
         Ok(match status {
             Some(status) => status,
             None => {
+                self.state.descriptors = child.descriptors.clone();
                 self.report(line, format_args!("{file}: cannot read the file"));
                 CANNOT_EXECUTE
             }
         })
     }
+}
+
+/// 명령 하나뿐인가 (`( 명령 )`).
+fn is_one_command(items: &[ListItem]) -> bool {
+    matches!(items, [item] if !item.background
+        && item.and_or.rest.is_empty()
+        && item.and_or.first.commands.len() == 1
+        && item.and_or.first.timed.is_none())
 }
 
 /// 비어 있거나 공백뿐인 식인가 (`for ((;;))`의 빈 자리).

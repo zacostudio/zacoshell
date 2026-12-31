@@ -24,6 +24,9 @@ pub struct Startup {
     /// 현재 디렉터리의 절대 경로.
     pub directory: String,
     pub process_id: u32,
+    /// 이 프로세스가 곧 이 쉘인가. 시험처럼 다른 프로그램이 제 안에서 쉘을 돌리면 아니다: 그 프로그램의 표준
+    /// 핸들을 건드리면 안 된다.
+    pub owns_process: bool,
     /// 표준 입력, 표준 출력, 표준 오류.
     pub stdio: [Descriptor; 3],
 }
@@ -70,6 +73,7 @@ pub fn start(args: &[String], startup: Startup, host: Host) -> Start {
     );
     let inherited = startup.environment.clone();
     let mut state = ShellState::new(startup.environment, &startup.directory, startup.process_id);
+    state.owns_process = startup.owns_process;
     state.adopt_ignored(&inherited);
     state.parent_process_id = host.launcher.parent_id().unwrap_or(0);
     state.uid = if !told && host.launcher.is_elevated() {
@@ -342,6 +346,7 @@ mod tests {
                 environment: vec![("PATH".to_string(), "/c/work".to_string())],
                 directory: "/c/work".to_string(),
                 process_id: 1,
+                owns_process: false,
                 stdio: [Arc::new(input), stdout.clone(), stderr.clone()],
             },
             Host {

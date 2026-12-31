@@ -119,6 +119,7 @@ fn run_shell() -> u8 {
         environment,
         directory,
         process_id: std::process::id(),
+        owns_process: true,
         stdio,
     })
     .code()

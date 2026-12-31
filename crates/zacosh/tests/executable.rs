@@ -722,6 +722,24 @@ chmod 600 /dev/null 2>&1; ls -ln /dev/ptmx | cut -c1-21; stat /dev/zero | grep -
 }
 
 #[test]
+fn a_shell_process_lets_go_of_the_output_it_closed() {
+    let base = home_directory("letting-go");
+    // 읽는 쪽이 끝을 본 것이 쓰는 쪽이 끝난 것보다 먼저 적힌다.
+    let script = r#"for how in '>&-' '> NUL 2>&1'; do
+{ "$SELF" -c "exec $how; sleep 0.7" 2>&1 | { cat; echo reader >> log; }; echo writer >> log; }
+done; echo $(cat log)"#;
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args(["-c", script])
+        .env("SELF", env!("CARGO_BIN_EXE_zacosh"))
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    assert_eq!(text(&output.stderr), "");
+    assert_eq!(text(&output.stdout), "reader writer reader writer\n");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn named_pipes_are_made_and_shown_as_pipes() {
     let base = home_directory("fifo");
     let root = base.join("root");

@@ -86,9 +86,11 @@ zacosh: line 5: read: -1: invalid timeout specification
 
 === read -t는 제한 시간이 지나면 128보다 큰 값으로 끝난다
 --- script
-ping -n 3 127.0.0.1 > NUL | { read -t 0.3 line; echo "status=$? [$line]"; }
+{ ping -n 3 127.0.0.1 > NUL; } | { read -t 0.3 line; echo "status=$? [$line]"; }
+ping -n 2 127.0.0.1 > NUL | { read -t 0.8 line; echo "nobody writes: status=$? [$line]"; }
 --- stdout
 status=142 []
+nobody writes: status=1 []
 
 === ${변수@P}는 값을 프롬프트처럼 푼다
 --- script

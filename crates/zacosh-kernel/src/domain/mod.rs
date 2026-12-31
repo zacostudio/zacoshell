@@ -14,3 +14,4 @@ pub mod regex;
 pub mod terminal;
 pub mod vpath;
 pub mod width;
+pub mod zonefile;

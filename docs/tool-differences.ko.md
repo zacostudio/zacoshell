@@ -298,7 +298,7 @@ Linux 프로그램(T9)이 묻는 `uname`은 이것과 달리 `Linux`라고 답�
 
 | 무엇 | GNU | zacosh | 까닭 |
 |---|---|---|---|
-| 시간대 | `TZ`와 시스템의 시간대 자료 | `TZ`가 POSIX 꼴(`UTC`, `EST5EDT`, `KST-9`)이면 그것, 아니면 Windows에 설정된 시간대 | Windows에는 `America/New_York` 같은 이름의 자료가 없다. 그런 이름은 무시하고 현지 시각을 쓴다 |
+| 시간대 | `TZ`와 시스템의 시간대 자료 | `TZ`가 POSIX 꼴(`UTC`, `EST5EDT`, `KST-9`)이면 그것. `America/New_York` 같은 이름은 시간대 자료가 설치되어 있으면(`dnf install tzdata`) 거기서 읽고, 일광 절약 시간도 따른다. 그 밖의 경우와 자료에 없는 이름에는 Windows에 설정된 시간대를 쓴다(GNU는 UTC). 없는 현지 시각(봄에 건너뛰는 한 시간)은 그대로 받아들인다(GNU는 "invalid date") | Windows에는 그런 이름의 자료가 없다. Git Bash에서 띄운 쉘은 `TZ=Asia/Seoul`을 물려받는데, 거기서 UTC가 나오면 뜻밖이다 |
 | `-d`가 읽는 글 | 아주 너그럽다 | 날짜(`2024-03-05`, `20240305`, `Mar 5 2024`, `5 March 2024`), 시각(`14:07:09`, `3pm`, `10:30 PM`), 시간대(`+0900`, `Z`, `UTC`, `EST` 등 약자 몇 가지), `@초`, 요일(`monday`, `next friday`, `last sunday`), 상대 표현(`tomorrow`, `3 days ago`, `+2 hours`, `next month`, `now - 30 minutes`) | 스크립트에서 쓰는 꼴은 GNU와 같은 답을 낸다 |
 | `시각 - 3 hours` | 시간대 `-03:00`에 1시간을 더한 것으로 읽는다 (널리 알려진 함정이다) | 3시간을 뺀다 | 적은 뜻대로 읽는다 |
 | `-s`, 시각을 주는 인자 | 시계를 바꾼다 | 거절한다 | Windows를 바꾸지 않는다 |
@@ -318,6 +318,14 @@ GNU expr과 같다. 수는 128비트까지 셈한다(GNU는 끝없이 큰 수를
 | `-v`의 알림 | 신호를 보낼 때 | 명령이 끝난 뒤 | |
 | `--foreground` | 터미널 입력을 넘겨준다 | 받기만 한다. 언제나 터미널을 쓸 수 있다 | |
 | 종료 상태 | 124, 125, 126, 127, 137 | 같다 | |
+
+### nohup
+
+| 무엇 | GNU (Linux) | zacosh | 까닭 |
+|---|---|---|---|
+| 프로세스 | `nohup`이 명령으로 바뀐다(`exec`). `nohup 명령 &`의 `$!`는 그 명령이다 | `nohup`이 남아서 명령이 끝나기를 기다린다. `$!`는 `nohup`이고, 그것도 SIGHUP을 무시한다. 다른 신호를 보내면 명령도 함께 끝난다 | Windows에는 `exec`가 없다 |
+| 명령 | 프로그램 | 프로그램이나 쉘에 든 도구. 함수와 별칭은 GNU처럼 받지 않는다 | |
+| Windows 프로그램 | SIGHUP을 무시한다 | 터미널이나 쉘이 끝날 때의 끊김과, 그것을 띄운 쉘이 보낸 `kill -HUP`에는 살아남는다. 다른 곳에서 보낸 신호에는 끝난다 | Windows 프로그램에는 신호가 없다 |
 
 ### time
 
@@ -406,6 +414,7 @@ Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/et
 | `tar` | GNU tar | 패키지를 넣기 전에는 Windows에 든 `tar.exe`(bsdtar)가 실행된다. 이 프로그램은 끝에 `/`를 붙인 폴더를 읽지 못한다(`tar czf x.tar.gz ./폴더/` → `Couldn't visit directory`, PowerShell에서도 같다). `/`를 빼거나 `sudo dnf install tar`로 GNU tar를 넣는다 | Windows의 프로그램이고 쉘은 그 인자를 고치지 않는다 |
 | 시간대 | `/etc/localtime` | 루트에 그 파일이 없으면 Windows의 시간대(일광 절약 시간 규칙 포함)로 만든 것을 Linux 프로그램에 보여 준다. `TZ`를 정하면 그것을 따른다. 해마다 날짜가 다르게 적힌 시간대는 지금의 시차만 따른다 | Linux 프로그램이 시각을 UTC로 보여 주지 않게 한다 |
 | 무시하는 신호의 물림 | `exec` 뒤에도 무시된다 | 환경 변수 `ZACOSH_SIGIGN`으로 전한다. 쉘, 쉘에 든 도구, Linux 프로그램이 따른다(`nohup 명령 &`, `trap '' HUP; 명령 &`). Linux 프로그램에는 이 변수가 보이지 않는다. Windows 프로그램은 스스로 따르지 못한다: 그것을 띄운 쉘이나 Linux 프로그램이 보낸 신호는 띄운 쪽이 대신 무시해 주지만, 다른 곳에서 보낸 신호에는 끝난다. 터미널의 Ctrl+C는 `SIGINT`를 무시해도 Windows 프로그램에 그대로 간다 | Windows에는 신호도, 물려주는 설정도 없다 |
+| Linux 프로그램이 Windows 프로그램에 보내는 신호 | 같은 사용자의 프로세스면 어디든 보낸다 | 제 자식에게만 보낸다. 제가 띄우지 않은 Windows 프로그램이나 쉘에 든 도구에는 `kill`이 "No such process"라고 답한다 | Linux 프로그램은 제가 띄운 프로세스만 안다. 남의 Windows 프로그램을 번호만으로 끝내는 것은 짐작이다. ZacoShell의 `kill`이나 `taskkill`을 쓴다 |
 | 백그라운드 작업과 쉘의 끝 | 쉘은 기다리지 않고 끝나고 작업은 마저 돈다 | 같다. 백그라운드로 돌린 명령 하나(`sleep 100 &`)는 따로 도는 프로세스다. 묶음, 서브쉘, 목록, 파이프라인, 함수(`{ a; b; } &`, `함수 &`)는 쉘의 상태(변수, 함수, 옵션, 트랩, 열린 fd)를 건네받은 새 쉘 프로세스가 돌리고, 작업 하나에 약 6ms가 든다. 명령 치환은 다른 곳에 쓰는 작업을 기다리지 않는다(`pid=$(서버 > 기록 2>&1 & echo $!)`) | Windows에는 `fork`가 없어, 상태를 싸서 새 프로세스에 건넨다 |
 | 로그인 쉘 (`chsh`) | 로그인하면 `/etc/passwd`에 적힌 쉘이 뜬다 | zacosh가 터미널의 맨 바깥 쉘로 뜰 때 계정의 쉘이 bash나 sh가 아니면 그 쉘을 띄우고 같이 끝난다. `ZACOSH_LOGIN_SHELL=0`이면 zacosh로 남고(예: `cmd /c "set ZACOSH_LOGIN_SHELL=0&& zacosh"`), 그 쉘이 없을 때도 그렇다 | 로그인 프로그램이 없고 터미널은 늘 zacosh를 띄운다 |
 | `useradd` 등의 자리 | `/usr/sbin` | `/usr/bin` | 도구가 한 폴더에 있다 |

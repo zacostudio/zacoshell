@@ -333,7 +333,12 @@ fn spawn_with(
         let mut application = mounts.to_windows(&request.program).replace('/', "\\");
         // 무시하는 신호를 물려받는 쉘·도구·Linux 프로그램은 뜨자마자 신호 우편함을 연다. 그 전에 온 신호는
         // 프로세스를 끝내는 것으로 옮겨지므로, 우편함이 열릴 때까지 띄운 쪽이 기다려 준다 (아래).
-        let heeds = exit_status::ignored(&request.environment) != 0
+        // `nohup`은 물려받은 것이 없어도 스스로 SIGHUP을 무시한다.
+        let nohup = application
+            .rsplit('\\')
+            .next()
+            .is_some_and(|file| file.eq_ignore_ascii_case("nohup.exe"));
+        let heeds = (exit_status::ignored(&request.environment) != 0 || nohup)
             && (own_image_for(mounts, &application).is_some()
                 || std::env::current_exe().is_ok_and(|own| {
                     own.to_string_lossy()

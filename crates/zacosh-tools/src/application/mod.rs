@@ -77,6 +77,7 @@ pub const TOOLS: &[Tool] = &[
     tools::mktemp::TOOL,
     tools::mv::TOOL,
     tools::nl::TOOL,
+    tools::nohup::TOOL,
     tools::nproc::TOOL,
     tools::od::TOOL,
     tools::passwd::TOOL,

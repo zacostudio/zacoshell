@@ -1289,3 +1289,59 @@ fn a_background_group_runs_in_a_script_named_like_a_tool() {
     }
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// bash와 같게: `! 명령 &`의 `!`는 작업의 종료 상태에 들지 않고, 읽기 전용 변수에 넣으려 한 오류는 그 명령의
+/// 리디렉션에 가려지지 않는다.
+#[test]
+fn a_negated_background_command_and_a_readonly_error_behind_a_redirection() {
+    let output = zacosh(&[
+        "-c",
+        "! true & wait $!; echo \"a=$?\"; ! false & wait $!; echo \"b=$?\"\n\
+         ! false | true & wait $!; echo \"c=$?\"; ! true && echo x & wait $!; echo \"d=$?\"\n\
+         readonly ro=1\n\
+         ro=y true 2>/dev/null; echo \"e=$?\"\n\
+         { ro=z; } 2>/dev/null; echo hidden\n\
+         export ro=u 2>/dev/null; echo \"f=$?\"\n\
+         ro=x 2>/dev/null; echo 'not reached'\n\
+         echo end",
+    ]);
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "a=0\nb=1\nc=0\nd=1\ne=0\nf=1\nend\n"
+    );
+    assert_eq!(
+        text(&output.stderr).replace("\r\n", "\n"),
+        "zacosh: line 4: ro: readonly variable\nzacosh: line 7: ro: readonly variable\n"
+    );
+}
+
+/// `nohup`: 명령이 SIGHUP을 무시하고 돌고, 종료 상태와 오류는 GNU와 같다.
+#[test]
+fn nohup_runs_a_command_that_ignores_hangups() {
+    // 이 쉘 자신을 명령으로 쓴다: `PATH`의 다른 `sh`는 이 쉘이 물려주는 신호 무시를 모른다.
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .env("ZACOSH_UNDER_TEST", env!("CARGO_BIN_EXE_zacosh"))
+        .args([
+        "-c",
+        "nohup \"$ZACOSH_UNDER_TEST\" -c 'kill -HUP $$; echo out; echo err >&2; exit 7'; echo \"rc=$?\"\n\
+         nohup; echo \"rc=$?\"\n\
+         nohup no-such-command x; echo \"rc=$?\"\n\
+         work() { echo function; }; nohup work; echo \"rc=$?\"\n\
+         nohup echo \"it's \\$HOME  two\"\n\
+         trap -p HUP; echo 'the shell still takes hangups'",
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "out\nrc=7\nrc=125\nrc=127\nrc=127\nit's $HOME  two\nthe shell still takes hangups\n"
+    );
+    assert_eq!(
+        text(&output.stderr).replace("\r\n", "\n"),
+        "err\n\
+         nohup: missing operand\n\
+         Try 'nohup --help' for more information.\n\
+         nohup: failed to run command 'no-such-command': No such file or directory\n\
+         nohup: failed to run command 'work': No such file or directory\n"
+    );
+}

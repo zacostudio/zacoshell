@@ -64,17 +64,21 @@ pub fn run_as_setup(program: &str, arguments: &[String]) -> Option<u8> {
 ///
 /// 도구는 신호를 받는 우편함이 없어서, 보내는 쪽이 어떤 신호든 프로세스를 끝내는 것으로 옮긴다. 무시할 것이
 /// 있을 때만 우편함을 연다: 무시하는 신호는 받아 두기만 하고, 다른 신호에는 전처럼 끝난다.
-fn heed_ignored_signals() {
+///
+/// `own`은 이 도구가 스스로 무시하는 신호다: `nohup`은 SIGHUP을 무시한다. 유닉스의 `nohup`은 명령으로
+/// 바뀌지만(`exec`) 여기서는 명령이 끝나기를 기다리며 남아 있으므로, 저도 그 신호에 끝나면 안 된다.
+fn heed_ignored_signals(own: u64) {
     use zacosh_execution::domain::port::Signals;
     use zacosh_execution::infrastructure::win32_signals::{self, Win32Signals};
     // 변수 하나만 본다. 환경을 통째로 읽으면 유니코드가 아닌 변수 하나에 도구가 죽는다.
-    let Some(value) = std::env::var_os(zacosh_kernel::domain::exit_status::IGNORED_VARIABLE) else {
-        return;
-    };
-    let mask = zacosh_kernel::domain::exit_status::ignored(&[(
-        zacosh_kernel::domain::exit_status::IGNORED_VARIABLE.to_string(),
-        value.to_string_lossy().into_owned(),
-    )]);
+    let inherited =
+        std::env::var_os(zacosh_kernel::domain::exit_status::IGNORED_VARIABLE).map_or(0, |value| {
+            zacosh_kernel::domain::exit_status::ignored(&[(
+                zacosh_kernel::domain::exit_status::IGNORED_VARIABLE.to_string(),
+                value.to_string_lossy().into_owned(),
+            )])
+        });
+    let mask = inherited | own;
     if mask != 0 {
         Win32Signals.guard(mask);
         win32_signals::listen();
@@ -86,7 +90,14 @@ fn heed_ignored_signals() {
 }
 
 pub fn run_as_tool(program: &str, arguments: &[String]) -> Option<ExitStatus> {
-    heed_ignored_signals();
+    let name = std::path::Path::new(program)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_lowercase());
+    heed_ignored_signals(if name.as_deref() == Some("nohup") {
+        1 << 1
+    } else {
+        0
+    });
     tools::run_standalone(program, arguments)
 }
 

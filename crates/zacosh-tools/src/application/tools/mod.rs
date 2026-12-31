@@ -37,6 +37,7 @@ pub(crate) mod mkdir;
 pub(crate) mod mktemp;
 pub(crate) mod mv;
 pub(crate) mod nl;
+pub(crate) mod nohup;
 pub(crate) mod nproc;
 pub(crate) mod od;
 pub(crate) mod passwd;

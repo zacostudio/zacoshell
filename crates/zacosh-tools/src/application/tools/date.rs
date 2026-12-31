@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::calendar::{DateTime, Zone, zone_from_tz};
 use zacosh_kernel::domain::io_text::describe;
+use zacosh_kernel::domain::zonefile::ZoneFile;
 
 use super::{text, unix};
 use crate::application::{FAILURE, Tool, ToolContext};
@@ -204,6 +205,36 @@ fn render(format: &str, moment: &DateTime, nanos: u32) -> String {
     out
 }
 
+/// 시간대 자료가 놓이는 곳.
+const ZONES: &str = "/usr/share/zoneinfo";
+
+/// 이름이 가리키는 시간대 파일을 읽는다. 자료가 없거나 그런 이름이 없으면 `None`이다.
+fn zone_named(context: &ToolContext<'_>, tz: &str) -> Option<ZoneFile> {
+    use std::io::Read;
+    let name = tz.strip_prefix(':').unwrap_or(tz);
+    // 자료 폴더 안의 파일만 읽는다.
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+' | b'.')
+            })
+    };
+    if name.len() > 255 || !name.split('/').all(plain) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    // 시간대 파일은 몇 KB다. 그보다 훨씬 큰 것은 시간대 파일이 아니다.
+    context
+        .files
+        .open(&context.resolve(&format!("{ZONES}/{name}")))
+        .ok()?
+        .take(1 << 20)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    ZoneFile::parse(&bytes)
+}
+
 fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
     let parsed = match context.parse(SPECS, arguments, Mode::DEFAULT)? {
         Ok(parsed) => parsed,
@@ -219,8 +250,17 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     } else {
         context.variable("TZ").and_then(zone_from_tz)
     };
+    // `TZ=Europe/Berlin` 같은 지역 이름은 시간대 자료가 설치되어 있으면(`dnf install tzdata`) 그 파일로 안다.
+    let named = match (&fixed, context.variable("TZ")) {
+        (None, Some(tz)) if !utc => zone_named(context, tz),
+        _ => None,
+    };
     let clock = context.clock;
-    let zone_at = |epoch: i64| fixed.clone().unwrap_or_else(|| clock.zone_at(epoch));
+    let zone_at = |epoch: i64| match (&fixed, &named) {
+        (Some(zone), _) => zone.clone(),
+        (None, Some(file)) => file.zone_at(epoch),
+        (None, None) => clock.zone_at(epoch),
+    };
     let offset_at = |epoch: i64| zone_at(epoch).offset_seconds;
 
     let mut format: Option<String> = None;

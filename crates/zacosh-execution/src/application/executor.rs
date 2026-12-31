@@ -1096,6 +1096,12 @@ impl<'e> Executor<'e> {
             );
             (owner, job)
         };
+        // `! 명령 &`: bash는 파이프라인 하나를 백그라운드로 돌릴 때 `!`를 그 작업의 종료 상태에 반영하지
+        // 않는다 (`! true & wait $!`는 0). `! a && b &`처럼 목록 안의 것은 그대로다.
+        let mut node = node.clone();
+        if node.rest.is_empty() {
+            node.first.negated = false;
+        }
         let mut state = self.state.clone();
         state.subshell_depth += 1;
         // `( … ) &`에서는 그 괄호가 곧 작업이다 (bash는 서브쉘을 하나만 만든다).
@@ -1125,7 +1131,6 @@ impl<'e> Executor<'e> {
         let host = self.host;
         let name = self.name.to_string();
         let (depth, line, fixed_line) = (self.depth, self.line, self.fixed_line);
-        let node = node.clone();
         let finisher = JobFinisher(job.clone());
         let spawned = thread::Builder::new()
             .stack_size(SUBSHELL_STACK_SIZE)
@@ -2130,6 +2135,29 @@ impl<'e> Executor<'e> {
         self.state.descriptors = Default::default();
     }
 
+    /// 명령 앞의 할당이 실패한 것을 알린다. bash처럼 그 명령의 리디렉션을 하기 전의 표준 오류로 알린다
+    /// (`읽기전용=x 2>/dev/null`에서도 보인다). `redirected`는 그 명령에 리디렉션이 있는가다.
+    fn report_outside(&mut self, line: usize, message: impl std::fmt::Display, redirected: bool) {
+        let before = redirected
+            .then(|| self.undos.last())
+            .flatten()
+            .and_then(|touched| touched.iter().find(|(fd, _)| *fd == 2))
+            .map(|(_, before)| before.clone());
+        let Some(before) = before else {
+            return self.report(line, message);
+        };
+        let now = self.state.descriptors.get(2).cloned();
+        match before {
+            Some(stream) => self.state.descriptors.set(2, stream),
+            None => self.state.descriptors.close(2),
+        }
+        self.report(line, message);
+        match now {
+            Some(stream) => self.state.descriptors.set(2, stream),
+            None => self.state.descriptors.close(2),
+        }
+    }
+
     /// 명령이 끝났다: 그 명령의 리디렉션이 건드린 fd를 전의 값으로 되돌린다.
     ///
     /// 그 밖의 fd는 그대로 둔다. 명령 안에서 `exec`로 연 것은 bash처럼 명령이 끝난 뒤에도 남는다
@@ -2526,7 +2554,7 @@ impl<'e> Executor<'e> {
                 }
                 // 읽기 전용 변수: 명령이 있으면 그 할당만 건너뛰고, 없으면 그 줄을 버린다. bash와 같다.
                 Err(error) if error.readonly => {
-                    self.report(line, error);
+                    self.report_outside(line, error, !command.redirects.is_empty());
                     if !temporary {
                         return Err(Interrupt::AbortLine);
                     }

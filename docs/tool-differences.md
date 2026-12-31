@@ -298,7 +298,7 @@ Unlike this, the `uname` that a Linux program (T9) asks answers `Linux`, because
 
 | What | GNU | zacosh | Reason |
 |---|---|---|---|
-| Time zone | `TZ` and the system's time zone data | `TZ` if it has the POSIX form (`UTC`, `EST5EDT`, `KST-9`), otherwise the time zone set in Windows | Windows has no data for names like `America/New_York`. Such names are ignored and local time is used |
+| Time zone | `TZ` and the system's time zone data | `TZ` if it has the POSIX form (`UTC`, `EST5EDT`, `KST-9`). A name like `America/New_York` is read from the time zone data when it is installed (`dnf install tzdata`), with daylight saving time. Otherwise, and for a name that is not there, the time zone set in Windows (GNU uses UTC). A local time that does not exist (the hour skipped in spring) is taken as it is, where GNU says "invalid date" | Windows has no data for such names. A shell started from Git Bash inherits `TZ=Asia/Seoul`, and UTC would be a surprise there |
 | Text that `-d` reads | Very lenient | Dates (`2024-03-05`, `20240305`, `Mar 5 2024`, `5 March 2024`), times (`14:07:09`, `3pm`, `10:30 PM`), time zones (`+0900`, `Z`, `UTC`, and a few abbreviations such as `EST`), `@seconds`, days of the week (`monday`, `next friday`, `last sunday`), relative expressions (`tomorrow`, `3 days ago`, `+2 hours`, `next month`, `now - 30 minutes`) | The forms used in scripts give the same answer as GNU |
 | `time - 3 hours` | Read as the time zone `-03:00` plus 1 hour (a well-known pitfall) | Subtracts 3 hours | Read as it is written |
 | `-s`, an argument that gives a time | Changes the clock | Refuses | It does not change Windows |
@@ -318,6 +318,14 @@ Same as GNU expr. Numbers are computed up to 128 bits (GNU computes arbitrarily 
 | Notice of `-v` | When the signal is sent | After the command ends | |
 | `--foreground` | Passes terminal input on | Accepted and ignored. The terminal can always be used | |
 | Exit status | 124, 125, 126, 127, 137 | Same | |
+
+### nohup
+
+| What | GNU (Linux) | zacosh | Reason |
+|---|---|---|---|
+| The process | `nohup` becomes the command (`exec`), so `$!` of `nohup command &` is the command | `nohup` stays and waits for the command. `$!` is `nohup`, which ignores SIGHUP itself; any other signal sent to it ends the command too | Windows has no `exec` |
+| The command | A program | A program or a tool of the shell. A function or an alias is refused, as in GNU | |
+| A Windows program | Ignores SIGHUP | Survives the hangup when the terminal or the shell ends, and a `kill -HUP` from the shell that started it. A signal from elsewhere ends it | A Windows program has no signals |
 
 ### time
 
@@ -406,6 +414,7 @@ The remaining differences are as follows.
 | `tar` | GNU tar | Until the package is installed, the `tar.exe` that comes with Windows (bsdtar) runs. It cannot read a folder written with a slash at the end (`tar czf x.tar.gz ./folder/` → `Couldn't visit directory`, in PowerShell as well). Leave the slash out, or install GNU tar with `sudo dnf install tar` | It is a Windows program, and the shell does not rewrite its arguments |
 | Time zone | `/etc/localtime` | When the root has no such file, Linux programs are shown one made from the time zone of Windows (with its daylight saving rules). `TZ` is followed when set. A zone whose dates are written differently for each year follows only the current offset | So that Linux programs do not show times in UTC |
 | Inheriting ignored signals | Stay ignored after `exec` | Passed in the environment variable `ZACOSH_SIGIGN`. The shell, the bundled tools and Linux programs follow it (`nohup command &`, `trap '' HUP; command &`). Linux programs do not see the variable. Windows programs cannot follow it themselves: a signal sent by the shell or the Linux program that started them is ignored on their behalf, but they end on a signal sent from elsewhere. Ctrl+C in the terminal still reaches a Windows program even when `SIGINT` is ignored | Windows has neither signals nor settings to inherit |
+| A signal from a Linux program to a Windows program | Any process of the same user can be signalled | Only its own children. For a Windows program or a tool of the shell that it did not start, `kill` answers "No such process" | A Linux program sees only the processes it started; ending a stranger's Windows program by its number would be a guess. Use `kill` of ZacoShell or `taskkill` |
 | Background jobs and the end of the shell | The shell ends without waiting and the job goes on | The same. A single command in the background (`sleep 100 &`) is a process of its own. A group, subshell, list, pipeline or function (`{ a; b; } &`, `function &`) is run by a new shell process that is handed the state of the shell (variables, functions, options, traps, open descriptors), which takes about 6 ms for each job. A command substitution does not wait for a job that writes elsewhere (`pid=$(server > log 2>&1 & echo $!)`) | Windows has no `fork`, so the state is packed and handed to a new process |
 | Login shell (`chsh`) | The shell in `/etc/passwd` starts at login | When zacosh starts as the outermost shell in a terminal and the account's shell is not bash or sh, it starts that shell and ends with it. `ZACOSH_LOGIN_SHELL=0` keeps zacosh (for example `cmd /c "set ZACOSH_LOGIN_SHELL=0&& zacosh"`), and so does a shell that is missing | There is no login program; the terminal always starts zacosh |
 | Location of `useradd` and the like | `/usr/sbin` | `/usr/bin` | The tools are in one folder |

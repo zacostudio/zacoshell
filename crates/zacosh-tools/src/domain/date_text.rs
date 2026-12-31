@@ -4,7 +4,7 @@
 //! `2024-03-05`, `2024-03-05 14:30:00`, `2024-03-05T14:30:00Z`, `14:30`, `@1700000000`,
 //! `now`, `today`, `yesterday`, `tomorrow`, `3 days ago`, `+2 hours`, `next week`, `last month`.
 
-use zacosh_kernel::domain::calendar::{DateTime, Zone, days_from_civil};
+use zacosh_kernel::domain::calendar::{DateTime, Zone, days_from_civil, is_leap};
 
 /// 읽은 시각: 유닉스 시간의 초와 나노초.
 pub type Moment = (i64, u32);
@@ -19,10 +19,30 @@ struct Fields {
     nanos: u32,
     /// 날짜나 시각에 붙은 시간대(UTC와의 차이, 초). 없으면 현지 시각이다.
     offset: Option<i64>,
+    /// 그 시간대를 현지의 약어로 적었으면(`EST`) 그것이 일광 절약 시간인가. 적은 시각이 그때 그 약어를
+    /// 쓰지 않으면 GNU처럼 받지 않는다.
+    local_named: Option<bool>,
     extra_seconds: i64,
-    /// 상대 표현이 옮기는 달 수와 날 수 (`tomorrow`, `2 months ago`, `next friday`).
+    /// 상대 표현이 옮기는 달 수와 날 수 (`tomorrow`, `2 months ago`).
     shift_months: i64,
     shift_days: i64,
+}
+
+/// 어느 시각의 현지 시간: UTC와의 차이(초), 일광 절약 시간인가, 약어.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Place {
+    pub offset: i32,
+    pub daylight: bool,
+    pub name: String,
+}
+
+/// 글에 무엇이 적혀 있었는가.
+#[derive(Default)]
+struct Seen {
+    dated: bool,
+    timed: bool,
+    /// 요일을 적었으면 (요일, 몇 번째).
+    weekday: Option<(i64, i64)>,
 }
 
 fn digits(text: &str) -> bool {
@@ -112,7 +132,7 @@ fn parse_time(text: &str) -> Option<(i64, i64, i64, u32, Option<i64>)> {
         minute.parse().ok()?,
         second.parse().ok()?,
     );
-    (hour < 24 && minute < 60 && second < 62).then_some((hour, minute, second, nanos, zone))
+    (hour < 24 && minute < 60 && second < 60).then_some((hour, minute, second, nanos, zone))
 }
 
 /// 단위 이름을 (달 수, 초 수)로 바꾼다.
@@ -208,51 +228,158 @@ fn parse_meridian(word: &str) -> Option<(i64, i64, i64)> {
     Some((hour % 12 + if afternoon { 12 } else { 0 }, minute, second))
 }
 
-/// 현지 시각의 년월일 시분초를 유닉스 시간으로 바꾼다. `offset_at`은 그 시각의 현지 시간대다.
-fn local_to_epoch(local_seconds: i64, offset_at: &dyn Fn(i64) -> i32) -> i64 {
-    let guess = local_seconds - i64::from(offset_at(local_seconds));
-    local_seconds - i64::from(offset_at(guess))
+/// 현지 시각(그곳의 시계로 읽은 값을 UTC인 것처럼 센 초)을 유닉스 시간으로 바꾼다. 시계에 꼭 한 번
+/// 있는 시각이 아닐 때 고르는 방식은 glibc `mktime`과 같다: `hint`(앞서 찾은 시간대의 차이)로 먼저
+/// 짐작하고, 없는 시각이면 두 후보 가운데 일광 절약 시간 쪽을, 둘이 같으면 먼저 짐작한 쪽을 고른다.
+/// 돌려주는 값의 둘째는 그 시각이 시계에 있는가다.
+fn to_epoch(local: i64, hint: i64, place_at: &dyn Fn(i64) -> Place) -> Option<(i64, bool)> {
+    let mut t = local.checked_sub(hint)?;
+    let (mut t1, mut t2, mut daylight2) = (t, t, false);
+    for _ in 0..6 {
+        let place = place_at(t);
+        let next = local.checked_sub(i64::from(place.offset))?;
+        if next == t {
+            return Some((t, true));
+        }
+        if t == t1 && t != t2 && daylight2 <= place.daylight {
+            return Some((t, false));
+        }
+        (t1, t2, t, daylight2) = (t2, t, next, place.daylight);
+    }
+    None
 }
 
-/// 현지 시각으로 적은 것이 그곳의 시계에 없는 시각이면(일광 절약 시간이 시작할 때 건너뛰는 한 시간)
-/// `None`이다. GNU `date`가 "invalid date"라고 하는 경우다.
+fn month_length(year: i64, month: i64) -> i64 {
+    match month {
+        2 if is_leap(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// 읽은 것을 GNU `date`와 같은 순서로 셈한다: 적힌 날짜와 시각 → 요일 → 상대 달·날 → 상대 시·분·초.
 ///
-/// GNU처럼 적힌 날짜와 시각만 그렇게 따진다. 상대 표현(`tomorrow`)으로 옮겨 간 곳이 없는 시각이면
-/// 거절하지 않고 시계가 가리키는 시각으로 읽는다.
-fn finish(fields: Fields, offset_at: &dyn Fn(i64) -> i32) -> Option<Moment> {
-    let local_at = |shift_months: i64, shift_days: i64| {
-        // 달이 넘치면 해로 올린다.
-        let months = fields.year * 12 + (fields.month - 1) + shift_months;
-        let (year, month) = (months.div_euclid(12), months.rem_euclid(12) + 1);
-        let days = days_from_civil(year, month as u32, 1) + (fields.day - 1) + shift_days;
-        days * 86_400 + fields.hour * 3600 + fields.minute * 60 + fields.second
+/// 적힌 날짜와 시각이 없는 날(`2024-02-30`)이거나 그곳의 시계에 없는 시각(일광 절약 시간이 시작할 때
+/// 건너뛰는 한 시간)이면 `None`이다. 상대 표현으로 옮겨 간 곳이 그런 시각이면 거절하지 않는다.
+fn finish(
+    fields: &Fields,
+    seen: &Seen,
+    now: Moment,
+    place_at: &dyn Fn(i64) -> Place,
+) -> Option<Moment> {
+    // C의 `struct tm`에 들어가는 해까지만 받는다.
+    let year_fits = |year: i64| i32::try_from(year.checked_sub(1900)?).ok().map(|_| year);
+    let fixed = fields.offset;
+    let offset_of = |epoch: i64| fixed.unwrap_or_else(|| i64::from(place_at(epoch).offset));
+    let convert = |local: i64, hint: i64| match fixed {
+        Some(offset) => Some((local.checked_sub(offset)?, true)),
+        None => to_epoch(local, hint, place_at),
     };
-    let written = local_at(0, 0);
-    if fields.offset.is_none() {
-        // 그 시각을 다시 현지 시각으로 읽어 같아야 있는 시각이다.
-        let epoch = local_to_epoch(written, offset_at);
-        if epoch + i64::from(offset_at(epoch)) != written {
+    let broken = |epoch: i64| {
+        Some(DateTime::new(
+            epoch,
+            Zone {
+                offset_seconds: i32::try_from(offset_of(epoch)).ok()?,
+                name: String::new(),
+            },
+        ))
+    };
+    let clock = fields.hour * 3600 + fields.minute * 60 + fields.second;
+    let absolute = seen.dated || seen.timed || seen.weekday.is_some();
+    let here = place_at(now.0);
+    let mut start = if !absolute && fixed.is_none() {
+        // 날짜도 시각도 적지 않았다: 지금이다 (시계가 겹치는 한 시간 안에서도 지금 쪽이다).
+        now.0
+    } else {
+        year_fits(fields.year)?;
+        if !(1..=12).contains(&fields.month)
+            || !(1..=month_length(fields.year, fields.month)).contains(&fields.day)
+        {
             return None;
         }
-    }
-    let local = local_at(fields.shift_months, fields.shift_days);
-    let epoch = match fields.offset {
-        Some(offset) => local - offset,
-        None => {
-            let epoch = local_to_epoch(local, offset_at);
-            if epoch + i64::from(offset_at(epoch)) == local {
-                epoch
-            } else {
-                // 옮겨 간 곳이 없는 시각이다. GNU처럼 건너뛴 만큼 뒤로 민다: 바뀌기 전의 차이로 읽는다.
-                local - i64::from(offset_at(local - 86_400))
+        let days = days_from_civil(fields.year, fields.month as u32, fields.day as u32);
+        let (epoch, exact) = convert(days.checked_mul(86_400)?.checked_add(clock)?, 0)?;
+        if !exact {
+            return None;
+        }
+        if let Some(daylight) = fields.local_named {
+            let place = place_at(epoch);
+            if Some(i64::from(place.offset)) != fixed || place.daylight != daylight {
+                return None;
             }
         }
+        epoch
     };
-    Some((epoch + fields.extra_seconds, fields.nanos))
+    if let Some((wanted, ordinal)) = seen.weekday
+        && !seen.dated
+    {
+        // 그날의 요일에서 가장 가까운 다음 그 요일로 간다.
+        let tm = broken(start)?;
+        let days = days_from_civil(tm.year, tm.month, tm.day);
+        let current = i64::from(tm.weekday);
+        let skip = i64::from(ordinal > 0 && current != wanted);
+        let days = days + (wanted - current).rem_euclid(7) + 7 * (ordinal - skip);
+        let local = days
+            .checked_mul(86_400)?
+            .checked_add(i64::from(tm.hour * 3600 + tm.minute * 60 + tm.second))?;
+        start = convert(local, offset_of(start))?.0;
+    }
+    if fields.shift_months != 0 || fields.shift_days != 0 {
+        let tm = broken(start)?;
+        // GNU처럼 `int`를 넘는 양은 받지 않는다.
+        i32::try_from(fields.shift_months).ok()?;
+        i32::try_from(i64::from(tm.day).checked_add(fields.shift_days)?).ok()?;
+        // 달이 넘치면 해로 올린다.
+        let months = tm.year * 12 + i64::from(tm.month) - 1 + fields.shift_months;
+        let year = year_fits(months.div_euclid(12))?;
+        let days = days_from_civil(year, months.rem_euclid(12) as u32 + 1, 1) + i64::from(tm.day)
+            - 1
+            + fields.shift_days;
+        let local = days.checked_mul(86_400)?.checked_add(clock)?;
+        start = convert(local, offset_of(start))?.0;
+        if !absolute && fixed.is_none() && place_at(start).daylight != here.daylight {
+            // 지금에서 센 것이다: GNU는 지금과 같은 쪽(일광 절약 시간이거나 아니거나)의 시계로 읽으려
+            // 하고, 가까운 때에 그런 시계가 있으면 그 차이로 센다. 그래서 여름과 겨울을 넘으면 한 시간
+            // 어긋난다 (`date -d '6 months'`).
+            const STRIDE: i64 = 601_200;
+            let near = (1..=447).find_map(|step| {
+                [-1, 1].into_iter().find_map(|side| {
+                    let place = place_at(start.checked_add(side * step * STRIDE)?);
+                    (place.daylight == here.daylight).then_some(place.offset)
+                })
+            });
+            if let Some(offset) = near {
+                start = local.checked_sub(i64::from(offset))?;
+            }
+        }
+    }
+    let epoch = start.checked_add(fields.extra_seconds)?;
+    // 해가 `struct tm`을 넘는 시각은 없다.
+    (epoch.abs() < 67_768_036_191_676_800).then_some((epoch, fields.nanos))
+}
+
+/// 현지 약어의 표: 지금의 것과, 앞으로 아홉 달 안에 일광 절약 시간 여부가 달라졌을 때의 것 (GNU와 같다).
+fn local_names(now: i64, place_at: &dyn Fn(i64) -> Place) -> Vec<Place> {
+    let here = place_at(now);
+    let other = (1..=3)
+        .map(|quarter| place_at(now.saturating_add(quarter * 90 * 86_400)))
+        .find(|place| place.daylight != here.daylight)
+        .filter(|place| !place.name.eq_ignore_ascii_case(&here.name));
+    std::iter::once(here).chain(other).collect()
 }
 
 /// `text`를 읽는다. `now`는 지금, `offset_at`은 어느 유닉스 시간에서의 현지 시간대(초)다.
 pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<Moment> {
+    parse_in(text, now, &|epoch| Place {
+        offset: offset_at(epoch),
+        ..Place::default()
+    })
+}
+
+/// [`parse`]와 같되, 현지 시간의 일광 절약 시간 여부와 약어까지 안다. 그래야 시계가 바뀌는 곳에서
+/// GNU `date`와 같은 쪽을 고르고, 현지 약어(`EST`)를 적은 시각을 가려 받는다.
+pub fn parse_in(text: &str, now: Moment, place_at: &dyn Fn(i64) -> Place) -> Option<Moment> {
     let text = text.trim();
     if let Some(epoch) = text.strip_prefix('@') {
         let (seconds, fraction) = epoch.split_once('.').unwrap_or((epoch, ""));
@@ -265,7 +392,7 @@ pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<
     let today = DateTime::new(
         now.0,
         Zone {
-            offset_seconds: offset_at(now.0),
+            offset_seconds: place_at(now.0).offset,
             name: String::new(),
         },
     );
@@ -278,6 +405,7 @@ pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<
         second: i64::from(today.second),
         nanos: now.1,
         offset: None,
+        local_named: None,
         extra_seconds: 0,
         shift_months: 0,
         shift_days: 0,
@@ -447,9 +575,24 @@ pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<
             "last" => -1,
             _ => match word.parse() {
                 Ok(count) => count,
-                // 시각 뒤에 따로 적은 시간대.
+                // 시각 뒤에 따로 적은 시간대. 현지의 약어가 먼저다.
                 Err(_) => {
-                    fields.offset = Some(parse_zone(word)?);
+                    let local = local_names(now.0, place_at)
+                        .into_iter()
+                        .filter(|place| place.name.bytes().all(|b| b.is_ascii_alphabetic()))
+                        .find(|place| {
+                            !place.name.is_empty() && place.name.eq_ignore_ascii_case(word)
+                        });
+                    match local {
+                        Some(place) => {
+                            fields.offset = Some(i64::from(place.offset));
+                            fields.local_named = Some(place.daylight);
+                        }
+                        None => {
+                            fields.offset = Some(parse_zone(word)?);
+                            fields.local_named = None;
+                        }
+                    }
                     continue;
                 }
             },
@@ -477,26 +620,25 @@ pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<
             index += 1;
         }
         let count = if ago { -count } else { count };
-        fields.shift_months += months * count;
+        fields.shift_months = fields
+            .shift_months
+            .checked_add(months.checked_mul(count)?)?;
         if seconds % 86_400 == 0 {
-            fields.shift_days += seconds / 86_400 * count;
+            fields.shift_days = fields
+                .shift_days
+                .checked_add((seconds / 86_400).checked_mul(count)?)?;
         } else {
-            fields.extra_seconds += seconds * count;
+            fields.extra_seconds = fields
+                .extra_seconds
+                .checked_add(seconds.checked_mul(count)?)?;
         }
     }
-    if let Some((wanted, ordinal)) = day_wanted
-        && !dated
-    {
-        // 그 날짜의 요일에서 가장 가까운 다음 그 요일로 간다 (GNU와 같은 셈).
-        let months = fields.year * 12 + (fields.month - 1) + fields.shift_months;
-        let days = days_from_civil(months.div_euclid(12), (months.rem_euclid(12) + 1) as u32, 1)
-            + (fields.day - 1)
-            + fields.shift_days;
-        let current = (days + 4).rem_euclid(7);
-        let skip = i64::from(ordinal > 0 && current != wanted);
-        fields.shift_days += (wanted - current).rem_euclid(7) + 7 * (ordinal - skip);
-    }
-    finish(fields, offset_at)
+    let seen = Seen {
+        dated,
+        timed: time_given,
+        weekday: day_wanted,
+    };
+    finish(&fields, &seen, now, place_at)
 }
 
 /// `touch -t`의 꼴: `[[CC]YY]MMDDhhmm[.ss]`. 현지 시각이다.
@@ -540,7 +682,7 @@ pub fn parse_stamp(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> O
         return None;
     }
     finish(
-        Fields {
+        &Fields {
             year,
             month,
             day,
@@ -549,11 +691,21 @@ pub fn parse_stamp(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> O
             second,
             nanos: 0,
             offset: None,
+            local_named: None,
             extra_seconds: 0,
             shift_months: 0,
             shift_days: 0,
         },
-        offset_at,
+        &Seen {
+            dated: true,
+            timed: true,
+            weekday: None,
+        },
+        now,
+        &|epoch| Place {
+            offset: offset_at(epoch),
+            ..Place::default()
+        },
     )
 }
 
@@ -625,6 +777,95 @@ mod tests {
         assert_eq!(read("13pm"), None);
         assert_eq!(read("Foo 5"), None);
         assert_eq!(read("2024-01-31 1 month"), read("2024-03-02"));
+    }
+
+    /// 3월 둘째 일요일 02:00에 한 시간 앞으로, 11월 첫 일요일 02:00에 뒤로 가는 곳 (2026년: 3월 8일, 11월 1일).
+    fn eastern(epoch: i64) -> Place {
+        let (begins, ends) = (1_772_953_200, 1_793_512_800);
+        let daylight = (begins..ends).contains(&epoch);
+        Place {
+            offset: if daylight { -4 * 3600 } else { -5 * 3600 },
+            daylight,
+            name: if daylight { "EDT" } else { "EST" }.to_string(),
+        }
+    }
+
+    fn east(text: &str) -> Option<String> {
+        // 지금은 2026-01-15 12:00 EST다.
+        let (epoch, _) = parse_in(text, (1_768_496_400, 0), &eastern)?;
+        let place = eastern(epoch);
+        let zone = Zone {
+            offset_seconds: place.offset,
+            name: place.name,
+        };
+        Some(DateTime::new(epoch, zone).format("%F %T %Z"))
+    }
+
+    #[test]
+    fn times_at_a_change_of_the_clock_are_chosen_as_gnu_date_does() {
+        let is =
+            |text: &str, wanted: &str| assert_eq!(east(text).as_deref(), Some(wanted), "{text}");
+        // 없는 시각은 받지 않고, 겹치는 시각은 앞의 것이다.
+        assert_eq!(east("2026-03-08 02:30"), None);
+        is("2026-03-08 01:59:59", "2026-03-08 01:59:59 EST");
+        is("2026-03-08 03:00", "2026-03-08 03:00:00 EDT");
+        is("2026-11-01 01:30", "2026-11-01 01:30:00 EDT");
+        // 상대 표현으로 없는 시각에 닿으면 건너뛴 만큼 뒤로 간다. 어느 쪽에서 닿아도 같다.
+        is("2026-03-07 02:30 tomorrow", "2026-03-08 03:30:00 EDT");
+        is("2026-03-09 02:30 yesterday", "2026-03-08 03:30:00 EDT");
+        is("2026-04-08 02:30 1 month ago", "2026-03-08 03:30:00 EDT");
+        assert_eq!(east("2026-03-08 02:30 tomorrow"), None);
+        // 겹치는 시각에 닿으면 떠난 곳의 시계를 따른다.
+        is("2026-11-02 01:30 yesterday", "2026-11-01 01:30:00 EST");
+        is("2026-10-31 01:30 tomorrow", "2026-11-01 01:30:00 EDT");
+        // 현지의 약어를 적으면 그때 그 약어를 쓰는 시각이어야 한다.
+        assert_eq!(east("2026-03-08 02:30 EST"), None);
+        assert_eq!(east("2026-07-01 12:00 est"), None);
+        is("2026-07-01 12:00 EDT", "2026-07-01 12:00:00 EDT");
+        is("2026-11-01 01:30 EST", "2026-11-01 01:30:00 EST");
+        is("2026-03-07 12:00 EST 6 months", "2026-09-07 13:00:00 EDT");
+        is("2026-01-07 12:00 PST", "2026-01-07 15:00:00 EST");
+        // 날짜도 시각도 없이 지금에서 세면 지금의 시계로 읽는다 (여름으로 넘어가면 한 시간 늦다).
+        is("now", "2026-01-15 12:00:00 EST");
+        is("6 months", "2026-07-15 13:00:00 EDT");
+        is("12:00 6 months", "2026-07-15 12:00:00 EDT");
+        is("1 month", "2026-02-15 12:00:00 EST");
+    }
+
+    #[test]
+    fn weekdays_come_before_relative_days() {
+        // 지금은 화요일 2024-03-05다.
+        assert_eq!(read("friday tomorrow"), read("2024-03-09"));
+        assert_eq!(read("friday 1 month"), read("2024-04-08"));
+        assert_eq!(read("next friday 2 days ago"), read("2024-03-06"));
+        assert_eq!(read("friday 3 hours"), read("2024-03-08 03:00"));
+    }
+
+    #[test]
+    fn days_that_do_not_exist_and_amounts_too_large_are_rejected() {
+        for text in [
+            "2024-02-30",
+            "2023-02-29",
+            "2024-04-31",
+            "Feb 30 2024",
+            "20240230",
+            "2024-01-01 23:59:60",
+            "2024-01-01 24:00",
+            "99999999999-01-01",
+            "2024-01-01 2147483647 days",
+            "2024-01-01 99999999999 days",
+            "2024-01-01 9223372036854775807 days",
+            "2024-01-01 2147483647 years",
+            "2024-01-01 9999999999 months",
+            "2024-01-01 9223372036854775807 seconds",
+            "9223372036854775807 weeks",
+        ] {
+            assert_eq!(read(text), None, "{text}");
+        }
+        assert!(read("2024-02-29").is_some());
+        assert!(read("2024-01-01 100000000 days").is_some());
+        assert!(read("2024-01-01 100000 years").is_some());
+        assert_eq!(read("2024-12-31 1 month"), read("2025-01-31"));
     }
 
     #[test]

@@ -14,12 +14,18 @@ struct Kind {
     name: String,
 }
 
-/// `M달.주.요일/시각`.
+/// 바뀌는 날: `M달.주.요일`, `J날`(1~365, 2월 29일은 세지 않는다), `날`(0~365, 2월 29일도 센다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Day {
+    Week { month: u32, week: u32, weekday: u32 },
+    Julian(u32),
+    Counted(u32),
+}
+
+/// 바뀌는 날과 그날의 시각(`/시각`, 초).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Turn {
-    month: u32,
-    week: u32,
-    weekday: u32,
+    day: Day,
     seconds: i64,
 }
 
@@ -169,26 +175,34 @@ impl ZoneFile {
 
     /// 그 시각(UTC 초)의 시간대.
     pub fn zone_at(&self, epoch: i64) -> Zone {
-        let zone = |kind: &Kind| Zone {
+        let kind = self.kind_at(epoch);
+        Zone {
             offset_seconds: kind.offset,
             name: kind.name.clone(),
-        };
+        }
+    }
+
+    /// 그 시각(UTC 초)이 일광 절약 시간인가.
+    pub fn daylight_at(&self, epoch: i64) -> bool {
+        self.kind_at(epoch).daylight
+    }
+
+    fn kind_at(&self, epoch: i64) -> &Kind {
         let after = self.transitions.partition_point(|(at, _)| *at <= epoch);
         // 마지막으로 바뀐 때보다 뒤다: 끝의 글이 있으면 그 규칙을 쓴다.
         if after == self.transitions.len()
             && let Some(rule) = &self.rule
         {
-            return zone(rule.at(epoch));
+            return rule.at(epoch);
         }
         match after {
             // 처음 바뀐 때보다 앞이다: 첫 표준 시간(없으면 첫 종류)이다.
-            0 => zone(
-                self.kinds
-                    .iter()
-                    .find(|kind| !kind.daylight)
-                    .unwrap_or(&self.kinds[0]),
-            ),
-            after => zone(&self.kinds[self.transitions[after - 1].1]),
+            0 => self
+                .kinds
+                .iter()
+                .find(|kind| !kind.daylight)
+                .unwrap_or(&self.kinds[0]),
+            after => &self.kinds[self.transitions[after - 1].1],
         }
     }
 }
@@ -216,24 +230,38 @@ impl Rule {
 impl Turn {
     /// 그 해에 이 때가 오는 시각을, 그곳의 시계로 읽은 값을 UTC인 것처럼 센 초.
     fn moment(&self, year: i64) -> i64 {
-        let first = days_from_civil(year, self.month, 1);
-        // 1970-01-01은 목요일(4)이다.
-        let weekday = (first + 4).rem_euclid(7);
-        let mut day =
-            1 + (i64::from(self.weekday) - weekday).rem_euclid(7) + 7 * (i64::from(self.week) - 1);
-        let length = match self.month {
-            2 if is_leap(year) => 29,
-            2 => 28,
-            4 | 6 | 9 | 11 => 30,
-            _ => 31,
+        let days = match self.day {
+            Day::Week {
+                month,
+                week,
+                weekday,
+            } => {
+                let first = days_from_civil(year, month, 1);
+                // 1970-01-01은 목요일(4)이다.
+                let first_weekday = (first + 4).rem_euclid(7);
+                let mut day = 1
+                    + (i64::from(weekday) - first_weekday).rem_euclid(7)
+                    + 7 * (i64::from(week) - 1);
+                let length = match month {
+                    2 if is_leap(year) => 29,
+                    2 => 28,
+                    4 | 6 | 9 | 11 => 30,
+                    _ => 31,
+                };
+                while day > length {
+                    day -= 7;
+                }
+                first + day - 1
+            }
+            // 60번째 날은 늘 3월 1일이다.
+            Day::Julian(day) => {
+                days_from_civil(year, 1, 1) + i64::from(day) - 1
+                    + i64::from(is_leap(year) && day >= 60)
+            }
+            Day::Counted(day) => days_from_civil(year, 1, 1) + i64::from(day),
         };
-        while day > length {
-            day -= 7;
-        }
         // 아주 먼 해에서도 넘치지 않게 한다.
-        (first + day - 1)
-            .saturating_mul(86400)
-            .saturating_add(self.seconds)
+        days.saturating_mul(86400).saturating_add(self.seconds)
     }
 }
 
@@ -249,7 +277,8 @@ fn year_of(epoch: i64) -> i64 {
     year_of_era + era * 400 + i64::from(day_of_year >= 306)
 }
 
-/// `CET-1CEST,M3.5.0,M10.5.0/3` 같은 글을 읽는다. `J날`과 `날` 꼴의 때는 읽지 않는다 (`None`).
+/// `CET-1CEST,M3.5.0,M10.5.0/3` 같은 글을 읽는다. 일광 절약 시간의 이름만 있고 때가 없으면 glibc처럼
+/// 미국의 규칙(`M3.2.0,M11.1.0`)을 쓴다.
 fn rule(text: &str) -> Option<Rule> {
     let (name, rest) = label(text)?;
     let (offset, rest) = clock(rest)?;
@@ -275,11 +304,16 @@ fn rule(text: &str) -> Option<Rule> {
         daylight: true,
         name,
     };
-    let mut parts = rest.strip_prefix(',')?.split(',');
-    let (start, end) = (turn(parts.next()?)?, turn(parts.next()?)?);
-    if parts.next().is_some() {
-        return None;
-    }
+    let (start, end) = if rest.is_empty() {
+        (turn("M3.2.0")?, turn("M11.1.0")?)
+    } else {
+        let mut parts = rest.strip_prefix(',')?.split(',');
+        let turns = (turn(parts.next()?)?, turn(parts.next()?)?);
+        if parts.next().is_some() {
+            return None;
+        }
+        turns
+    };
     Some(Rule {
         standard,
         daylight: Some((daylight, start, end)),
@@ -324,15 +358,33 @@ fn turn(text: &str) -> Option<Turn> {
         Some((date, time)) => (date, Some(time)),
         None => (text, None),
     };
-    let mut numbers = date.strip_prefix('M')?.split('.');
-    let mut number = |range: std::ops::RangeInclusive<u32>| {
-        numbers
-            .next()?
-            .parse::<u32>()
-            .ok()
-            .filter(|n| range.contains(n))
+    let day = if let Some(weeks) = date.strip_prefix('M') {
+        let mut numbers = weeks.split('.');
+        let mut number = |range: std::ops::RangeInclusive<u32>| {
+            numbers
+                .next()?
+                .parse::<u32>()
+                .ok()
+                .filter(|n| range.contains(n))
+        };
+        let day = Day::Week {
+            month: number(1..=12)?,
+            week: number(1..=5)?,
+            weekday: number(0..=6)?,
+        };
+        if numbers.next().is_some() {
+            return None;
+        }
+        day
+    } else if let Some(day) = date.strip_prefix('J') {
+        Day::Julian(day.parse().ok().filter(|day| (1..=365).contains(day))?)
+    } else {
+        // 부호나 빈 글을 수로 읽지 않는다.
+        if date.is_empty() || !date.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Day::Counted(date.parse().ok().filter(|day| (0..=365).contains(day))?)
     };
-    let (month, week, weekday) = (number(1..=12)?, number(1..=5)?, number(0..=6)?);
     let seconds = match time {
         Some(time) => match clock(time)? {
             (seconds, "") => seconds,
@@ -340,12 +392,7 @@ fn turn(text: &str) -> Option<Turn> {
         },
         None => 7200,
     };
-    Some(Turn {
-        month,
-        week,
-        weekday,
-        seconds,
-    })
+    Some(Turn { day, seconds })
 }
 
 #[cfg(test)]
@@ -459,9 +506,29 @@ mod tests {
         let newfoundland = rule("NST3:30NDT,M3.2.0,M11.1.0").unwrap();
         assert_eq!(newfoundland.standard.offset, -12600);
         assert_eq!(newfoundland.daylight.unwrap().0.offset, -9000);
-        assert_eq!(rule("EST5EDT,J60,J300"), None);
-        // 규칙 없는 일광 절약 시간, 터무니없이 큰 수.
-        assert_eq!(rule("EST5EDT"), None);
+        // `J날`은 2월 29일을 세지 않고, `날`은 0부터 세며 2월 29일도 센다.
+        let at = |text: &str, year: i64, month: u32, day: u32, hour: i64| {
+            let zone = ZoneFile::from_posix(text).unwrap();
+            // 표준 시간이 UTC보다 다섯 시간 앞선 곳의 시계로 읽은 시각이다.
+            let epoch = days_from_civil(year, month, day) * 86400 + hour * 3600 - 5 * 3600;
+            zone.daylight_at(epoch)
+        };
+        let julian = "AAA-5BBB,J60,J300";
+        assert!(!at(julian, 2024, 3, 1, 1) && at(julian, 2024, 3, 1, 3));
+        assert!(!at(julian, 2023, 3, 1, 1) && at(julian, 2023, 3, 1, 3));
+        assert!(at(julian, 2026, 6, 1, 12) && !at(julian, 2026, 1, 15, 12));
+        let counted = "AAA-5BBB,59,299";
+        assert!(at(counted, 2024, 3, 1, 1) && !at(counted, 2024, 2, 29, 1));
+        assert!(!at(counted, 2023, 3, 1, 1) && at(counted, 2023, 3, 1, 3));
+        assert!(at("AAA-5BBB,J1/0,J365/18", 2026, 6, 1, 12));
+        assert_eq!(rule("EST5EDT,J0,J300"), None);
+        assert_eq!(rule("EST5EDT,J366,J300"), None);
+        assert_eq!(rule("EST5EDT,366,300"), None);
+        assert_eq!(rule("EST5EDT,+60,300"), None);
+        assert_eq!(rule("EST5EDT,M3.2.0.1,M11.1.0"), None);
+        // 때를 적지 않은 일광 절약 시간은 미국의 규칙이다.
+        assert_eq!(rule("EST5EDT"), rule("EST5EDT,M3.2.0,M11.1.0"));
+        // 터무니없이 큰 수.
         assert_eq!(rule("AAA9223372036854775807"), None);
         assert_eq!(rule("AAA1BBB,M3.2.0/9223372036854775807,M11.1.0"), None);
         let berlin = ZoneFile::from_posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();

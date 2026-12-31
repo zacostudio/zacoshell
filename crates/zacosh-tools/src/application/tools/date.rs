@@ -271,7 +271,26 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         (None, Some(zone)) => zone.clone(),
         (None, None) => clock.zone_at(epoch),
     };
-    let offset_at = |epoch: i64| zone_at(epoch).offset_seconds;
+    // 글로 적은 날짜를 읽을 때 쓰는 현지 시간. 시간대 파일이 없으면(Windows의 시간대) 일광 절약 시간인지는
+    // 반년 앞뒤보다 시계가 앞서 있는가로 안다.
+    let place_at = |epoch: i64| {
+        let zone = zone_at(epoch);
+        let daylight = match (&named, &fixed) {
+            (Some(file), _) => file.daylight_at(epoch),
+            (None, Some(_)) => false,
+            (None, None) => {
+                const HALF_YEAR: i64 = 182 * 86_400;
+                [-HALF_YEAR, HALF_YEAR].into_iter().any(|shift| {
+                    clock.zone_at(epoch.saturating_add(shift)).offset_seconds < zone.offset_seconds
+                })
+            }
+        };
+        date_text::Place {
+            offset: zone.offset_seconds,
+            daylight,
+            name: zone.name,
+        }
+    };
 
     let mut format: Option<String> = None;
     let mut choose = |context: &mut ToolContext<'_>, wanted: String| -> Option<ExitStatus> {
@@ -347,7 +366,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let mut status = ExitStatus::SUCCESS;
     let mut moments: Vec<(i64, u32)> = Vec::new();
     if let Some(wanted) = parsed.value("date") {
-        match date_text::parse(wanted, now, &offset_at) {
+        match date_text::parse_in(wanted, now, &place_at) {
             Some(moment) => moments.push(moment),
             None => {
                 context.error(format_args!("invalid date '{wanted}'"));
@@ -373,7 +392,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             }
         };
         for line in String::from_utf8_lossy(&bytes).lines() {
-            match date_text::parse(line, now, &offset_at) {
+            match date_text::parse_in(line, now, &place_at) {
                 Some(moment) => moments.push(moment),
                 None => {
                     context.error(format_args!("invalid date '{line}'"));

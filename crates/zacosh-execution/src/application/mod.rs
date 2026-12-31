@@ -7,6 +7,7 @@ pub mod executor;
 pub mod expansion;
 pub mod run_source;
 pub mod session;
+mod zone;
 
 pub use crate::domain::model::ShellState;
 pub use crate::domain::port::{

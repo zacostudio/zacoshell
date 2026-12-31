@@ -224,6 +224,39 @@ impl ZoneFile {
         }
     }
 
+    /// 현지 시각을 적을 시간대: `tz`(`TZ`의 값)가 있으면 그것이 말하는 곳, 없으면 이 컴퓨터가 있는 곳이다.
+    /// 시간대 자료에서 찾지 못하면 `None`이다: 부른 쪽이 Windows가 아는 시간대를 쓴다.
+    ///
+    /// `region`은 이 컴퓨터가 있는 곳의 이름(`Asia/Seoul`), `read`는 파일을 읽는 것, `listed`는 폴더에 그
+    /// 이름이 대소문자까지 같게 있는가다.
+    pub fn local(
+        tz: Option<&str>,
+        region: &dyn Fn() -> Option<String>,
+        read: &dyn Fn(&str) -> Option<Vec<u8>>,
+        listed: &dyn Fn(&str, &str) -> bool,
+    ) -> Option<Self> {
+        let Some(tz) = tz else {
+            // Linux 프로그램이 보는 `/etc/localtime`과 같은 것을 본다: 놓아 둔 파일이 있으면 그것, 없으면
+            // 시간대 자료에서 이 컴퓨터의 지역을 찾는다. 거기에는 옛 규칙과 제대로 된 약어가 있다.
+            return read("/etc/localtime")
+                .or_else(|| read(&format!("{ZONES}/{}", region()?)))
+                .and_then(|bytes| Self::parse(&bytes));
+        };
+        // Windows는 대소문자를 가리지 않고 열지만, Linux에서 `asia/seoul`은 없는 파일이다.
+        Self::from_variable(tz, &|path| {
+            let bytes = read(path)?;
+            let exact = path.strip_prefix(ZONES).is_none_or(|name| {
+                let mut folder = ZONES.to_string();
+                name.split('/').filter(|part| !part.is_empty()).all(|part| {
+                    let found = listed(&folder, part);
+                    folder = format!("{folder}/{part}");
+                    found
+                })
+            });
+            exact.then_some(bytes)
+        })
+    }
+
     /// `TZ` 변수의 값이 말하는 시간대를 glibc와 같은 차례로 찾는다: 비었으면 UTC, 다음은 시간대 자료의
     /// 파일(`Europe/Berlin`), 다음은 규칙을 적은 글(`CET-1CEST,M3.5.0,M10.5.0/3`)이다. 어느 것도 아니면
     /// UTC이고, 앞에 적힌 영문자가 약어로 남는다 (`Foo/Bar`는 `Foo`).

@@ -5,8 +5,9 @@ use std::time::SystemTime;
 use zacosh_kernel::domain::ExitStatus;
 
 use super::{BuiltinContext, BuiltinResult, FAILURE};
+use crate::application::zone;
 use crate::domain::model::is_variable_name;
-use crate::domain::service::calendar::{self, DateTime, Zone};
+use crate::domain::service::calendar::DateTime;
 use crate::domain::service::quoting;
 
 pub fn printf(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
@@ -43,17 +44,16 @@ pub fn printf(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
         return Ok(ExitStatus::SHELL_ERROR);
     }
     let format: Vec<char> = format.chars().collect();
-    // `%(...)T`가 쓰는 것: 시간대(`TZ`가 아는 꼴이면 그것, 아니면 컴퓨터의 시간대)와 쉘이 시작한 시각.
-    let tz = context.state.get("TZ").and_then(calendar::zone_from_tz);
-    let clock = context.clock;
+    // `%(...)T`가 쓰는 것: 쉘이 시작한 시각과 지금.
     let seconds = |time: SystemTime| {
         time.duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs() as i64)
     };
     let started = seconds(context.state.start_time());
     let now = seconds(SystemTime::now());
+    let (state, files, clock) = (&*context.state, context.files, context.clock);
     let mut formatter = Formatter {
-        zone: &|epoch| tz.clone().unwrap_or_else(|| clock.zone_at(epoch)),
+        local_time: &|epoch| zone::local_time(state, files, clock, epoch),
         started,
         now,
         values,
@@ -74,13 +74,14 @@ pub fn printf(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
             break;
         }
     }
-    for message in &formatter.errors {
+    let Formatter { out, errors, .. } = formatter;
+    for message in errors {
         context.error("printf", message);
         status = FAILURE;
     }
     match variable {
         Some(name) => {
-            let text = String::from_utf8_lossy(&formatter.out).into_owned();
+            let text = String::from_utf8_lossy(&out).into_owned();
             if let Err(error) = context.state.set(name, text) {
                 context.message(error);
                 status = FAILURE;
@@ -89,7 +90,7 @@ pub fn printf(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
         None => {
             let written = context
                 .stdout
-                .write_all(&formatter.out)
+                .write_all(&out)
                 .and_then(|()| context.stdout.flush());
             if let Err(error) = written {
                 context.error("printf", format_args!("write error: {error}"));
@@ -113,8 +114,8 @@ struct Spec {
 }
 
 struct Formatter<'a> {
-    /// 어느 시각의 시간대.
-    zone: &'a dyn Fn(i64) -> Zone,
+    /// 유닉스 시간의 현지 시각.
+    local_time: &'a dyn Fn(i64) -> DateTime,
     /// 쉘이 시작한 시각과 지금 (유닉스 시간).
     started: i64,
     now: i64,
@@ -496,7 +497,7 @@ impl Formatter<'_> {
                     };
                     // 빈 형식은 `%X`다.
                     let layout = if layout.is_empty() { "%X" } else { &layout };
-                    let time = DateTime::new(epoch, (self.zone)(epoch));
+                    let time = (self.local_time)(epoch);
                     let mut text = time.format(layout);
                     if let Some(precision) = spec.precision {
                         text = text.chars().take(precision).collect();

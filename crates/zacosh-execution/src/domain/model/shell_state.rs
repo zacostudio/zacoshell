@@ -14,6 +14,7 @@ use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::account;
 use zacosh_kernel::domain::pack::{Packer, Unpacker};
 use zacosh_kernel::domain::vpath;
+use zacosh_kernel::domain::zonefile::ZoneFile;
 
 use crate::domain::model::jobs::{JobControl, JobTable};
 use crate::domain::model::traps::{SIGNAL_LIMIT, SignalBox, Traps};
@@ -98,6 +99,9 @@ pub struct CallFrame {
     pub sourced: bool,
 }
 
+/// 읽어 둔 시간대: 그때의 `TZ`와, 거기서 찾은 것.
+pub type CachedZone = (Option<String>, Arc<Option<ZoneFile>>);
+
 /// 인자로 쓴 프로세스 치환(`명령 <(…)`, `명령 >(…)`)이 만든 임시 파일.
 #[derive(Debug, Clone)]
 pub struct ProcessFile {
@@ -163,6 +167,8 @@ pub struct ShellState {
     pub job: Option<Arc<JobControl>>,
     /// 찾아 둔 명령의 자리: 이름마다 (찾을 때의 `PATH`·`PATHEXT`·디렉터리, 파일). 서브쉘도 함께 쓴다.
     pub command_cache: Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
+    /// 마지막으로 읽은 시간대. 찾은 것이 없으면 Windows의 시간대를 쓴다. 서브쉘도 함께 쓴다.
+    pub zone_cache: Arc<Mutex<Option<CachedZone>>>,
     /// 지금 줄을 Ctrl+C가 끊었다. 줄의 남은 명령을 버릴 때 `$?`를 130으로 남긴다.
     pub line_interrupted: bool,
     /// 쉘이 스스로 다루는 신호들을 신호를 받는 쪽에 알려 두었다. `trap`이 달라지면 다시 알린다.
@@ -294,6 +300,7 @@ impl ShellState {
             last_background: None,
             job: None,
             command_cache: Arc::default(),
+            zone_cache: Arc::default(),
             line_interrupted: false,
             guarded: false,
             foreground: None,
@@ -1036,6 +1043,7 @@ impl ShellState {
             last_background,
             job: _,
             command_cache: _,
+            zone_cache: _,
             line_interrupted: _,
             guarded: _,
             foreground: _,

@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use zacosh_kernel::domain::calendar::Zone;
-use zacosh_kernel::domain::zonefile::{ZONES, ZoneFile};
+use zacosh_kernel::domain::zonefile::ZoneFile;
 
 use crate::domain::port::{Clock, Files};
 
@@ -42,34 +42,20 @@ impl<'a> ZonedClock<'a> {
         Some(bytes)
     }
 
-    /// 사용자가 적은 이름의 시간대 파일. Windows는 대소문자를 가리지 않고 열지만, Linux에서 `asia/seoul`은
-    /// 없는 파일이다.
-    fn read_exact_name(&self, path: &str) -> Option<Vec<u8>> {
-        let bytes = self.read(path)?;
-        let exact = path.strip_prefix(ZONES).is_none_or(|name| {
-            let mut folder = ZONES.to_string();
-            name.split('/').filter(|part| !part.is_empty()).all(|part| {
-                let found = self
-                    .files
-                    .read_directory(&folder)
-                    .is_ok_and(|entries| entries.iter().any(|entry| entry.name == part));
-                folder = format!("{folder}/{part}");
-                found
-            })
-        });
-        exact.then_some(bytes)
-    }
-
     fn zone(&self) -> Option<&ZoneFile> {
         self.zone
-            .get_or_init(|| match &self.tz {
-                Some(tz) => ZoneFile::from_variable(tz, &|path| self.read_exact_name(path)),
-                // Linux 프로그램이 보는 `/etc/localtime`과 같은 것을 본다: 놓아 둔 파일이 있으면 그것, 없으면
-                // 시간대 자료에서 이 컴퓨터의 지역을 찾는다. 거기에는 옛 규칙과 제대로 된 약어가 있다.
-                None => self
-                    .read("/etc/localtime")
-                    .or_else(|| self.read(&format!("{ZONES}/{}", self.inner.region()?)))
-                    .and_then(|bytes| ZoneFile::parse(&bytes)),
+            .get_or_init(|| {
+                let listed = |folder: &str, name: &str| {
+                    self.files
+                        .read_directory(folder)
+                        .is_ok_and(|entries| entries.iter().any(|entry| entry.name == name))
+                };
+                ZoneFile::local(
+                    self.tz.as_deref(),
+                    &|| self.inner.region(),
+                    &|path| self.read(path),
+                    &listed,
+                )
             })
             .as_ref()
     }

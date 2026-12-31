@@ -2,7 +2,7 @@
 
 === 날짜와 시각
 --- script
-TZ=UTC0
+export TZ=UTC0
 printf '%(%Y-%m-%d %H:%M:%S %z %Z)T\n' 86400
 printf '%(%a %A %b %B %j %u %w %e %y %C)T\n' 86400
 printf '%(%D %F %T %R %I %p %s)T\n' 86400
@@ -19,7 +19,7 @@ Tue Nov 14 22:13:20 2023 | 11/14/23 | 22:13:20 | 10:13:20 PM
 
 === 폭, 정밀도, 인자
 --- script
-TZ=UTC0
+export TZ=UTC0
 printf '[%20(%F)T] [%-20(%F)T] [%.4(%F)T]\n' 0 0 0
 printf -v stamp '%(%F)T' 1000000000; echo "$stamp"
 printf '%(%F)T %s\n' 0 a 86400 b
@@ -47,6 +47,64 @@ TZ=IST-5:30 printf '%(%H:%M %z)T\n' 0
 19 EST -0500
 1970-01-01 09:00 KST +0900
 05:30 +0530
+--- exit
+0
+
+=== 일광 절약 시간 규칙
+--- script
+export TZ=CET-1CEST,M3.5.0,M10.5.0/3
+printf '%(%F %H:%M %Z %z)T\n' 1704067200 1720000000
+--- stdout
+2024-01-01 01:00 CET +0100
+2024-07-03 11:46 CEST +0200
+--- exit
+0
+
+=== TZ를 바꾸면 바로 따르고, 내보낸 것만 듣는다
+--- script
+show() { printf "$1 %(%H %Z)T\n" 0; }
+export TZ=KST-9; show export
+TZ=EST5; show assign
+TZ=UTC0 show prefix; show after
+f() { local TZ=IST-5; show local; }; f; show after
+(TZ=JST-9; show subshell); show after
+TZ=; show empty
+TZ=XYZ-3; export -n TZ
+[[ $(show x) != *XYZ ]] && echo "not exported"
+--- stdout
+export 09 KST
+assign 19 EST
+prefix 00 UTC
+after 19 EST
+local 05 IST
+after 19 EST
+subshell 09 JST
+after 19 EST
+empty 00 UTC
+not exported
+--- exit
+0
+
+=== 해가 너무 큰 시각은 0으로 본다
+--- script
+export TZ=UTC0
+printf '%(%F)T\n' 253402300800 99999999999999999
+--- stdout
+10000-01-01
+1970-01-01
+--- exit
+0
+
+=== 프롬프트의 시각도 TZ를 따른다
+--- script
+p='\D{%z %Z}'
+export TZ=KST-9; echo "${p@P}"
+TZ=EST5; echo "${p@P}"
+a='\A'; [[ ${a@P} == $(printf '%(%H:%M)T') ]] || [[ ${a@P} == $(printf '%(%H:%M)T') ]] && echo same
+--- stdout
++0900 KST
+-0500 EST
+same
 --- exit
 0
 

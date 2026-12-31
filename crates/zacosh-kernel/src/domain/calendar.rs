@@ -580,48 +580,6 @@ fn nanoseconds(nanos: u32, flag: Option<char>, width: Option<usize>) -> String {
     }
 }
 
-/// `TZ` 변수의 값을 읽는다. 아는 꼴은 `UTC`, `GMT`와 POSIX의 `이름±시[:분]`(`KST-9`, `EST5EDT`)이다.
-/// `Asia/Seoul` 같은 지역 이름은 시간대 자료가 있어야 하므로 알지 못한다 (`None`).
-/// 일광 절약 시간 규칙은 읽지 않는다.
-pub fn zone_from_tz(tz: &str) -> Option<Zone> {
-    let tz = tz.strip_prefix(':').unwrap_or(tz);
-    let (name, rest) = if let Some(rest) = tz.strip_prefix('<') {
-        let (name, rest) = rest.split_once('>')?;
-        (name, rest)
-    } else {
-        let end = tz
-            .find(|c: char| !c.is_ascii_alphabetic())
-            .unwrap_or(tz.len());
-        tz.split_at(end)
-    };
-    if name.len() < 3 {
-        return None;
-    }
-    // 차이는 표준시의 것만 읽는다. 뒤에 일광 절약 시간 이름이 올 수 있다.
-    let end = rest
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '+' | '-' | ':')))
-        .unwrap_or(rest.len());
-    let offset = &rest[..end];
-    if offset.is_empty() {
-        return matches!(name, "UTC" | "GMT" | "UCT").then(|| Zone {
-            offset_seconds: 0,
-            name: name.to_string(),
-        });
-    }
-    let (sign, body) = match offset.strip_prefix('-') {
-        Some(body) => (1, body),
-        None => (-1, offset.strip_prefix('+').unwrap_or(offset)),
-    };
-    let mut seconds = 0i32;
-    for (part, unit) in body.split(':').zip([3600, 60, 1]) {
-        seconds += part.parse::<i32>().ok()? * unit;
-    }
-    Some(Zone {
-        offset_seconds: sign * seconds,
-        name: name.to_string(),
-    })
-}
-
 /// Windows의 시간대 이름(`Korea Standard Time`)을 유닉스식 약어(`KST`)로 줄인다.
 /// 영어가 아닌 이름은 줄일 수 없으므로 glibc처럼 `+09` 꼴로 쓴다.
 pub fn zone_abbreviation(name: &str, offset_seconds: i32) -> String {
@@ -1103,19 +1061,6 @@ mod tests {
             "99-03-01|99|99|  99-03-01|%+Y"
         );
         assert_eq!(utc(327_403_382_400).format("%F"), "12345-01-01");
-    }
-
-    #[test]
-    fn tz_values() {
-        let zone = |tz| zone_from_tz(tz).map(|zone: Zone| (zone.offset_seconds, zone.name));
-        assert_eq!(zone("UTC"), Some((0, "UTC".to_string())));
-        assert_eq!(zone("UTC0"), Some((0, "UTC".to_string())));
-        assert_eq!(zone("KST-9"), Some((32_400, "KST".to_string())));
-        assert_eq!(zone("EST5EDT"), Some((-18_000, "EST".to_string())));
-        assert_eq!(zone("IST-5:30"), Some((19_800, "IST".to_string())));
-        assert_eq!(zone("<+03>-3"), Some((10_800, "+03".to_string())));
-        assert_eq!(zone("Asia/Seoul"), None);
-        assert_eq!(zone(""), None);
     }
 
     #[test]

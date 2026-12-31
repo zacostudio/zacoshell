@@ -19,9 +19,9 @@ use zacosh_syntax::domain::ast::{
 use crate::application::builtins;
 use crate::application::context::Host;
 use crate::application::executor;
+use crate::application::zone;
 use crate::domain::model::{ShellState, is_variable_name};
 use crate::domain::service::brace_expansion::{self, BraceAtom};
-use crate::domain::service::calendar::DateTime;
 use crate::domain::service::field_splitting::{self, DEFAULT_IFS, Item, field_text};
 use crate::domain::service::pathname_expansion::GlobOptions;
 use crate::domain::service::prompt::{self, PromptInfo};
@@ -712,7 +712,7 @@ impl Expander<'_> {
                 jobs,
                 history_number,
                 command_number,
-                time: DateTime::new(epoch, self.host.clock.zone_at(epoch)),
+                time: zone::local_time(self.state, self.host.files, self.host.clock, epoch),
             };
             prompt::decode(raw, &info)
         };

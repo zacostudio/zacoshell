@@ -385,6 +385,10 @@ pub trait Streams: Sync {
 pub trait Clock: Sync {
     /// 유닉스 시간 `epoch_seconds`에서의 현지 시간대. 알 수 없으면 UTC다.
     fn zone_at(&self, epoch_seconds: i64) -> Zone;
+    /// 이 컴퓨터가 있는 곳을 시간대 자료에서 부르는 이름 (`Asia/Seoul`).
+    fn region(&self) -> Option<String> {
+        None
+    }
 }
 
 /// 쉘 밖에서 온 신호. Windows에서는 콘솔 제어 이벤트(Ctrl+C 등)를 유닉스 신호 번호로 옮긴 것이다.

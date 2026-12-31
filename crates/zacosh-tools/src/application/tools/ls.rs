@@ -1363,6 +1363,8 @@ impl Printer<'_> {
 
     /// `st_mode`. `path`가 링크가 아닌 것이면 이름이나 첫머리로 실행 파일인지도 본다.
     fn mode(&self, context: &ToolContext<'_>, path: &str, name: &str, metadata: &Metadata) -> u32 {
+        // `-L`로 `/dev/fd/3`을 볼 때의 권한은 열려 있는 파일의 것이다.
+        let path = &*context.files.opened_name(path, metadata.kind != Kind::Link);
         let kind = match metadata.kind {
             Kind::Link => return 0o120_777,
             Kind::Character => {
@@ -1452,16 +1454,17 @@ impl Printer<'_> {
                     .metadata
                     .as_ref()
                     .is_none_or(|metadata| metadata.kind == Kind::Link);
+                let path = &*context.files.opened_name(&item.path, !link);
                 let facts = if link {
-                    world.link_facts(&item.path)
+                    world.link_facts(path)
                 } else {
-                    world.facts(&item.path)
+                    world.facts(path)
                 };
                 let (user, group) = match (device, facts) {
                     (Some(device), _) => (device.user, device.group),
                     (None, Some(facts)) => (facts.user, facts.group),
                     (None, None) => {
-                        let user = account::owner(mounts, &item.path);
+                        let user = account::owner(mounts, path);
                         (user, user)
                     }
                 };

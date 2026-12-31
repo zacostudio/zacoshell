@@ -265,6 +265,7 @@ impl Job<'_> {
         if metadata.kind == Kind::Link {
             return Ok(true);
         }
+        let path = context.files.opened_name(&path, top).into_owned();
         // 권한은 주인과 root만 바꾼다. 바뀌는 것이 없어도 Linux는 거절한다.
         let world = zacosh_kernel::domain::permission::world();
         // 장치의 권한은 적어 둘 곳이 없다.
@@ -400,7 +401,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         (None, Some(reference)) => match context.files.metadata(&context.resolve(reference)) {
             Ok(metadata) => Wanted::Exactly(
                 unix::seen(
-                    &context.resolve(reference),
+                    &context.files.opened_name(&context.resolve(reference), true),
                     &metadata,
                     reference,
                     &extensions,

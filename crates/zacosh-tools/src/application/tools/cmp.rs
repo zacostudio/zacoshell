@@ -170,7 +170,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let mut files = Vec::new();
     let mut sizes = Vec::new();
     for name in names {
-        if crate::domain::path::is_standard_input(name) {
+        if context.is_standard_input(name) {
             files.push(None);
             sizes.push(None);
             continue;

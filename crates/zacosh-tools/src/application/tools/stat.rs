@@ -537,7 +537,19 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let mut status = ExitStatus::SUCCESS;
     for name in &parsed.operands {
         context.check()?;
-        let path = context.resolve(name);
+        // `-`는 표준 입력이다. `-f`는 파일이 있는 곳을 물어서 이름이 있어야 한다.
+        if system && name == "-" {
+            context.error(format_args!(
+                "using '-' to denote standard input does not work in file system mode"
+            ));
+            status = FAILURE;
+            continue;
+        }
+        let (at, follow) = match name.as_str() {
+            "-" => ("/dev/stdin", true),
+            _ => (name.as_str(), follow),
+        };
+        let path = context.resolve(at);
         if system {
             match unix::room(context, name) {
                 Ok(room) => {
@@ -559,7 +571,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             }
             continue;
         }
-        let metadata = match unix::look(context, name, follow) {
+        let metadata = match unix::look(context, at, follow) {
             Ok(metadata) => metadata,
             Err(error) => {
                 context.error(format_args!("cannot statx '{name}': {}", describe(&error)));
@@ -567,6 +579,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 continue;
             }
         };
+        let path = context.files.opened_name(&path, follow).into_owned();
         let seen = unix::seen(&path, &metadata, name, &extensions);
         let owner = seen.user;
         let user = unix::user_name(context, owner);

@@ -7,11 +7,6 @@ pub fn is_separator(c: char) -> bool {
     c == '/' || c == '\\'
 }
 
-/// 표준 입력을 가리키는 이름인가: `-`, 그리고 Linux에서 그것을 가리키는 파일 이름들.
-pub fn is_standard_input(name: &str) -> bool {
-    matches!(name, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
-}
-
 /// 읽으면 끝없이 나오는 장치의 이름인가. Windows에는 없어 여는 쪽이 흉내 낸다.
 pub fn is_endless_device(path: &str) -> bool {
     zacosh_kernel::domain::devices::is_endless(path)

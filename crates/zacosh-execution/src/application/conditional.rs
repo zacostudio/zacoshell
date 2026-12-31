@@ -6,6 +6,7 @@
 //! - 유닉스 전용 속성 검사(`-b -p -S -g -u -k`)는 늘 거짓이다.
 //! - `-ef`는 두 경로를 절대 경로로 바꿔 대소문자 구분 없이 비교한다.
 
+use zacosh_kernel::domain::descriptor::{self, Opened};
 use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::pattern::Pattern;
 use zacosh_kernel::domain::permission::{self, Wish};
@@ -158,6 +159,36 @@ fn beyond(operand: &str, state: &ShellState) -> Option<String> {
     })
 }
 
+/// 쉘의 fd를 가리키는 이름(`/dev/stdin`, `/dev/fd/3`)이면 그 번호.
+pub(crate) fn descriptor_named(operand: &str, state: &ShellState) -> Option<u32> {
+    // 거의 모든 이름은 여기서 돌아간다.
+    if !operand.starts_with(['/', '.']) && !state.directory().starts_with("/dev") {
+        return None;
+    }
+    descriptor::number(&path::resolve(state.directory(), operand), true)
+}
+
+/// 쉘의 fd를 가리키는 이름이고 그 fd가 파일이나 장치면 그것의 이름.
+fn opened_name(operand: &str, state: &ShellState) -> Option<String> {
+    let stream = state
+        .descriptors
+        .get(descriptor_named(operand, state)?)?
+        .opened();
+    stream.name().map(str::to_string)
+}
+
+/// 이름이 없는 fd(파이프, 지운 파일, 열려 있지 않은 번호)를 파일로 본 검사.
+fn descriptor_test(op: &str, number: u32, state: &ShellState) -> bool {
+    let opened = state.descriptors.get(number).map(|stream| stream.opened());
+    match op {
+        "-e" | "-a" | "-r" | "-w" | "-O" | "-G" => opened.is_some(),
+        "-f" => matches!(opened, Some(Opened::Nameless(_))),
+        "-s" => matches!(opened, Some(Opened::Nameless(size)) if size > 0),
+        "-p" => matches!(opened, Some(Opened::Pipe(_))),
+        _ => false,
+    }
+}
+
 /// 끝에 `/`나 `/.`을 붙여 적은 이름은 디렉터리여야 하고, 링크면 가리키는 것이다.
 fn names_directory(operand: &str) -> bool {
     operand.ends_with(['/', '\\']) || operand.ends_with("/.")
@@ -165,8 +196,15 @@ fn names_directory(operand: &str) -> bool {
 
 /// 단항 검사. 모르는 연산자면 `None`.
 pub fn unary(op: &str, operand: &str, state: &ShellState, files: &dyn FileSystem) -> Option<bool> {
+    if let Some(number) = is_about_a_file(op)
+        .then(|| descriptor_named(operand, state))
+        .flatten()
+        && opened_name(operand, state).is_none()
+    {
+        return Some(descriptor_test(op, number, state));
+    }
     let there = is_about_a_file(op)
-        .then(|| beyond(operand, state))
+        .then(|| opened_name(operand, state).or_else(|| beyond(operand, state)))
         .flatten();
     let operand = there.as_deref().unwrap_or(operand);
     let info = || info(operand, state, files);
@@ -285,7 +323,10 @@ pub fn binary(
             }
         }
         "-nt" | "-ot" => {
-            let modified = |operand: &str| info(operand, state, files).map(|info| info.modified);
+            let modified = |operand: &str| {
+                let name = opened_name(operand, state);
+                info(name.as_deref().unwrap_or(operand), state, files).map(|info| info.modified)
+            };
             let (newer, older) = if op == "-nt" {
                 (modified(left), modified(right))
             } else {
@@ -300,6 +341,9 @@ pub fn binary(
         }
         "-ef" => {
             let resolve = |operand: &str| path::resolve(state.directory(), operand);
+            let (first, second) = (opened_name(left, state), opened_name(right, state));
+            let left = first.as_deref().unwrap_or(left);
+            let right = second.as_deref().unwrap_or(right);
             info(left, state, files).is_some()
                 && info(right, state, files).is_some()
                 && (resolve(left) == resolve(right)

@@ -203,7 +203,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         return Ok(context.usage_error(format_args!("extra operand '{extra}'")));
     }
     let input_name = parsed.operands.first().map_or("-", String::as_str);
-    let mut input = if crate::domain::path::is_standard_input(input_name) {
+    let mut input = if context.is_standard_input(input_name) {
         None
     } else {
         match text::open(context, input_name) {

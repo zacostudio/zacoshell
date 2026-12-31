@@ -116,7 +116,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
 
     let mut sides: Vec<Side<'_>> = Vec::new();
     for name in &parsed.operands[..2] {
-        let file = if crate::domain::path::is_standard_input(name) {
+        let file = if context.is_standard_input(name) {
             None
         } else {
             match text::open(context, name) {

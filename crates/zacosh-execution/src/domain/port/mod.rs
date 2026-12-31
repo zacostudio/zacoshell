@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::descriptor::Opened;
 
 use crate::domain::service::calendar::Zone;
 
@@ -57,6 +58,10 @@ pub trait Stream: Send + Sync {
     /// 콘솔에 이어져 있는가.
     fn is_terminal(&self) -> bool {
         false
+    }
+    /// 무엇이 열려 있는가. 메모리에만 있는 것은 파이프로 보인다.
+    fn opened(&self) -> Opened {
+        Opened::Pipe(0)
     }
     /// 디스크의 보통 파일이면 그 크기.
     fn file_size(&self) -> Option<u64> {
@@ -269,6 +274,8 @@ pub struct ToolCall<'a> {
     pub stdin_size: &'a dyn Fn() -> Option<u64>,
     /// 표준 출력이 가리키는 파일의 접근 시각과 수정 시각을 바꾼다 (`touch -`).
     pub touch_stdout: &'a dyn Fn(Option<SystemTime>, Option<SystemTime>) -> io::Result<()>,
+    /// 쉘이 열어 둔 fd들. 도구가 `/dev/fd/3` 같은 이름으로 찾는다.
+    pub descriptors: &'a [(u32, Descriptor)],
     /// 도구를 그만두게 할 신호가 왔는가.
     pub interrupted: &'a dyn Fn() -> bool,
     /// 도구가 다른 명령을 실행해 달라고 할 때 부른다 (`env`, `xargs`, `find -exec`).

@@ -221,7 +221,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         return Ok(context.usage_error(format_args!("extra operand '{extra}'")));
     }
     let name = parsed.operands.first().map_or("-", String::as_str);
-    let mut file = if crate::domain::path::is_standard_input(name) {
+    let mut file = if context.is_standard_input(name) {
         None
     } else {
         match text::open(context, name) {

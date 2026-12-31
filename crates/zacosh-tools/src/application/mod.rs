@@ -12,6 +12,7 @@ use zacosh_kernel::domain::io_text::describe;
 
 pub use context::{Standard, ToolContext};
 
+pub use crate::domain::port::NoDescriptors;
 /// 도구를 부르는 쪽이 채워 주는 포트들.
 pub use crate::domain::port::{CommandRequest, Commands, System, Unavailable};
 
@@ -151,7 +152,7 @@ pub fn run(
     );
     let mut stderr = context::Diagnostics::new(standard.stderr, interrupted);
     // `root`가 아니면 남의 파일을 고치지 못하게 막아 둔다.
-    let guarded = guard::Guarded::of(system.files, environment);
+    let guarded = guard::Guarded::of(system.files, environment, standard.descriptors);
     let clock = context::clock(system.clock, &guarded, environment);
     let mut context = ToolContext {
         tool,
@@ -165,6 +166,7 @@ pub fn run(
         stdout_terminal: standard.stdout_terminal,
         stdin_size: standard.stdin_size,
         touch_stdout: standard.touch_stdout,
+        descriptors: standard.descriptors,
         files: &guarded,
         all_files: system.files,
         clock: &clock,

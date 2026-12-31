@@ -181,6 +181,7 @@ impl Job {
                 return Ok(false);
             }
         };
+        let path = context.files.opened_name(&path, follow).into_owned();
         // GNU처럼 바꾸라고 한 것만 말한다: 주인을 적었으면 "ownership", 그룹만 적었으면 "group".
         let what = if self.wanted.0.is_some() {
             "ownership"
@@ -293,6 +294,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let wanted = match reference {
         Some(reference) => {
             let path = context.resolve(reference);
+            let path = context.files.opened_name(&path, true).into_owned();
             if let Err(error) = context.files.metadata(&path) {
                 context.error(format_args!(
                     "failed to get attributes of '{reference}': {}",

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::account;
+use zacosh_kernel::domain::descriptor::{self, Opened};
 use zacosh_kernel::domain::devices;
 use zacosh_kernel::domain::exit_status;
 use zacosh_kernel::domain::io_text::describe;
@@ -2516,20 +2517,21 @@ impl<'e> Executor<'e> {
         // `/dev`나 `/proc`으로 가는 링크를 거친 이름은 거기서의 이름으로 연다.
         let there = links::beyond(&path::resolve(self.state.directory(), target), true)
             .filter(|_| !target.is_empty());
-        let plain = there.unwrap_or(plain);
-        let device = devices::plain(&plain);
+        let mut plain = there.unwrap_or(plain);
         // `/dev/stdin`과 `/dev/fd/N`은 Linux에서처럼 `/proc/self/fd/N`의 다른 이름이다.
-        let descriptor = zacosh_kernel::domain::procfs::aliased(&device)
-            .strip_prefix("/proc/self/fd/")
-            .and_then(|number| number.parse::<u32>().ok());
-        if let Some(descriptor) = descriptor {
-            return self
-                .state
-                .descriptors
-                .get(descriptor)
-                .cloned()
-                .ok_or_else(|| RedirectFailure::Message(format!("{target}: Bad file descriptor")));
+        if let Some(number) = descriptor::number(&devices::plain(&plain), true) {
+            let Some(stream) = self.state.descriptors.get(number) else {
+                return Err(RedirectFailure::Message(format!(
+                    "{target}: No such file or directory"
+                )));
+            };
+            // 파일은 그 이름으로 새로 연다: 처음부터 읽고, `>`면 비운다. 파이프와 터미널은 열린 것을 함께 쓴다.
+            match stream.opened() {
+                Opened::File(name) => plain = name,
+                _ => return Ok(stream.clone()),
+            }
         }
+        let device = devices::plain(&plain);
         let failure = |reason: String| RedirectFailure::Message(format!("{target}: {reason}"));
         if target.is_empty() {
             return Err(failure("No such file or directory".to_string()));
@@ -3088,6 +3090,11 @@ impl<'e> Executor<'e> {
         let mut stdin = Reader::interruptible(input.clone(), &interrupted);
         let mut stdout = Writer::strict(output.clone());
         let mut stderr = Writer::new(descriptor(2));
+        let descriptors: Vec<(u32, Descriptor)> = state
+            .descriptors
+            .iter()
+            .map(|(fd, stream)| (fd, stream.clone()))
+            .collect();
         let (host, name, depth) = (self.host, self.name, self.depth);
         let status = self.host.tools.run(
             &arguments[0],
@@ -3102,6 +3109,7 @@ impl<'e> Executor<'e> {
                 stdout_terminal,
                 stdin_size: &stdin_size,
                 touch_stdout: &touch_stdout,
+                descriptors: &descriptors,
                 interrupted: &interrupted,
                 run: &|command| run_for_tool(state, host, name, depth, command),
             },

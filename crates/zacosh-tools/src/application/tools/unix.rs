@@ -123,6 +123,16 @@ pub(crate) fn seen(path: &str, metadata: &Metadata, name: &str, extensions: &[St
             mode: device.map_or(plain, |device| CHARACTER | device.mode),
         };
     }
+    // 이름 없는 파이프의 권한은 적혀 있는 곳이 없다.
+    if metadata.kind == Kind::Pipe
+        && zacosh_kernel::domain::descriptor::number(path, true).is_some()
+    {
+        return Seen {
+            user: account::ROOT,
+            group: account::ROOT,
+            mode: (plain & 0o170_000) | 0o600,
+        };
+    }
     // 링크를 따라가서 본 것이면 권한과 주인도 링크가 아니라 가리키는 것의 것이다.
     let facts = if metadata.kind == Kind::Link {
         permission::world().link_facts(path)

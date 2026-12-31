@@ -6,6 +6,7 @@ pub use exit_status::ExitStatus;
 pub mod account;
 pub mod calendar;
 pub mod coarse_clock;
+pub mod descriptor;
 pub mod devices;
 pub mod io_text;
 pub mod links;

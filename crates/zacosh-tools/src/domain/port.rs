@@ -2,11 +2,13 @@
 //!
 //! 경로는 모두 절대 경로다. 도구가 받은 이름을 `ToolContext::resolve`로 바꿔서 넘긴다.
 
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::time::{Duration, SystemTime};
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::calendar::Zone;
+use zacosh_kernel::domain::descriptor::Opened;
 use zacosh_kernel::domain::protected::Guard;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +112,34 @@ pub enum Create {
     New,
 }
 
+/// 도구가 받은 fd들. `/dev/stdin`, `/dev/fd/3` 같은 이름이 가리키는 것이다.
+pub trait Descriptors: Sync {
+    /// 열려 있는 번호들. 작은 것부터다.
+    fn numbers(&self) -> Vec<u32> {
+        Vec::new()
+    }
+    fn opened(&self, _number: u32) -> Option<Opened> {
+        None
+    }
+    /// 열려 있는 것을 그대로 이어 읽는다.
+    fn reader(&self, _number: u32) -> io::Result<Box<dyn Read>> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+    fn writer(&self, _number: u32) -> io::Result<Box<dyn Write>> {
+        Err(io::ErrorKind::NotFound.into())
+    }
+}
+
+/// 아무것도 열려 있지 않다.
+pub struct NoDescriptors;
+
+impl Descriptors for NoDescriptors {}
+
 pub trait Files: Sync {
+    /// `path`가 열려 있는 fd를 가리키는 이름이고 그 fd가 파일이나 장치면 그것의 경로, 아니면 `path` 그대로.
+    fn opened_name<'p>(&self, path: &'p str, _follow: bool) -> Cow<'p, str> {
+        path.into()
+    }
     /// 링크를 따라가서 본 정보.
     fn metadata(&self, path: &str) -> io::Result<Metadata>;
     /// 링크를 따라가지 않고 본 정보.

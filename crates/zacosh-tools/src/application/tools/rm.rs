@@ -412,6 +412,7 @@ mod tests {
                 stdout_terminal: false,
                 stdin_size: &|| None,
                 touch_stdout: &|_, _| Ok(()),
+                descriptors: &crate::domain::port::NoDescriptors,
                 interrupted: &|| false,
                 commands: &Unavailable,
             },

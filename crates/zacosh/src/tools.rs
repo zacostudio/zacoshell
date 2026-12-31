@@ -1,12 +1,14 @@
 //! 도구 컨텍스트를 쉘에 잇는다.
 
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::windows::io::AsHandle;
 
 use zacosh_execution::application::{ToolCall, ToolCommand, Tools};
 use zacosh_execution::domain::port::Descriptor;
 use zacosh_execution::infrastructure::win32_stream::Win32Stream;
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::descriptor::Opened;
+use zacosh_tools::domain::port::Descriptors;
 use zacosh_tools::infrastructure::SYSTEM;
 use zacosh_tools::interface::multicall::{self, CommandRequest, Commands, Invocation, Standard};
 
@@ -35,6 +37,7 @@ impl Tools for Bundled {
                     stdout_terminal: call.stdout_terminal,
                     stdin_size: call.stdin_size,
                     touch_stdout: call.touch_stdout,
+                    descriptors: &Held(call.descriptors),
                     interrupted: call.interrupted,
                     commands: &ShellCommands(call.run),
                 },
@@ -43,6 +46,58 @@ impl Tools for Bundled {
                 environment: call.environment,
             },
         )
+    }
+}
+
+/// 도구가 이름으로 찾는 fd들.
+struct Held<'a>(&'a [(u32, Descriptor)]);
+
+impl Held<'_> {
+    fn find(&self, number: u32) -> Option<&Descriptor> {
+        let (_, stream) = self.0.iter().find(|(held, _)| *held == number)?;
+        Some(stream)
+    }
+
+    fn shared(&self, number: u32) -> io::Result<Box<Shared>> {
+        let stream = self.find(number).ok_or(io::ErrorKind::NotFound)?;
+        Ok(Box::new(Shared(stream.clone())))
+    }
+}
+
+impl Descriptors for Held<'_> {
+    fn numbers(&self) -> Vec<u32> {
+        self.0.iter().map(|(number, _)| *number).collect()
+    }
+
+    fn opened(&self, number: u32) -> Option<Opened> {
+        self.find(number).map(|stream| stream.opened())
+    }
+
+    fn reader(&self, number: u32) -> io::Result<Box<dyn Read>> {
+        Ok(self.shared(number)?)
+    }
+
+    fn writer(&self, number: u32) -> io::Result<Box<dyn Write>> {
+        Ok(self.shared(number)?)
+    }
+}
+
+/// 쉘과 함께 쓰는 스트림.
+struct Shared(Descriptor);
+
+impl Read for Shared {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl Write for Shared {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -95,7 +150,6 @@ struct ProcessCommands;
 
 impl Commands for ProcessCommands {
     fn run(&self, request: CommandRequest<'_>) -> Option<ExitStatus> {
-        use std::io::{Read, Write};
         use std::process::{Command, Stdio};
         let mounts = zacosh_kernel::domain::vpath::mounts();
         // 쉘이 스스로 하는 명령(`true`, `pwd` 등)은 프로그램으로는 없다. 함께 놓인 쉘에게 시킨다.
@@ -248,6 +302,14 @@ pub fn run_named(
     };
     let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), io::stderr());
     let (stdin_terminal, stdout_terminal) = (stdin.is_terminal(), stdout.is_terminal());
+    let held: Vec<(u32, Descriptor)> = [
+        (0, standard_file(&stdin)),
+        (1, standard_file(&stdout)),
+        (2, standard_file(&stderr)),
+    ]
+    .into_iter()
+    .filter_map(|(number, stream)| Some((number, stream.ok()?)))
+    .collect();
     multicall::run(
         name,
         Invocation {
@@ -262,6 +324,7 @@ pub fn run_named(
                 touch_stdout: &|accessed, modified| {
                     standard_file(&io::stdout())?.set_times(accessed, modified)
                 },
+                descriptors: &Held(&held),
                 interrupted: &|| false,
                 commands: &ProcessCommands,
             },

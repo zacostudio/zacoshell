@@ -596,7 +596,7 @@ fn machine() {
     println!("stat: {} {} {} fields", fields[0] == own.to_string(), fields[1], fields.len());
     let status = read("/proc/self/status");
     println!("status: Pid {} Uid {} Threads {}", field(&status, "Pid:") == u64::from(own), field(&status, "Uid:"), field(&status, "Threads:") >= 1);
-    println!("self -> own: {}", std::fs::read_link("/proc/self").unwrap().to_str() == Some(format!("/proc/{own}").as_str()));
+    println!("self -> own: {}", std::fs::read_link("/proc/self").unwrap().to_str() == Some(own.to_string().as_str()));
     println!("exe: {:?}", std::fs::read_link("/proc/self/exe").unwrap().file_name().unwrap());
     println!("cwd: {}", std::fs::read_link(format!("/proc/{own}/cwd")).unwrap() == std::env::current_dir().unwrap());
     let names: Vec<String> = std::fs::read_dir("/proc").unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();

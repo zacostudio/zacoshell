@@ -1456,7 +1456,10 @@ impl Finder<'_> {
     /// 파일의 주인, 그룹, 권한: `ls -l`이 보여 주는 것과 같다.
     fn seen(&self, context: &ToolContext<'_>, entry: &Entry<'_>) -> super::unix::Seen {
         super::unix::seen(
-            &context.resolve(entry.path),
+            &context.files.opened_name(
+                &context.resolve(entry.path),
+                entry.metadata.kind != Kind::Link,
+            ),
             entry.metadata,
             entry.path,
             &self.extensions,

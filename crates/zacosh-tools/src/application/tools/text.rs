@@ -92,7 +92,7 @@ pub(crate) fn for_each_input(
 ) -> io::Result<ExitStatus> {
     let mut status = ExitStatus::SUCCESS;
     for name in names {
-        let mut file = if crate::domain::path::is_standard_input(name) {
+        let mut file = if context.is_standard_input(name) {
             None
         } else {
             match open(context, name) {
@@ -132,7 +132,7 @@ pub(crate) fn for_each_input(
 /// 입력 하나를 통째로 읽는다. `-`는 표준 입력이다.
 pub(crate) fn read_all(context: &mut ToolContext<'_>, name: &str) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    if crate::domain::path::is_standard_input(name) {
+    if context.is_standard_input(name) {
         context.stdin.read_to_end(&mut bytes)?;
     } else {
         open(context, name)?.read_to_end(&mut bytes)?;

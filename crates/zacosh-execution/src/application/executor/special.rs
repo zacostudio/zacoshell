@@ -5,13 +5,16 @@
 use std::mem;
 
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::descriptor::Opened;
 use zacosh_kernel::domain::vpath;
 
 use super::{Exec, Executor, FAILURE, Lookup, NOT_FOUND};
 use crate::application::builtins;
+use crate::application::conditional;
 use crate::application::context::{Interrupt, print_error, print_output};
 use crate::application::run_source::{self, Frame};
 use crate::domain::model::CallFrame;
+use crate::domain::port::read_to_end;
 use crate::domain::service::path;
 
 use crate::application::builtins::KEYWORDS;
@@ -101,7 +104,18 @@ impl Executor<'_> {
             self.report(line, format_args!("{file}: Permission denied"));
             return Ok(FAILURE);
         }
-        let Ok(bytes) = files.read(&found) else {
+        // `. /dev/stdin`은 쉘이 받은 입력을 읽는다.
+        let bytes = match conditional::descriptor_named(file, self.state) {
+            Some(number) => match self.state.descriptors.get(number) {
+                Some(stream) => match stream.opened() {
+                    Opened::File(name) => files.read(&name),
+                    _ => read_to_end(&**stream),
+                },
+                None => Err(std::io::ErrorKind::NotFound.into()),
+            },
+            None => files.read(&found),
+        };
+        let Ok(bytes) = bytes else {
             self.report(line, format_args!("{file}: No such file or directory"));
             return Ok(FAILURE);
         };

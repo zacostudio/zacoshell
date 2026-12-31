@@ -169,7 +169,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     };
     let mut status = ExitStatus::SUCCESS;
     for name in names {
-        let mut file = if crate::domain::path::is_standard_input(name) {
+        let mut file = if context.is_standard_input(name) {
             None
         } else {
             match text::open(context, name) {

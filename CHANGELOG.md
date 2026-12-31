@@ -35,6 +35,8 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - `df`, `stat -f` and `find -fstype`/`%F` show the same mounted file systems as Linux programs do (`ext4`, `proc`, `devtmpfs`, …) instead of `ntfs` everywhere. `df` gained `--output` and `--direct`, and `df -i` shows numbers.
 - Fixed: a path through a link to `/dev` or `/proc` (`ln -s /dev d; cat d/null`) was not found, both in the tools and in redirections and `[ … ]`.
 - Fixed: `cp /proc/version file` failed.
+- Fixed: the bundled tools can use `/dev/fd/3` and up (`sort /dev/fd/3 3< file`), and `/dev/stdin` and `/dev/fd/N` open the file from its start as on Linux. As there, `echo x > /dev/stdout` empties the file when the output is a file; `>&1` does not.
+- Fixed: `. /dev/stdin` and `cp /dev/stdin file` failed, and `[ -p /dev/stdin ]`, `[ -f /dev/stdin ]` and the like did not look at what the shell has open there.
 - Fixed: `$(< file)` gave nothing. It now gives the contents of the file, as in bash.
 - Fixed: in a pipeline, the next command sees the end of its input as soon as the last program writing to it closes its output, as in bash. `( exec >&-; long work ) | cat`, `server-start.sh | cat` and `bash -c 'exec > log; …' | cat` used to wait until the first command ended.
 - Fixed: `ls -n` aligns the numbers of owners to the right, and `find -ls` widens the columns of long names, as in GNU.

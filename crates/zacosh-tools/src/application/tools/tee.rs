@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::descriptor::{self, Opened};
 use zacosh_kernel::domain::io_text::describe;
 
 use crate::application::{FAILURE, Tool, ToolContext};
@@ -45,7 +46,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     // 표준 출력이나 표준 오류를 가리키는 이름(`/dev/stderr`)은 파일로 열지 않고 그 흐름에 쓴다.
     let mut files: Vec<(&str, Option<Box<dyn Write>>)> = Vec::new();
     for name in &parsed.operands {
-        if standard(name).is_some() {
+        if standard(context, name).is_some() {
             files.push((name, None));
             continue;
         }
@@ -73,7 +74,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         context.stdout.flush()?;
         let mut kept = Vec::with_capacity(files.len());
         for (name, mut file) in files {
-            let written = match (&mut file, standard(name)) {
+            let written = match (&mut file, standard(context, name)) {
                 (Some(file), _) => file.write_all(chunk),
                 (None, Some(2)) => context.stderr.write_all(chunk),
                 (None, _) => context
@@ -94,11 +95,13 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     Ok(status)
 }
 
-/// 이름이 표준 출력(1)이나 표준 오류(2)를 가리키면 그 번호.
-fn standard(name: &str) -> Option<u32> {
-    match name {
-        "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1" => Some(1),
-        "/dev/stderr" | "/dev/fd/2" | "/proc/self/fd/2" => Some(2),
-        _ => None,
-    }
+/// 이름이 표준 출력(1)이나 표준 오류(2)를 가리키면 그 번호. 파일이면 여느 파일처럼 이름으로 연다.
+fn standard(context: &ToolContext<'_>, name: &str) -> Option<u32> {
+    let number = descriptor::number(&context.resolve(name), true)?;
+    let shared = matches!(number, 1 | 2)
+        && !matches!(
+            context.descriptors.opened(number),
+            None | Some(Opened::File(_))
+        );
+    shared.then_some(number)
 }

@@ -99,7 +99,7 @@ const SPECS: &[Spec] = &[
 
 /// 입력 하나의 해시. `-`는 표준 입력이다.
 fn hash(context: &mut ToolContext<'_>, name: &str, algorithm: Algorithm) -> io::Result<String> {
-    let mut file = if crate::domain::path::is_standard_input(name) {
+    let mut file = if context.is_standard_input(name) {
         None
     } else {
         Some(text::open(context, name)?)

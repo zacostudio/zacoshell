@@ -11,6 +11,7 @@ use super::head::{header, modern};
 use super::text::{self, Lines, Opening};
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
+use crate::domain::port::Kind;
 
 pub(crate) const TOOL: Tool = Tool {
     name: "tail",
@@ -199,6 +200,18 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     // 따라 읽을 파일과 거기서 읽은 데까지의 위치.
     let mut positions: Vec<(String, u64)> = Vec::new();
     let mut last_shown: Option<String> = None;
+    // 지나가는 것(표준 입력, 파이프)은 따라 읽지 않는다.
+    let passing: Vec<&str> = names
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            context.is_standard_input(name)
+                || context
+                    .files
+                    .metadata(&context.resolve(name))
+                    .is_ok_and(|metadata| metadata.kind == Kind::Pipe)
+        })
+        .collect();
     let status = text::for_each_input(
         context,
         &names,
@@ -212,7 +225,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 total: 0,
             };
             write_part(&mut counted, writer, part)?;
-            if !crate::domain::path::is_standard_input(name) {
+            if !passing.contains(&name) {
                 positions.push((name.to_string(), counted.total));
             }
             last_shown = Some(name.to_string());

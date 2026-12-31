@@ -755,6 +755,7 @@ echo gone > dd/null; echo gone > n; echo $?; [ -c dd/null ] && [ -c n ] && [ -L 
 stat -c '%n %F %U %t %T' dd/zero n d; stat -L -c %F n; head -c 2 d/zero | wc -c; ls d/null; ls p/self/fd/ | head -n 1; df --output=target d/shm
 cp p/sys/kernel/ostype kind; cat kind; cp d/null empty; wc -c < empty; mv n m; readlink=$(ls -l m); echo ${readlink##* }; mv d/null here 2>&1; rm -f d/null 2>&1; [ -c /dev/null ] && echo kept
 mkdir /proc/x /proc/self 2>&1; echo $(ls)
+umask 022; echo a > held; chmod 640 /dev/fd/3 3< held; stat -c %a held; ls -lL /dev/fd/3 3< held | cut -c1-10; [ $(realpath /dev/fd/3 3< held) = $PWD/held ] && echo real; ls -l /proc/self/fd/3 3< held | grep -c -- "-> $PWD/held"
 "#;
     let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
         .args(["-c", &format!("mkdir made-here; cd made-here\n{script}")])
@@ -777,7 +778,8 @@ mkdir /proc/x /proc/self 2>&1; echo $(ls)
          /dev/shm\nLinux\n0\n/dev/null\nmv: cannot move 'd/null' to 'here': Permission denied\n\
          rm: cannot remove 'd/null': Permission denied\nkept\n\
          mkdir: cannot create directory '/proc/x': No such file or directory\n\
-         mkdir: cannot create directory '/proc/self': File exists\nd dd empty kind m p\n"
+         mkdir: cannot create directory '/proc/self': File exists\nd dd empty kind m p\n\
+         640\n-rw-r-----\nreal\n1\n"
     );
     let _ = std::fs::remove_dir_all(&base);
 }

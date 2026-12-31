@@ -332,7 +332,7 @@ impl<'a> Sed<'_, 'a> {
         while self.next_name < self.names.len() {
             let name = self.names[self.next_name].clone();
             self.next_name += 1;
-            if crate::domain::path::is_standard_input(&name) && self.in_place.is_none() {
+            if context.is_standard_input(&name) && self.in_place.is_none() {
                 self.from_stdin = true;
             } else {
                 let path = context.resolve(&name);

@@ -147,7 +147,7 @@ one
 --- stderr
 two
 four
-zacosh: line 5: /dev/fd/7: Bad file descriptor
+zacosh: line 5: /dev/fd/7: No such file or directory
 --- exit
 1
 

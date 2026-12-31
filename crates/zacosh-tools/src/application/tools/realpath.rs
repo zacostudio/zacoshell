@@ -72,6 +72,13 @@ pub(super) fn canonicalize(
     if name.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
     }
+    // `/dev/fd/3`은 열려 있는 파일을 가리키는 링크다.
+    let opened = context.resolve(name);
+    let opened = match context.files.opened_name(&opened, true) {
+        std::borrow::Cow::Owned(opened) if matches!(links, Links::Resolve) => Some(opened),
+        _ => None,
+    };
+    let name = opened.as_deref().unwrap_or(name);
     // Windows의 이름(`C:\\폴더`)은 쉘의 이름으로 바꾸고 푼다. 나머지는 `..`을 미리 지우지 않는다.
     let mut rest = if name.starts_with('/') {
         name.to_string()

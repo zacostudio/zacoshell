@@ -1,6 +1,6 @@
 //! 파일과 디렉터리를 옮겨 적는 일. `cp`와 `mv`가 함께 쓴다.
 
-use std::io;
+use std::io::{self, Write};
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
@@ -8,7 +8,7 @@ use zacosh_kernel::domain::protected::Guard;
 
 use crate::application::{FAILURE, ToolContext};
 use crate::domain::path::{base_name, is_separator, join, normalize};
-use crate::domain::port::{Kind, Metadata};
+use crate::domain::port::{Create, Kind, Metadata};
 
 pub(crate) struct CopyOptions {
     pub recursive: bool,
@@ -357,9 +357,20 @@ pub(crate) fn copy(
     if replaces && existing.is_some() {
         let _ = remove_existing();
     }
-    let mut result = make();
+    // 표준 입력은 이름으로 열지 못한다. 도구가 받은 것을 읽어 옮긴다. `-`는 그런 이름의 파일이다.
+    let from_input = !replaces && source != "-" && context.is_standard_input(source);
+    let mut result = if from_input {
+        copy_input(context, &target_path)
+    } else {
+        make()
+    };
     // 읽기 전용인 대상에는 쓸 수 없다. `-f`면 지우고 다시 만든다.
-    if result.is_err() && options.force && existing.is_some() && remove_existing().is_ok() {
+    if !from_input
+        && result.is_err()
+        && options.force
+        && existing.is_some()
+        && remove_existing().is_ok()
+    {
         result = make();
     }
     if let Err(error) = result {
@@ -372,6 +383,7 @@ pub(crate) fn copy(
         }
         // 만들지 못한 것이 아니라 원본을 읽지 못한 것이다.
         if !replaces
+            && !from_input
             && error.kind() == io::ErrorKind::PermissionDenied
             && files.open(&source_path).is_err()
         {
@@ -426,6 +438,13 @@ pub(crate) fn copy(
         writeln!(context.stdout, "'{source}' -> '{target}'")?;
     }
     Ok(true)
+}
+
+/// 표준 입력을 끝까지 읽어 `target`에 쓴다 (`cp /dev/stdin 파일`).
+fn copy_input(context: &mut ToolContext<'_>, target: &str) -> io::Result<()> {
+    let mut file = context.files.create(target, Create::Truncate)?;
+    io::copy(context.stdin, &mut file)?;
+    file.flush()
 }
 
 /// `cp -p`: 원본의 권한을 그대로 옮긴다. 주인과 그룹은 Linux처럼 옮길 수 있을 때만 옮긴다

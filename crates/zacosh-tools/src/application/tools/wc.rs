@@ -205,7 +205,7 @@ fn column_width(context: &ToolContext<'_>, names: &[String]) -> usize {
     let mut least = 1;
     let mut size = 0u64;
     for name in names {
-        if crate::domain::path::is_standard_input(name) {
+        if context.is_standard_input(name) {
             match (context.stdin_size)() {
                 Some(bytes) => size = size.saturating_add(bytes),
                 None => least = 7,

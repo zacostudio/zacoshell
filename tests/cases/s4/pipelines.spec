@@ -152,7 +152,7 @@ hidden
 
 === a reader sees the end as soon as the last writer closes, not when the stage ends
 --- script
-cd "$SCRATCH"; log=order.txt; : > order.txt
+cd "$SCRATCH"; log=pipe-order.txt; : > pipe-order.txt
 seen() { cat > /dev/null; echo "$1" >> $log; }
 (exec >&-; sleep 0.6; echo end >> $log) | seen subshell
 ( (exec >&-; sleep 0.6; echo end >> $log) ) | seen nested
@@ -160,7 +160,7 @@ seen() { cat > /dev/null; echo "$1" >> $log; }
 echo a | (cat; exec >&-; sleep 0.6; echo end >> $log) | seen middle
 { sleep 0.6 > /dev/null | seen program; echo end >> $log; }
 { sleep 0.6 > /dev/null; echo end >> $log; } | seen held
-echo $(cat order.txt)
+echo $(cat pipe-order.txt)
 (exit 4) | (exit 5); echo "${PIPESTATUS[*]}"
 (no-such-command-here) 2>&1 | sed 's/.*: no/no/'
 (echo one; echo two) 2>&1 | (cat; echo three)
@@ -174,8 +174,8 @@ three
 
 === $(< file) gives the contents of the file
 --- script
-cd "$SCRATCH"; printf 'a  b\nc\n\n' > given.txt; v=given.txt
-echo "[$(< given.txt)]" "[$(<$v)]" "[`< $v`]" $(< "$v"); x=$(0< $v); echo "$? ${#x}"
+cd "$SCRATCH"; printf 'a  b\nc\n\n' > subst-given.txt; v=subst-given.txt
+echo "[$(< subst-given.txt)]" "[$(<$v)]" "[`< $v`]" $(< "$v"); x=$(0< $v); echo "$? ${#x}"
 x=$(< missing.txt); echo "$? [$x]"
 echo "[$(< $v; echo more)]" "[$(! < $v)]" "[$(< $v < $v)]" "[$(true < $v)]" "[$(< /dev/null)]"
 echo "[$(< <(echo from a command))]" "$(< $v)" | wc -l
@@ -190,3 +190,83 @@ c] a b c
 2
 --- stderr
 zacosh: line 3: missing.txt: No such file or directory
+
+=== /dev/stdin and /dev/fd name what the shell has open
+--- script
+cd "$SCRATCH"; printf 'l1\nl2\n' > stdin-lines.txt; printf 'echo from script $1\n' > stdin-given.sh; : > stdin-empty.txt
+. /dev/stdin arg < stdin-given.sh; echo 'echo piped' | . /dev/stdin; source /dev/fd/0 <<< 'v=set'; echo $v; . /dev/fd/7 7< stdin-given.sh
+for f in stdin-lines.txt stdin-empty.txt /dev/null; do for o in e f s p c d S; do [ -$o /dev/stdin ] < $f && printf "$o "; done; echo; done
+echo | { for o in e f s p c d S; do [ -$o /dev/stdin ] && printf "$o "; done; echo; }
+[ -e /dev/fd/9 ]; echo $?; exec 9< stdin-lines.txt; [ -f /dev/fd/9 ]; echo $?; exec 9<&-
+cp /dev/stdin stdin-copy.txt < stdin-lines.txt; cat stdin-copy.txt; echo pp | cp /dev/stdin stdin-copy.txt; cat stdin-copy.txt; cat stdin-copy.txt | cp -v /dev/fd/0 stdin-copy2.txt
+. /dev/fd/9
+--- stdout
+from script arg
+piped
+set
+from script
+e f s 
+e f 
+e c 
+e p 
+1
+0
+l1
+l2
+pp
+'/dev/fd/0' -> 'stdin-copy2.txt'
+--- stderr
+zacosh: line 7: /dev/fd/9: No such file or directory
+--- exit
+1
+
+=== tools and the shell open a descriptor by name from the start of its file
+--- script
+cd "$SCRATCH"; printf 'l1\nl2\nl3\n' > fd-lines.txt; echo 'b a' > fd-other.txt
+cat /dev/fd/3 3< fd-lines.txt; { read a; cat /dev/stdin; } < fd-lines.txt; { read a; cat -; } < fd-lines.txt
+exec 6< fd-lines.txt; read a <&6; read b < /dev/fd/6; read c <&6; echo $a $b $c; exec 6<&-
+wc -l /dev/fd/3 /dev/stdin 3< fd-lines.txt < fd-other.txt; paste /dev/fd/3 /dev/fd/4 3< fd-lines.txt 4< fd-lines.txt; sort -r /dev/fd/3 3<<< $'x\ny'; tail -n 1 /dev/fd/3 3< fd-lines.txt
+echo x | tee /dev/fd/5 5> fd-out.txt; cat fd-out.txt; { echo first; echo second > /dev/stdout; echo third; } > fd-out.txt; cat fd-out.txt
+stat -L -c '%F %s' /dev/stdin < fd-lines.txt; echo hi | stat -L -c '%F %s %a' /dev/stdin; stat -c '%F %s %n' - < fd-lines.txt; stat -L -c %F /dev/fd/3 3< /dev/null; stat -c %N /dev/stdin < fd-lines.txt
+ls /proc/self/fd 3< fd-lines.txt < /dev/null; [ /dev/fd/3 -ef fd-lines.txt ] 3< fd-lines.txt && echo same; cmp /dev/fd/3 fd-lines.txt 3< fd-lines.txt && echo equal
+echo a | xargs stat -L -c %F /dev/stdin 2>&1 | head -n 1
+cat /dev/fd/9; cat < /dev/fd/9
+--- stdout
+l1
+l2
+l3
+l1
+l2
+l3
+l2
+l3
+l1 l1 l2
+ 3 /dev/fd/3
+ 1 /dev/stdin
+ 4 total
+l1	l1
+l2	l2
+l3	l3
+y
+x
+l3
+x
+x
+secondthird
+regular file 9
+fifo 0 600
+regular file 9 -
+character special file
+'/dev/stdin' -> '/proc/self/fd/0'
+0
+1
+2
+3
+same
+equal
+character special file
+--- stderr
+cat: /dev/fd/9: No such file or directory
+zacosh: line 9: /dev/fd/9: No such file or directory
+--- exit
+1

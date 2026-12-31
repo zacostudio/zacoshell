@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use zacosh_kernel::domain::descriptor::Opened;
 use zacosh_kernel::domain::devices;
 use zacosh_kernel::domain::links;
+use zacosh_kernel::domain::vpath;
 
 use crate::domain::port::{Descriptor, OpenMode, Stream, Streams};
 
@@ -215,6 +217,25 @@ impl Stream for Win32Stream {
 
     fn is_terminal(&self) -> bool {
         self.console.is_some() || self.file.is_terminal()
+    }
+
+    fn opened(&self) -> Opened {
+        use zacosh_win32::io::{HandleKind, current_path, handle_kind, pipe_number};
+        if self.full {
+            return Opened::Device(devices::FULL);
+        }
+        if self.is_terminal() {
+            return Opened::Device(devices::OWN_TERMINAL);
+        }
+        let handle = self.file.as_handle();
+        match handle_kind(handle) {
+            HandleKind::Disk => match current_path(handle) {
+                Some(path) => Opened::File(vpath::mounts().to_virtual(&path)),
+                None => Opened::Nameless(self.file_size().unwrap_or(0)),
+            },
+            HandleKind::Character => Opened::Device("/dev/null"),
+            _ => Opened::Pipe(pipe_number(handle).unwrap_or(0)),
+        }
     }
 
     fn file_size(&self) -> Option<u64> {

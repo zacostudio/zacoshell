@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::time::SystemTime;
 
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::descriptor::{self, Opened};
 use zacosh_kernel::domain::io_text::describe;
 
 use crate::application::Tool;
@@ -16,6 +17,7 @@ use crate::application::zone::ZonedClock;
 use crate::domain::date_text::{self, Moment, Trace};
 use crate::domain::options::{self, Mode, Parsed, Spec};
 use crate::domain::path;
+use crate::domain::port::Descriptors;
 use crate::domain::port::{
     Clock, CommandRequest, Commands, Files, Limit, Machine, Network, Terminal,
 };
@@ -34,6 +36,8 @@ pub struct Standard<'a> {
     pub stdin_size: &'a dyn Fn() -> Option<u64>,
     /// 표준 출력이 가리키는 파일의 접근 시각과 수정 시각을 바꾼다.
     pub touch_stdout: &'a TouchOutput<'a>,
+    /// 열려 있는 fd들.
+    pub descriptors: &'a dyn Descriptors,
     /// 그만두라는 요청(Ctrl+C, `kill`)이 왔는가.
     pub interrupted: &'a dyn Fn() -> bool,
     /// 다른 명령을 실행해 주는 통로.
@@ -55,6 +59,7 @@ pub struct ToolContext<'a> {
     pub stdin_size: &'a dyn Fn() -> Option<u64>,
     /// 표준 출력이 가리키는 파일의 접근 시각과 수정 시각을 바꾼다.
     pub touch_stdout: &'a TouchOutput<'a>,
+    pub descriptors: &'a dyn Descriptors,
     /// 파일 시스템. 지금 사용자의 권한으로 본다: `root`가 아니면 남의 것을 고치지 못한다.
     pub files: &'a dyn Files,
     /// 권한을 따지지 않는 파일 시스템. 쉘이 스스로 놓는 파일(기본 설정 등)과 `sudo`가 쓴다.
@@ -112,6 +117,7 @@ impl ToolContext<'_> {
             stdout_terminal: self.stdout_terminal,
             stdin_size: self.stdin_size,
             touch_stdout: self.touch_stdout,
+            descriptors: self.descriptors,
             files: self.files,
             all_files: self.all_files,
             clock,
@@ -174,6 +180,14 @@ impl ToolContext<'_> {
         path::resolve(self.directory, name)
     }
 
+    /// 이름이 표준 입력을 뜻하는가: `-`, 그리고 파일이 아닌 표준 입력을 가리키는 `/dev/stdin`. 표준 입력이 파일이면
+    /// `/dev/stdin`은 Linux에서처럼 그 파일을 처음부터 새로 연다.
+    pub fn is_standard_input(&self, name: &str) -> bool {
+        name == "-"
+            || (descriptor::number(&self.resolve(name), true) == Some(0)
+                && !matches!(self.descriptors.opened(0), None | Some(Opened::File(_))))
+    }
+
     /// 그만두라는 요청이 왔으면 오류를 돌려준다. 파일을 많이 다루는 반복문에서 `?`와 함께 쓴다.
     pub fn check(&self) -> io::Result<()> {
         if (self.interrupted)() {
@@ -223,8 +237,15 @@ impl ToolContext<'_> {
         };
         if let Some(tool) = crate::application::find(name) {
             let mut nothing = io::empty();
+            let without_input = WithoutInput(self.descriptors);
+            let descriptors: &dyn Descriptors = if null_input {
+                &without_input
+            } else {
+                self.descriptors
+            };
             // 명령은 받은 환경에 적힌 사용자로 돈다 (`sudo`가 그렇게 `root`로 바꾼다).
-            let guarded = crate::application::guard::Guarded::of(self.all_files, environment);
+            let guarded =
+                crate::application::guard::Guarded::of(self.all_files, environment, descriptors);
             let clock = clock(self.system_clock, &guarded, environment);
             let mut nested = ToolContext {
                 tool,
@@ -246,6 +267,7 @@ impl ToolContext<'_> {
                     self.stdin_size
                 },
                 touch_stdout: self.touch_stdout,
+                descriptors,
                 files: &guarded,
                 all_files: self.all_files,
                 clock: &clock,
@@ -588,5 +610,29 @@ impl Write for Diagnostics<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+/// 표준 입력만 `/dev/null`로 바꾼 fd들.
+struct WithoutInput<'a>(&'a dyn Descriptors);
+
+impl Descriptors for WithoutInput<'_> {
+    fn numbers(&self) -> Vec<u32> {
+        self.0.numbers()
+    }
+
+    fn opened(&self, number: u32) -> Option<Opened> {
+        match number {
+            0 => Some(Opened::Device("/dev/null")),
+            _ => self.0.opened(number),
+        }
+    }
+
+    fn reader(&self, number: u32) -> io::Result<Box<dyn Read>> {
+        self.0.reader(number)
+    }
+
+    fn writer(&self, number: u32) -> io::Result<Box<dyn Write>> {
+        self.0.writer(number)
     }
 }

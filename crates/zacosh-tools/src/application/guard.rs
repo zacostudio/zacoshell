@@ -2,35 +2,91 @@
 //!
 //! 검사와 기록은 `zacosh_kernel::domain::permission`이 한다. Windows가 따로 막는 것은 그대로 Windows가 막는다.
 
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::time::SystemTime;
 
 use zacosh_kernel::domain::account::Identity;
+use zacosh_kernel::domain::descriptor::{self, Opened};
 use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::permission::{self, Wish};
 use zacosh_kernel::domain::protected::Guard;
 
-use crate::domain::port::{Create, Entry, FileIdentity, Files, Kind, Metadata, Space};
+use crate::domain::port::{Create, Descriptors, Entry, FileIdentity, Files, Kind, Metadata, Space};
 
 pub(crate) struct Guarded<'a> {
     pub(crate) inner: &'a dyn Files,
     pub(crate) who: Identity,
     /// 새 파일의 권한에서 뺄 비트들 (`umask`).
     pub(crate) mask: u32,
+    pub(crate) descriptors: &'a dyn Descriptors,
+}
+
+/// 도구가 준 경로가 닿는 곳.
+enum Place<'p> {
+    Path(Cow<'p, str>),
+    /// 이름으로 다시 열 수 없는 fd (파이프, 지운 파일).
+    Stream(u32, Opened),
+}
+
+impl<'p> Place<'p> {
+    /// 파일 시스템에 물을 경로. 이름이 없는 fd면 도구가 준 그대로다.
+    fn path(self, given: &'p str) -> Cow<'p, str> {
+        match self {
+            Self::Path(path) => path,
+            Self::Stream(..) => given.into(),
+        }
+    }
 }
 
 impl<'a> Guarded<'a> {
     /// 환경에 적힌 사용자와 `umask`로 지킨다.
-    pub(crate) fn of(inner: &'a dyn Files, environment: &[(String, String)]) -> Self {
+    pub(crate) fn of(
+        inner: &'a dyn Files,
+        environment: &[(String, String)],
+        descriptors: &'a dyn Descriptors,
+    ) -> Self {
         Self {
             inner,
             who: Identity::of(zacosh_kernel::domain::account::effective(environment)),
             mask: permission::mask(environment),
+            descriptors,
         }
     }
 }
 
 impl Guarded<'_> {
+    /// `/dev/stdin`, `/dev/fd/3`처럼 fd를 가리키는 이름이면 그 fd가 가리키는 것.
+    fn place<'p>(&self, path: &'p str, follow: bool) -> io::Result<Place<'p>> {
+        let Some(number) = descriptor::number(path, follow) else {
+            return Ok(Place::Path(path.into()));
+        };
+        let opened = self
+            .descriptors
+            .opened(number)
+            .ok_or(io::ErrorKind::NotFound)?;
+        Ok(match opened {
+            Opened::File(name) => Place::Path(name.into()),
+            Opened::Device(name) => Place::Path(name.into()),
+            other => Place::Stream(number, other),
+        })
+    }
+
+    fn path<'p>(&self, path: &'p str, follow: bool) -> io::Result<Cow<'p, str>> {
+        Ok(self.place(path, follow)?.path(path))
+    }
+
+    /// `/proc/self/fd/3`이라는 링크 자체를 묻는 이름이면 그것이 가리키는 것.
+    fn link(&self, path: &str) -> io::Result<Option<Opened>> {
+        match descriptor::number(path, false) {
+            Some(number) => match self.descriptors.opened(number) {
+                Some(opened) => Ok(Some(opened)),
+                None => Err(io::ErrorKind::NotFound.into()),
+            },
+            None => Ok(None),
+        }
+    }
+
     fn read(&self, path: &str) -> io::Result<()> {
         Ok(permission::world().access(&self.who, path, Wish::Read)?)
     }
@@ -75,42 +131,76 @@ impl Guarded<'_> {
 }
 
 impl Files for Guarded<'_> {
+    fn opened_name<'p>(&self, path: &'p str, follow: bool) -> Cow<'p, str> {
+        match self.place(path, follow) {
+            Ok(place) if follow => place.path(path),
+            _ => path.into(),
+        }
+    }
+
     fn metadata(&self, path: &str) -> io::Result<Metadata> {
-        self.reach(path)?;
-        self.inner.metadata(path)
+        let path = match self.place(path, true)? {
+            Place::Path(path) => path,
+            Place::Stream(_, opened) => {
+                // 파이프는 늘 비어 보인다.
+                let (kind, size) = match opened {
+                    Opened::Nameless(size) => (Kind::File, size),
+                    _ => (Kind::Pipe, 0),
+                };
+                return Ok(Metadata {
+                    kind,
+                    size,
+                    ..self.inner.metadata("/proc/self/status")?
+                });
+            }
+        };
+        self.reach(&path)?;
+        self.inner.metadata(&path)
     }
 
     fn link_metadata(&self, path: &str) -> io::Result<Metadata> {
+        if self.link(path)?.is_some() {
+            return self.inner.link_metadata("/proc/self/cwd");
+        }
         self.reach(path)?;
         self.inner.link_metadata(path)
     }
 
     fn open(&self, path: &str) -> io::Result<Box<dyn Read>> {
-        self.read(path)?;
-        self.inner.open(path)
+        let path = match self.place(path, true)? {
+            Place::Path(path) => path,
+            Place::Stream(number, _) => return self.descriptors.reader(number),
+        };
+        self.read(&path)?;
+        self.inner.open(&path)
     }
 
     fn head(&self, path: &str, buffer: &mut [u8]) -> io::Result<usize> {
+        let path = &*self.path(path, true)?;
         self.read(path)?;
         self.inner.head(path, buffer)
     }
 
     fn change_time(&self, path: &str, follow: bool) -> io::Result<SystemTime> {
+        let path = &*self.path(path, follow)?;
         self.reach(path)?;
         self.inner.change_time(path, follow)
     }
 
     fn links(&self, path: &str, follow: bool) -> io::Result<u64> {
+        let path = &*self.path(path, follow)?;
         self.reach(path)?;
         self.inner.links(path, follow)
     }
 
     fn identity(&self, path: &str, follow: bool) -> io::Result<FileIdentity> {
+        let path = &*self.path(path, follow)?;
         self.reach(path)?;
         self.inner.identity(path, follow)
     }
 
     fn space(&self, path: &str) -> io::Result<Space> {
+        let path = &*self.path(path, true)?;
         self.inner.space(path)
     }
 
@@ -119,11 +209,20 @@ impl Files for Guarded<'_> {
     }
 
     fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read>> {
-        self.read(path)?;
-        self.inner.open_from(path, offset)
+        let path = match self.place(path, true)? {
+            Place::Path(path) => path,
+            Place::Stream(number, _) => return self.descriptors.reader(number),
+        };
+        self.read(&path)?;
+        self.inner.open_from(&path, offset)
     }
 
     fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write>> {
+        let path = match self.place(path, how != Create::New)? {
+            Place::Path(path) => path,
+            Place::Stream(number, _) => return self.descriptors.writer(number),
+        };
+        let path = &*path;
         // 링크에 쓰면 가리키는 파일에 쓴다. 없으면 거기에 만든다.
         let target = links::followed(path)?;
         let existed = self.write_or_create(&target)?;
@@ -136,6 +235,14 @@ impl Files for Guarded<'_> {
 
     fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>> {
         self.read(path)?;
+        if zacosh_kernel::domain::procfs::aliased(path).trim_end_matches('/') == "/proc/self/fd" {
+            let numbers = self.descriptors.numbers().into_iter();
+            return Ok(numbers
+                .map(|number| Entry {
+                    name: number.to_string(),
+                })
+                .collect());
+        }
         self.inner.read_directory(path)
     }
 
@@ -196,6 +303,14 @@ impl Files for Guarded<'_> {
     }
 
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
+        let (source, target) = (self.place(from, true)?, self.place(to, true)?);
+        if matches!(source, Place::Stream(..)) || matches!(target, Place::Stream(..)) {
+            let mut file = self.create(to, Create::Truncate)?;
+            let copied = io::copy(&mut self.open(from)?, &mut file)?;
+            file.flush()?;
+            return Ok(copied);
+        }
+        let (from, to) = (&*source.path(from), &*target.path(to));
         self.read(from)?;
         let to = &*links::followed(to)?;
         let existed = self.write_or_create(to)?;
@@ -269,6 +384,9 @@ impl Files for Guarded<'_> {
     }
 
     fn read_link(&self, path: &str) -> io::Result<String> {
+        if let Some(opened) = self.link(path)? {
+            return Ok(opened.text());
+        }
         self.reach(path)?;
         self.inner.read_link(path)
     }
@@ -279,6 +397,7 @@ impl Files for Guarded<'_> {
         accessed: Option<SystemTime>,
         modified: Option<SystemTime>,
     ) -> io::Result<()> {
+        let path = &*self.path(path, true)?;
         // 주인이거나 쓸 수 있어야 한다.
         if permission::world().owned(&self.who, path).is_err() {
             self.write(path)?;
@@ -299,16 +418,21 @@ impl Files for Guarded<'_> {
     }
 
     fn set_readonly(&self, path: &str, readonly: bool) -> io::Result<()> {
+        let path = &*self.path(path, true)?;
         // 권한은 주인과 `root`만 바꾼다.
         permission::world().owned(&self.who, path)?;
         self.inner.set_readonly(path, readonly)
     }
 
     fn canonical(&self, path: &str) -> io::Result<String> {
+        let path = &*self.path(path, true)?;
         self.inner.canonical(path)
     }
 
     fn same_file(&self, first: &str, second: &str) -> bool {
-        self.inner.same_file(first, second)
+        self.inner.same_file(
+            &self.opened_name(first, true),
+            &self.opened_name(second, true),
+        )
     }
 }

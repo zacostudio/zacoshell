@@ -101,6 +101,10 @@ pub struct Kernel {
     pub(crate) files: Vec<Option<Descriptor>>,
     /// 현재 디렉터리 (Linux식 절대 경로).
     pub(crate) directory: String,
+    /// 바로 앞의 시스템 콜들이 있다고 확인한 경로(손님이 준 글 그대로)와, 링크를 따라가서 본 것인지.
+    /// `ls -l`이 파일마다 상태를 읽은 뒤 잇달아 부르는 확장 속성 호출이 파일을 또 읽지 않게 한다.
+    /// 확장 속성이 아닌 시스템 콜이 오면 지운다.
+    pub(crate) seen: Option<(String, bool)>,
     /// 실행 파일의 경로 (`/proc/self/exe`).
     pub(crate) executable: String,
     /// 방금 알아본 컴퓨터의 상태와 그때 (`/proc`).
@@ -222,6 +226,7 @@ impl Kernel {
             layout,
             files,
             directory,
+            seen: None,
             executable: String::new(),
             machine: None,
             heap: (0, 0),
@@ -483,6 +488,9 @@ impl Kernel {
     fn dispatch(&mut self, number: u64, a: [u64; 6], thread: &mut dyn Thread) -> Outcome {
         /// `AT_FDCWD`: 경로를 현재 디렉터리에서 푼다.
         const HERE: u64 = -100i64 as u64;
+        if !(188..=199).contains(&number) {
+            self.seen = None;
+        }
         match number {
             0 => self.read(a[0], a[1], a[2]),
             1 => self.write(a[0], a[1], a[2]),
@@ -501,12 +509,16 @@ impl Kernel {
                     190 | 193 | 196 | 199 => {
                         self.descriptor(a[0])?;
                     }
-                    // l로 시작하는 것들: 링크를 따라가지 않는다.
-                    189 | 192 | 195 | 198 => {
-                        self.status_at(HERE, a[0], 0x100)?;
-                    }
+                    // 나머지는 경로다. l로 시작하는 것들은 링크를 따라가지 않는다.
                     _ => {
-                        self.status_at(HERE, a[0], 0)?;
+                        let follow = !matches!(number, 189 | 192 | 195 | 198);
+                        let text = self.read_text(a[0])?;
+                        let known = self.seen.as_ref().is_some_and(|(seen, followed)| {
+                            *seen == text && (*followed || !follow)
+                        });
+                        if !known {
+                            self.status_at(HERE, a[0], if follow { 0 } else { 0x100 })?;
+                        }
                     }
                 }
                 match number {

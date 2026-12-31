@@ -1120,6 +1120,12 @@ impl Kernel {
             return Err(Errno::EACCES);
         }
         let status = self.status_of(&path, flags & 0x100 == 0)?;
+        // 현재 디렉터리에서 풀었거나 절대 경로일 때만 적어 둔다 (확장 속성 호출이 푸는 방식과 같다).
+        // 손님은 번호를 32비트로 주기도 한다.
+        if directory as u32 as i32 == -100 || text.starts_with('/') {
+            // 링크가 아니면 따라가서 본 것과 같다.
+            self.seen = Some((text, flags & 0x100 == 0 || status.kind != Kind::Link));
+        }
         Ok(self.owned(status, &path))
     }
 

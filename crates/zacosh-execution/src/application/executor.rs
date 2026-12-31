@@ -289,7 +289,7 @@ pub fn resume(
             // 이 프로세스 안에서 도는 `nohup`(도구 폴더 없이 `zacosh.exe`만 있을 때): 이 서브쉘이 곧
             // `nohup`이므로, 이 프로세스가 SIGHUP을 무시해야 한다.
             if arguments[0] == "nohup"
-                && !executor.state.functions.contains_key("nohup")
+                && !(lookup.functions && executor.state.functions.contains_key("nohup"))
                 && executor.host.tools.has("nohup")
             {
                 let ignore = ["trap", "", "HUP"].map(str::to_string);

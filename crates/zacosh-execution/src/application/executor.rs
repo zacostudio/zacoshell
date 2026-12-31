@@ -28,6 +28,7 @@ use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::pack::{Packer, Unpacker};
 use zacosh_kernel::domain::pattern::Pattern;
 use zacosh_kernel::domain::permission::{self, Wish};
+use zacosh_kernel::domain::raw_bytes;
 use zacosh_kernel::domain::vpath;
 use zacosh_syntax::application::parse_text;
 use zacosh_syntax::domain::ast::{
@@ -421,9 +422,22 @@ pub(crate) fn capture_output(
             .unwrap_or(FAILURE);
         (bytes, status)
     });
-    let bytes =
+    let mut bytes =
         bytes.map_err(|error| format!("cannot read the command output: {}", describe(&error)))?;
-    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+    // 쉘의 값은 0인 바이트를 담지 못한다. bash처럼 알리고 버린다.
+    if bytes.contains(&0) {
+        bytes.retain(|byte| *byte != 0);
+        let place = if state.interactive {
+            state.shell_name.clone()
+        } else {
+            format!("{name}: line {}", state.line)
+        };
+        print_error(
+            state,
+            format_args!("{place}: warning: command substitution: ignored null byte in input"),
+        );
+    }
+    let text = raw_bytes::text(&bytes).replace("\r\n", "\n");
     Ok((text.trim_end_matches('\n').to_string(), status))
 }
 
@@ -1923,7 +1937,10 @@ impl<'e> Executor<'e> {
                     Err(error) => return self.expansion_failed(line, error),
                 };
                 if self.state.options.enabled("xtrace") {
-                    self.trace(format_args!("case {} in", quoting::argument(&subject)));
+                    self.trace(format_args!(
+                        "case {} in",
+                        quoting::argument(&self.state.units(&subject))
+                    ));
                 }
                 let mut status = ExitStatus::SUCCESS;
                 // `;&` 뒤의 가지는 패턴을 보지 않고 실행한다.
@@ -1935,7 +1952,9 @@ impl<'e> Executor<'e> {
                             break;
                         }
                         match self.expand(|expander| expander.pattern(pattern)) {
-                            Ok(pieces) => matched = Pattern::new(&pieces).matches(&subject),
+                            Ok(pieces) => {
+                                matched = Pattern::new(&pieces).matches(&self.state.units(&subject))
+                            }
                             Err(error) => return self.expansion_failed(line, error),
                         }
                     }
@@ -2028,7 +2047,7 @@ impl<'e> Executor<'e> {
     /// 표준 오류에 글자를 그대로 쓴다 (`select`의 메뉴와 프롬프트).
     fn write_error(&self, text: &str) {
         if let Some(stream) = self.state.descriptors.get(2) {
-            let _ = write_all(&**stream, text.as_bytes());
+            let _ = write_all(&**stream, &raw_bytes::bytes(text));
         }
     }
 
@@ -2050,7 +2069,7 @@ impl<'e> Executor<'e> {
         if bytes.last() == Some(&b'\r') {
             bytes.pop();
         }
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        Some(raw_bytes::text(&bytes))
     }
 
     fn run_while(&mut self, condition: &[ListItem], body: &[ListItem], until: bool) -> Exec {
@@ -2490,13 +2509,13 @@ impl<'e> Executor<'e> {
             }
             Redirect::HereDoc { fd, body } => {
                 let text = self.expand(|expander| expander.here_document(body.word()))?;
-                let stream = self.reader_from(text.into_bytes())?;
+                let stream = self.reader_from(raw_bytes::bytes(&text).into_owned())?;
                 self.state.descriptors.set(fd.unwrap_or(0), stream);
             }
             Redirect::HereString { fd, word } => {
                 let mut text = self.expand(|expander| expander.scalar(word))?;
                 text.push('\n');
-                let stream = self.reader_from(text.into_bytes())?;
+                let stream = self.reader_from(raw_bytes::bytes(&text).into_owned())?;
                 self.state.descriptors.set(fd.unwrap_or(0), stream);
             }
         }
@@ -2753,7 +2772,10 @@ impl<'e> Executor<'e> {
             return Ok(self.substituted.unwrap_or(ExitStatus::SUCCESS));
         }
         if tracing {
-            let shown: Vec<String> = arguments.iter().map(|a| quoting::argument(a)).collect();
+            let shown: Vec<String> = arguments
+                .iter()
+                .map(|a| quoting::argument(&self.state.units(a)))
+                .collect();
             self.trace(shown.join(" "));
         }
         if let Some(last) = arguments.last() {
@@ -2806,8 +2828,8 @@ impl<'e> Executor<'e> {
             }
             if let Some(builtin) = builtins::find(name) {
                 let prefix = self.prefix(line);
-                let mut stdout = Writer::new(self.state.descriptors.get(1).cloned());
-                let mut stderr = Writer::new(self.state.descriptors.get(2).cloned());
+                let mut stdout = Writer::of_text(self.state.descriptors.get(1).cloned());
+                let mut stderr = Writer::of_text(self.state.descriptors.get(2).cloned());
                 let result = builtin(
                     &mut BuiltinContext {
                         state: self.state,
@@ -3075,6 +3097,10 @@ impl<'e> Executor<'e> {
             // 단계의 전부라 되돌릴 리디렉션이 없다. 적어 둔 것이 파이프를 쥐고 있다 (`도구 > 파일 | …`).
             self.undos.clear();
         }
+        let arguments: Vec<String> = arguments
+            .iter()
+            .map(|argument| raw_bytes::shown(argument).into_owned())
+            .collect();
         let environment = self.state.environment();
         let descriptor = |fd: u32| self.state.descriptors.get(fd).cloned();
         let (input, output) = (descriptor(0), descriptor(1));

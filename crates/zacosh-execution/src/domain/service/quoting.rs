@@ -1,8 +1,11 @@
 //! 값을 쉘이 다시 읽을 수 있는 꼴로 적는다. `set`, `declare -p`, `set -x`, `${x@Q}`가 쓴다.
 
+use zacosh_kernel::domain::raw_bytes;
+
 /// 제어 문자가 있어서 `$'...'`로 적어야 하는가.
 fn needs_ansi_c(text: &str) -> bool {
-    text.chars().any(|c| c.is_control())
+    text.chars()
+        .any(|c| c.is_control() || raw_bytes::byte_of(c).is_some())
 }
 
 /// `$'...'` 꼴. 제어 문자를 이스케이프로 적는다.
@@ -21,7 +24,10 @@ pub fn ansi_c(text: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\'' => out.push_str("\\'"),
             c if c.is_control() => out.push_str(&format!("\\{:03o}", c as u32)),
-            c => out.push(c),
+            c => match raw_bytes::byte_of(c) {
+                Some(byte) => out.push_str(&format!("\\{byte:03o}")),
+                None => out.push(c),
+            },
         }
     }
     out.push('\'');
@@ -33,8 +39,13 @@ pub fn single(text: &str) -> String {
     if needs_ansi_c(text) {
         ansi_c(text)
     } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
+        plain_single(text)
     }
+}
+
+/// 무엇이 들어 있든 작은따옴표로 감싼다 (`alias`).
+pub fn plain_single(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// 백슬래시로 글자마다 보호한다 (`printf %q`). 빈 문자열은 `''`이다.
@@ -65,7 +76,7 @@ fn has_shell_meta(text: &str) -> bool {
 fn is_meta(c: char) -> bool {
     {
         {
-            c.is_whitespace()
+            matches!(c, ' ' | '\t' | '\n')
                 || matches!(
                     c,
                     '\'' | '"'
@@ -112,7 +123,7 @@ pub fn argument(text: &str) -> String {
     }
 }
 
-/// 큰따옴표로 감싼다 (`declare -p`). 제어 문자가 있으면 `$'...'`로 적는다.
+/// 큰따옴표로 감싼다 (`declare -p`). 제어 문자나 UTF-8이 아닌 바이트가 있으면 `$'...'`로 적는다.
 pub fn double(text: &str) -> String {
     if needs_ansi_c(text) {
         return ansi_c(text);

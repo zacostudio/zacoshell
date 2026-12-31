@@ -1,5 +1,6 @@
 //! `ProcessLauncher` 포트의 구현: `CreateProcessW`로 자식 프로세스를 실행한다.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use crate::domain::port::{CpuTimes, CpuUsage};
@@ -10,6 +11,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use zacosh_kernel::domain::exit_status;
+use zacosh_kernel::domain::raw_bytes;
 use zacosh_win32::command_line::build_command_line;
 use zacosh_win32::job::JobObject;
 use zacosh_win32::process::{Child, SpawnRequest, spawn};
@@ -341,6 +343,27 @@ fn spawn_with(
     inherit: &[std::os::windows::io::BorrowedHandle<'_>],
     more: &[String],
 ) -> io::Result<Box<dyn Process>> {
+    let plain;
+    let request = match &request.command_line {
+        // Windows의 명령줄은 UTF-8이 아닌 바이트를 담지 못한다.
+        CommandLine::Arguments(arguments)
+            if arguments
+                .iter()
+                .any(|argument| matches!(raw_bytes::shown(argument), Cow::Owned(_))) =>
+        {
+            plain = ProcessRequest {
+                command_line: CommandLine::Arguments(
+                    arguments
+                        .iter()
+                        .map(|argument| raw_bytes::shown(argument).into_owned())
+                        .collect(),
+                ),
+                ..request.clone()
+            };
+            &plain
+        }
+        _ => request,
+    };
     {
         // 쉘이 주는 경로는 가상 경로다.
         let mounts = zacosh_kernel::domain::vpath::mounts();

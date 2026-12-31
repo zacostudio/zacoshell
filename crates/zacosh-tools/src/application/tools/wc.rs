@@ -160,10 +160,14 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         }
         writeln!(output, "{line}")
     };
+    let bytewise = context.counts_bytes();
     let mut total = Counts::default();
     // 파일 하나를 셀 때마다 적는다. 읽지 못한 파일의 오류가 앞 파일의 줄 뒤에 온다.
     let mut count_file = |name: &str, reader: &mut dyn Read, output: &mut dyn Write| {
-        let counts = count(reader, columns[4])?;
+        let mut counts = count(reader, columns[4])?;
+        if bytewise {
+            counts.characters = counts.bytes;
+        }
         total.lines += counts.lines;
         total.words += counts.words;
         total.characters += counts.characters;

@@ -4,12 +4,14 @@
 //! 구현은 Win32 어댑터 하나이고, 테스트에서는 메모리 안의 대역을 끼운다.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::descriptor::Opened;
+use zacosh_kernel::domain::raw_bytes;
 
 use crate::domain::service::calendar::Zone;
 
@@ -141,6 +143,8 @@ pub struct Writer {
     broken: bool,
     /// 끊긴 파이프에 쓰면 오류를 돌려준다. 끄면 조용히 버린다.
     strict: bool,
+    /// 쉘의 글을 쓴다: 글에 담긴 바이트를 되돌려 내보낸다.
+    text: bool,
 }
 
 impl Writer {
@@ -149,6 +153,7 @@ impl Writer {
             stream,
             broken: false,
             strict: false,
+            text: false,
         }
     }
 
@@ -156,6 +161,14 @@ impl Writer {
     pub fn strict(stream: Option<Descriptor>) -> Self {
         Self {
             strict: true,
+            ..Self::new(stream)
+        }
+    }
+
+    /// 쉘의 글을 쓰는 `Writer`. 내장 명령이 쓴다.
+    pub fn of_text(stream: Option<Descriptor>) -> Self {
+        Self {
+            text: true,
             ..Self::new(stream)
         }
     }
@@ -168,6 +181,15 @@ impl Writer {
 
 impl Write for Writer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.text
+            && let Ok(text) = std::str::from_utf8(bytes)
+            && let Cow::Owned(raw) = raw_bytes::bytes(text)
+        {
+            self.text = false;
+            let written = self.write_all(&raw);
+            self.text = true;
+            return written.map(|()| bytes.len());
+        }
         match &self.stream {
             // 이미 끊긴 파이프에는 더 쓰지 않고 버린다.
             Some(_) if self.broken && self.strict => Err(io::ErrorKind::BrokenPipe.into()),

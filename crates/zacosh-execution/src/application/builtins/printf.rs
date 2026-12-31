@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
+use zacosh_kernel::domain::raw_bytes;
 
 use super::{BuiltinContext, BuiltinResult, FAILURE};
 use crate::application::zone;
@@ -46,6 +47,17 @@ pub fn printf(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
         return Ok(ExitStatus::SHELL_ERROR);
     }
     let format: Vec<char> = format.chars().collect();
+    // 바이트를 세는 로캘에서는 `'é`와 `%c`가 첫 바이트를 본다.
+    let units: Vec<String>;
+    let values = if values.iter().all(|value| value.is_ascii()) {
+        values
+    } else {
+        units = values
+            .iter()
+            .map(|value| context.state.units(value).into_owned())
+            .collect();
+        &units
+    };
     // `%(...)T`가 쓰는 것: 쉘이 시작한 시각과 지금.
     let seconds = |time: SystemTime| {
         time.duration_since(SystemTime::UNIX_EPOCH)
@@ -106,7 +118,9 @@ pub fn printf(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
     }
     match variable {
         Some(name) => {
-            let text = String::from_utf8_lossy(&out).into_owned();
+            // 변수의 값은 0인 바이트에서 끝난다.
+            let end = out.iter().position(|byte| *byte == 0).unwrap_or(out.len());
+            let text = raw_bytes::text(&out[..end]);
             if let Err(error) = context.state.set(name, text) {
                 context.message(error);
                 status = FAILURE;
@@ -155,7 +169,7 @@ struct Formatter<'a> {
 }
 
 fn push(out: &mut Vec<u8>, c: char) {
-    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    out.extend_from_slice(&raw_bytes::bytes(c.encode_utf8(&mut [0; 4])));
 }
 
 /// `at`부터 `radix`진 숫자를 최대 `limit`개 읽는다.
@@ -232,7 +246,7 @@ fn escape(chars: &[char], at: &mut usize, out: &mut Vec<u8>, argument: bool) -> 
 
 /// 폭에 맞춰 공백을 채운다. 폭은 글자 수로 센다.
 fn pad(body: String, spec: &Spec) -> String {
-    let length = body.chars().count();
+    let length = raw_bytes::bytes(&body).len();
     match spec.width {
         Some(width) if width > length => {
             let fill = " ".repeat(width - length);
@@ -326,7 +340,7 @@ impl Formatter<'_> {
             return 0;
         };
         if let Some(rest) = text.strip_prefix(['\'', '"']) {
-            return rest.chars().next().map_or(0, |c| i64::from(u32::from(c)));
+            return rest.chars().next().map_or(0, |c| i64::from(code(c)));
         }
         let trimmed = text.trim_start();
         let (negative, body) = match trimmed.strip_prefix('-') {
@@ -360,7 +374,7 @@ impl Formatter<'_> {
             return 0.0;
         };
         if let Some(rest) = text.strip_prefix(['\'', '"']) {
-            return rest.chars().next().map_or(0.0, |c| f64::from(u32::from(c)));
+            return rest.chars().next().map_or(0.0, |c| f64::from(code(c)));
         }
         match text.trim().parse::<f64>() {
             Ok(value) => value,
@@ -493,12 +507,11 @@ impl Formatter<'_> {
                     self.integral("", prefix, digits, &spec)
                 }
                 'c' => {
-                    let first: String = self
-                        .argument()
-                        .and_then(|text| text.chars().next())
-                        .into_iter()
-                        .collect();
-                    pad(first, &spec)
+                    // bash는 글자가 아니라 첫 바이트를 적는다.
+                    let first = self.argument().unwrap_or_default().to_string();
+                    let first = truncate(first, Some(1));
+                    // 인자가 없거나 비었으면 0인 바이트다.
+                    pad(if first.is_empty() { "\0".into() } else { first }, &spec)
                 }
                 's' => {
                     let text = self.argument().unwrap_or_default().to_string();
@@ -526,8 +539,10 @@ impl Formatter<'_> {
                             break;
                         }
                     }
-                    // 이스케이프가 만든 바이트는 UTF-8이 아닐 수 있어 문자열로 바꾸지 않는다.
-                    let length = String::from_utf8_lossy(&bytes).chars().count();
+                    if let Some(precision) = spec.precision {
+                        bytes.truncate(precision);
+                    }
+                    let length = bytes.len();
                     let fill = spec.width.map_or(0, |width| width.saturating_sub(length));
                     if !spec.left {
                         self.out.extend(std::iter::repeat_n(b' ', fill));
@@ -582,9 +597,9 @@ impl Formatter<'_> {
                     let time = (self.local_time)(epoch);
                     let mut text = prompt::time_text(&time, layout);
                     if let Some(precision) = spec.precision {
-                        text = text.chars().take(precision).collect();
+                        text = truncate(text, Some(precision));
                     }
-                    let length = text.chars().count();
+                    let length = raw_bytes::bytes(&text).len();
                     let fill =
                         " ".repeat(spec.width.map_or(0, |width| width.saturating_sub(length)));
                     if spec.left {
@@ -595,7 +610,7 @@ impl Formatter<'_> {
                 }
                 other => return Err(format!("`{other}': invalid format character")),
             };
-            self.out.extend_from_slice(text.as_bytes());
+            self.out.extend_from_slice(&raw_bytes::bytes(&text));
         }
         Ok(())
     }
@@ -676,9 +691,17 @@ impl Formatter<'_> {
     }
 }
 
+/// 글자의 코드. 글에 담긴 바이트면 그 바이트다.
+fn code(c: char) -> u32 {
+    raw_bytes::byte_of(c).map_or(u32::from(c), u32::from)
+}
+
 fn truncate(text: String, precision: Option<usize>) -> String {
     match precision {
-        Some(precision) => text.chars().take(precision).collect(),
+        Some(precision) => {
+            let bytes = raw_bytes::bytes(&text);
+            raw_bytes::text(&bytes[..precision.min(bytes.len())])
+        }
         None => text,
     }
 }

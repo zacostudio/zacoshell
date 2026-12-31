@@ -33,7 +33,7 @@ pub(super) fn echo(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Bu
         }
         bytes
     } else {
-        text.into_bytes()
+        zacosh_kernel::domain::raw_bytes::bytes(&text).into_owned()
     };
     if newline {
         output.push(b'\n');
@@ -55,8 +55,11 @@ pub(super) fn echo(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Bu
 fn unescape(text: &str) -> (Vec<u8>, bool) {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
-    let push =
-        |out: &mut Vec<u8>, c: char| out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    let push = |out: &mut Vec<u8>, c: char| {
+        out.extend_from_slice(&zacosh_kernel::domain::raw_bytes::bytes(
+            c.encode_utf8(&mut [0; 4]),
+        ))
+    };
     let mut at = 0;
     // `at`부터 `radix`진 숫자를 최대 `limit`개 읽는다.
     let digits = |at: &mut usize, radix: u32, limit: usize| -> Option<u32> {

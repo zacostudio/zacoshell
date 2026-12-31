@@ -111,10 +111,10 @@ pub(crate) fn execute(
     Ok(ExitStatus::SHELL_ERROR)
 }
 
-/// 파일 내용을 소스 문자열로 바꾼다. UTF-8 BOM은 떼고, UTF-8이 아닌 바이트는 대체 문자로 바꾼다.
+/// 파일 내용을 소스 문자열로 바꾼다. UTF-8 BOM은 떼고, UTF-8이 아닌 바이트도 잃지 않는다.
 pub(crate) fn decode(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    String::from_utf8_lossy(bytes).into_owned()
+    zacosh_kernel::domain::raw_bytes::text(bytes)
 }
 
 /// `zacosh -c "명령 문자열"`.

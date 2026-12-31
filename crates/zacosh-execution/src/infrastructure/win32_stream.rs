@@ -352,6 +352,7 @@ impl Streams for Win32Streams {
     }
 
     fn open(&self, path: &str, mode: OpenMode) -> io::Result<Descriptor> {
+        let path = &*zacosh_kernel::domain::raw_bytes::shown(path);
         if path == devices::FULL && mode != OpenMode::Read {
             return Win32Stream::full();
         }

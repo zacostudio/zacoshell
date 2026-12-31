@@ -95,7 +95,7 @@ printf "%.3s|%*d|%-*d|%.*f\n" abcdef 5 42 4 7 2 3.14159
 printf "%5s|%-5s|\n" 한글 한
 --- stdout
 abc|   42|7   |3.14
-   한글|한    |
+한글|한  |
 --- exit
 0
 

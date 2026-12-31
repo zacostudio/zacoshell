@@ -75,7 +75,7 @@ fn evaluate_part(
                 // 오른쪽은 패턴이다. 따옴표로 감싼 부분은 글자 그대로 비교한다.
                 "==" | "=" | "!=" => {
                     let pattern = Pattern::new(&expander.pattern(right)?);
-                    pattern.matches(&left) == (op != "!=")
+                    pattern.matches(&expander.state.units(&left)) == (op != "!=")
                 }
                 "=~" => {
                     // 따옴표 안에서 온 부분은 글자 그대로, 나머지는 정규식이다.
@@ -92,11 +92,14 @@ fn evaluate_part(
                         regex
                     };
                     // 일치한 전체와 묶음들을 `BASH_REMATCH`에 담는다. 일치하지 않으면 비운다.
-                    let captures = regex.captures(&left);
+                    let captures = regex.captures(&expander.state.units(&left));
                     let literal = captures
                         .iter()
                         .flatten()
-                        .map(|group| (None, group.clone().unwrap_or_default()))
+                        .map(|group| {
+                            let group = group.clone().unwrap_or_default();
+                            (None, zacosh_kernel::domain::raw_bytes::joined(group))
+                        })
                         .collect();
                     let _ = expander.state.unset("BASH_REMATCH");
                     let _ = expander.state.assign_array("BASH_REMATCH", literal, false);

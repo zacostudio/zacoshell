@@ -164,6 +164,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     for (key, value) in &parsed.options {
         let unit = match *key {
             "bytes" => Unit::Bytes,
+            "characters" if context.counts_bytes() => Unit::Bytes,
             "characters" => Unit::Characters,
             "fields" => Unit::Fields,
             _ => continue,

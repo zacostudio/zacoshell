@@ -830,7 +830,7 @@ pub fn alias(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinR
         [first, rest @ ..] if first == "-p" || first == "--" => rest,
         all => all,
     };
-    let show = |name: &str, value: &str| format!("alias {name}={}", quoting::single(value));
+    let show = |name: &str, value: &str| format!("alias {name}={}", quoting::plain_single(value));
     if arguments.is_empty() {
         let lines: Vec<String> = context
             .state

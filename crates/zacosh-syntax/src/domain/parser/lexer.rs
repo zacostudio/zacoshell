@@ -1,5 +1,7 @@
 //! 글자 단위 처리: 토큰, 단어, 따옴표, 확장, here-document 본문.
 
+use zacosh_kernel::domain::raw_bytes;
+
 use super::assignment::{split_array_element, split_assignment};
 use super::{Op, Parser, Result, Token, is_name_char, is_name_start, literal_text};
 use crate::domain::ast::{
@@ -394,7 +396,7 @@ impl Parser {
     fn read_ansi_c_quoted(&mut self) -> Result<String> {
         let mut bytes: Vec<u8> = Vec::new();
         let push = |bytes: &mut Vec<u8>, c: char| {
-            bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            bytes.extend_from_slice(&raw_bytes::bytes(c.encode_utf8(&mut [0; 4])));
         };
         loop {
             let Some(c) = self.bump() else {
@@ -466,7 +468,11 @@ impl Parser {
                 _ => push(&mut bytes, c),
             }
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        // 값은 0인 바이트에서 끝난다 (`$'a\0b'`는 `a`다).
+        if let Some(end) = bytes.iter().position(|byte| *byte == 0) {
+            bytes.truncate(end);
+        }
+        Ok(raw_bytes::text(&bytes))
     }
 
     /// 큰따옴표 규칙으로 읽는다. 여는 `"`는 이미 지나온 상태다.

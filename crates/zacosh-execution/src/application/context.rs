@@ -39,7 +39,10 @@ pub enum Interrupt {
 /// 쉘의 표준 출력(fd 1)에 한 줄을 쓴다. 닫혀 있거나 쓰지 못하면 조용히 넘어간다.
 pub fn print_output(state: &ShellState, message: impl fmt::Display) {
     if let Some(stream) = state.descriptors.get(1) {
-        let _ = write_all(&**stream, format!("{message}\n").as_bytes());
+        let _ = write_all(
+            &**stream,
+            &zacosh_kernel::domain::raw_bytes::bytes(&format!("{message}\n")),
+        );
     }
 }
 
@@ -48,6 +51,9 @@ pub fn print_output(state: &ShellState, message: impl fmt::Display) {
 /// 한 번의 쓰기로 내보내므로 다른 스레드나 자식 프로세스의 출력과 줄 중간에서 섞이지 않는다.
 pub fn print_error(state: &ShellState, message: impl fmt::Display) {
     if let Some(stream) = state.descriptors.get(2) {
-        let _ = write_all(&**stream, format!("{message}\n").as_bytes());
+        let _ = write_all(
+            &**stream,
+            &zacosh_kernel::domain::raw_bytes::bytes(&format!("{message}\n")),
+        );
     }
 }

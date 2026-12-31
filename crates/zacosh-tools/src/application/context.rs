@@ -403,6 +403,11 @@ impl ToolContext<'_> {
         }
     }
 
+    /// 로캘이 한 바이트를 한 글자로 세는가 (`LC_ALL=C`).
+    pub fn counts_bytes(&self) -> bool {
+        zacosh_kernel::domain::raw_bytes::is_byte_locale(|name| self.variable(name))
+    }
+
     /// 환경 변수의 값. Windows처럼 이름의 대소문자를 가리지 않는다.
     pub fn variable(&self, name: &str) -> Option<&str> {
         self.environment

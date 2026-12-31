@@ -236,7 +236,9 @@ impl ShellState {
         }
         self.check_writable(name)?;
         let current = self.element_at(name, key);
-        let value = self.transformed(name, value, current, append)?;
+        let value = zacosh_kernel::domain::raw_bytes::joined(
+            self.transformed(name, value, current, append)?,
+        );
         let export = self.options.enabled("allexport");
         let variable = self
             .variables

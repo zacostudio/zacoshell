@@ -429,7 +429,7 @@ impl Session {
         if bytes.last() == Some(&b'\r') {
             bytes.pop();
         }
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        Some(zacosh_kernel::domain::raw_bytes::text(&bytes))
     }
 
     fn write_error(&self, text: &str) {

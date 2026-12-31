@@ -3,6 +3,7 @@
 use std::io;
 
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::raw_bytes;
 use zacosh_kernel::domain::regex::{Regex, Syntax};
 
 use crate::application::{Tool, ToolContext};
@@ -352,6 +353,17 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     if words.is_empty() {
         return Ok(context.usage_error(format_args!("missing operand")));
     }
+    // 바이트를 세는 로캘에서는 바이트로 나눠 놓고 셈한 다음 다시 붙인다.
+    let units: Vec<String>;
+    let words = if context.counts_bytes() {
+        units = words
+            .iter()
+            .map(|word| raw_bytes::split(word).into_owned())
+            .collect();
+        &units
+    } else {
+        words
+    };
     let mut parser = Parser { words, at: 0 };
     let result = parser.or().and_then(|value| match parser.peek() {
         Some(extra) => Err(syntax(format!(
@@ -361,12 +373,14 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     });
     match result {
         Ok(value) => {
-            context.stdout.write_all(format!("{value}\n").as_bytes())?;
+            context
+                .stdout
+                .write_all(&raw_bytes::bytes(&format!("{value}\n")))?;
             // 결과가 비었거나 0이면 1로 끝난다.
             Ok(ExitStatus::new(u8::from(!truthy(&value))))
         }
         Err(failure) => {
-            context.error(format_args!("{}", failure.message));
+            context.error(format_args!("{}", raw_bytes::joined(failure.message)));
             Ok(ExitStatus::new(failure.status))
         }
     }

@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::raw_bytes;
 
 use super::{BuiltinContext, BuiltinResult, FAILURE};
 use crate::domain::model::is_variable_name;
@@ -227,6 +228,7 @@ pub fn read(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
     // 한 바이트씩 읽는다. 구분자 뒤의 입력은 다음 명령의 몫이라 미리 읽어 둘 수 없다.
     let mut bytes: Vec<u8> = Vec::new();
     let mut escaped_at: Vec<usize> = Vec::new();
+    let bytewise = context.state.counts_bytes();
     let mut complete = false;
     let mut pending_escape = false;
     let mut count = 0;
@@ -288,10 +290,15 @@ pub fn read(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
             complete = true;
             break;
         }
+        // 값은 0인 바이트를 담지 못한다. bash처럼 말없이 버린다.
+        if byte == 0 {
+            continue;
+        }
         bytes.push(byte);
         count += 1;
         // 여러 바이트로 된 글자는 끝까지 읽어야 한 글자다.
         let following = match byte {
+            _ if bytewise => 0,
             0xc0..=0xdf => 1,
             0xe0..=0xef => 2,
             0xf0..=0xf7 => 3,
@@ -328,7 +335,7 @@ pub fn read(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
     }
 
     // 바이트 위치로 적어 둔 보호 표시를 글자에 옮긴다.
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = raw_bytes::text(&bytes);
     let mut marked: Marked = Vec::new();
     if text.len() == bytes.len() {
         for (offset, c) in text.char_indices() {
@@ -472,10 +479,10 @@ pub fn mapfile(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builti
         if ended && !trim {
             line.push(delimiter);
         }
-        literal.push((
-            Some(next.to_string()),
-            String::from_utf8_lossy(&line).into_owned(),
-        ));
+        // 값은 0인 바이트에서 끝난다.
+        let end = line.iter().position(|byte| *byte == 0);
+        let line = &line[..end.unwrap_or(line.len())];
+        literal.push((Some(next.to_string()), raw_bytes::text(line)));
         next += 1;
     }
     // `-O`가 없으면 배열을 비우고 채운다.

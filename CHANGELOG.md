@@ -35,6 +35,9 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - `df`, `stat -f` and `find -fstype`/`%F` show the same mounted file systems as Linux programs do (`ext4`, `proc`, `devtmpfs`, …) instead of `ntfs` everywhere. `df` gained `--output` and `--direct`, and `df -i` shows numbers.
 - Fixed: a path through a link to `/dev` or `/proc` (`ln -s /dev d; cat d/null`) was not found, both in the tools and in redirections and `[ … ]`.
 - Fixed: `cp /proc/version file` failed.
+- Fixed: the shell keeps bytes that are not UTF-8 (`x=$(cat file)`, `read`, `$'\xff'`) instead of turning them into `�`.
+- With `LC_ALL`, `LC_CTYPE` or `LANG` set to `C` or `POSIX`, the shell, `expr`, `wc -m` and `cut -c` count bytes, as on Linux.
+- Fixed: `printf` counts the width and precision of `%s`, `%b`, `%q` and `%c` in bytes, as bash does, so columns of Korean text come out differently than before.
 - Fixed: the bundled tools can use `/dev/fd/3` and up (`sort /dev/fd/3 3< file`), and `/dev/stdin` and `/dev/fd/N` open the file from its start as on Linux. As there, `echo x > /dev/stdout` empties the file when the output is a file; `>&1` does not.
 - Fixed: `. /dev/stdin` and `cp /dev/stdin file` failed, and `[ -p /dev/stdin ]`, `[ -f /dev/stdin ]` and the like did not look at what the shell has open there.
 - Fixed: `$(< file)` gave nothing. It now gives the contents of the file, as in bash.

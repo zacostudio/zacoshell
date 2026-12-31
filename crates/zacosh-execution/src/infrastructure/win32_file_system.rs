@@ -9,6 +9,7 @@ use std::os::windows::io::AsHandle;
 
 use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::procfs::{Kind, Node};
+use zacosh_kernel::domain::raw_bytes;
 use zacosh_kernel::domain::vpath;
 
 use crate::domain::port::{DirectoryEntry, FileInfo, FileSystem, Special};
@@ -18,6 +19,7 @@ pub struct Win32FileSystem;
 
 /// 쉘이 볼 Windows 경로. 만들어 보여 주는 곳(`/proc`, `/sys`)의 링크가 진짜 파일을 가리키면 그 파일이다.
 fn real(path: &str) -> String {
+    let path = &*raw_bytes::shown(path);
     let there = links::beyond(path, true);
     let path = there.as_deref().unwrap_or(path);
     match made(path) {

@@ -4,6 +4,7 @@
 //! 서브쉘과 파이프라인 단계가 같은 프로세스의 스레드로 실행되기 때문이다.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -13,6 +14,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::account;
 use zacosh_kernel::domain::pack::{Packer, Unpacker};
+use zacosh_kernel::domain::raw_bytes;
 use zacosh_kernel::domain::vpath;
 use zacosh_kernel::domain::zonefile::ZoneFile;
 
@@ -620,6 +622,20 @@ impl ShellState {
         self.variables.get(name)
     }
 
+    /// 로캘이 한 바이트를 한 글자로 세면 바이트로 나눈 글, 아니면 그대로 (`${#x}`, `${x:0:1}`, 패턴의 `?`).
+    pub fn units<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        if text.is_ascii() || !self.counts_bytes() {
+            text.into()
+        } else {
+            raw_bytes::split(text)
+        }
+    }
+
+    /// 로캘이 한 바이트를 한 글자로 세는가 (`LC_ALL=C`).
+    pub fn counts_bytes(&self) -> bool {
+        raw_bytes::is_byte_locale(|name| self.get(name))
+    }
+
     /// 변수에 값을 넣는다. 이미 있는 변수의 속성은 유지한다.
     pub fn set(&mut self, name: &str, value: String) -> Result<(), AssignError> {
         self.assign(name, value, false)
@@ -639,7 +655,7 @@ impl ShellState {
         }
         self.check_writable(name)?;
         let current = self.get(name).map(str::to_string);
-        let value = self.transformed(name, value, current, append)?;
+        let value = raw_bytes::joined(self.transformed(name, value, current, append)?);
         let export = self.options.enabled("allexport");
         let variable = self.variables.entry(name.to_string()).or_default();
         variable.value = value;
@@ -844,7 +860,10 @@ impl ShellState {
             .filter(|(_, variable)| {
                 variable.exported && !variable.unset && variable.array.is_none()
             })
-            .map(|(name, variable)| (name.clone(), variable.value.clone()));
+            .map(|(name, variable)| {
+                // Windows의 환경 변수는 바이트를 담지 못한다.
+                (name.clone(), raw_bytes::shown(&variable.value).into_owned())
+            });
         for (name, value) in self.passthrough.iter().cloned().chain(exported) {
             by_upper.insert(name.to_uppercase(), (name, value));
         }

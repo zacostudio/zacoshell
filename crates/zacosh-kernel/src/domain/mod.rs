@@ -16,6 +16,7 @@ pub mod pattern;
 pub mod permission;
 pub mod procfs;
 pub mod protected;
+pub mod raw_bytes;
 pub mod regex;
 pub mod terminal;
 pub mod vpath;

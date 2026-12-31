@@ -6,11 +6,13 @@
 //!
 //! 아직 없는 것: 프로세스 치환, 배열(S6).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::time::SystemTime;
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::pattern::{Pattern, PatternPiece};
+use zacosh_kernel::domain::raw_bytes;
 use zacosh_syntax::application::{decode_ansi_c, parse_text};
 use zacosh_syntax::domain::ast::{
     ParameterExpansion, ParameterOp, ReplaceMode, SubstituteKind, Word, WordPart,
@@ -182,15 +184,17 @@ impl Expander<'_> {
         Ok(join(&items))
     }
 
-    /// 단어를 패턴으로 확장한다. 따옴표 안에서 온 글자는 글자 그대로 일치한다.
+    /// 단어를 패턴으로 확장한다. 따옴표 안에서 온 글자는 글자 그대로 일치한다. 로캘이 바이트를 세면 견줄 글도
+    /// [`ShellState::units`]로 나눠야 한다.
     pub fn pattern(&mut self, word: &Word) -> Result<Vec<PatternPiece>> {
         let mut items = Vec::new();
         self.items(&word.parts, UNQUOTED, &mut items)?;
+        let state = &*self.state;
         Ok(items
             .into_iter()
             .filter_map(|item| match item {
                 Item::Text { text, quoted, .. } => Some(PatternPiece {
-                    text,
+                    text: state.units(&text).into_owned(),
                     literal: quoted,
                 }),
                 Item::Break => None,
@@ -486,6 +490,12 @@ impl Expander<'_> {
             self.emit(value, context, out);
             return Ok(());
         };
+        // 바이트를 세는 로캘에서는 글을 바이트로 나눠 놓고 셈한 다음 다시 붙인다.
+        let state = &*self.state;
+        let value = value.map(|text| match state.units(&text) {
+            Cow::Owned(units) => units,
+            Cow::Borrowed(_) => text,
+        });
         let value = match op {
             ParameterOp::Length => Value::Scalar(Some(match value {
                 Value::Scalar(text) => text.unwrap_or_default().chars().count().to_string(),
@@ -667,7 +677,7 @@ impl Expander<'_> {
                 at: *at,
             },
         };
-        self.emit(value, context, out);
+        self.emit(value.map(raw_bytes::joined), context, out);
         Ok(())
     }
 

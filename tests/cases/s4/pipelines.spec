@@ -270,3 +270,59 @@ cat: /dev/fd/9: No such file or directory
 zacosh: line 9: /dev/fd/9: No such file or directory
 --- exit
 1
+
+=== bytes that are not UTF-8 stay as they are
+--- script
+o() { od -An -tx1; }
+x=$'\xffa\xed\x95'; echo ${#x}; printf %s "$x" | o; v=$(printf '\xb0\xa1'); echo "$v" | o; printf '\xb0\n' | { read -r w; echo "$w" | o; }; cat <<< "$v" | o
+mapfile -t m < <(printf '\xb0\n\xa1\n'); echo "${m[1]}" | o; [[ $v == $'\xb0'* ]] && echo match; echo "${v/$'\xb0'/z}" | o; printf '%q\n' "$v"; eval "k='$v'"; [ "$k" = "$v" ] && echo same
+z=$'\xed'; z+=$'\x95'; z+=$'\x9c'; echo ${#z} $z; IFS=$'\xb0'; set -- $v; unset IFS; echo $# "$2" | o; echo $'a\0b'; read -r n < <(printf 'a\0b\n'); echo ${#n}; printf '%c|' '' | o; y=$(printf 'a\0b'); echo ${#y}
+--- stdout
+4
+ ff 61 ed 95
+ b0 a1 0a
+ b0 0a
+ b0 a1 0a
+ a1 0a
+match
+ 7a a1 0a
+$'\260\241'
+same
+1 한
+ 32 20 a1 0a
+a
+2
+ 00 7c
+2
+--- stderr
+zacosh: line 4: warning: command substitution: ignored null byte in input
+
+=== LC_ALL=C counts bytes
+--- script
+x='한글abé'; y='éa'; o() { od -An -tx1; }
+for l in C.UTF-8 C; do LC_ALL=$l; echo ${#x}; echo "${x:0:1}|${x#?}|${y^}|${x/?/_}" | o; printf '%.2s|%5s|%c' "$x" "$y" "$y" | o; printf '%d %q\n' "'é" "$y"; [[ $y == ?a ]]; echo $?; [[ $y =~ ^.a$ ]]; echo $?; read -n 2 r <<< "$x"; echo "$r" | o; done
+export LC_ALL; expr length "$x"; echo "$x" | wc -m; echo "$x" | cut -c1-2 | o; f() { local LC_ALL=C.UTF-8; echo ${#x}; }; f; echo ${#x}; unset LC_ALL; LC_CTYPE=C; LANG=C.UTF-8; echo ${#x}; LC_CTYPE=; echo ${#x}
+--- stdout
+5
+ ed 95 9c 7c ea b8 80 61 62 c3 a9 7c c3 89 61 7c
+ 5f ea b8 80 61 62 c3 a9 0a
+ ed 95 7c 20 20 c3 a9 61 7c c3
+233 éa
+0
+0
+ ed 95 9c ea b8 80 0a
+10
+ ed 7c 95 9c ea b8 80 61 62 c3 a9 7c c3 a9 61 7c
+ 5f 95 9c ea b8 80 61 62 c3 a9 0a
+ ed 95 7c 20 20 c3 a9 61 7c c3
+195 $'\303\251a'
+1
+1
+ ed 95 0a
+10
+11
+ ed 95 0a
+5
+10
+10
+5

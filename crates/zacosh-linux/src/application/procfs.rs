@@ -88,11 +88,27 @@ pub(crate) fn device(path: &str) -> u64 {
     }
 }
 
+/// 끈적이 비트가 있는 공용 폴더(`/tmp`)에서 남이 놓아 둔 것에 속지 않게 하는 규칙들. 배포판(Red Hat)이 켜 두는 값이고
+/// 바꿀 수 없다: 링크는 [`Kernel::may_follow`], 하드 링크는 `Kernel::may_link`, 나머지는 `Kernel::may_reuse`가 지킨다.
+const PROTECTIONS: [&str; 4] = [
+    "protected_fifos",
+    "protected_hardlinks",
+    "protected_regular",
+    "protected_symlinks",
+];
+
+/// `root`만 읽는 것인가.
+pub(crate) fn is_private(path: &str) -> bool {
+    path.strip_prefix("/proc/sys/fs/")
+        .is_some_and(|name| PROTECTIONS.contains(&name))
+}
+
 /// 만든 것 `path`의 `stat`.
 pub(crate) fn status(kind: Kind, path: &str, inode: u64) -> Status {
     let permissions = match kind {
         Kind::Directory => 0o555,
         Kind::Link => 0o777,
+        _ if is_private(path) => 0o600,
         _ => 0o444,
     };
     Status::plain(kind, permissions, inode, device(path)).at(mounts::booted())
@@ -402,6 +418,9 @@ impl Kernel {
             return self.real_directory().map(Node::Link);
         }
         if let Node::Directory(names) = &mut node {
+            if path == "/proc/sys" {
+                names.push(("fs".to_string(), shared::Kind::Directory));
+            }
             let process = path.strip_prefix("/proc/").unwrap_or("");
             if own(process) || process.parse::<u32>().is_ok() {
                 names.push(("mountinfo".to_string(), shared::Kind::Regular));
@@ -414,8 +433,20 @@ impl Kernel {
         Ok(node)
     }
 
-    /// 쉘의 도구에는 없고 Linux 프로그램에만 보이는 것: `/proc/번호/mountinfo`, `/proc/self/fdinfo`.
+    /// 쉘의 도구에는 없고 Linux 프로그램에만 보이는 것: `/proc/번호/mountinfo`, `/proc/self/fdinfo`,
+    /// `/proc/sys/fs`.
     fn made_here(&mut self, path: &str) -> Option<Node> {
+        if path == "/proc/sys/fs" {
+            return Some(Node::Directory(
+                PROTECTIONS
+                    .iter()
+                    .map(|name| (name.to_string(), shared::Kind::Regular))
+                    .collect(),
+            ));
+        }
+        if is_private(path) {
+            return Some(Node::Text("1\n".to_string()));
+        }
         let (process, rest) = path.strip_prefix("/proc/")?.split_once('/')?;
         let own = process == "self" || process.parse() == Ok(self.process);
         if rest == "mountinfo" {
@@ -522,5 +553,13 @@ mod tests {
         ] {
             assert!(!is_magic(path), "{path}");
         }
+    }
+
+    #[test]
+    fn only_the_protection_switches_are_private() {
+        assert!(is_private("/proc/sys/fs/protected_regular"));
+        assert!(!is_private("/proc/sys/fs") && !is_private("/proc/sys/kernel/ostype"));
+        let shown = status(Kind::Regular, "/proc/sys/fs/protected_symlinks", 5);
+        assert_eq!(shown.permissions, 0o600);
     }
 }

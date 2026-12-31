@@ -632,6 +632,42 @@ impl Kernel {
         if open { Ok(()) } else { Err(Errno::EACCES) }
     }
 
+    /// 디렉터리 `above`에 있는 링크 `link`로 경로가 끝날 때, 따라가도 되는가 (`protected_symlinks`): 누구나 쓰는
+    /// 끈적이 디렉터리에서는 제 링크이거나 그 디렉터리 주인의 링크여야 한다. `root`도 마찬가지다.
+    fn may_follow(&mut self, above: &str, link: &str, now: Instant) -> Result<(), Errno> {
+        const SHARED: u32 = permission::STICKY | 0o002;
+        if procfs::covers(link) {
+            return Ok(());
+        }
+        let Some(facts) = self.directory_facts(above, now) else {
+            return Ok(());
+        };
+        if facts.mode & SHARED != SHARED {
+            return Ok(());
+        }
+        match self.own_owner(link) {
+            Some((owner, _)) if owner != self.user && owner != facts.user => Err(Errno::EACCES),
+            _ => Ok(()),
+        }
+    }
+
+    /// 이미 있는 `path`를 `O_CREAT`로 열어도 되는가 (`protected_regular`, `protected_fifos`): 누구나 쓰는 끈적이
+    /// 디렉터리에서는 제 것이거나 그 디렉터리 주인의 것이어야 한다. `root`도 마찬가지다.
+    fn may_reuse(&mut self, path: &str, kind: Kind) -> Result<(), Errno> {
+        const SHARED: u32 = permission::STICKY | 0o002;
+        match self.directory_facts(parted(path).0, Instant::now()) {
+            Some(above) if above.mode & SHARED == SHARED => {
+                let owner = self.owner_of(path, kind).0;
+                if owner == self.user || owner == above.user {
+                    Ok(())
+                } else {
+                    Err(Errno::EACCES)
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// 경로를 커널처럼 이름 하나씩 밟아 간다. 디렉터리마다 지나갈 권한을 보고, 링크는 만날 때마다 풀어 그것이
     /// 가리키는 곳까지의 디렉터리들도 똑같이 지나간다. Windows에게 링크를 따라가게 맡기지 않는다: Windows는
     /// 이 권한을 모른다. `..`은 지금까지 닿은 진짜 디렉터리의 위다.
@@ -778,7 +814,12 @@ impl Kernel {
                 }
                 let status = self.status_of(&next);
                 match status {
-                    Ok(status) if status.kind == Kind::Link => self.link_at(&next)?,
+                    Ok(status) if status.kind == Kind::Link => {
+                        if !loose {
+                            self.may_follow(&current, &next, now)?;
+                        }
+                        self.link_at(&next)?
+                    }
                     Ok(status) if within && !loose && status.kind != Kind::Directory => {
                         return Err(Errno::ENOTDIR);
                     }
@@ -1187,6 +1228,10 @@ impl Kernel {
         if status.kind == Kind::Link && is_mount(path) {
             return self.host.status(path, true);
         }
+        // `/dev`도 언제나 붙은 자리다. 루트 폴더의 `dev`가 Windows의 정션이어도 장치들은 여기 있다.
+        if status.kind == Kind::Link && path == "/dev" && !self.host.is_guarded(path) {
+            return Ok(placed(path, self.host.status(path, true)?));
+        }
         Ok(placed(path, status))
     }
 
@@ -1294,6 +1339,13 @@ impl Kernel {
         if creates && kind == Some(Kind::Directory) {
             return Err(Errno::EISDIR);
         }
+        if creates
+            && let Some(kind) = kind
+            && !procfs::covers(&path)
+            && Device::at(&path, || 0).is_none()
+        {
+            self.may_reuse(&path, kind)?;
+        }
         // 경로로 다시 찾아갈 수 없는 것(파이프, 터미널, 지워진 파일)을 가리키는 이름(`/dev/stdin`, `/dev/fd/3`)이면 그것에서
         // 새로 연다. 경로가 있는 것은 Linux처럼 새로 연다(자리와 깃발을 나눠 쓰지 않고, 권한도 다시 본다).
         if !path_only && let Some(number) = self.descriptor_named(&path) {
@@ -1334,7 +1386,11 @@ impl Kernel {
         if synthetic && !exists && options.create {
             self.may_make(&path)?;
         }
-        if synthetic && (options.write || options.truncate) {
+        if synthetic
+            && (options.write
+                || options.truncate
+                || procfs::is_private(&path) && self.user != account::ROOT)
+        {
             return Err(Errno::EACCES);
         }
         if device.is_none() && !synthetic {
@@ -2560,7 +2616,8 @@ impl Kernel {
         }
         if procfs::covers(&path) {
             // 읽기만 하는 곳이다.
-            return if mode & 2 != 0 {
+            let private = procfs::is_private(&path) && self.user != account::ROOT;
+            return if mode & 2 != 0 || private && mode & 4 != 0 {
                 Err(Errno::EACCES)
             } else {
                 Ok(0)
@@ -3254,6 +3311,20 @@ impl Kernel {
                         name: name.to_string(),
                         kind,
                         inode: status.map_or(1, |status| status.inode),
+                    });
+                }
+            }
+        }
+        // 드라이브들은 `/mnt` 폴더에 들어 있지 않다. 비어 있는 드라이브는 붙어 있지 않은 것이라 보이지 않는다.
+        if path == "/mnt" {
+            for letter in mounts::drives(&self.mounted()) {
+                if !entries.iter().any(|entry| entry.name == letter.to_string())
+                    && let Ok(status) = self.status_of(&format!("/mnt/{letter}"))
+                {
+                    entries.push(Entry {
+                        name: letter.to_string(),
+                        kind: Kind::Directory,
+                        inode: status.inode,
                     });
                 }
             }

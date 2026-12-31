@@ -110,6 +110,15 @@ fn escaped(text: &str) -> String {
     out
 }
 
+/// 붙어 있는 드라이브들의 글자. `/mnt`의 목록에 보인다.
+pub(crate) fn drives(mounted: &[Mounted]) -> Vec<char> {
+    mounted
+        .iter()
+        .filter(|mount| mount.id >= DRIVES)
+        .filter_map(|mount| mount.point.chars().nth(1))
+        .collect()
+}
+
 /// `/proc/self/mountinfo`.
 pub(crate) fn describe(mounted: &[Mounted]) -> String {
     mounted

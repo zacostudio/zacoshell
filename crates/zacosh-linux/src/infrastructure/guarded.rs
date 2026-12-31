@@ -25,19 +25,20 @@ fn protected() -> &'static Protected {
                 })
                 .collect()
         };
-        // 쉘을 설치한 폴더. 도구 폴더(`bin`)의 프로그램으로 떴으면 그 위다: 어느 프로그램이 묻든 답이 같아야 한다. 도구
-        // 폴더 자신은 보통 폴더다: `/bin`은 `usr/bin`으로 가는 링크다.
-        let installed = std::env::current_exe()
-            .ok()
-            .and_then(|program| {
-                let folder = program.parent()?;
-                let tools = folder
+        // 아래의 목록은 쉘의 도구가 쓰는 것(`zacosh-tools`의 `win32_protected.rs`)과 같아야 한다.
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        // 설치한 폴더: 프로그램이 있는 곳. 도구 폴더(`bin`)에서 떴으면 그 위다.
+        let program = std::env::current_exe().ok();
+        let beside = program.as_deref().and_then(Path::parent);
+        let above = beside
+            .filter(|folder| {
+                folder
                     .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("bin"));
-                let folder = if tools { folder.parent()? } else { folder };
-                Some(folder.to_string_lossy().into_owned())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
             })
-            .unwrap_or_default();
+            .and_then(Path::parent);
+        // `/mnt`에는 드라이브들이 들어 있다: 드라이브의 최상위보다도 위다.
+        let drives = (!mounts.root.is_empty()).then(|| format!("{}/mnt", mounts.root));
         Protected {
             whole: both(
                 folders
@@ -52,7 +53,10 @@ fn protected() -> &'static Protected {
                 folders
                     .own_profiles
                     .into_iter()
-                    .chain([installed, mounts.root.clone()])
+                    .chain(beside.map(text))
+                    .chain(above.map(text))
+                    .chain([mounts.root.clone(), mounts.tools.clone()])
+                    .chain(drives)
                     .collect(),
             ),
             ordinary: both(vec![

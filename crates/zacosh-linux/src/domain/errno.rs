@@ -24,6 +24,7 @@ impl Errno {
     pub const EBUSY: Self = Self(16);
     pub const EEXIST: Self = Self(17);
     pub const EXDEV: Self = Self(18);
+    pub const ENOMEDIUM: Self = Self(123);
     pub const ENOTDIR: Self = Self(20);
     pub const EISDIR: Self = Self(21);
     pub const EINVAL: Self = Self(22);
@@ -79,6 +80,10 @@ impl Errno {
         if error.raw_os_error() == Some(1314) {
             return Self::EPERM;
         }
+        // ERROR_NOT_READY: 비어 있는 드라이브(CD, 카드)다.
+        if error.raw_os_error() == Some(21) {
+            return Self::ENOMEDIUM;
+        }
         match error.kind() {
             io::ErrorKind::NotFound => Self::ENOENT,
             io::ErrorKind::PermissionDenied => Self::EACCES,
@@ -106,5 +111,16 @@ impl Errno {
             _ if error.raw_os_error() == Some(267) => Self::ENOTDIR,
             _ => Self::EIO,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_drive_has_no_medium() {
+        let error = std::io::Error::from_raw_os_error(21);
+        assert_eq!(Errno::from_io(&error), Errno::ENOMEDIUM);
     }
 }

@@ -758,6 +758,8 @@ impl Kernel {
             .collect();
         // 누구로 도는가는 프로그램이 환경을 어떻게 꾸미든 그대로 이어진다.
         account::mark(&mut environment, self.user);
+        // 무시하기로 한 신호도 이어진다. Linux 프로그램은 인계 자료로 받고, 쉘과 쉘의 도구는 이 변수로 받는다.
+        zacosh_kernel::domain::exit_status::mark_ignored(&mut environment, self.ignored_signals());
         zacosh_kernel::domain::permission::mark_mask(&mut environment, self.mask as u32);
         if arguments.is_empty() {
             arguments.push(path.clone());

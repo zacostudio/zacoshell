@@ -68,7 +68,9 @@ pub fn start(args: &[String], startup: Startup, host: Host) -> Start {
         account::effective(&startup.environment),
         zacosh_kernel::domain::permission::mask(&startup.environment),
     );
+    let inherited = startup.environment.clone();
     let mut state = ShellState::new(startup.environment, &startup.directory, startup.process_id);
+    state.adopt_ignored(&inherited);
     state.parent_process_id = host.launcher.parent_id().unwrap_or(0);
     state.uid = if !told && host.launcher.is_elevated() {
         account::ROOT

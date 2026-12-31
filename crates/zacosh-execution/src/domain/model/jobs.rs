@@ -5,7 +5,7 @@
 //! 홀수인 가짜 번호와 겹치지 않는다.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -24,6 +24,8 @@ pub struct JobControl {
     signal: AtomicU8,
     /// 작업이 띄운 외부 프로세스들의 묶음.
     group: Option<Arc<dyn ProcessGroup>>,
+    /// 작업이 무시하기로 한 신호들 (`(trap '' HUP; 명령) &`). 번호 자리의 비트다.
+    ignored: AtomicU64,
 }
 
 impl fmt::Debug for JobControl {
@@ -39,7 +41,13 @@ impl JobControl {
         Self {
             signal: AtomicU8::new(0),
             group,
+            ignored: AtomicU64::new(0),
         }
+    }
+
+    /// 이 작업이 무시하는 신호들을 정한다.
+    pub fn ignore(&self, mask: u64) {
+        self.ignored.store(mask, Ordering::SeqCst);
     }
 
     pub fn group(&self) -> Option<&Arc<dyn ProcessGroup>> {
@@ -47,7 +55,12 @@ impl JobControl {
     }
 
     /// 작업을 끝낸다: 작업의 외부 프로세스를 모두 끝내고, 쉘 쪽은 다음 명령을 실행하기 전에 멈춘다.
+    ///
+    /// 작업이 무시하기로 한 신호면 아무 일도 하지 않는다. `SIGKILL`은 무시할 수 없다.
     pub fn kill(&self, signal: u8) {
+        if signal != 9 && signal < 64 && self.ignored.load(Ordering::SeqCst) & 1 << signal != 0 {
+            return;
+        }
         self.signal.store(signal, Ordering::SeqCst);
         if let Some(group) = &self.group {
             group.terminate(128 + u32::from(signal));

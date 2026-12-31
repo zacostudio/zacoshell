@@ -318,6 +318,20 @@ impl Kernel {
         self.mask = u64::from(mask & 0o777);
     }
 
+    /// 띄운 쪽이 무시하던 신호들을 처음부터 무시한다 (`mask`는 신호 번호 자리의 비트).
+    pub fn ignore_signals(&mut self, mask: u64) {
+        for signal in (1..64usize).filter(|signal| mask & 1 << signal != 0) {
+            self.actions[signal][..8].copy_from_slice(&1u64.to_le_bytes());
+        }
+    }
+
+    /// 지금 무시하고 있는 신호들.
+    pub(crate) fn ignored_signals(&self) -> u64 {
+        (1..64usize)
+            .filter(|signal| self.actions[*signal][..8] == 1u64.to_le_bytes())
+            .fold(0, |mask, signal| mask | 1 << signal)
+    }
+
     pub fn set_trace(&mut self, trace: bool) {
         self.trace = trace;
     }

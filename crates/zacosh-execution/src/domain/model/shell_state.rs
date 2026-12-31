@@ -803,6 +803,15 @@ impl ShellState {
     pub fn adopt(&mut self, environment: &[(String, String)]) {
         self.uid = account::effective(environment);
         self.umask = zacosh_kernel::domain::permission::mask(environment);
+        self.adopt_ignored(environment);
+    }
+
+    /// 띄운 쪽이 무시하던 신호는 이 쉘도 무시한다 (`nohup 스크립트`).
+    pub fn adopt_ignored(&mut self, environment: &[(String, String)]) {
+        let mask = zacosh_kernel::domain::exit_status::ignored(environment);
+        for signal in (1..64u16).filter(|signal| mask & 1 << signal != 0) {
+            self.traps.set(signal, String::new());
+        }
     }
 
     /// 자식 프로세스에 넘길 환경. Windows 환경 변수 이름은 대소문자를 구분하지 않으므로
@@ -823,7 +832,9 @@ impl ShellState {
         // 누구로 도는가는 쉘이 아는 대로 적는다. 변수로 바꿔 둔 값은 따르지 않는다.
         by_upper.remove(account::VARIABLE);
         by_upper.remove(zacosh_kernel::domain::permission::MASK_VARIABLE);
+        by_upper.remove(zacosh_kernel::domain::exit_status::IGNORED_VARIABLE);
         let mut environment: Vec<(String, String)> = by_upper.into_values().collect();
+        zacosh_kernel::domain::exit_status::mark_ignored(&mut environment, self.traps.ignored());
         account::mark(&mut environment, self.user());
         zacosh_kernel::domain::permission::mark_mask(&mut environment, self.umask);
         environment

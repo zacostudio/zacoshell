@@ -60,7 +60,23 @@ pub fn run_as_setup(program: &str, arguments: &[String]) -> Option<u8> {
     )
 }
 
+/// 띄운 쪽이 무시하던 신호가 있으면(`nohup sleep 100`) 이 도구도 무시한다.
+///
+/// 도구는 신호를 받는 우편함이 없어서, 보내는 쪽이 어떤 신호든 프로세스를 끝내는 것으로 옮긴다. 무시할 것이
+/// 있을 때만 우편함을 연다: 무시하는 신호는 받아 두기만 하고, 다른 신호에는 전처럼 끝난다.
+fn heed_ignored_signals() {
+    use zacosh_execution::domain::port::Signals;
+    use zacosh_execution::infrastructure::win32_signals::{self, Win32Signals};
+    let environment: Vec<(String, String)> = std::env::vars().collect();
+    let mask = zacosh_kernel::domain::exit_status::ignored(&environment);
+    if mask != 0 {
+        Win32Signals.guard(mask);
+        win32_signals::listen();
+    }
+}
+
 pub fn run_as_tool(program: &str, arguments: &[String]) -> Option<ExitStatus> {
+    heed_ignored_signals();
     tools::run_standalone(program, arguments)
 }
 

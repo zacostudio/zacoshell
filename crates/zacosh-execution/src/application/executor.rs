@@ -952,6 +952,7 @@ impl<'e> Executor<'e> {
     /// `명령 &`: 쉘 상태를 복제한 서브쉘을 스레드에서 돌리고 기다리지 않는다.
     fn run_background(&mut self, node: &AndOr) -> Exec {
         let control = Arc::new(JobControl::new(self.host.launcher.new_group()));
+        control.ignore(self.state.traps.ignored());
         let (owner, job) = {
             let mut table = self.job_table();
             let owner = table.new_owner();

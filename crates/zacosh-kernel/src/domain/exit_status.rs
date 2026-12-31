@@ -48,6 +48,29 @@ pub const fn signal_of(code: u32) -> Option<u32> {
     }
 }
 
+/// 무시하기로 한 신호들을 띄우는 프로그램에 알리는 환경 변수 (16진수, 신호 번호 자리의 비트).
+///
+/// 유닉스에서는 무시하기로 한 신호가 `exec` 뒤에도 무시된다 (`nohup`, `trap '' HUP`). Windows에는 그런
+/// 것이 없어서 띄우는 쪽이 이 변수로 전하고, 받는 쪽(쉘, 쉘에 든 도구, Linux 프로그램)이 따른다.
+pub const IGNORED_VARIABLE: &str = "ZACOSH_SIGIGN";
+
+/// 환경 변수 목록이 뜻하는 "무시하는 신호들". `SIGKILL`과 `SIGSTOP`은 무시할 수 없다.
+pub fn ignored(environment: &[(String, String)]) -> u64 {
+    environment
+        .iter()
+        .find(|(name, _)| name == IGNORED_VARIABLE)
+        .and_then(|(_, value)| u64::from_str_radix(value.trim(), 16).ok())
+        .map_or(0, |mask| mask & !(1 | 1 << 9 | 1 << 19))
+}
+
+/// 환경 변수 목록에 무시하는 신호들을 적는다. 없으면 적지 않는다.
+pub fn mark_ignored(environment: &mut Vec<(String, String)>, mask: u64) {
+    environment.retain(|(name, _)| name != IGNORED_VARIABLE);
+    if mask != 0 {
+        environment.push((IGNORED_VARIABLE.to_string(), format!("{mask:x}")));
+    }
+}
+
 /// Linux 프로그램을 돌리는 프로세스 `process`가 신호를 받는 우편함의 이름. 보내는 쪽은 신호 번호와
 /// 자기 프로세스 번호를 네 바이트씩(작은 자리부터) 넣는다.
 pub fn signal_box(process: u32) -> String {

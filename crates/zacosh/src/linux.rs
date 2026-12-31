@@ -75,6 +75,9 @@ pub fn execute(name: &str, arguments: &[String]) -> u8 {
     // 쉘이 전해 준 사용자. 다른 Linux 프로그램이 시작한 것이면 아래에서 그 프로그램의 것으로 바뀐다.
     kernel.set_user(zacosh_kernel::domain::account::effective(&environment));
     kernel.set_mask(zacosh_kernel::domain::permission::mask(&environment));
+    // 띄운 쪽이 무시하던 신호 (`trap '' HUP; 프로그램`). 프로그램에는 이 변수를 보이지 않는다.
+    kernel.ignore_signals(zacosh_kernel::domain::exit_status::ignored(&environment));
+    environment.retain(|(name, _)| name != zacosh_kernel::domain::exit_status::IGNORED_VARIABLE);
     if let Some(state) = state
         && let Err(errno) = kernel.inherit(&state)
     {

@@ -39,10 +39,8 @@ pub struct Mounts {
 
 /// `/dev` 바로 아래에서 쉘이 장치로 여는 이름인가. 나머지 이름은 루트 폴더 안의 보통 파일이다.
 fn is_device(name: &str) -> bool {
-    matches!(
-        name,
-        "null" | "tty" | "stdin" | "stdout" | "stderr" | "zero" | "urandom" | "random" | "fd"
-    )
+    matches!(name, "stdin" | "stdout" | "stderr" | "fd")
+        || super::devices::names().any(|device| device == name)
 }
 
 impl Mounts {
@@ -382,13 +380,14 @@ impl Mounts {
             ),
             ["home"] if self.keeps_homes() => Some(vec![self.own_home.clone()]),
             ["usr"] if !self.tools.is_empty() => Some(vec!["bin".to_string()]),
-            ["dev"] => Some(
-                [
-                    "null", "tty", "stdin", "stdout", "stderr", "zero", "urandom", "random",
-                ]
-                .map(str::to_string)
-                .to_vec(),
-            ),
+            ["dev"] => {
+                // Linux 프로그램에 보이는 차례와 같게 (`find /dev`).
+                let mut names: Vec<&str> = super::devices::names().collect();
+                names.extend(["stderr", "stdin", "stdout"]);
+                names.sort_unstable();
+                names.insert(0, "fd");
+                Some(names.into_iter().map(str::to_string).collect())
+            }
             _ => None,
         }
     }

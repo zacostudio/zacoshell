@@ -1469,12 +1469,16 @@ fn directory_name(path: &str) -> Option<String> {
 
 /// Linux 배포판에서 언제나 링크인 것들과 거기 적힌 글. 디스크에는 없고, `/lib`는 Windows의 `usr/lib`로 바로 이어진다.
 /// 배포판이 진짜 링크를 놓아 두었으면 그것이 먼저다.
-const STANDING: [(&str, &str); 5] = [
+const STANDING: [(&str, &str); 9] = [
     ("/bin", "usr/bin"),
     ("/lib", "usr/lib"),
     ("/lib64", "usr/lib64"),
     ("/sbin", "usr/sbin"),
     (MOUNT_TABLE, "../proc/self/mounts"),
+    ("/dev/fd", "/proc/self/fd"),
+    ("/dev/stdin", "/proc/self/fd/0"),
+    ("/dev/stdout", "/proc/self/fd/1"),
+    ("/dev/stderr", "/proc/self/fd/2"),
 ];
 /// 붙어 있는 파일 시스템들의 표.
 pub const MOUNT_TABLE: &str = "/etc/mtab";
@@ -1484,13 +1488,22 @@ fn standing(plain: &str) -> Option<&'static str> {
     // 파일마다 묻는 것이라, 이름을 견주어 거의 모든 경로를 바로 돌려보낸다.
     let (_, target) = STANDING.iter().find(|(link, _)| *link == plain)?;
     let mounts = vpath::mounts();
-    let holds = if plain == MOUNT_TABLE {
+    let holds = if plain.starts_with("/dev/") {
+        true
+    } else if plain == MOUNT_TABLE {
         look(plain).is_none() && look("/etc").is_some()
     } else {
         mounts.to_windows(plain) == mounts.to_windows(&format!("/{target}"))
             && look(plain).is_some()
     };
     holds.then_some(target)
+}
+
+/// `/proc` 안을 가리키는, 디스크에 없는 링크의 이름인가 (`/dev/stdin`, `/etc/mtab`).
+pub fn is_made(path: &str) -> bool {
+    STANDING
+        .iter()
+        .any(|(link, target)| *link == path && target.contains("/proc/"))
 }
 
 /// 언제나 있어서 지우거나 옮길 수 없는 링크(`/bin`)인가.
@@ -1507,13 +1520,17 @@ pub fn entry(path: &str) -> Option<Entry> {
     }
     if let Some(target) = standing(&plain) {
         // 표는 디스크에 없다. 장부에 적어 둔 링크가 있으면 그것이 먼저다.
-        let table = plain == MOUNT_TABLE;
-        let written = if table { known_entry(&plain) } else { None };
+        let made = is_made(&plain);
+        let written = if plain == MOUNT_TABLE {
+            known_entry(&plain)
+        } else {
+            None
+        };
         return written.or_else(|| {
             Some(Entry {
                 path: plain,
                 target: target.to_string(),
-                state: if table { State::Missing } else { State::Placed },
+                state: if made { State::Missing } else { State::Placed },
             })
         });
     }
@@ -1667,11 +1684,12 @@ fn through_missing(path: &str, (link, target): (String, String)) -> Option<Strin
 pub fn described(path: &str) -> Option<(Shown, String)> {
     let link = entry(path)?;
     if standing(&link.path).is_some() && row_of(&link.path).is_none() {
-        let table = link.path == MOUNT_TABLE;
-        let seen = look(if table { "/etc" } else { &link.path })?.identity;
+        let made = is_made(&link.path);
+        // `/dev`의 링크는 디스크에 있는 것이 없다.
+        let seen = look(if made { "/etc" } else { &link.path }).and_then(|found| found.identity);
         // 번호는 Linux 층이 주는 것과 같다. 디렉터리로 가는 것은 그 디렉터리와 다른 번호다.
         let number = match seen {
-            Some((_, index)) if !table => index ^ 2,
+            Some((_, index)) if !made => index ^ 2,
             _ => made_number(&link.path),
         };
         return Some((

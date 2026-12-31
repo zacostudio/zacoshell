@@ -8,7 +8,7 @@ use zacosh_kernel::domain::protected::Guard;
 
 use crate::application::{FAILURE, ToolContext};
 use crate::domain::path::{base_name, is_separator, join, normalize};
-use crate::domain::port::Metadata;
+use crate::domain::port::{Kind, Metadata};
 
 pub(crate) struct CopyOptions {
     pub recursive: bool,
@@ -298,6 +298,14 @@ pub(crate) fn copy(
         return Ok(false);
     }
 
+    // `-r`은 장치를 읽지 않고 같은 장치를 만들려고 한다. 그것은 할 수 없다.
+    if options.recursive && metadata.kind == Kind::Character {
+        context.error(format_args!(
+            "cannot create special file '{target}': Operation not permitted"
+        ));
+        return Ok(false);
+    }
+
     let files = context.files;
     let make = || -> io::Result<()> {
         if metadata.is_link() {
@@ -355,6 +363,24 @@ pub(crate) fn copy(
         result = make();
     }
     if let Err(error) = result {
+        if error.kind() == io::ErrorKind::StorageFull {
+            context.error(format_args!(
+                "error writing '{target}': {}",
+                describe(&error)
+            ));
+            return Ok(false);
+        }
+        // 만들지 못한 것이 아니라 원본을 읽지 못한 것이다.
+        if !replaces
+            && error.kind() == io::ErrorKind::PermissionDenied
+            && files.open(&source_path).is_err()
+        {
+            context.error(format_args!(
+                "cannot open '{source}' for reading: {}",
+                describe(&error)
+            ));
+            return Ok(false);
+        }
         let what = if metadata.is_link() || options.symbolic_link {
             "cannot create symbolic link"
         } else if options.hard_link {
@@ -385,6 +411,16 @@ pub(crate) fn copy(
     }
     if options.preserve && !metadata.is_link() && !options.symbolic_link && !options.hard_link {
         keep_attributes(context, &source_path, &target_path);
+        // 장치의 권한과 시각은 파일에 적혀 있지 않다.
+        if let Some(device) = zacosh_kernel::domain::devices::at(&source_path) {
+            let world = zacosh_kernel::domain::permission::world();
+            let _ = world.set_mode(&target_path, device.mode);
+            let _ = files.set_times(
+                &target_path,
+                Some(metadata.accessed),
+                Some(metadata.modified),
+            );
+        }
     }
     if options.verbose {
         writeln!(context.stdout, "'{source}' -> '{target}'")?;

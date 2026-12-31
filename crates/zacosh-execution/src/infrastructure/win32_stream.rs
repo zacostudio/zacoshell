@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use zacosh_kernel::domain::devices;
 use zacosh_kernel::domain::links;
 
 use crate::domain::port::{Descriptor, OpenMode, Stream, Streams};
@@ -29,6 +30,8 @@ pub struct Win32Stream {
     /// 콘솔이면 읽고 쓰기는 표준 라이브러리의 표준 스트림을 거친다.
     /// 콘솔은 UTF-16으로 읽고 써야 한글 같은 글자가 깨지지 않는데, 그 변환을 표준 라이브러리가 해 준다.
     console: Option<Console>,
+    /// `/dev/full`이다: 쓰면 언제나 자리가 없다.
+    full: bool,
 }
 
 /// 콘솔에서 읽어 두고 아직 주지 않은 입력. 콘솔 입력은 프로세스에 하나라서 스트림들이 함께 쓴다.
@@ -93,7 +96,19 @@ impl Win32Stream {
         Arc::new(Self {
             file,
             console: None,
+            full: false,
         })
+    }
+
+    /// `/dev/full`에 쓰는 쪽. Windows에는 이런 장치가 없다. 핸들만 물려받는 다른 프로그램도 쓰지 못하게, 읽는 쪽을 닫은
+    /// 파이프를 쥐어 준다.
+    fn full() -> io::Result<Descriptor> {
+        let (_, writer) = io::pipe()?;
+        Ok(Arc::new(Self {
+            file: File::from(OwnedHandle::from(writer)),
+            console: None,
+            full: true,
+        }))
     }
 
     /// 콘솔이면 입력 쪽인지(`true`) 출력 쪽인지(`false`). 콘솔이 아니면 `None`이다.
@@ -126,6 +141,7 @@ pub fn standard_streams() -> io::Result<[Descriptor; 3]> {
             Ok(handle) => Ok(Arc::new(Win32Stream {
                 file: File::from(handle),
                 console: standard.is_terminal().then_some(console),
+                full: false,
             })),
             Err(_) => Ok(Win32Stream::from_file(
                 OpenOptions::new().read(true).write(true).open("NUL")?,
@@ -176,6 +192,9 @@ impl Stream for Win32Stream {
     }
 
     fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        if self.full && !bytes.is_empty() {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
         // 콘솔에는 한 번에 다 쓰고 바로 내보낸다. 자식 프로세스의 출력과 순서가 뒤섞이지 않아야 한다.
         match self.console {
             Some(Console::Output) => {
@@ -312,8 +331,11 @@ impl Streams for Win32Streams {
     }
 
     fn open(&self, path: &str, mode: OpenMode) -> io::Result<Descriptor> {
-        if matches!(path, "/dev/zero" | "/dev/urandom" | "/dev/random") {
-            return endless(path != "/dev/zero");
+        if path == devices::FULL && mode != OpenMode::Read {
+            return Win32Stream::full();
+        }
+        if devices::is_endless(path) {
+            return endless(devices::is_random(path));
         }
         // 만들어 보여 주는 파일(`/proc/meminfo`). 읽기만 한다.
         let outside;

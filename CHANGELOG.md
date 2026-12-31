@@ -29,6 +29,9 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - `du`, `ls -s` and `stat %b` count in units of 4 KiB as Linux file systems do, so a small file takes 4 KiB. A sparse file counts what it really takes.
 - `ls` has all kinds of `LS_COLORS`, `--hyperlink`, `-D` and `-Z`. `ls -c` and `ls -u` without `-l` sort by that time, as in GNU. Fixed: `ls -l` and `[ -x ]` changed the access time of files they looked at.
 - `wc --files0-from`, `touch -` (the file standard output goes to), `find -xautofs` and `find -printf %B` now work. `wc < file` uses as many columns as GNU.
+- `/dev` looks like the one of Linux: `/dev/full`, `/dev/console`, `/dev/ptmx` and `/dev/pts` are there, `/dev/fd` and `/dev/stdin` are links, and `ls`, `stat` and `find -ls` show the device numbers, groups and inode numbers Linux programs see. Writing to `/dev/full` says "No space left on device". `stat %d` and `find %D` give the same numbers as in Linux programs everywhere.
+- Fixed: `cp /dev/null file` failed with "Invalid argument"; it now empties the file. `touch /dev/null` works. `cp` of a file you may not read says "cannot open 'file' for reading", as in GNU.
+- Fixed: `ls -n` aligns the numbers of owners to the right, and `find -ls` widens the columns of long names, as in GNU.
 - `find -D` prints the diagnostics of GNU (`tree`, `opt`, `rates`, `search`, `stat`, `exec`, `time`, `all`), and `-O` puts the cheap tests first in the same order as GNU does.
 - Fixed: `find -execdir … {} +` ran the command once for each file; it now runs once for each folder, as GNU does. `find -quit` stops at once and does not turn off the default `-print`.
 - Fixed: `find -perm` takes modes in letters with `-` and `/` (`-perm -u+w`, `-perm /a+x`). `-readable`, `-writable` and `-executable` look at the real permissions and follow links, and `-xtype` with `-L` or `-H` looks at the link itself.

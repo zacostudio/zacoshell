@@ -180,7 +180,7 @@ impl FileSystem for Win32FileSystem {
     }
 
     fn is_link(&self, path: &str) -> bool {
-        if path == links::MOUNT_TABLE {
+        if links::is_made(path) {
             return true;
         }
         let path = &*zacosh_kernel::domain::procfs::aliased(path);

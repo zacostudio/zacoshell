@@ -267,7 +267,9 @@ impl Job<'_> {
         }
         // 권한은 주인과 root만 바꾼다. 바뀌는 것이 없어도 Linux는 거절한다.
         let world = zacosh_kernel::domain::permission::world();
-        if world.owned(&unix::identity(context), &path).is_err() {
+        // 장치의 권한은 적어 둘 곳이 없다.
+        if metadata.kind == Kind::Character || world.owned(&unix::identity(context), &path).is_err()
+        {
             if !self.quiet {
                 context.error(format_args!(
                     "changing permissions of '{name}': Operation not permitted"

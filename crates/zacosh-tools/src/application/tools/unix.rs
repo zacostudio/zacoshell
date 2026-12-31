@@ -7,7 +7,7 @@
 use std::time::SystemTime;
 
 use zacosh_kernel::domain::account::Identity;
-use zacosh_kernel::domain::{account, permission, vpath};
+use zacosh_kernel::domain::{account, devices, permission, vpath};
 
 use crate::application::ToolContext;
 use crate::domain::port::{Kind, Metadata};
@@ -19,15 +19,7 @@ pub(crate) const CHARACTER: u32 = 0o020_000;
 
 /// 글자 장치의 번호 (큰 번호, 작은 번호). Linux의 것 그대로다.
 pub(crate) fn device_numbers(path: &str) -> (u32, u32) {
-    match path.rsplit('/').next().unwrap_or("") {
-        "zero" => (1, 5),
-        "random" => (1, 8),
-        "urandom" => (1, 9),
-        "tty" => (5, 0),
-        "0" => (136, 0),
-        // `null`. 쉘은 그것을 `NUL`로 바꿔 넘긴다.
-        _ => (1, 3),
-    }
+    devices::at(path).map_or((1, 3), |device| (device.major, device.minor))
 }
 
 /// 실행 파일로 보는 확장자들 (소문자, 점 포함).
@@ -117,10 +109,11 @@ pub(crate) fn seen(path: &str, metadata: &Metadata, name: &str, extensions: &[St
     let plain = mode(metadata, name, extensions);
     // 장치는 `root`의 것이다.
     if metadata.kind == Kind::Character {
+        let device = devices::at(path);
         return Seen {
-            user: account::ROOT,
-            group: account::ROOT,
-            mode: plain,
+            user: device.map_or(account::ROOT, |device| device.user),
+            group: device.map_or(account::ROOT, |device| device.group),
+            mode: device.map_or(plain, |device| CHARACTER | device.mode),
         };
     }
     // 링크를 따라가서 본 것이면 권한과 주인도 링크가 아니라 가리키는 것의 것이다.
@@ -292,15 +285,13 @@ pub(crate) fn inode(path: &str) -> u64 {
     (hash >> 16) | 1
 }
 
-/// 드라이브에서 지어낸 장치 번호: `C:`는 0x802.
-pub(crate) fn device(path: &str) -> u64 {
-    let path = zacosh_kernel::domain::vpath::mounts().to_windows(path);
-    let bytes = path.as_bytes();
-    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
-        0x800 + u64::from(bytes[0].to_ascii_lowercase() - b'a')
-    } else {
-        0x800
+/// 파일이 있는 파일 시스템의 번호 (`st_dev`). `metadata`가 링크면 링크 자신의 것이다.
+pub(super) fn device_of(context: &ToolContext<'_>, path: &str, metadata: &Metadata) -> u64 {
+    if let Some(marks) = metadata.marks {
+        return marks.identity.device;
     }
+    let found = context.files.identity(path, !metadata.is_link());
+    found.map_or(0, |found| found.device)
 }
 
 /// 유닉스 시간의 초와 나노초.
@@ -346,6 +337,5 @@ mod tests {
         metadata.kind = Kind::Link;
         assert_eq!(mode_text(mode(&metadata, "l", &extensions)), "lrwxrwxrwx");
         assert_eq!(inode("C:/Users/A"), inode("c:\\users\\a"));
-        assert_eq!(device("D:/x"), 0x803);
     }
 }

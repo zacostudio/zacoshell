@@ -1405,6 +1405,8 @@ struct Finder<'a> {
     now: SystemTime,
     /// `-ls`의 아이노드와 블록 칸의 폭.
     list_widths: (usize, usize),
+    /// `-ls`의 주인과 그룹 칸의 너비.
+    list_names: (usize, usize),
     /// 시작점의 장치. `-xdev`에서만 쓴다.
     device: Option<u64>,
     /// 링크를 따라 내려온 디렉터리들. `-L`에서 자기를 담은 곳으로 돌아왔는지 본다.
@@ -1834,12 +1836,27 @@ impl Finder<'_> {
         let (now, _) = super::unix::epoch(self.now);
         let recent = now - 6 * 30 * 86400 < seconds && seconds <= now + 3600;
         let date = moment.format(if recent { "%b %e %H:%M" } else { "%b %e  %Y" });
-        let columns = self.format(context, "%M   %n %-8u %-8g ", entry);
+        let seen = self.seen(context, entry);
+        let user = super::unix::user_name(context, seen.user);
+        let group = super::unix::group_name(context, seen.group);
+        self.list_names.0 = self.list_names.0.max(user.len());
+        self.list_names.1 = self.list_names.1.max(group.len());
+        // 장치는 크기 대신 그 번호를 적는다.
+        let size = if entry.metadata.kind == Kind::Character {
+            let path = context.resolve(entry.path);
+            let (major, minor) = super::unix::device_numbers(&path);
+            format!("{major:>3}, {minor:>3}")
+        } else {
+            entry.metadata.size.to_string()
+        };
         let mut line = format!(
-            "{inode:>inode_width$} {blocks:>block_width$} {}{:>8} {date} {}",
-            String::from_utf8_lossy(&columns),
-            entry.metadata.size,
+            "{inode:>inode_width$} {blocks:>block_width$} {} {:>3} {user:<user_width$} \
+             {group:<group_width$} {size:>8} {date} {}",
+            super::unix::mode_text_marked(seen.mode),
+            entry.links(context),
             escaped(entry.path),
+            user_width = self.list_names.0,
+            group_width = self.list_names.1,
             inode_width = self.list_widths.0,
             block_width = self.list_widths.1,
         );
@@ -2092,21 +2109,9 @@ impl Finder<'_> {
                     text.push(letter);
                 }
                 'm' => text.push_str(&format!("{:o}", self.mode(context, entry))),
-                'M' => {
-                    let mode = self.mode(context, entry);
-                    text.push(match entry.metadata.kind {
-                        Kind::Directory => 'd',
-                        Kind::Link => 'l',
-                        Kind::Character => 'c',
-                        Kind::File => '-',
-                    });
-                    for shift in [6, 3, 0] {
-                        let bits = mode >> shift;
-                        text.push(if bits & 4 != 0 { 'r' } else { '-' });
-                        text.push(if bits & 2 != 0 { 'w' } else { '-' });
-                        text.push(if bits & 1 != 0 { 'x' } else { '-' });
-                    }
-                }
+                'M' => text.push_str(&super::unix::mode_text_marked(
+                    self.seen(context, entry).mode,
+                )),
                 'u' => text.push_str(&super::unix::user_name(
                     context,
                     self.seen(context, entry).user,
@@ -2129,7 +2134,9 @@ impl Finder<'_> {
                 'n' => text.push_str(&entry.links(context).to_string()),
                 'F' => text.push_str("ntfs"),
                 'D' => {
-                    text.push_str(&super::unix::device(&context.resolve(entry.path)).to_string())
+                    let path = context.resolve(entry.path);
+                    let device = super::unix::device_of(context, &path, entry.metadata);
+                    text.push_str(&device.to_string());
                 }
                 // 차지한 자리를 크기로 나눈 값. 빈 파일은 1이다.
                 'S' => {
@@ -2569,6 +2576,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         targets,
         now,
         list_widths: (9, 6),
+        list_names: (8, 8),
         device: None,
         above: Vec::new(),
         extensions,

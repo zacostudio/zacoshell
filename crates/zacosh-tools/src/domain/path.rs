@@ -14,7 +14,7 @@ pub fn is_standard_input(name: &str) -> bool {
 
 /// 읽으면 끝없이 나오는 장치의 이름인가. Windows에는 없어 여는 쪽이 흉내 낸다.
 pub fn is_endless_device(path: &str) -> bool {
-    matches!(path, "/dev/zero" | "/dev/urandom" | "/dev/random")
+    zacosh_kernel::domain::devices::is_endless(path)
 }
 
 /// 도구가 받은 이름을 절대 경로로 바꾼다. `base`는 현재 디렉터리의 절대 경로다.

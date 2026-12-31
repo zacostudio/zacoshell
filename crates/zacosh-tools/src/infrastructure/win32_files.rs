@@ -1,14 +1,15 @@
 //! `Files` 포트의 Windows 구현. 표준 라이브러리의 파일 API를 쓴다.
 
 use std::fs::{self, File, FileTimes, OpenOptions};
-use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsHandle;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 use zacosh_kernel::domain::account;
+use zacosh_kernel::domain::devices;
 use zacosh_kernel::domain::links::{self, State};
+use zacosh_kernel::domain::mounts::{self, filesystem};
 use zacosh_kernel::domain::permission::Refusal;
 use zacosh_kernel::domain::procfs::Node;
 use zacosh_kernel::domain::protected::Guard;
@@ -174,9 +175,20 @@ fn facts(path: &str, follow: bool) -> io::Result<zacosh_win32::io::FileFacts> {
     zacosh_win32::io::file_facts(file.as_handle()).map_err(io::Error::from)
 }
 
-/// `/dev`는 Linux에서 따로 붙은 파일 시스템이라, 번호를 지어낸다.
-fn is_apart(path: &str) -> bool {
-    path == "/dev" || path.starts_with("/dev/")
+/// 볼륨의 번호를 Linux의 장치 번호로 바꾼다. `/dev`는 메모리에 있는 파일 시스템이라 폴더가 자리를 차지하지 않는다.
+fn settle(path: &str, metadata: &mut Metadata) {
+    // `/dev/..`은 `/dev` 안의 것이 아니다.
+    let plain;
+    let path = {
+        plain = devices::plain(path);
+        &*plain
+    };
+    if let Some(marks) = &mut metadata.marks {
+        marks.identity.device = device_of(path, marks.identity.device);
+    }
+    if metadata.kind == Kind::Directory && mounts::device(path).is_some() {
+        metadata.room = 0;
+    }
 }
 
 /// `/dev/zero`와 `/dev/urandom`: 읽는 만큼 끝없이 나온다.
@@ -197,13 +209,30 @@ impl Read for Endless {
     }
 }
 
+/// `/dev/full`에 쓰는 쪽: 언제나 자리가 없다.
+struct Full;
+
+impl Write for Full {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        Err(io::ErrorKind::StorageFull.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `path`가 있는 파일 시스템의 번호 (`st_dev`). `volume`은 Windows의 볼륨 번호다.
+fn device_of(path: &str, volume: u64) -> u64 {
+    mounts::device(path).unwrap_or_else(|| devices::of_volume(volume))
+}
+
 /// 글자 장치의 이름인가. `/dev/null`은 `NUL`로 바뀌어 온다.
 fn is_character_device(path: &str) -> bool {
-    path == "NUL"
-        || matches!(
-            path,
-            "/dev/null" | "/dev/zero" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/pts/0"
-        )
+    devices::at(path).is_some()
 }
 
 /// 이 프로세스의 표준 입출력을 가리키는 이름(`/dev/stdin`, `/proc/self/fd/1`)이면 그 번호.
@@ -215,12 +244,18 @@ fn standard_number(path: &str) -> Option<u32> {
 
 /// 도구가 준 경로를 이 파일 시스템이 아는 이름으로: `/dev/stdin` 같은 것은 `/proc/self/fd` 안의 이름이다.
 fn known(path: &str) -> std::borrow::Cow<'_, str> {
-    zacosh_kernel::domain::procfs::aliased(path)
+    use std::borrow::Cow;
+    match devices::plain(path) {
+        Cow::Borrowed(path) => zacosh_kernel::domain::procfs::aliased(path),
+        Cow::Owned(path) => zacosh_kernel::domain::procfs::aliased(&path)
+            .into_owned()
+            .into(),
+    }
 }
 
 /// [`known`]과 같되 `follow`가 아니면 링크 자체의 이름은 그대로 둔다.
 fn named(path: &str, follow: bool) -> std::borrow::Cow<'_, str> {
-    if path == links::MOUNT_TABLE && !follow {
+    if !follow && links::is_made(path) {
         return path.into();
     }
     known(path)
@@ -241,7 +276,8 @@ fn made_metadata(kind: Kind) -> Metadata {
         room: 0,
         modified: now,
         accessed: now,
-        created: now,
+        // 만든 때를 모른다 (`stat`의 `-`).
+        created: SystemTime::UNIX_EPOCH,
         readonly: true,
         directory_link: false,
         marks: None,
@@ -287,9 +323,7 @@ impl Files for Win32Files {
         }
         let native = reached(path)?;
         let mut metadata = taken(&native, true)?;
-        if is_apart(path) {
-            metadata.marks = None;
-        }
+        settle(path, &mut metadata);
         Ok(metadata)
     }
 
@@ -326,9 +360,7 @@ impl Files for Win32Files {
             return Ok(metadata);
         }
         let mut metadata = taken(path, false)?;
-        if is_apart(shown) {
-            metadata.marks = None;
-        }
+        settle(shown, &mut metadata);
         if metadata.kind == Kind::Link {
             metadata.size = self
                 .read_link(shown)
@@ -340,11 +372,14 @@ impl Files for Win32Files {
     fn open(&self, path: &str) -> io::Result<Box<dyn Read>> {
         if crate::domain::path::is_endless_device(path) {
             return Ok(Box::new(Endless {
-                random: path != "/dev/zero",
+                random: devices::is_random(path),
             }));
         }
         // 표준 입력은 도구가 따로 받는다 (`is_standard_input`). 여기까지 온 것은 읽으려는 것이 아니다.
         if standard_number(path).is_some() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if devices::is_closed(path) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         // 이 프로세스의 터미널.
@@ -406,22 +441,17 @@ impl Files for Win32Files {
 
     fn identity(&self, path: &str, follow: bool) -> io::Result<FileIdentity> {
         let path = &*named(path, follow);
-        // 만들어 보여 주는 것에는 볼륨도 번호도 없다. 볼륨의 일련번호(32비트)와 겹치지 않는 수를 쓴다.
-        let invented = |device: u64, path: &str| {
-            let mut hasher = std::hash::DefaultHasher::new();
-            path.hash(&mut hasher);
-            FileIdentity {
-                device: (1 << 32) + device,
-                file: hasher.finish(),
-            }
-        };
         let shown = |path: &str| {
             // `/proc/self` 안의 것은 `/proc/번호` 안의 것과 같다.
             let own = path
                 .strip_prefix("/proc/self/")
                 .map(|rest| format!("/proc/{}/{rest}", std::process::id()));
             FileIdentity {
-                device: 1 << 32,
+                device: if path.starts_with("/sys") {
+                    filesystem::SYSTEM
+                } else {
+                    filesystem::PROCESSES
+                },
                 file: links::made_number(own.as_deref().unwrap_or(path)),
             }
         };
@@ -442,18 +472,21 @@ impl Files for Win32Files {
         } else {
             path
         };
-        if is_character_device(path) || is_apart(path) {
-            return Ok(invented(1, path));
+        if let Some(device) = devices::at(path) {
+            return Ok(FileIdentity {
+                device: device_of(device.path, 0),
+                file: device.inode,
+            });
         }
         if !follow && let Some((link, _)) = links::described(path) {
             return Ok(FileIdentity {
-                device: link.volume.unwrap_or_default(),
+                device: device_of(path, link.volume.unwrap_or_default()),
                 file: link.number,
             });
         }
         let found = facts(path, follow)?;
         Ok(FileIdentity {
-            device: found.volume,
+            device: device_of(path, found.volume),
             file: found.index,
         })
     }
@@ -525,6 +558,9 @@ impl Files for Win32Files {
 
     fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write>> {
         if crate::domain::path::is_endless_device(path) {
+            if path == devices::FULL {
+                return Ok(Box::new(Full));
+            }
             // 이 장치에 쓴 것은 버려진다.
             return Ok(Box::new(io::sink()));
         }
@@ -533,6 +569,9 @@ impl Files for Win32Files {
             Some(2) => return Ok(Box::new(io::stderr())),
             Some(_) => return Err(io::ErrorKind::PermissionDenied.into()),
             None => {}
+        }
+        if devices::is_closed(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         if path == "/dev/tty" || path == "/dev/pts/0" {
             return Ok(Box::new(OpenOptions::new().write(true).open("CONOUT$")?));
@@ -624,6 +663,16 @@ impl Files for Win32Files {
                 entries.push(Entry { name });
             }
         }
+        if links::normalize(shown) == "/dev/pts" {
+            // 이 프로세스의 터미널은 콘솔이 있을 때만 있다.
+            let own = File::open("CONIN$").is_ok().then_some("0");
+            for name in own.into_iter().chain(["ptmx"]) {
+                entries.retain(|entry| entry.name != name);
+                entries.push(Entry {
+                    name: name.to_string(),
+                });
+            }
+        }
         // 가리키는 것이 없는 링크는 장부에만 있다.
         for name in links::unlisted(shown, |name| entries.iter().any(|entry| entry.name == name)) {
             entries.push(Entry { name });
@@ -708,6 +757,14 @@ impl Files for Win32Files {
     }
 
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
+        // 장치는 Windows가 베끼지 못한다. 읽어서 옮긴다 (`cp /dev/null 파일`).
+        if devices::at(&known(from)).is_some() || devices::at(&known(to)).is_some() {
+            let mut source = self.open(&known(from))?;
+            let mut target = self.create(&known(to), Create::Truncate)?;
+            let count = io::copy(&mut source, &mut target)?;
+            target.flush()?;
+            return Ok(count);
+        }
         if zacosh_kernel::domain::procfs::covers(to) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -720,6 +777,10 @@ impl Files for Win32Files {
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()> {
         if zacosh_kernel::domain::procfs::covers(link) {
             return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // `/dev`는 다른 파일 시스템이다.
+        if devices::at(&known(original)).is_some() {
+            return Err(io::ErrorKind::CrossesDevices.into());
         }
         // 링크에 이름을 더 붙이면 그것도 같은 링크다.
         if let Some(found) = links::entry(original) {
@@ -867,6 +928,10 @@ fn write_times(
     const OPEN_ITSELF: u32 = 0x0020_0000;
     if zacosh_kernel::domain::procfs::covers(path) {
         return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // 장치의 시각은 적어 둘 곳이 없다. `touch /dev/null`은 Linux에서 되는 일이다.
+    if devices::at(&known(path)).is_some() {
+        return Ok(());
     }
     if !follow && let Some(link) = links::entry(path) {
         let time = |time: Option<SystemTime>| time.map(links::since_1970);

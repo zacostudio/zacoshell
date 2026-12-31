@@ -123,10 +123,7 @@ fn evaluate_part(
 
 /// 스크립트가 흔히 검사하는 유닉스 장치 경로. Windows에 대응하는 장치가 있다.
 fn is_device(operand: &str) -> bool {
-    matches!(
-        operand,
-        "/dev/null" | "/dev/tty" | "/dev/zero" | "/dev/urandom" | "/dev/random"
-    ) || operand.eq_ignore_ascii_case("NUL")
+    zacosh_kernel::domain::devices::at(operand).is_some() || operand.eq_ignore_ascii_case("NUL")
 }
 
 fn info(operand: &str, state: &ShellState, files: &dyn FileSystem) -> Option<FileInfo> {
@@ -134,10 +131,12 @@ fn info(operand: &str, state: &ShellState, files: &dyn FileSystem) -> Option<Fil
         return None;
     }
     // `/dev/stdin` 같은 이름은 Linux에서처럼 `/proc/self/fd` 안의 것을 가리킨다.
-    let operand = zacosh_kernel::domain::procfs::aliased(operand);
+    let operand = zacosh_kernel::domain::devices::plain(operand);
+    let operand = zacosh_kernel::domain::procfs::aliased(&operand);
+    let operand = &*operand;
     files
-        .info(&path::resolve(state.directory(), &operand))
-        .filter(|info| info.is_directory || !names_directory(&operand))
+        .info(&path::resolve(state.directory(), operand))
+        .filter(|info| info.is_directory || !names_directory(operand))
 }
 
 /// 끝에 `/`나 `/.`을 붙여 적은 이름은 디렉터리여야 하고, 링크면 가리키는 것이다.

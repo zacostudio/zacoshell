@@ -367,7 +367,7 @@ cd /usr/bin && echo inst* && ls /usr/bin/inst* /bin/c[a]t*; which installed; ins
              ls: cannot open directory '/root': Permission denied\n\
              /home/me/.bash_profile:2\n/home/me/.profile:2\n /etc/fstab\n: / ntfs defaults 0 0\n\
              {}\n{}\n/home/me\n\
-             /dev\nstarted\nnull random stderr stdin stdout tty urandom zero \n\
+             /dev\nstarted\nconsole fd full null ptmx random stderr stdin stdout tty urandom zero \n\
              installed\n/bin/cat.exe\n/usr/bin/installed\n/usr/bin/installed\nran\n",
             windows(&profile),
             windows(&temp),
@@ -684,6 +684,10 @@ echo piped | cat /dev/stdin; echo three | wc -c /proc/self/fd/0; printf 'a\nb\n'
 echo out | tee /dev/stderr 2>&1 | wc -l; ls /proc/self/fd | tr '\n' ' '; echo
 echo redirected > /proc/self/fd/1; echo x > /PROC/made; ln -s x /proc/link; cp /etc/hosts /tmp/../proc/copied; touch /sys/made
 ls /proc/made /proc/link /proc/copied /sys/made 2>&1 | grep -c 'No such file'
+stat -c '%n %N %t,%T %a %i %d %w' /dev/full /dev/./null /dev/console /dev/fd; stat -c '%d %o' /proc /sys /dev/pts/ptmx
+echo x 2>&1 > /dev/full; echo "$?"; echo x | tee /dev/full 2>&1; head -c 3 /dev/full | od -An -c; [ -L /dev/fd ] && [ -c /dev/full ] && echo full
+echo old > file; cp /dev/null file; echo "$? $(wc -c < file)"; cp -r /dev/null made 2>&1; cp /dev/console made 2>&1; touch /dev/null; echo "$?"
+chmod 600 /dev/null 2>&1; ls -ln /dev/ptmx | cut -c1-21; stat /dev/zero | grep -e type -e Birth; cd /dev; echo x > null; head -c 2 zero | wc -c
 "#;
     let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
         .args(["-c", script])
@@ -694,11 +698,21 @@ ls /proc/made /proc/link /proc/copied /sys/made 2>&1 | grep -c 'No such file'
         .unwrap();
     assert_eq!(
         text(&output.stdout).replace("\r\n", "\n"),
-        "crw-rw-rw- 1 root root 1, 3 /dev/null\ncrw-rw-rw- 1 root root 5, 0 /dev/tty\n\
+        "crw-rw-rw- 1 root root 1, 3 /dev/null\ncrw-rw-rw- 1 root 5    5, 0 /dev/tty\n\
          crw-rw-rw- 1 root root 1, 9 /dev/urandom\ncrw-rw-rw- 1 root root 1, 5 /dev/zero\n\
          character special file crw-rw-rw- root root\n\
-         /dev/null /dev/random /dev/tty /dev/urandom /dev/zero \nkinds\n\
-         piped\n6 /proc/self/fd/0\na\n2\n0 1 2 \nredirected\n4\n"
+         /dev/console /dev/full /dev/null /dev/ptmx /dev/random /dev/tty /dev/urandom /dev/zero \nkinds\n\
+         piped\n6 /proc/self/fd/0\na\n2\n0 1 2 \nredirected\n4\n\
+         /dev/full '/dev/full' 1,7 666 15 5 -\n/dev/./null '/dev/./null' 1,3 666 11 5 -\n\
+         /dev/console '/dev/console' 5,1 620 22 5 -\n\
+         /dev/fd '/dev/fd' -> '/proc/self/fd' 0,0 777 3687296369 5 -\n21 1024\n22 4096\n23 4096\n\
+         zacosh: line 9: echo: write error: No space left on device\n1\n\
+         x\ntee: /dev/full: No space left on device\n  \\0  \\0  \\0\nfull\n0 0\n\
+         cp: cannot create special file 'made': Operation not permitted\n\
+         cp: cannot open '/dev/console' for reading: Permission denied\n0\n\
+         chmod: changing permissions of '/dev/null': Operation not permitted\n\
+         crw-rw-rw- 1 0 5 5, 2\n\
+         Device: 5h/5d\tInode: 13          Links: 1     Device type: 1,5\n Birth: -\n2\n"
     );
     // 진짜 폴더에는 아무것도 생기지 않는다.
     for folder in ["proc", "sys"] {

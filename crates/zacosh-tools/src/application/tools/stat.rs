@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::calendar::DateTime;
 use zacosh_kernel::domain::io_text::describe;
+use zacosh_kernel::domain::mounts::filesystem;
 
 use super::unix;
 use crate::application::{FAILURE, Tool, ToolContext};
@@ -107,9 +108,9 @@ const SPECS: &[Spec] = &[
     Spec::long("cached").value(),
 ];
 
-/// `%\u{1}`은 따옴표 없는 이름(링크면 `이름 -> 대상`)이다. 기본 출력만 쓴다.
+/// `%\u{1}`은 따옴표 없는 이름(링크면 `이름 -> 대상`)이다. `%\u{2}`는 링크 수(장치면 그 번호까지)다. 둘 다 기본 출력만 쓴다.
 const FILE_FORMAT: &str = "  File: %\u{1}\n  Size: %-10s\tBlocks: %-10b IO Block: %-6o %F\n\
-Device: %Dh/%dd\tInode: %-10i  Links: %h\n\
+Device: %Dh/%dd\tInode: %-10i  Links: %\u{2}\n\
 Access: (%04a/%10.10A)  Uid: (%5u/%8U)   Gid: (%5g/%8G)\n\
 Access: %x\nModify: %y\nChange: %z\n Birth: %w\n";
 const FILE_TERSE: &str = "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o\n";
@@ -361,6 +362,8 @@ struct FileFacts<'a> {
     path: &'a str,
     inode: u64,
     links: u64,
+    /// 파일이 있는 파일 시스템의 번호.
+    home: u64,
     /// 장치 파일의 번호 (큰 번호, 작은 번호).
     device: (u64, u64),
     /// 상태가 바뀐 시각.
@@ -387,8 +390,8 @@ impl FileFacts<'_> {
             'A' => Value::Text(unix::mode_text_marked(self.mode)),
             'b' => Value::Number(i128::from(metadata.blocks())),
             'B' => Value::Number(i128::from(BLOCK)),
-            'd' => Value::Number(i128::from(unix::device(self.path))),
-            'D' => Value::Hex(unix::device(self.path)),
+            'd' => Value::Number(i128::from(self.home)),
+            'D' => Value::Hex(self.home),
             'f' => Value::Hex(u64::from(self.mode)),
             'F' => Value::Text(
                 match metadata.kind {
@@ -424,10 +427,19 @@ impl FileFacts<'_> {
                 Some(target) => format!("{} -> {}", quoted(self.name), quoted(target)),
                 None => quoted(self.name),
             }),
+            // `/proc`만 한 번에 1KiB씩 읽으라고 한다.
+            'o' if self.home == filesystem::PROCESSES => Value::Number(1024),
             'o' => Value::Number(4096),
+            // 기본 출력의 링크 수. 장치면 그 번호가 뒤따른다.
+            '\u{2}' if metadata.kind == Kind::Character => Value::Text(format!(
+                "{:<5} Device type: {:x},{:x}",
+                self.links, self.device.0, self.device.1
+            )),
+            '\u{2}' => Value::Number(i128::from(self.links)),
             's' => Value::Number(i128::from(metadata.size)),
             't' => Value::Hex(self.device.0),
             'T' => Value::Hex(self.device.1),
+            'w' if metadata.created == SystemTime::UNIX_EPOCH => Value::Text("-".to_string()),
             'w' => Value::Text(time_text(self.clock, metadata.created)),
             'W' => seconds(metadata.created),
             'x' => Value::Text(time_text(self.clock, metadata.accessed)),
@@ -550,6 +562,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             path: &path,
             inode: unix::inode_of(context, &path, &metadata),
             links: unix::links_of(context, &path, &metadata),
+            home: unix::device_of(context, &path, &metadata),
             device: if metadata.kind == Kind::Character {
                 let (major, minor) = unix::device_numbers(&path);
                 (u64::from(major), u64::from(minor))

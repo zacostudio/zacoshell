@@ -1365,7 +1365,10 @@ impl Printer<'_> {
     fn mode(&self, context: &ToolContext<'_>, path: &str, name: &str, metadata: &Metadata) -> u32 {
         let kind = match metadata.kind {
             Kind::Link => return 0o120_777,
-            Kind::Character => return 0o020_666,
+            Kind::Character => {
+                let device = zacosh_kernel::domain::devices::at(path);
+                return 0o020_000 | device.map_or(0o666, |device| device.mode);
+            }
             Kind::Directory => 0o040_000,
             Kind::File => 0o100_000,
         };
@@ -1441,7 +1444,8 @@ impl Printer<'_> {
                 let device = item
                     .metadata
                     .as_ref()
-                    .is_some_and(|metadata| metadata.kind == Kind::Character);
+                    .filter(|metadata| metadata.kind == Kind::Character)
+                    .and_then(|_| zacosh_kernel::domain::devices::at(&item.path));
                 let link = item
                     .metadata
                     .as_ref()
@@ -1451,10 +1455,10 @@ impl Printer<'_> {
                 } else {
                     world.facts(&item.path)
                 };
-                let (user, group) = match facts {
-                    _ if device => (account::ROOT, account::ROOT),
-                    Some(facts) => (facts.user, facts.group),
-                    None => {
+                let (user, group) = match (device, facts) {
+                    (Some(device), _) => (device.user, device.group),
+                    (None, Some(facts)) => (facts.user, facts.group),
+                    (None, None) => {
                         let user = account::owner(mounts, &item.path);
                         (user, user)
                     }
@@ -1536,16 +1540,24 @@ impl Printer<'_> {
                     self.blocks_text(item.allocated)
                 ));
             }
+            // 번호는 오른쪽에, 이름은 왼쪽에 맞춘다.
+            let aligned = |text: &str, width: usize| {
+                if self.options.numeric {
+                    format!("{text:>width$} ")
+                } else {
+                    format!("{text:<width$} ")
+                }
+            };
             line.push_str(&super::unix::mode_text_marked(item.mode));
             line.push_str(&format!(" {:>links_width$} ", item.links));
             if self.options.owner {
-                line.push_str(&format!("{:<who_width$} ", who.0));
+                line.push_str(&aligned(&who.0, who_width));
             }
             if self.options.group {
-                line.push_str(&format!("{:<group_width$} ", who.1));
+                line.push_str(&aligned(&who.1, group_width));
             }
             if self.options.author {
-                line.push_str(&format!("{:<who_width$} ", who.0));
+                line.push_str(&aligned(&who.0, who_width));
             }
             if self.options.context {
                 line.push_str("? ");

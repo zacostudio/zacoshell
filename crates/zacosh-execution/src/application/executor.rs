@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::account;
+use zacosh_kernel::domain::devices;
 use zacosh_kernel::domain::exit_status;
 use zacosh_kernel::domain::io_text::describe;
 use zacosh_kernel::domain::pack::{Packer, Unpacker};
@@ -2422,8 +2423,14 @@ impl<'e> Executor<'e> {
     /// `/dev/null`은 `NUL`, `/dev/tty`는 콘솔, `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N`은
     /// 쉘의 해당 fd다.
     fn open(&mut self, target: &str, mode: OpenMode) -> Result<Descriptor, RedirectFailure> {
+        let plain = if self.state.directory().starts_with("/dev") {
+            path::resolve(self.state.directory(), target)
+        } else {
+            target.to_string()
+        };
+        let device = devices::plain(&plain);
         // `/dev/stdin`과 `/dev/fd/N`은 Linux에서처럼 `/proc/self/fd/N`의 다른 이름이다.
-        let descriptor = zacosh_kernel::domain::procfs::aliased(target)
+        let descriptor = zacosh_kernel::domain::procfs::aliased(&device)
             .strip_prefix("/proc/self/fd/")
             .and_then(|number| number.parse::<u32>().ok());
         if let Some(descriptor) = descriptor {
@@ -2438,18 +2445,21 @@ impl<'e> Executor<'e> {
         if target.is_empty() {
             return Err(failure("No such file or directory".to_string()));
         }
-        let device = if target == "/dev/null" || target.eq_ignore_ascii_case("NUL") {
+        if devices::is_closed(&device) {
+            return Err(failure("Permission denied".to_string()));
+        }
+        let device = if device == "/dev/null" || target.eq_ignore_ascii_case("NUL") {
             Some("NUL")
-        } else if target == "/dev/tty" {
+        } else if matches!(&*device, "/dev/tty" | devices::OWN_TERMINAL) {
             Some(if mode == OpenMode::Read {
                 "CONIN$"
             } else {
                 "CONOUT$"
             })
-        } else if matches!(target, "/dev/zero" | "/dev/urandom" | "/dev/random") {
-            // 끝없이 나오는 장치. 쓰는 쪽으로 열면 버린다.
-            Some(if mode == OpenMode::Read {
-                target
+        } else if devices::is_endless(&device) {
+            // 끝없이 나오는 장치. 쓰는 쪽으로 열면 버린다. `/dev/full`만은 쓸 수 없다고 한다.
+            Some(if mode == OpenMode::Read || device == devices::FULL {
+                &*device
             } else {
                 "NUL"
             })

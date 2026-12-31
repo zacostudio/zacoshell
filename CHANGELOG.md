@@ -2,7 +2,7 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.24 (unreleased)
+## 0.1.24 (2026-12-31)
 
 - Fixed: a Linux program that asked a question on the terminal got your answer with a stray carriage return at the end. `git pull` showed the user name as `name%0D` and the login failed, because the same stray character was added to the password. Enter now reaches Linux programs as one line feed, as on Linux.
 - Fixed: with zsh as the login shell (`chsh -s /usr/bin/zsh`), `exit` dropped you to the ZacoShell prompt instead of closing the window if you had pressed Ctrl+C in zsh before.

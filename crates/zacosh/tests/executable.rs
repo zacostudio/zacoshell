@@ -1141,6 +1141,36 @@ fn a_script_does_not_wait_for_a_group_or_function_in_the_background() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// 명령 치환과 파이프라인은, 출력을 다른 데로 돌린 백그라운드 작업이 끝나기를 기다리지 않는다.
+#[test]
+fn a_command_substitution_does_not_wait_for_a_job_that_writes_elsewhere() {
+    let folder = background_folder("substitution");
+    let started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args([
+            "-c",
+            "a=$( sleep 3 > /dev/null 2>&1 & echo tool )\n\
+             b=$( { sleep 3; } > /dev/null 2>&1 & echo group )\n\
+             work() { sleep 3; }; c=$( work > /dev/null 2>&1 & echo function )\n\
+             { { sleep 3; } > /dev/null 2>&1 & echo stage; } | cat\n\
+             d=$( { sleep 0.3; echo late; } & echo first ); echo \"$a $b $c\" $d",
+        ])
+        .current_dir(&folder)
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(text(&output.stderr), "");
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "stage\ntool group function first late\n"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(2500),
+        "{elapsed:?}"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// 새 프로세스의 서브쉘은 쉘의 상태를 그대로 이어받는다.
 #[test]
 fn a_background_group_sees_the_state_of_the_shell() {

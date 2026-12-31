@@ -107,6 +107,9 @@ pub struct Executor<'e> {
     /// 백그라운드로 시작한 단순 명령이 외부 프로세스를 띄우면 그 ID를 여기로 알린다 (`$!`).
     /// 띄우지 않게 되면 버린다. 그러면 기다리던 쪽이 가짜 번호를 쓴다.
     job_report: Option<Sender<u32>>,
+    /// 도는 중인 명령들의 리디렉션이 건드린 fd와 그 전의 값 (`None`은 닫혀 있었다). 명령이 끝나면
+    /// [`Self::undo`]가 제 것을 꺼내 되돌린다.
+    undos: Vec<Vec<(u32, Option<Descriptor>)>>,
 }
 
 /// 작업 스레드가 어떻게 끝나든(패닉 포함) 작업이 끝났음을 알린다. 그러지 않으면 `wait`가 깨어나지 못한다.
@@ -172,8 +175,8 @@ impl Assigned {
     }
 }
 
-/// 명령의 리디렉션이 건드린 fd와 그 전의 값 (`None`은 닫혀 있었다). 명령이 끝나면 이것만 되돌린다.
-struct Undo(Vec<(u32, Option<Descriptor>)>);
+/// 명령의 리디렉션을 되돌릴 자리: 그 리디렉션을 하기 전에 [`Executor::undos`]에 쌓여 있던 개수.
+struct Undo(usize);
 
 /// 새 프로세스의 서브쉘이 할 일.
 enum Work {
@@ -670,6 +673,7 @@ impl<'e> Executor<'e> {
             fixed_line: None,
             argument_arrays: Vec::new(),
             job_report: None,
+            undos: Vec::new(),
         }
     }
 
@@ -1291,6 +1295,7 @@ impl<'e> Executor<'e> {
                 return None;
             }
         };
+        self.release_streams();
         Some(match process.wait() {
             Ok(code) => Ok(exit_status_of(code)),
             Err(error) => {
@@ -2058,9 +2063,10 @@ impl<'e> Executor<'e> {
     /// 리디렉션들을 fd 표에 적용하고, 명령이 끝난 뒤 되돌릴 때 쓸 것을 돌려준다 ([`Self::undo`]).
     /// 실패하면 오류를 알리고 표를 되돌린 뒤 `None`을 돌려준다. 이때 명령은 실행하지 않는다.
     fn redirect(&mut self, redirects: &[Redirect], line: usize) -> Result<Option<Undo>, Interrupt> {
+        let mark = Undo(self.undos.len());
         // 리디렉션이 없으면 되돌릴 것도 없다. 표를 복사하지 않는다.
         if redirects.is_empty() {
-            return Ok(Some(Undo(Vec::new())));
+            return Ok(Some(mark));
         }
         let saved = self.state.descriptors.clone();
         for redirect in redirects {
@@ -2092,7 +2098,18 @@ impl<'e> Executor<'e> {
                 .filter(|(fd, _)| saved.get(*fd).is_none())
                 .map(|(fd, _)| (fd, None)),
         );
-        Ok(Some(Undo(touched)))
+        self.undos.push(touched);
+        Ok(Some(mark))
+    }
+
+    /// 이 스레드는 띄운 프로세스가 끝나기를 기다리는 일만 남았다 (백그라운드 작업의 스레드). 쥐고 있던
+    /// 스트림을 모두 놓는다.
+    ///
+    /// 놓지 않으면 `pid=$(서버 > 기록 2>&1 & echo $!)`의 명령 치환이 서버가 끝날 때까지 끝나지 않는다:
+    /// 이 스레드가 치환의 파이프를 쥐고 있어서다. 프로세스는 제 몫의 핸들을 이미 물려받았다.
+    fn release_streams(&mut self) {
+        self.undos.clear();
+        self.state.descriptors = Default::default();
     }
 
     /// 명령이 끝났다: 그 명령의 리디렉션이 건드린 fd를 전의 값으로 되돌린다.
@@ -2100,12 +2117,29 @@ impl<'e> Executor<'e> {
     /// 그 밖의 fd는 그대로 둔다. 명령 안에서 `exec`로 연 것은 bash처럼 명령이 끝난 뒤에도 남는다
     /// (`{ exec 3> 파일; }`, `if …; then exec > 기록; fi`, 함수 안의 `exec`).
     fn undo(&mut self, undo: Undo) {
-        for (fd, before) in undo.0 {
-            match before {
-                Some(stream) => self.state.descriptors.set(fd, stream),
-                None => self.state.descriptors.close(fd),
+        while self.undos.len() > undo.0 {
+            for (fd, before) in self.undos.pop().unwrap_or_default() {
+                match before {
+                    Some(stream) => self.state.descriptors.set(fd, stream),
+                    None => self.state.descriptors.close(fd),
+                }
             }
         }
+    }
+
+    /// 명령의 리디렉션을 되돌리지 않고 남긴다 (명령 없는 `exec`). 건드린 fd들을 돌려준다.
+    fn keep(&mut self, undo: Undo) -> Vec<u32> {
+        let mut touched = Vec::new();
+        while self.undos.len() > undo.0 {
+            touched.extend(
+                self.undos
+                    .pop()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(fd, _)| fd),
+            );
+        }
+        touched
     }
 
     fn apply_redirect(&mut self, redirect: &Redirect) -> Result<(), RedirectFailure> {
@@ -2419,13 +2453,16 @@ impl<'e> Executor<'e> {
             && !self.state.functions.contains_key("exec");
         if !keep {
             self.undo(saved);
-        } else if self.state.root_depth > 0 && self.state.subshell_depth == self.state.root_depth {
+            return result;
+        }
+        let touched = self.keep(saved);
+        if self.state.root_depth > 0 && self.state.subshell_depth == self.state.root_depth {
             // 새 프로세스로 띄워진 백그라운드 서브쉘이 표준 입출력을 아주 돌렸다 (`{ exec > 기록; … } &`).
             // 처음 받은 표준 핸들을 놓는다: 그것이 파이프면, 읽는 쪽이 이 서브쉘이 끝나기를 기다리지 않게 된다.
-            for (fd, _) in saved.0.iter().filter(|(fd, _)| *fd < 3) {
+            for fd in touched.into_iter().filter(|fd| *fd < 3) {
                 self.host
                     .streams
-                    .rebind_standard(*fd, self.state.descriptors.get(*fd));
+                    .rebind_standard(fd, self.state.descriptors.get(fd));
             }
         }
         result
@@ -2510,8 +2547,13 @@ impl<'e> Executor<'e> {
     fn dispatch(&mut self, arguments: &[String], line: usize, lookup: Lookup) -> Exec {
         let name = &arguments[0];
         // 외부 프로그램을 바로 띄우는 경우가 아니면 `$!`를 기다리는 쪽을 놓아 준다.
+        // 쉘에 든 도구인데 그 도구의 실행 파일이 없을 때(도구 폴더 없이 `zacosh.exe`만 있다)도 그렇다.
         if (lookup.functions && self.state.functions.contains_key(name))
             || (lookup.builtins && builtins::is_builtin(name))
+            || (lookup.builtins
+                && self.job_report.is_some()
+                && self.host.tools.has(name)
+                && self.host.launcher.tool_program(name).is_none())
         {
             // 백그라운드로 돌린 함수나 내장 명령(`함수 &`)은 새 프로세스의 서브쉘이 실행한다. 쉘 안의 스레드로
             // 돌리면 쉘이 끝날 때 그것이 끝나기를 기다려야 한다. 확장은 이미 했으므로 인자를 그대로 넘긴다.
@@ -2677,6 +2719,9 @@ impl<'e> Executor<'e> {
         };
         if let Some(report) = report {
             let _ = report.send(process.id());
+            if front.is_none() {
+                self.release_streams();
+            }
         }
         let outcome = match front {
             None => process.wait().map(Some),

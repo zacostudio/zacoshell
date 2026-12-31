@@ -4,6 +4,9 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 
 ## 0.1.27 (unreleased)
 
+- Fixed: a script no longer waits at its end for a group or function it started in the background. `{ a; b; } &`, `( a ) &`, `a && b &`, `a | b &` and `function &` now run in a process of their own, as on Linux: the shell ends at once and the job goes on, `$!` is its real process number, and at the prompt `exit` no longer ends a job that ignores SIGHUP. Starting such a job takes about 6 ms.
+- Fixed: `pid=$(server > log 2>&1 & echo $!)` waited until the server ended. A command substitution, and a pipeline, no longer wait for a background job whose output goes elsewhere.
+- Fixed: `exec` with a redirection inside a group, `if`, loop or function was undone when that command ended. `if …; then exec > log 2>&1; fi` and `f() { exec 3> file; }` now keep the file open afterwards, as in bash.
 - Linux programs now learn the name of the time zone (`Asia/Seoul`, `Europe/Berlin`). When the time zone data is installed (`dnf install tzdata`), `/etc/localtime` is a link to the file of the zone of Windows, as on Linux. Programs that read the name from that link find it, and the short names are the usual ones (`CET`, not `WEST`). Without the data, the file made from the rules of Windows is used as before.
 - Fixed: a program that should ignore a signal could still be ended by it when the signal came in the first moments after its start (a Linux program that starts a command and signals it at once). Seen 10 times out of 10 before, none now.
 - Fixed: `trap '' INT; command` at the prompt: Ctrl+C no longer ends a tool of ZacoShell started while SIGINT is ignored.

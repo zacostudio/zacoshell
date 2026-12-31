@@ -43,6 +43,7 @@ impl Errno {
     pub const EMSGSIZE: Self = Self(90);
     pub const EPROTOTYPE: Self = Self(91);
     pub const ENOPROTOOPT: Self = Self(92);
+    pub const ENODATA: Self = Self(61);
     pub const EPROTONOSUPPORT: Self = Self(93);
     pub const ESOCKTNOSUPPORT: Self = Self(94);
     pub const EOPNOTSUPP: Self = Self(95);

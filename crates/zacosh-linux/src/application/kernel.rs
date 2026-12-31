@@ -490,6 +490,13 @@ impl Kernel {
             // creat: `open`에 쓰기 전용·만들기·비우기(`O_WRONLY | O_CREAT | O_TRUNC`)를 준 것과 같다.
             // GNU tar가 압축한 묶음 파일을 이것으로 만든다.
             85 => self.open(HERE, a[0], 0o1 | 0o100 | 0o1000, a[1]),
+            // 확장 속성: 어느 파일에도 속성이 없다고 답한다. 없는 시스템 콜이라고 답하면 GNU `ls -l`이 링크마다
+            // 오류를 찍고(`lgetxattr`), 지원하지 않는다고 답하면 `tar --xattrs`가 파일마다 경고한다.
+            // 읽기(getxattr, lgetxattr, fgetxattr)는 그런 속성이 없다, 목록(listxattr …)은 비었다,
+            // 쓰기와 지우기(setxattr …, removexattr …)는 지원하지 않는다.
+            191..=193 => Err(Errno::ENODATA),
+            194..=196 => Ok(0),
+            188..=190 | 197..=199 => Err(Errno::EOPNOTSUPP),
             3 => self.close(a[0]),
             4 => self.stat(HERE, a[0], a[1], 0),
             5 => self.fstat(a[0], a[1]),

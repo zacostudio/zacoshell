@@ -143,6 +143,51 @@ pub fn zone_rules() -> ZoneRules {
     }
 }
 
+/// 이 컴퓨터의 시간대를 유닉스에서 부르는 이름 (`Asia/Seoul`). 알 수 없으면 `None`이다.
+///
+/// Windows에 든 ICU(`icu.dll`, Windows 10 1903부터)에게 묻는다. 그 라이브러리가 없는 Windows에서도
+/// 쉘이 떠야 하므로 필요할 때 찾아서 부른다.
+pub fn zone_id() -> Option<String> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    type GetDefault = unsafe extern "C" fn(*mut u16, i32, *mut i32) -> i32;
+    let library: Vec<u16> = "icu.dll\0".encode_utf16().collect();
+    // SAFETY: 이름은 0으로 끝나는 글이다. 시스템 폴더에서만 찾는다. 한 번 올린 라이브러리는 프로세스가
+    // 끝날 때까지 둔다.
+    let module = unsafe {
+        LoadLibraryExW(
+            library.as_ptr(),
+            ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    };
+    if module.is_null() {
+        return None;
+    }
+    // SAFETY: `module`은 방금 올린 라이브러리이고 이름은 0으로 끝난다.
+    let found = unsafe { GetProcAddress(module, c"ucal_getDefaultTimeZone".as_ptr().cast()) }?;
+    // SAFETY: ICU가 문서로 밝힌 이 함수의 꼴이다: (결과 버퍼, 그 크기, 오류 코드) → 길이.
+    let get: GetDefault = unsafe { std::mem::transmute(found) };
+    let mut buffer = [0u16; 128];
+    let mut error = 0i32;
+    // SAFETY: 버퍼는 넘긴 크기만큼 쓸 수 있고 `error`는 쓰기 가능한 지역 변수다.
+    let length = unsafe { get(buffer.as_mut_ptr(), buffer.len() as i32, &mut error) };
+    // 0보다 크면 실패다 (음수는 경고).
+    if error > 0 || length <= 0 || length as usize > buffer.len() {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&buffer[..length as usize]);
+    // 경로로 쓸 이름이다. 뜻밖의 글자가 있으면 버린다.
+    let plain = name.split('/').all(|part| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_+-".contains(c))
+    });
+    (plain && name != "Etc/Unknown").then_some(name)
+}
+
 /// 컴퓨터가 켜진 뒤로 흐른 밀리초. 10~16밀리초씩 나아가는 거친 시계지만 읽는 값이 거의 들지 않는다.
 /// 잠깐 기억해 둔 것이 낡았는지 볼 때 쓴다.
 pub fn uptime() -> u64 {

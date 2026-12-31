@@ -454,6 +454,61 @@ pub fn zone_file(posix: &str, standard_offset: i32) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// 실제 Linux 프로그램으로 확인할 때 쓴다: `ZACOSH_DUMP_ZONES`에 적은 폴더에 시간대 파일들을 적어 둔다.
+    /// 그 변수가 없으면 아무 일도 하지 않는다.
+    #[test]
+    fn zone_files_for_a_check_with_real_programs() {
+        let Some(folder) = std::env::var_os("ZACOSH_DUMP_ZONES") else {
+            return;
+        };
+        let folder = std::path::PathBuf::from(folder);
+        let turn = |month, week, weekday, seconds| ZoneTurn {
+            month,
+            week,
+            weekday,
+            seconds,
+        };
+        let zones = [
+            // 미국 태평양: 3월 둘째 일요일 2시에 시작, 11월 첫째 일요일 2시에 끝.
+            (
+                "pacific",
+                "Pacific Standard Time",
+                -28_800,
+                -25_200,
+                Some((turn(3, 2, 0, 7200), turn(11, 1, 0, 7200))),
+            ),
+            // 중부 유럽: 3월 마지막 일요일 2시에 시작, 10월 마지막 일요일 3시에 끝.
+            (
+                "europe",
+                "W. Europe Standard Time",
+                3600,
+                7200,
+                Some((turn(3, 5, 0, 7200), turn(10, 5, 0, 10_800))),
+            ),
+            // 호주 동부(남반구): 10월 첫째 일요일 2시에 시작, 4월 첫째 일요일 3시에 끝.
+            (
+                "sydney",
+                "AUS Eastern Standard Time",
+                36_000,
+                39_600,
+                Some((turn(10, 1, 0, 7200), turn(4, 1, 0, 10_800))),
+            ),
+            ("india", "India Standard Time", 19_800, 19_800, None),
+            (
+                "newfoundland",
+                "Newfoundland Standard Time",
+                -12_600,
+                -9000,
+                Some((turn(3, 2, 0, 7200), turn(11, 1, 0, 7200))),
+            ),
+        ];
+        for (file, name, standard, daylight, turns) in zones {
+            let text = posix_zone(name, standard, daylight, turns);
+            std::fs::write(folder.join(file), zone_file(&text, standard)).unwrap();
+            std::fs::write(folder.join(format!("{file}.txt")), text).unwrap();
+        }
+    }
+
     #[test]
     fn a_zone_becomes_a_posix_text_and_a_zone_file() {
         assert_eq!(

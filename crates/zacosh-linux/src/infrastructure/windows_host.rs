@@ -690,6 +690,23 @@ fn translate_input(chunk: &mut Vec<u8>, flags: u32) {
     *chunk = out;
 }
 
+/// 루트에 시간대 자료가 있으면, `/etc/localtime`이 가리킬 파일 (`/usr/share/zoneinfo/Asia/Seoul`).
+///
+/// Linux에서 `/etc/localtime`은 그런 파일로 가는 링크다. 이름을 그 링크에서 읽는 프로그램이 있고(Java,
+/// ICU), 진짜 자료에는 옛 규칙과 제대로 된 약어(`CET`)가 들어 있다. 자료가 없으면(`tzdata`를 넣기 전)
+/// Windows의 규칙으로 만든 파일을 보여 준다.
+fn zone_target() -> Option<String> {
+    static TARGET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    TARGET
+        .get_or_init(|| {
+            let target = format!("/usr/share/zoneinfo/{}", zacosh_win32::time::zone_id()?);
+            fs::metadata(existing(&target))
+                .is_ok_and(|metadata| metadata.is_file())
+                .then_some(target)
+        })
+        .clone()
+}
+
 /// Windows의 시간대를 담은 시간대 파일 (`/etc/localtime`의 내용).
 fn local_zone_file() -> Vec<u8> {
     use zacosh_kernel::domain::calendar::{ZoneTurn, posix_zone, zone_file};
@@ -1252,6 +1269,12 @@ impl Host for WindowsHost {
         }
         // 이름 풀이 설정: 가상 루트에 파일이 없으면 Windows의 설정으로 만든 것을 보여 준다.
         if !options.write && fs::symlink_metadata(&native).is_err() {
+            // 시간대 자료가 있으면 `/etc/localtime`은 그 파일로 가는 링크다.
+            if path == "/etc/localtime"
+                && let Some(target) = zone_target()
+            {
+                return self.open(&target, options, _permissions);
+            }
             let bytes = match path {
                 "/etc/resolv.conf" => Some(super::sockets::resolver().into_bytes()),
                 "/etc/hosts" => Some(b"127.0.0.1 localhost\n::1 localhost\n".to_vec()),
@@ -1313,11 +1336,24 @@ impl Host for WindowsHost {
         // 만들어 보여 주는 시간대 파일: 여는 것과 같은 값으로 답한다. glibc는 시각을 바꿀 때마다 이 파일이
         // 그대로인지 `stat`으로 본다. 없다고 답하면 그때마다 파일을 다시 읽는다.
         if path == "/etc/localtime" && fs::symlink_metadata(&native).is_err() {
-            return Made {
-                bytes: local_zone_file(),
-                at: 0,
-            }
-            .status();
+            return match zone_target() {
+                Some(target) if follow => self.status(&target, true),
+                Some(target) => Ok(Status {
+                    kind: Kind::Link,
+                    permissions: 0o777,
+                    size: target.len() as u64,
+                    ..Made {
+                        bytes: Vec::new(),
+                        at: 0,
+                    }
+                    .status()?
+                }),
+                None => Made {
+                    bytes: local_zone_file(),
+                    at: 0,
+                }
+                .status(),
+            };
         }
         let metadata = if follow {
             fs::metadata(&native)
@@ -1375,6 +1411,12 @@ impl Host for WindowsHost {
 
     fn read_link(&mut self, path: &str) -> Result<String, Errno> {
         let native = windows(path);
+        if path == "/etc/localtime"
+            && fs::symlink_metadata(&native).is_err()
+            && let Some(target) = zone_target()
+        {
+            return Ok(target);
+        }
         match fs::read_link(&native) {
             Ok(target) => Ok(vpath::mounts().to_virtual(&target.to_string_lossy())),
             Err(_) if !links::is_empty() && links::target_of(path).is_some() => {

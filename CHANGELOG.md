@@ -2,6 +2,11 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
+## 0.1.27 (unreleased)
+
+- Linux programs now learn the name of the time zone (`Asia/Seoul`, `Europe/Berlin`). When the time zone data is installed (`dnf install tzdata`), `/etc/localtime` is a link to the file of the zone of Windows, as on Linux. Programs that read the name from that link find it, and the short names are the usual ones (`CET`, not `WEST`). Without the data, the file made from the rules of Windows is used as before.
+- Fixed: `ls -l` of a Linux program printed "Function not implemented" for every symbolic link. `tar --xattrs` now works without a warning for each file.
+
 ## 0.1.26 (2026-12-31)
 
 - Fixed: `dnf install` could fail with "the server has no such file (status 404)". The package list is kept for two days, and in that time the repository may replace a package by a newer one. `dnf` now gets the new list and starts again by itself when that happens.

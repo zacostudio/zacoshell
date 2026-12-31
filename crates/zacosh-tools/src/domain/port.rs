@@ -17,6 +17,10 @@ pub enum Kind {
     Link,
     /// 글자 장치 (`/dev/null`, `/dev/tty`).
     Character,
+    /// 이름 붙은 파이프 (`mkfifo`).
+    Pipe,
+    /// 유닉스 소켓이 있는 자리.
+    Socket,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +66,7 @@ impl Metadata {
     pub fn blocks(&self) -> u64 {
         match self.kind {
             Kind::File | Kind::Directory => self.room.div_ceil(4096) * 8,
-            Kind::Link | Kind::Character => 0,
+            _ => 0,
         }
     }
 }
@@ -151,6 +155,10 @@ pub trait Files: Sync {
     /// 디렉터리에 든 것들. `.`과 `..`은 없다. 순서는 정해져 있지 않다.
     fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>>;
     fn create_directory(&self, path: &str) -> io::Result<()>;
+    /// 이름 붙은 파이프가 있는 자리를 만든다. 이미 있는 이름이면 `AlreadyExists`다.
+    fn create_node(&self, _path: &str, _kind: Kind) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// 디렉터리 안에서 이름의 대소문자를 가리게 한다 (Linux의 디렉터리처럼). 그 뒤에 그 안에 만드는
     /// 디렉터리도 그렇게 된다. 할 수 없는 곳에서는 오류다.
     fn distinguish_case(&self, _path: &str) -> io::Result<()> {

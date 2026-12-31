@@ -104,6 +104,8 @@ fn describe_kind(metadata: &Metadata) -> &'static str {
         Kind::Directory => "directory",
         Kind::Link => "symbolic link",
         Kind::Character => "character special file",
+        Kind::Pipe => "fifo",
+        Kind::Socket => "socket",
         Kind::File if metadata.size == 0 => "regular empty file",
         Kind::File => "regular file",
     }

@@ -15,7 +15,7 @@ use zacosh_syntax::domain::ast::ConditionalExpression;
 use crate::application::context::print_error;
 use crate::application::expansion::{Expander, ExpansionError};
 use crate::domain::model::ShellState;
-use crate::domain::port::{FileInfo, FileSystem};
+use crate::domain::port::{FileInfo, FileSystem, Special};
 use crate::domain::service::arithmetic;
 use crate::domain::service::command_search::DEFAULT_PATHEXT;
 use crate::domain::service::path;
@@ -164,7 +164,7 @@ pub fn unary(op: &str, operand: &str, state: &ShellState, files: &dyn FileSystem
         "-z" => operand.is_empty(),
         "-n" => !operand.is_empty(),
         "-e" | "-a" => is_device(operand) || info().is_some(),
-        "-f" => info().is_some_and(|info| !info.is_directory),
+        "-f" => info().is_some_and(|info| !info.is_directory && !info.is_special),
         "-d" => info().is_some_and(|info| info.is_directory),
         "-s" => info().is_some_and(|info| info.is_directory || info.size > 0),
         "-L" | "-h" => {
@@ -202,7 +202,9 @@ pub fn unary(op: &str, operand: &str, state: &ShellState, files: &dyn FileSystem
         "-u" => facts().is_some_and(|facts| facts.mode & 0o4000 != 0),
         "-g" => facts().is_some_and(|facts| facts.mode & 0o2000 != 0),
         "-k" => facts().is_some_and(|facts| facts.mode & 0o1000 != 0),
-        "-N" | "-b" | "-p" | "-S" => false,
+        "-p" => files.special(&path::resolve(state.directory(), operand)) == Some(Special::Pipe),
+        "-S" => files.special(&path::resolve(state.directory(), operand)) == Some(Special::Socket),
+        "-N" | "-b" => false,
         "-t" => operand
             .trim()
             .parse::<u32>()

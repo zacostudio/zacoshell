@@ -10,7 +10,7 @@ use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::permission::{self, Wish};
 use zacosh_kernel::domain::protected::Guard;
 
-use crate::domain::port::{Create, Entry, FileIdentity, Files, Metadata, Space};
+use crate::domain::port::{Create, Entry, FileIdentity, Files, Kind, Metadata, Space};
 
 pub(crate) struct Guarded<'a> {
     pub(crate) inner: &'a dyn Files,
@@ -154,6 +154,17 @@ impl Files for Guarded<'_> {
         if !existed {
             self.stamp(path, 0o777, true);
         }
+        Ok(())
+    }
+
+    fn create_node(&self, path: &str, kind: Kind) -> io::Result<()> {
+        let existed = self.exists(path);
+        if !existed {
+            self.reach(path)?;
+            self.change_entry(path)?;
+        }
+        self.inner.create_node(path, kind)?;
+        self.stamp(path, 0o666, false);
         Ok(())
     }
 

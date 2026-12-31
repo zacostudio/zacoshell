@@ -33,16 +33,21 @@ fn long(path: &str) -> PathBuf {
 }
 
 fn open(path: &str, follow: bool, access: u32) -> io::Result<std::fs::File> {
-    let flags = if follow {
-        BACKUP_SEMANTICS
-    } else {
-        BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    /// `ERROR_CANT_ACCESS_FILE`: Windows가 모르는 재분석 지점(이름 붙은 파이프와 소켓)은 그 자체로만 열린다.
+    const CANNOT_ACCESS: i32 = 1920;
+    let open = |itself: u32| {
+        std::fs::OpenOptions::new()
+            .access_mode(access)
+            .custom_flags(BACKUP_SEMANTICS | itself)
+            .open(long(path))
     };
-    OpenOptions::new()
-        .access_mode(access)
-        .share_mode(7)
-        .custom_flags(flags)
-        .open(long(path))
+    if !follow {
+        return open(OPEN_REPARSE_POINT);
+    }
+    open(0).or_else(|error| match error.raw_os_error() {
+        Some(CANNOT_ACCESS) => open(OPEN_REPARSE_POINT),
+        _ => Err(error),
+    })
 }
 
 struct Ntfs;

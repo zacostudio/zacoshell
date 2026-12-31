@@ -41,7 +41,7 @@ fn describe(metadata: &fs::Metadata) -> Metadata {
         Kind::File => metadata.len(),
         Kind::Directory => DIRECTORY_SIZE,
         // 링크의 크기는 대상을 읽어야 안다 (`link_metadata`).
-        Kind::Link | Kind::Character => 0,
+        _ => 0,
     };
     Metadata {
         kind,
@@ -81,7 +81,10 @@ fn reached(path: &str) -> io::Result<String> {
 fn taken(native: &str, follow: bool) -> io::Result<Metadata> {
     /// `FILE_ATTRIBUTE_SPARSE_FILE`.
     const SPARSE: u32 = 0x200;
-    let opened = quietly(native, follow).and_then(|file| Ok((file.metadata()?, file)));
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`.
+    const REPARSE: u32 = 0x400;
+    let look = |follow| quietly(native, follow).and_then(|file| Ok((file.metadata()?, file)));
+    let opened = look(follow);
     let Ok((metadata, file)) = opened else {
         // 다른 프로그램이 혼자 쓰는 파일도 디렉터리에 적힌 정보는 볼 수 있다.
         let metadata = if follow {
@@ -92,6 +95,11 @@ fn taken(native: &str, follow: bool) -> io::Result<Metadata> {
         return metadata.map(|metadata| describe(&metadata));
     };
     let mut described = describe(&metadata);
+    if metadata.file_attributes() & REPARSE != 0
+        && let Some(kind) = node_kind(&file)
+    {
+        (described.kind, described.size, described.room) = (kind, 0, 0);
+    }
     described.marks = zacosh_win32::io::file_facts(file.as_handle())
         .ok()
         .map(|found| Marks {
@@ -109,6 +117,18 @@ fn taken(native: &str, follow: bool) -> io::Result<Metadata> {
         described.room = room.min(described.size);
     }
     Ok(described)
+}
+
+/// `ERROR_CANT_ACCESS_FILE`: Windows가 모르는 재분석 지점이다.
+const CANNOT_ACCESS: i32 = 1920;
+
+/// 재분석 지점 자체를 연 `file`이 이름 붙은 파이프나 소켓의 자리면 그 종류.
+fn node_kind(file: &File) -> Option<Kind> {
+    match zacosh_win32::io::reparse_tag(file.as_handle()) {
+        Ok(zacosh_win32::io::FIFO_TAG) => Some(Kind::Pipe),
+        Ok(zacosh_win32::io::SOCKET_TAG) => Some(Kind::Socket),
+        _ => None,
+    }
 }
 
 /// 상태가 바뀐 시각.
@@ -163,11 +183,22 @@ fn look_at(path: &str, follow: bool) -> io::Result<File> {
 fn quietly(native: &str, follow: bool) -> io::Result<File> {
     /// `FILE_FLAG_OPEN_REPARSE_POINT`: 링크를 따라가지 않고 링크 자체를 연다.
     const OPEN_ITSELF: u32 = 0x0020_0000;
-    let itself = if follow { 0 } else { OPEN_ITSELF };
-    OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | itself)
-        .open(native)
+    let open = |itself| {
+        OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | itself)
+            .open(native)
+    };
+    if !follow {
+        return open(OPEN_ITSELF);
+    }
+    open(0).or_else(|error| {
+        // 이름 붙은 파이프와 소켓의 자리는 그 자체로만 열린다.
+        open(OPEN_ITSELF)
+            .ok()
+            .filter(|file| error.raw_os_error() == Some(CANNOT_ACCESS) && node_kind(file).is_some())
+            .ok_or(error)
+    })
 }
 
 fn facts(path: &str, follow: bool) -> io::Result<zacosh_win32::io::FileFacts> {
@@ -692,6 +723,40 @@ impl Files for Win32Files {
         Ok(())
     }
 
+    fn create_node(&self, path: &str, kind: Kind) -> io::Result<()> {
+        if zacosh_kernel::domain::procfs::covers(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if links::entry(path).is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let tag = match kind {
+            Kind::Pipe => zacosh_win32::io::FIFO_TAG,
+            _ => return Err(Refusal::NotPermitted.into()),
+        };
+        let native = real(path);
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&native)
+            .map_err(|error| {
+                // 있는 폴더를 만들려 하면 Windows는 접근 거부라고 한다.
+                if fs::symlink_metadata(&native).is_ok() {
+                    io::ErrorKind::AlreadyExists.into()
+                } else {
+                    error
+                }
+            })?;
+        if zacosh_win32::io::make_node(file.as_handle(), tag).is_err() {
+            // 재분석 지점이 없는 파일 시스템(FAT)이다. 방금 만든 빈 파일을 치운다.
+            drop(file);
+            let _ = fs::remove_file(&native);
+            return Err(Refusal::NotPermitted.into());
+        }
+        links::settle_new(path);
+        Ok(())
+    }
+
     fn distinguish_case(&self, path: &str) -> io::Result<()> {
         // 0x100: 속성을 쓴다 (FILE_WRITE_ATTRIBUTES). 0x0200_0000: 디렉터리를 연다.
         let directory = fs::OpenOptions::new()
@@ -945,12 +1010,19 @@ fn write_times(
     if let Some(modified) = modified {
         times = times.set_modified(modified);
     }
-    let itself = if follow { 0 } else { OPEN_ITSELF };
     // 속성만 쓰는 권한으로 연다. 읽기 전용 파일과 디렉터리의 시각도 바꿀 수 있다.
-    OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | itself)
-        .open(if follow { reached(path)? } else { real(path) })?
+    let native = if follow { reached(path)? } else { real(path) };
+    let open = |itself| {
+        OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | itself)
+            .open(&native)
+    };
+    open(if follow { 0 } else { OPEN_ITSELF })
+        .or_else(|error| match error.raw_os_error() {
+            Some(CANNOT_ACCESS) => open(OPEN_ITSELF),
+            _ => Err(error),
+        })?
         .set_times(times)
 }
 

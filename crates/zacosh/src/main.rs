@@ -56,7 +56,10 @@ fn main() -> ExitCode {
             Ok(Ok(None)) => {}
             Ok(Err(_)) => return ExitCode::from(101),
             Err(error) => {
-                eprintln!("zacosh: failed to start the tool thread: {error}");
+                eprintln!(
+                    "zacosh: failed to start the tool thread: {}",
+                    zacosh_kernel::domain::io_text::describe(&error)
+                );
                 return ExitCode::from(2);
             }
         }
@@ -73,7 +76,10 @@ fn main() -> ExitCode {
         // 쉘 스레드가 패닉했다. 패닉 메시지는 이미 표준 오류로 나갔다.
         Ok(Err(_)) => ExitCode::from(101),
         Err(error) => {
-            eprintln!("zacosh: failed to start the shell thread: {error}");
+            eprintln!(
+                "zacosh: failed to start the shell thread: {}",
+                zacosh_kernel::domain::io_text::describe(&error)
+            );
             ExitCode::from(2)
         }
     }
@@ -91,14 +97,20 @@ fn run_shell() -> u8 {
     let directory = match std::env::current_dir() {
         Ok(directory) => directory.to_string_lossy().into_owned(),
         Err(error) => {
-            eprintln!("zacosh: cannot determine the current directory: {error}");
+            eprintln!(
+                "zacosh: cannot determine the current directory: {}",
+                zacosh_kernel::domain::io_text::describe(&error)
+            );
             return 2;
         }
     };
     let stdio = match zacosh::standard_streams() {
         Ok(stdio) => stdio,
         Err(error) => {
-            eprintln!("zacosh: cannot open the standard streams: {error}");
+            eprintln!(
+                "zacosh: cannot open the standard streams: {}",
+                zacosh_kernel::domain::io_text::describe(&error)
+            );
             return 2;
         }
     };

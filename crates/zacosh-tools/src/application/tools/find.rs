@@ -1394,6 +1394,8 @@ fn kind_letter(metadata: &Metadata) -> char {
         Kind::Directory => 'd',
         Kind::Link => 'l',
         Kind::Character => 'c',
+        Kind::Pipe => 'p',
+        Kind::Socket => 's',
         Kind::File => 'f',
     }
 }
@@ -1653,7 +1655,7 @@ impl Finder<'_> {
                     .files
                     .read_directory(&context.resolve(entry.path))
                     .is_ok_and(|entries| entries.is_empty()),
-                Kind::Link | Kind::Character => false,
+                _ => false,
             },
             Expr::Size(compare, count, unit) => {
                 compare.holds(entry.metadata.size.div_ceil(*unit), *count)
@@ -2396,7 +2398,7 @@ impl Finder<'_> {
         } else if entry.depth == 0 {
             match entry.metadata.kind {
                 Kind::Link => "FTS_SL",
-                Kind::Character => "FTS_DEFAULT",
+                Kind::Character | Kind::Pipe | Kind::Socket => "FTS_DEFAULT",
                 _ => "FTS_F",
             }
         } else if follow

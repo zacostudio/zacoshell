@@ -4,14 +4,14 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsHandle;
 
 use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::procfs::{Kind, Node};
 use zacosh_kernel::domain::vpath;
 
-use crate::domain::port::{DirectoryEntry, FileInfo, FileSystem};
+use crate::domain::port::{DirectoryEntry, FileInfo, FileSystem, Special};
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32FileSystem;
@@ -60,7 +60,30 @@ fn quietly(native: &str) -> io::Result<File> {
     }
 }
 
+/// `FILE_ATTRIBUTE_REPARSE_POINT`.
+const REPARSE: u32 = 0x400;
+
+/// Windows 경로 `native`에 있는 것이 이름 붙은 파이프나 소켓이면 그 종류. 그 자리는 재분석 지점 자체로만 열린다.
+fn special(native: &str) -> Option<Special> {
+    /// `FILE_FLAG_BACKUP_SEMANTICS`, `FILE_FLAG_OPEN_REPARSE_POINT`.
+    const ITSELF: u32 = 0x0220_0000;
+    let file = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(ITSELF)
+        .open(native)
+        .ok()?;
+    match zacosh_win32::io::reparse_tag(file.as_handle()) {
+        Ok(zacosh_win32::io::FIFO_TAG) => Some(Special::Pipe),
+        Ok(zacosh_win32::io::SOCKET_TAG) => Some(Special::Socket),
+        _ => None,
+    }
+}
+
 impl FileSystem for Win32FileSystem {
+    fn special(&self, path: &str) -> Option<Special> {
+        special(&real(path))
+    }
+
     fn is_file(&self, path: &str) -> bool {
         if let Some(Some(Ok(node))) = made(path) {
             return matches!(node, Node::Text(_));
@@ -252,6 +275,8 @@ impl FileSystem for Win32FileSystem {
         };
         Some(FileInfo {
             is_directory: metadata.is_dir(),
+            // 링크를 따라간 뒤에도 재분석 지점이면 Windows가 모르는 것이다.
+            is_special: metadata.file_attributes() & REPARSE != 0 && special(&real).is_some(),
             size: metadata.len(),
             readonly: metadata.permissions().readonly(),
             modified: metadata.modified().ok(),

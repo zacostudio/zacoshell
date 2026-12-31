@@ -37,6 +37,7 @@ pub(crate) mod ln;
 pub(crate) mod ls;
 mod ls_colors;
 pub(crate) mod mkdir;
+pub(crate) mod mkfifo;
 pub(crate) mod mktemp;
 pub(crate) mod mv;
 pub(crate) mod nl;

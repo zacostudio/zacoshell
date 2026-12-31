@@ -239,7 +239,10 @@ pub fn run_named(
             zacosh_kernel::domain::vpath::mounts().to_virtual(&directory.to_string_lossy())
         }
         Err(error) => {
-            eprintln!("{name}: cannot determine the current directory: {error}");
+            eprintln!(
+                "{name}: cannot determine the current directory: {}",
+                zacosh_kernel::domain::io_text::describe(&error)
+            );
             return Some(ExitStatus::new(2));
         }
     };

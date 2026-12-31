@@ -1371,6 +1371,8 @@ impl Printer<'_> {
             }
             Kind::Directory => 0o040_000,
             Kind::File => 0o100_000,
+            Kind::Pipe => 0o010_000,
+            Kind::Socket => 0o140_000,
         };
         // 파일에 적힌 권한이 있으면 그것이다.
         if let Some(facts) = zacosh_kernel::domain::permission::world().facts(path)
@@ -1384,7 +1386,7 @@ impl Printer<'_> {
         // `#!`로 시작하는 스크립트는 쉘이 실행 파일로 다루므로 실행 권한이 있는 것으로 보여 준다.
         let execute = metadata.is_directory()
             || is_executable(name, &self.extensions)
-            || (metadata.size >= 2 && {
+            || (metadata.kind == Kind::File && metadata.size >= 2 && {
                 let mut start = [0u8; 2];
                 context.files.head(path, &mut start).is_ok() && start == *b"#!"
             });

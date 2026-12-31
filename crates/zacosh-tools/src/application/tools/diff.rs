@@ -808,6 +808,8 @@ fn kind_name(kind: Kind, size: u64) -> &'static str {
         Kind::Directory => "directory",
         Kind::Link => "symbolic link",
         Kind::Character => "character special file",
+        Kind::Pipe => "fifo",
+        Kind::Socket => "socket",
         Kind::File if size == 0 => "regular empty file",
         Kind::File => "regular file",
     }

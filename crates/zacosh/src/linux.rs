@@ -24,7 +24,10 @@ pub fn execute(name: &str, arguments: &[String]) -> u8 {
     let (memory, layout) = match reserved {
         Ok(reserved) => reserved,
         Err(error) => {
-            eprintln!("zacosh: {program}: cannot reserve memory for the Linux program: {error}");
+            eprintln!(
+                "zacosh: {program}: cannot reserve memory for the Linux program: {}",
+                zacosh_kernel::domain::io_text::describe(&error)
+            );
             return 126;
         }
     };
@@ -111,7 +114,10 @@ pub fn execute(name: &str, arguments: &[String]) -> u8 {
             std::thread::park();
         },
         Err(error) => {
-            eprintln!("zacosh: {program}: {error}");
+            eprintln!(
+                "zacosh: {program}: {}",
+                zacosh_kernel::domain::io_text::describe(&error)
+            );
             126
         }
     }
@@ -151,7 +157,10 @@ pub fn resume(arguments: &[String]) -> u8 {
     let (memory, layout) = match reserved {
         Ok(reserved) => reserved,
         Err(error) => {
-            eprintln!("zacosh: fork: cannot reserve memory for the child: {error}");
+            eprintln!(
+                "zacosh: fork: cannot reserve memory for the child: {}",
+                zacosh_kernel::domain::io_text::describe(&error)
+            );
             return 126;
         }
     };
@@ -180,7 +189,10 @@ pub fn resume(arguments: &[String]) -> u8 {
             std::thread::park();
         },
         Err(error) => {
-            eprintln!("zacosh: fork: {error}");
+            eprintln!(
+                "zacosh: fork: {}",
+                zacosh_kernel::domain::io_text::describe(&error)
+            );
             126
         }
     }

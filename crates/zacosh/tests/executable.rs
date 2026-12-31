@@ -722,6 +722,38 @@ chmod 600 /dev/null 2>&1; ls -ln /dev/ptmx | cut -c1-21; stat /dev/zero | grep -
 }
 
 #[test]
+fn named_pipes_are_made_and_shown_as_pipes() {
+    let base = home_directory("fifo");
+    let root = base.join("root");
+    for name in ["etc", "var", "usr/bin"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let script = r#"mkfifo -m 640 p && mknod q p; ln p r; ls -F; stat -c '%n %F %b %s %h %a %f' p q; find . -type p | wc -l
+[ -p p ] && [ -e p ] && [ ! -f p ] && [ ! -S p ] && [ ! -s p ] && echo pipe; ls -l p | cut -c1-12; du -s p | cut -f1
+chmod 600 p; touch -d '2020-01-02 03:04:05' p; stat -c '%a %.19y' p; cp -r p made; [ -p made ] && echo copied; rm made
+mkfifo p 2>&1; mknod p p 2>&1; mkfifo -m 4644 s 2>&1; mknod s c 1 3 2>&1; mknod s q 2>&1 | head -n 2; mknod s p 1 2>&1 | head -n 1
+mv q w; rm -v p w; rm r; ls | wc -l
+"#;
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args(["-c", &format!("mkdir made-here; cd made-here\n{script}")])
+        .env("ZACOSH_ROOT", &root)
+        .env_remove("ZACOSH_EUID")
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "p|\nq|\nr|\np fifo 0 0 2 640 11a0\nq fifo 0 0 1 644 11a4\n3\npipe\nprw-r----- 2\n0\n\
+         600 2020-01-02 03:04:05\ncopied\n\
+         mkfifo: cannot create fifo 'p': File exists\nmknod: p: File exists\n\
+         mkfifo: mode must specify only file permission bits\nmknod: s: Operation not permitted\n\
+         mknod: missing operand after 'q'\nSpecial files require major and minor device numbers.\n\
+         mknod: extra operand '1'\nremoved 'p'\nremoved 'w'\n0\n"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn the_shell_and_its_tools_see_proc_and_sys() {
     let base = home_directory("procfs");
     let root = base.join("root");

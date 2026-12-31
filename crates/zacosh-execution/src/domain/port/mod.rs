@@ -646,13 +646,28 @@ pub struct DirectoryEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FileInfo {
     pub is_directory: bool,
+    /// 이름 붙은 파이프나 소켓이다: 있지만 보통 파일은 아니다.
+    pub is_special: bool,
     pub size: u64,
     /// 읽기 전용 속성이 켜져 있다.
     pub readonly: bool,
     pub modified: Option<SystemTime>,
 }
 
+/// 보통 파일도 디렉터리도 아닌 것.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Special {
+    /// 이름 붙은 파이프 (`mkfifo`).
+    Pipe,
+    /// 유닉스 소켓이 있는 자리.
+    Socket,
+}
+
 pub trait FileSystem: Sync {
+    /// 이름 붙은 파이프나 소켓이면 그 종류. 링크는 따라간다.
+    fn special(&self, _path: &str) -> Option<Special> {
+        None
+    }
     fn is_file(&self, path: &str) -> bool;
     fn is_directory(&self, path: &str) -> bool;
     /// 실행해도 진짜 프로그램이 돌지 않는 자리표시인가 (Microsoft Store의 `python3` 등). 명령을 찾을 때 건너뛴다.

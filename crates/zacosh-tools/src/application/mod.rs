@@ -75,6 +75,8 @@ pub const TOOLS: &[Tool] = &[
     tools::ls::TOOL,
     tools::checksum::MD5SUM,
     tools::mkdir::TOOL,
+    tools::mkfifo::FIFO,
+    tools::mkfifo::NODE,
     tools::mktemp::TOOL,
     tools::mv::TOOL,
     tools::nl::TOOL,

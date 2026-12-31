@@ -557,11 +557,17 @@ pub fn serve(arguments: &[String], install_mounts: &dyn Fn()) -> u8 {
             "SeRestorePrivilege",
             "SeBackupPrivilege",
         ]) {
-            eprintln!("zacosh: {error}");
+            eprintln!(
+                "zacosh: {}",
+                zacosh_kernel::domain::io_text::describe(&error)
+            );
             return 1;
         }
         if let Err(error) = unlock(sid, &root) {
-            eprintln!("zacosh: cannot unlock {root}: {error}");
+            eprintln!(
+                "zacosh: cannot unlock {root}: {}",
+                zacosh_kernel::domain::io_text::describe(&error)
+            );
             return 1;
         }
         return u8::from(privilege::set_machine_note(sid, "").is_err());

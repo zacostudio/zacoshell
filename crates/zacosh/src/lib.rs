@@ -173,7 +173,10 @@ pub fn unlock_root() -> bool {
             false
         }
         Err(error) => {
-            eprintln!("zacosh: cannot unlock the system folders: {error}");
+            eprintln!(
+                "zacosh: cannot unlock the system folders: {}",
+                zacosh_kernel::domain::io_text::describe(&error)
+            );
             false
         }
     }

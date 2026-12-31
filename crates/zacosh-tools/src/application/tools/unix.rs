@@ -16,6 +16,8 @@ pub(crate) const REGULAR: u32 = 0o100_000;
 pub(crate) const DIRECTORY: u32 = 0o040_000;
 pub(crate) const LINK: u32 = 0o120_000;
 pub(crate) const CHARACTER: u32 = 0o020_000;
+const PIPE: u32 = 0o010_000;
+const SOCKET: u32 = 0o140_000;
 
 /// 글자 장치의 번호 (큰 번호, 작은 번호). Linux의 것 그대로다.
 pub(crate) fn device_numbers(path: &str) -> (u32, u32) {
@@ -163,7 +165,13 @@ pub(crate) fn mode(metadata: &Metadata, name: &str, extensions: &[String]) -> u3
     if executable {
         permissions |= 0o111;
     }
-    permissions | if directory { DIRECTORY } else { REGULAR }
+    permissions
+        | match metadata.kind {
+            Kind::Directory => DIRECTORY,
+            Kind::Pipe => PIPE,
+            Kind::Socket => SOCKET,
+            _ => REGULAR,
+        }
 }
 
 /// `-rwxr-xr-x`.
@@ -172,6 +180,8 @@ pub(crate) fn mode_text(mode: u32) -> String {
         DIRECTORY => "d",
         LINK => "l",
         CHARACTER => "c",
+        PIPE => "p",
+        SOCKET => "s",
         _ => "-",
     });
     for shift in [6, 3, 0] {
@@ -224,7 +234,7 @@ pub(super) fn changed_of(context: &ToolContext<'_>, path: &str, metadata: &Metad
 
 /// 이름(하드 링크)의 수. 파일과 링크만 센다. 디렉터리는 Linux 프로그램에도 하나로 보인다.
 pub(super) fn links_of(context: &ToolContext<'_>, path: &str, metadata: &Metadata) -> u64 {
-    if !matches!(metadata.kind, Kind::File | Kind::Link) {
+    if matches!(metadata.kind, Kind::Directory | Kind::Character) {
         return 1;
     }
     if metadata.marks.is_some_and(|marks| marks.names <= 1) {

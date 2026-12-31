@@ -131,20 +131,86 @@ pub fn sync() -> io::Result<()> {
     };
     entries.sort_unstable();
     entries.dedup();
-    let mut last: Option<(u64, Option<OwnedHandle>)> = None;
-    let mut outcome = Ok(());
-    for (volume, number) in entries {
-        if last.as_ref().is_none_or(|(own, _)| *own != volume) {
-            last = Some((volume, root(volume)));
+    entries
+        .chunk_by(|one, other| one.0 == other.0)
+        .try_for_each(|files| match root(files[0].0) {
+            Some(root) => sync_volume(&root, files),
+            // 뽑힌 드라이브다.
+            None => Ok(()),
+        })
+}
+
+/// 한 볼륨의 파일들을 내린다. 먼저 모두 장치로 보내고, 마지막에 한 번 장치의 캐시까지 비우게 한다: 장치의 캐시는 파일마다
+/// 따로 있지 않으므로 파일마다 비우는 것과 결과가 같고 훨씬 빠르다.
+fn sync_volume(root: &OwnedHandle, files: &[(u64, u64)]) -> io::Result<()> {
+    /// 한꺼번에 보내는 줄의 수.
+    const LANES: usize = 8;
+    let lane = files.len().div_ceil(LANES).max(1);
+    let last = std::thread::scope(|scope| {
+        let lanes: Vec<_> = files
+            .chunks(lane)
+            .map(|files| {
+                scope.spawn(move || {
+                    let mut last = None;
+                    for (_, number) in files {
+                        // 그사이에 지워졌거나 고칠 수 없는 파일은 건너뛴다.
+                        let Some(file) = open_by_number(root, *number) else {
+                            continue;
+                        };
+                        send(&file)?;
+                        last = Some(file);
+                    }
+                    Ok(last)
+                })
+            })
+            .collect();
+        let mut last = None;
+        for lane in lanes {
+            let sent: io::Result<Option<OwnedHandle>> = lane
+                .join()
+                .unwrap_or_else(|_| Err(io::ErrorKind::Other.into()));
+            last = sent?.or(last);
         }
-        if let Some((_, Some(root))) = &last
-            && let Some(file) = open_by_number(root, number)
-            && let Err(error) = crate::io::flush(file.as_handle())
-        {
-            outcome = Err(error.into());
-        }
+        io::Result::Ok(last)
+    })?;
+    if let Some(file) = last {
+        crate::io::flush(file.as_handle())?;
     }
-    outcome
+    Ok(())
+}
+
+// SAFETY: ntdll이 내보내는 함수의 선언이다. 인자의 뜻은 Windows 드라이버 문서(NtFlushBuffersFileEx)와 같다.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtFlushBuffersFileEx(
+        file: *mut core::ffi::c_void,
+        flags: u32,
+        parameters: *const core::ffi::c_void,
+        size: u32,
+        status: *mut [usize; 2],
+    ) -> i32;
+}
+
+/// 파일의 내용과 메타데이터를 장치로 보낸다. 장치의 캐시를 비우라고는 하지 않는다.
+fn send(file: &OwnedHandle) -> io::Result<()> {
+    /// `FLUSH_FLAGS_NO_SYNC`.
+    const NO_SYNC: u32 = 2;
+    let mut status = [0usize; 2];
+    // SAFETY: `file`은 살아 있는 핸들이고 `status`는 이 호출 동안 살아 있는 지역 변수다. 더 줄 인자는 없다.
+    let outcome = unsafe {
+        NtFlushBuffersFileEx(
+            file.as_raw_handle(),
+            NO_SYNC,
+            std::ptr::null(),
+            0,
+            &raw mut status,
+        )
+    };
+    if outcome < 0 {
+        // 그런 깃발을 모르는 파일 시스템이면 보통 방법으로 내린다.
+        crate::io::flush(file.as_handle())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

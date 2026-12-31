@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use zacosh_win32::fifo::{Blocked, Fifo, Waiter};
+use zacosh_win32::fifo::{self, Blocked, Fifo, Waiter};
 use zacosh_win32::process;
 use zacosh_win32::shared::coarse_now;
 
@@ -206,10 +206,18 @@ impl File for Named {
         Ok(status(&self.path, &Look::of(file).map_err(errno)?))
     }
 
+    fn capacity(&mut self) -> Option<u32> {
+        Some(fifo::CAPACITY as u32)
+    }
+
+    fn unread(&mut self) -> Result<u32, Errno> {
+        Ok(self.fifo.state().data as u32)
+    }
+
     fn ready(&mut self) -> Ready {
         let state = self.fifo.state();
         Ready {
-            read: self.read && state.data,
+            read: self.read && state.data > 0,
             write: self.write && state.room,
         }
     }

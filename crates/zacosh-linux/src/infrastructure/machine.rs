@@ -101,6 +101,7 @@ fn gather(known: &mut Known) -> Machine {
                 kernel_time: process.kernel / 100_000,
                 resident: process.resident,
                 size: process.virtual_size,
+                place: None,
             }
         })
         .collect();

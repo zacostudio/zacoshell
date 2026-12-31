@@ -50,8 +50,8 @@ pub enum Blocked {
 /// 지금 되는 일.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct State {
-    /// 읽을 것이 있다.
-    pub data: bool,
+    /// 읽을 것이 몇 바이트 있는가.
+    pub data: usize,
     /// 한 덩어리([`ATOMIC`])를 쓸 자리가 있다.
     pub room: bool,
     pub readers: bool,
@@ -304,7 +304,7 @@ impl Fifo {
         let (_, length) = self.bounds();
         let writers = self.writer.is_some() || self.exists("w");
         State {
-            data: length > 0,
+            data: length,
             room: CAPACITY - length >= ATOMIC,
             readers: self.reader.is_some() || self.exists("r"),
             writers,
@@ -517,7 +517,7 @@ mod tests {
         assert_eq!(child.read(&mut buffer).unwrap(), Err(Blocked::Wait));
         drop(child);
         // 모두 닫으면 버퍼도 사라진다.
-        assert!(!open(&name, true, false).state().data);
+        assert_eq!(open(&name, true, false).state().data, 0);
     }
 
     #[test]

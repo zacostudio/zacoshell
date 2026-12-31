@@ -410,7 +410,9 @@ impl Kernel {
                     errno.0
                 ))
             };
-            let real = self.real_path(interpreter.clone());
+            let real = self
+                .resolve(super::files::HERE, interpreter)
+                .map_err(missing)?;
             let mut linker_file = self
                 .host
                 .open(

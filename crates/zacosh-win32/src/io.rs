@@ -1078,6 +1078,13 @@ pub fn reader_waits(writer: BorrowedHandle<'_>) -> bool {
     pipe_facts(writer).is_some_and(|found| found[7] < found[6])
 }
 
+/// 파이프에 담을 수 있는 양과, 쓰는 쪽에서 본 지금 남은 자리. 읽으며 기다리는 쪽이 있으면 그가 읽으려는 만큼 남은 자리가 적어
+/// 보인다.
+pub fn pipe_space(writer: BorrowedHandle<'_>) -> Option<(u32, u32)> {
+    let found = pipe_facts(writer)?;
+    Some((found[4].max(found[6]), found[7]))
+}
+
 /// 다른 쪽이 모두 닫혔는가.
 pub fn other_side_closed(pipe: BorrowedHandle<'_>) -> bool {
     /// `FILE_PIPE_CONNECTED_STATE`.

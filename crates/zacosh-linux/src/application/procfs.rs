@@ -32,6 +32,11 @@ fn kind(kind: shared::Kind) -> Kind {
 /// 터미널에 이어진 파일이 가리키는 이름. 터미널마다 하나씩인 Linux의 이름(`/dev/pts/0`)을 따른다.
 pub(crate) const TERMINAL: &str = "/dev/pts/0";
 
+/// 다른 프로세스가 물을 때, 열어 둔 파일과 함께 알려 주는 것들에 붙이는 번호.
+const DIRECTORY: u32 = u32::MAX;
+const ROOT: u32 = u32::MAX - 1;
+const EXECUTABLE: u32 = u32::MAX - 2;
+
 /// 프로세스의 것을 바로 가리키는 `/proc` 안의 링크(`cwd`, `root`, `exe`, `fd/3`)인가.
 pub(crate) fn is_magic(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/proc/") else {
@@ -195,6 +200,7 @@ impl Kernel {
             return Arc::clone(machine);
         }
         let mut machine = self.host.machine();
+        self.name_members(&mut machine);
         // 이 프로세스는 Linux 프로그램으로 보인다.
         let (process, user) = (self.process, self.user);
         if let Some(own) = machine
@@ -211,6 +217,56 @@ impl Kernel {
         let machine = Arc::new(machine);
         self.machine = Some((now, Arc::clone(&machine)));
         machine
+    }
+
+    /// Linux 프로그램들을 저희가 아는 번호, 부모, 그룹으로 보인다. `execve`로 프로그램이 바뀐 프로세스는 Windows에서는 둘이지만
+    /// (새 프로그램과, 옛 번호를 지키는 대리인) 하나로 보인다.
+    fn name_members(&self, machine: &mut Machine) {
+        for member in self.courier.members() {
+            let Some(at) = machine
+                .processes
+                .iter()
+                .position(|running| running.id == member.process)
+            else {
+                continue;
+            };
+            let known_as = member.known_as;
+            if known_as != member.process {
+                let mut running = machine.processes.remove(at);
+                running.id = known_as;
+                match machine
+                    .processes
+                    .iter_mut()
+                    .find(|other| other.id == known_as)
+                {
+                    // 시작한 때는 처음 태어난 때다.
+                    Some(other) => {
+                        running.started = other.started;
+                        *other = running;
+                    }
+                    None => machine.processes.push(running),
+                }
+            }
+            if let Some(running) = machine
+                .processes
+                .iter_mut()
+                .find(|running| running.id == known_as)
+            {
+                running.parent = member.parent;
+                running.user = member.user;
+                running.place = Some(shared::Place {
+                    group: member.group,
+                    session: member.session,
+                    // 가상 터미널의 장치 번호는 136번 무리다.
+                    terminal: if member.has_pseudo() {
+                        136 << 8 | u64::from(member.terminal)
+                    } else {
+                        0
+                    },
+                    stopped: self.courier.stopped(known_as).is_some(),
+                });
+            }
+        }
     }
 
     /// 열어 둔 파일마다 그것이 가리키는 것: 파일의 경로, 터미널, 이름 없는 파이프나 소켓. 그사이 이름이 바뀌었거나
@@ -338,9 +394,12 @@ impl Kernel {
         const REMEMBER: std::time::Duration = std::time::Duration::from_millis(50);
         let (process, rest) = path.strip_prefix("/proc/")?.split_once('/')?;
         let process: u32 = process.parse().ok().filter(|id| *id != self.process)?;
-        let name = match rest.strip_prefix("fd")? {
-            "" => None,
-            name => Some(name.strip_prefix('/')?),
+        let name = match rest {
+            "cwd" | "root" | "exe" => Some(rest),
+            _ => match rest.strip_prefix("fd")? {
+                "" => None,
+                name => Some(name.strip_prefix('/')?),
+            },
         };
         let member = self.courier.member(process)?;
         if self.user != account::ROOT && member.user != self.user {
@@ -367,6 +426,12 @@ impl Kernel {
         if !allowed {
             return;
         }
+        let files = self.open_list();
+        self.courier.answer(asker, question, &files);
+    }
+
+    /// 다른 프로세스에게 알려 줄 것 모두: 열어 둔 파일들, 현재 디렉터리, 최상위, 프로그램.
+    pub(crate) fn open_list(&mut self) -> Vec<(u32, String)> {
         let numbers: Vec<u32> = (0..)
             .zip(&self.files)
             .filter(|(_, descriptor)| descriptor.is_some())
@@ -380,7 +445,18 @@ impl Kernel {
                     .filter(|(at, _)| *at == number),
             );
         }
-        self.courier.answer(asker, question, &files);
+        let root = if self.root.is_empty() {
+            "/"
+        } else {
+            &self.root
+        };
+        files.push((ROOT, root.to_string()));
+        if let Ok(directory) = self.real_directory() {
+            files.push((DIRECTORY, directory));
+        }
+        let executable = self.real_path(self.executable.clone());
+        files.push((EXECUTABLE, executable));
+        files
     }
 
     /// 경로가 다른 프로세스가 열어 둔 파이프를 가리키면(`/proc/123/fd/4`) 그 번호.
@@ -411,7 +487,12 @@ impl Kernel {
         }
         let machine = self.machine();
         let mounts = if shared::wants_mounts(path) {
-            self.mounted()
+            let mounts = self.mounted();
+            if self.root.is_empty() {
+                mounts
+            } else {
+                Arc::new(self.visible_mounts(&mounts))
+            }
         } else {
             Arc::default()
         };
@@ -466,7 +547,13 @@ impl Kernel {
         let mut parts = path.strip_prefix("/proc/").unwrap_or("").split('/');
         let inside = parts.next().is_some_and(own);
         let rooted = match (parts.next(), parts.next()) {
-            (Some("root"), None) if inside => return Ok(Node::Link("/".to_string())),
+            (Some("root"), None) if inside => {
+                return Ok(Node::Link(if self.root.is_empty() {
+                    "/".to_string()
+                } else {
+                    self.root.clone()
+                }));
+            }
             (None, None) => inside && path != "/proc/self",
             _ => false,
         };
@@ -476,13 +563,19 @@ impl Kernel {
                 return Ok(Node::Directory(
                     files
                         .iter()
+                        .filter(|(number, _)| *number < EXECUTABLE)
                         .map(|(number, _)| (number.to_string(), shared::Kind::Link))
                         .collect(),
                 ));
             };
             return files
                 .iter()
-                .find(|(number, _)| number.to_string() == name)
+                .find(|(number, _)| match name {
+                    "cwd" => *number == DIRECTORY,
+                    "root" => *number == ROOT,
+                    "exe" => *number == EXECUTABLE,
+                    _ => *number < EXECUTABLE && number.to_string() == name,
+                })
                 .map(|(_, target)| Node::Link(target.clone()))
                 .ok_or(Errno::ENOENT);
         }
@@ -499,8 +592,19 @@ impl Kernel {
         if path.ends_with("/cwd") && matches!(node, Node::Link(_)) {
             return self.real_directory().map(Node::Link);
         }
-        if rooted && let Node::Directory(names) = &mut node {
-            names.push(("root".to_string(), shared::Kind::Link));
+        if let Node::Directory(names) = &mut node {
+            let process = path.strip_prefix("/proc/").map(str::parse::<u32>);
+            if rooted {
+                names.push(("root".to_string(), shared::Kind::Link));
+            } else if let Some(Ok(id)) = process
+                && self.courier.member(id).is_some()
+            {
+                for name in ["cwd", "exe", "root"] {
+                    if !names.iter().any(|(other, _)| other == name) {
+                        names.push((name.to_string(), shared::Kind::Link));
+                    }
+                }
+            }
         }
         Ok(node)
     }

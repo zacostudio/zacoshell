@@ -22,6 +22,10 @@ fn name(asker: u32, question: u32) -> String {
 
 /// 프로세스 `id`가 열어 둔 파일들: 번호와 가리키는 것. 알 수 없으면 `None`이다.
 pub(super) fn files_of(id: u32) -> Option<Vec<(u32, String)>> {
+    // 멈춘 프로세스는 답하지 못한다. 멈추기 전에 내놓은 것이 있다.
+    if let Some(block) = Block::existing(&left(id), SIZE) {
+        return read(&block);
+    }
     let own = std::process::id();
     let question = QUESTIONS.fetch_add(1, Ordering::Relaxed) & 0xFFFF;
     let name = name(own, question);
@@ -36,34 +40,34 @@ pub(super) fn files_of(id: u32) -> Option<Vec<(u32, String)>> {
     let end = Instant::now() + LIMIT;
     loop {
         bell.wait(Duration::from_millis(20));
-        let grip = block.hold().ok()?;
-        let mut length = [0; 4];
-        grip.read(0, &mut length);
-        // 길이에 1을 더해 적는다: 0은 아직 답이 없다는 뜻이다.
-        if let Some(length) = u32::from_le_bytes(length).checked_sub(1) {
-            let mut text = vec![0; (length as usize).min(SIZE - 4)];
-            grip.read(4, &mut text);
-            let text = String::from_utf8_lossy(&text).into_owned();
-            let mut parts = text.split('\0');
-            let mut files = Vec::new();
-            while let (Some(number), Some(target)) = (parts.next(), parts.next()) {
-                files.push((number.parse().ok()?, target.to_string()));
-            }
+        if let Some(files) = read(&block) {
             return Some(files);
         }
-        drop(grip);
         if Instant::now() >= end || !process::is_running(id) {
             return None;
         }
     }
 }
 
-/// [`files_of`]의 물음 `question`에 답한다.
-pub(super) fn answer(asker: u32, question: u32, files: &[(u32, String)]) {
-    let name = name(asker, question);
-    let Some(block) = Block::existing(&name, SIZE) else {
-        return;
-    };
+/// 답이 적혀 있으면 읽는다.
+fn read(block: &Block) -> Option<Vec<(u32, String)>> {
+    let grip = block.hold().ok()?;
+    let mut length = [0; 4];
+    grip.read(0, &mut length);
+    // 길이에 1을 더해 적는다: 0은 아직 답이 없다는 뜻이다.
+    let length = u32::from_le_bytes(length).checked_sub(1)?;
+    let mut text = vec![0; (length as usize).min(SIZE - 4)];
+    grip.read(4, &mut text);
+    let text = String::from_utf8_lossy(&text).into_owned();
+    let mut parts = text.split('\0');
+    let mut files = Vec::new();
+    while let (Some(number), Some(target)) = (parts.next(), parts.next()) {
+        files.push((number.parse().ok()?, target.to_string()));
+    }
+    Some(files)
+}
+
+fn write(block: &Block, files: &[(u32, String)]) {
     let mut text = Vec::new();
     for (number, target) in files {
         let entry = format!("{number}\0{target}\0");
@@ -76,6 +80,35 @@ pub(super) fn answer(asker: u32, question: u32, files: &[(u32, String)]) {
         grip.write(4, &text);
         grip.write(0, &(text.len() as u32 + 1).to_le_bytes());
     }
+}
+
+/// 멈춘 프로세스 `id`가 내놓은 것의 이름.
+fn left(id: u32) -> String {
+    format!("stopped-{id}")
+}
+
+/// 이 프로세스(`own`)가 곧 멈춘다: 이것이 띄운, 함께 멈출 프로세스들의 것까지 내놓는다. 돌려준 것을 쥐고 있는 동안 보인다.
+pub(super) fn leave(own: u32, files: &[(u32, String)]) -> Vec<Block> {
+    let show = |id: u32, files: &[(u32, String)]| {
+        let (block, _) = Block::create(&left(id), SIZE).ok()?;
+        write(&block, files);
+        Some(block)
+    };
+    let mut shown: Vec<Block> = super::roster::below(own)
+        .into_iter()
+        .filter_map(|id| show(id, &files_of(id)?))
+        .collect();
+    shown.extend(show(own, files));
+    shown
+}
+
+/// [`files_of`]의 물음 `question`에 답한다.
+pub(super) fn answer(asker: u32, question: u32, files: &[(u32, String)]) {
+    let name = name(asker, question);
+    let Some(block) = Block::existing(&name, SIZE) else {
+        return;
+    };
+    write(&block, files);
     if let Ok(bell) = Bell::new(&name) {
         bell.ring();
     }

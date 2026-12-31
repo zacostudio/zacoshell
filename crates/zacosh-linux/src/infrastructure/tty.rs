@@ -17,6 +17,7 @@ use crate::domain::port::{
     Entry, File, Kind, Open, Passed, Pause, Ready, Status, Terminal, Whence, device_number,
     filesystem,
 };
+use crate::domain::signals::Info;
 use crate::domain::terminal::{CAPACITY, Line, State, Store};
 
 /// 상태 뒤에 입력 칸들, 그 뒤에 출력 바이트들이 있다.
@@ -116,8 +117,8 @@ impl Shared {
         if lost && before.session != 0 {
             // 세션의 우두머리가 SIGHUP을 받는다. 멈춰 있어도 받게 깨운다.
             roster::forget_terminal(before.session, self.number);
-            roster::signal(before.session, 1);
-            roster::signal(before.session, 18);
+            roster::signal(before.session, 1, &Info::from_kernel());
+            roster::signal(before.session, 18, &Info::from_kernel());
         }
         Ok(result)
     }
@@ -279,7 +280,7 @@ impl File for End {
             Ok((line.write(bytes), Vec::new(), 0))
         })??;
         for signal in signals {
-            roster::signal_group(group, signal, 0);
+            roster::signal_group(group, signal, &Info::from_kernel(), 0);
         }
         if count == 0 {
             return Err(Errno::EAGAIN);

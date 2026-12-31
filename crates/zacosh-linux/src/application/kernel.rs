@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use zacosh_kernel::domain::account;
 
-use super::signals::{self, Info, Pump, Signals, Wake, Woke};
+use super::signals::{self, Pump, Signals, Wake, Woke};
 use crate::domain::elf;
 use crate::domain::errno::Errno;
 use crate::domain::layout::{Layout, Spans};
@@ -94,6 +94,18 @@ pub struct Kernel {
     pub(crate) plain: HashMap<String, super::files::Known>,
     /// 실행 파일의 경로 (`/proc/self/exe`).
     pub(crate) executable: String,
+    /// 이 프로세스의 Windows 번호. `execve`를 지나면 프로그램이 아는 번호([`Kernel::process`])와 다르다.
+    pub(crate) id: u32,
+    /// 부모가 끝나면 받을 신호 (`PR_SET_PDEATHSIG`). 0이면 받지 않는다.
+    pub(crate) death: u32,
+    /// 멈췄다가 다시 돈다고 아직 알리지 않은 자식들 (`WCONTINUED`).
+    pub(crate) resumed: Vec<u32>,
+    /// `execve` 앞의 프로그램에서 물려받아, 돌기 시작할 때 지켜볼 자식들.
+    pub(crate) inherited: Vec<(u32, u64)>,
+    /// `execve` 앞의 프로그램들이 쓴 CPU 시간과, 거둔 자식들이 쓴 것 (사용자, 커널). 100나노초.
+    pub(crate) spent: [(u64, u64); 2],
+    /// 이 프로세스의 최상위 디렉터리 (`chroot`). 쉘의 루트 그대로면 빈 글이고, 아니면 `/`로 끝나지 않는 전체 경로다.
+    pub(crate) root: String,
     /// 방금 알아본 컴퓨터의 상태와 그때 (`/proc`).
     pub(crate) machine: Option<(u64, Arc<crate::domain::port::Machine>)>,
     /// 방금 알아본, 붙어 있는 파일 시스템들과 그때.
@@ -150,6 +162,8 @@ pub struct Kernel {
     pub(crate) launched: bool,
     /// 멈췄다고 `wait4`로 이미 알린 자식들.
     pub(crate) stops: Vec<u32>,
+    /// 끝났고, 거두기를 기다리는 자식들. `SIGCHLD`를 무시하는 동안 끝난 자식은 여기 들지 않고 사라진다.
+    pub(crate) zombies: Vec<u32>,
     /// 스레드들이 함께 쓰는, 이 커널을 싼 것 ([`Kernel::shared`]가 채운다).
     pub(crate) this: Weak<Mutex<Kernel>>,
     /// `fork`로 태어났으면, 준비가 끝났을 때 부모에게 알릴 파이프.
@@ -232,6 +246,12 @@ impl Kernel {
             seen: None,
             plain: HashMap::new(),
             executable: String::new(),
+            id: process,
+            death: 0,
+            resumed: Vec::new(),
+            inherited: Vec::new(),
+            spent: Default::default(),
+            root: String::new(),
             machine: None,
             mounted: None,
             heap: (0, 0),
@@ -271,6 +291,7 @@ impl Kernel {
             terminal: crate::domain::port::CONSOLE,
             launched: true,
             stops: Vec::new(),
+            zombies: Vec::new(),
             this: Weak::new(),
             ready: None,
             polling: false,
@@ -312,6 +333,7 @@ impl Kernel {
     /// 이 시스템 콜을 하는 스레드를 적어 둔다.
     fn enter(&mut self, thread: u32) {
         self.current_thread = thread;
+        super::signalfd::enter(thread);
         self.current = Arc::clone(
             self.wakes
                 .entry(thread)
@@ -341,10 +363,16 @@ impl Kernel {
         let _ = std::thread::Builder::new()
             .stack_size(256 << 10)
             .spawn(move || signals::pump(weak, pump));
-        kernel
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .enroll();
+        {
+            let mut guard = kernel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.enroll();
+            guard.adopt_inherited();
+            if guard.death != 0 {
+                guard.watch_parent();
+            }
+        }
         if let Some(mut ready) = ready {
             let _ = ready.write(&[1]);
         }
@@ -462,6 +490,10 @@ impl Shared {
 }
 
 impl SystemCalls for Shared {
+    fn first_thread(&self) -> u32 {
+        self.lock().process
+    }
+
     /// 시스템 콜 하나에 답한다. 오류는 음수 번호로 돌려준다.
     fn system_call(&self, number: u64, a: [u64; 6], thread: &mut dyn Thread) -> u64 {
         let mut kernel = self.lock();
@@ -601,7 +633,8 @@ impl Kernel {
             127 => self.signal_pending(a[0]),
             128 => self.signal_wait(a[0], a[1], a[2]),
             // rt_sigqueueinfo: 딸린 값은 전하지 못하고 신호만 보낸다.
-            129 => self.kill_process(a[0], a[1]),
+            129 => self.queue_signal(a[0], None, a[1], a[2]),
+            297 => self.queue_signal(a[0], Some(a[1]), a[2], a[3]),
             130 => self.suspend(a[0]),
             222 => self.timer_create(a[0], a[1], a[2]),
             223 => self.timer_set(a[0], a[1], a[2], a[3]),
@@ -705,13 +738,16 @@ impl Kernel {
             121 => self.group_or_session(a[0] as u32, false),
             124 => self.group_or_session(a[0] as u32, true),
             97 => self.limit(a[0], a[1]),
-            98 => {
-                self.write_bytes(a[1], &[0; 144])?;
-                Ok(0)
-            }
+            98 => self.resource_usage(a[0] as i32, a[1]),
             100 => {
                 if a[0] != 0 {
-                    self.write_bytes(a[0], &[0; 32])?;
+                    let (own, reaped) = (self.used(), self.spent[1]);
+                    let mut bytes = Vec::new();
+                    // 100분의 1초 단위다.
+                    for time in [own.0, own.1, reaped.0, reaped.1] {
+                        bytes.extend((time / 100_000).to_le_bytes());
+                    }
+                    self.write_bytes(a[0], &bytes)?;
                 }
                 let (seconds, nanos) = self.host.monotonic();
                 Ok(seconds as u64 * 100 + u64::from(nanos) / 10_000_000)
@@ -742,6 +778,9 @@ impl Kernel {
                 }
             }
             157 => self.process_control(a[0], a[1]),
+            161 => self.change_root(a[0]),
+            // pivot_root, mount, umount2, unshare, setns: 붙은 자리를 바꿀 힘은 없다 (권한 없는 컨테이너의 `root`와 같다).
+            155 | 165 | 166 | 272 | 308 => Err(Errno::EPERM),
             // getpriority: 커널은 20에서 nice 값을 뺀 것을 준다. 우선순위는 언제나 보통(0)이다.
             140 => Ok(20),
             // setpriority(`nice`): 받아만 둔다. zsh는 백그라운드 작업마다 부르고, 실패하면 경고를 찍는다.
@@ -802,13 +841,14 @@ impl Kernel {
             // fork와 vfork: 둘 다 본뜬 자식을 만든다.
             57 | 58 => self.fork([17, 0, 0, 0, 0, 0], thread),
             59 => self.execute(a[0], a[1], a[2]),
-            61 => self.wait_child(a[0], a[1], a[2]),
+            61 => self.wait_child(a[0], a[1], a[2], a[3]),
+            247 => self.wait_id(a[0], a[1], a[2], a[3], a[4]),
             60 => self.exit_thread((a[0] & 0xff) as i32, thread),
             186 => Ok(u64::from(thread.id())),
             231 => self.leave((a[0] & 0xff) as i32),
             62 => self.kill_process(a[0], a[1]),
-            200 => self.kill_thread(a[0], a[1]),
-            234 => self.kill_thread(a[1], a[2]),
+            200 => self.kill_thread(None, a[0], a[1]),
+            234 => self.kill_thread(Some(a[0]), a[1], a[2]),
             63 => self.system_name(a[0]),
             72 => self.file_control(a[0], a[1], a[2]),
             73 => self.flock(a[0], a[1]),
@@ -833,7 +873,7 @@ impl Kernel {
             96 => self.time_of_day(a[0]),
             // getuid, getgid, geteuid, getegid.
             102 | 104 | 107 | 108 => Ok(u64::from(self.user)),
-            110 => Ok(u64::from(self.parent)),
+            110 => Ok(u64::from(self.parent_now())),
             131 => {
                 let stack = thread.registers().general[4];
                 self.alternate_stack(a[0], a[1], stack)
@@ -892,7 +932,17 @@ impl Kernel {
     fn clock(&mut self, clock: u64, address: u64) -> Outcome {
         let time = match clock {
             0 | 5 => self.host.real_time(),
-            1..=4 | 6 | 7 => self.host.monotonic(),
+            // CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID
+            2 | 3 => {
+                let (user, kernel) = if clock == 2 {
+                    self.used()
+                } else {
+                    self.host.thread_usage()
+                };
+                let time = user + kernel;
+                ((time / 10_000_000) as i64, (time % 10_000_000) as u32 * 100)
+            }
+            1 | 4 | 6 | 7 => self.host.monotonic(),
             _ => return Err(Errno::EINVAL),
         };
         self.write_time(address, time)?;
@@ -956,16 +1006,6 @@ impl Kernel {
             duration = duration.saturating_sub(now);
         }
         self.rest(duration)
-    }
-
-    /// 자기에게 보내는 신호.
-    pub(crate) fn kill(&mut self, signal: u64) -> Outcome {
-        if signal > 64 {
-            return Err(Errno::EINVAL);
-        }
-        let info = Info::sent_by(self.process);
-        self.raise(signal as u32, info, None);
-        Ok(0)
     }
 
     // ---- 그 밖 ----
@@ -1038,6 +1078,29 @@ impl Kernel {
     /// `prctl`: 스레드 이름만 받는다.
     fn process_control(&mut self, option: u64, argument: u64) -> Outcome {
         match option {
+            // PR_SET_PDEATHSIG, PR_GET_PDEATHSIG
+            1 => {
+                if argument > 64 {
+                    return Err(Errno::EINVAL);
+                }
+                self.death = argument as u32;
+                self.watch_parent();
+                Ok(0)
+            }
+            2 => {
+                self.write_bytes(argument, &self.death.to_le_bytes())?;
+                Ok(0)
+            }
+            // PR_SET_CHILD_SUBREAPER, PR_GET_CHILD_SUBREAPER
+            36 => {
+                self.courier.reaps(self.process, Some(argument != 0));
+                Ok(0)
+            }
+            37 => {
+                let reaps = self.courier.reaps(self.process, None);
+                self.write_bytes(argument, &u32::from(reaps).to_le_bytes())?;
+                Ok(0)
+            }
             // PR_GET_DUMPABLE, PR_SET_DUMPABLE: 죽을 때 코어 파일을 남길 것인가. 여기서는 남기지 않지만,
             // 권한을 내린 뒤에 이것을 켜는 프로그램(nginx)이 있어 받아 둔다.
             3 => Ok(1),

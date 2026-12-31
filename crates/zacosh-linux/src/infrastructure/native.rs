@@ -473,18 +473,19 @@ impl Supervisor for Bridge {
     }
 }
 
-/// 올려 둔 프로그램을 `entry`에서 시작한다. 스택 꼭대기는 `stack`, 이 첫 스레드의 번호는 `id`다.
+/// 올려 둔 프로그램을 `entry`에서 시작한다. 스택 꼭대기는 `stack`이다. 첫 스레드의 번호는 프로그램이 아는 제 번호다
+/// ([`SystemCalls::first_thread`]).
 ///
 /// 프로그램이 끝나면 프로세스도 끝난다. 다른 스레드를 남기고 첫 스레드만 끝났으면 `Ok`로 돌아온다.
-pub fn run(calls: Box<dyn SystemCalls>, entry: u64, stack: u64, id: u32) -> io::Result<()> {
-    name_thread(id);
+pub fn run(calls: Box<dyn SystemCalls>, entry: u64, stack: u64, _id: u32) -> io::Result<()> {
+    name_thread(calls.first_thread());
     super::windows_host::step_aside();
     guest::enter(entry, stack, Box::new(Bridge { calls }))
 }
 
 /// 부모에게서 옮겨 온 프로그램을 `registers`에서 이어 간다 (`fork`의 자식).
-pub fn resume(calls: Box<dyn SystemCalls>, registers: port::Registers, id: u32) -> io::Result<()> {
-    name_thread(id);
+pub fn resume(calls: Box<dyn SystemCalls>, registers: port::Registers, _id: u32) -> io::Result<()> {
+    name_thread(calls.first_thread());
     guest::resume(
         registers.general,
         registers.resume,

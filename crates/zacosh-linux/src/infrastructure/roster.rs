@@ -9,12 +9,17 @@ use zacosh_win32::shared::{Block, Grip};
 use zacosh_win32::{jobstate, process};
 
 use crate::domain::port::{CONSOLE, Courier, Member};
+use crate::domain::signals::{Info, bit};
 
 const MOST: usize = 2048;
 /// 머리말: 쓰인 줄의 수.
 const HEADER: usize = 16;
-const ROW: usize = 48;
-const SIZE: usize = HEADER + MOST * ROW;
+const ROW: usize = 72;
+/// 멈춘 프로세스에게 온 신호들에 딸린 정보. 줄마다: 받을 이, 신호, 정보, 0.
+const NOTES: usize = HEADER + MOST * ROW;
+const NOTE: usize = 32;
+const MOST_NOTES: usize = 1024;
+const SIZE: usize = NOTES + MOST_NOTES * NOTE;
 
 const SIGHUP: u32 = 1;
 const SIGKILL: u32 = 9;
@@ -30,6 +35,14 @@ struct Row {
     born: u64,
     /// 멈춰 있는 동안 온 신호들.
     pending: u64,
+    /// 고아가 된 자손을 거두겠다고 했다 (`PR_SET_CHILD_SUBREAPER`).
+    reaper: bool,
+    /// 부모가 먼저 끝나 다른 프로세스가 거두게 되었다.
+    orphan: bool,
+    /// 새 부모가 가져갈, 이 프로세스의 핸들 (그 부모의 프로세스 안에서의 값). 없으면 0이다.
+    handle: u64,
+    /// 끝나면서 적은 CPU 시간: 저와 거둔 자식들이 쓴 것 (사용자, 커널). 100나노초.
+    usage: (u64, u64),
 }
 
 impl Row {
@@ -44,7 +57,7 @@ impl Row {
             member.session,
             member.terminal,
             member.user,
-            u32::from(self.gone),
+            u32::from(self.gone) | u32::from(self.reaper) << 1 | u32::from(self.orphan) << 2,
         ]
         .iter()
         .enumerate()
@@ -52,7 +65,13 @@ impl Row {
             bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
         }
         bytes[32..40].copy_from_slice(&self.born.to_le_bytes());
-        bytes[40..].copy_from_slice(&self.pending.to_le_bytes());
+        for (index, word) in [self.pending, self.handle, self.usage.0, self.usage.1]
+            .iter()
+            .enumerate()
+        {
+            let at = 40 + index * 8;
+            bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
         bytes
     }
 
@@ -61,6 +80,7 @@ impl Row {
             let at = index * 4;
             u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
         };
+        let long = |index: usize| u64::from(word(index)) | u64::from(word(index + 1)) << 32;
         Self {
             member: Member {
                 process: word(0),
@@ -71,9 +91,13 @@ impl Row {
                 terminal: word(5),
                 user: word(6),
             },
-            gone: word(7) != 0,
-            born: u64::from(word(8)) | u64::from(word(9)) << 32,
-            pending: u64::from(word(10)) | u64::from(word(11)) << 32,
+            gone: word(7) & 1 != 0,
+            reaper: word(7) & 2 != 0,
+            orphan: word(7) & 4 != 0,
+            born: long(8),
+            pending: long(10),
+            handle: long(12),
+            usage: (long(14), long(16)),
         }
     }
 
@@ -88,10 +112,13 @@ impl Row {
     }
 }
 
+/// 덩이의 이름. 줄의 꼴을 바꾸면 끝의 수를 올린다: 판이 다른 쉘이 함께 돌 때 서로의 줄을 잘못 읽지 않게 한다.
+const NAME: &str = "roster-2";
+
 fn block() -> Option<&'static Block> {
     static BLOCK: OnceLock<Option<Block>> = OnceLock::new();
     BLOCK
-        .get_or_init(|| Block::create("roster", SIZE).ok().map(|(block, _)| block))
+        .get_or_init(|| Block::create(NAME, SIZE).ok().map(|(block, _)| block))
         .as_ref()
 }
 
@@ -123,6 +150,69 @@ fn rows() -> Vec<Row> {
         .unwrap_or_default()
 }
 
+/// 정보들의 자리를 차례로 본다. `work`가 참이면 거기서 멈춘다.
+fn each_note(grip: &Grip<'_>, mut work: impl FnMut(usize, &[u8; NOTE]) -> bool) {
+    for index in 0..MOST_NOTES {
+        let at = NOTES + index * NOTE;
+        let mut note = [0; NOTE];
+        grip.read(at, &mut note);
+        if work(at, &note) {
+            return;
+        }
+    }
+}
+
+fn note_head(note: &[u8; NOTE]) -> (u32, u32) {
+    let word = |at: usize| u32::from_le_bytes([note[at], note[at + 1], note[at + 2], note[at + 3]]);
+    (word(0), word(4))
+}
+
+/// 멈춘 프로세스 `known_as`에게 온 신호의 정보를 적어 둔다. 자리가 없으면 정보 없이 신호만 남는다.
+fn leave_note(known_as: u32, signal: u32, info: &Info) {
+    let Some(grip) = block().and_then(|block| block.hold().ok()) else {
+        return;
+    };
+    each_note(&grip, |at, note| {
+        let free = note_head(note).0 == 0;
+        if free {
+            let mut bytes = [0; NOTE];
+            bytes[..4].copy_from_slice(&known_as.to_le_bytes());
+            bytes[4..8].copy_from_slice(&signal.to_le_bytes());
+            bytes[8..8 + Info::SIZE].copy_from_slice(&info.encode());
+            // 뒤에 온 것이 앞에 놓일 수 있으므로 온 차례를 함께 적는다.
+            let mut turn = [0; 4];
+            grip.read(8, &mut turn);
+            let turn = u32::from_le_bytes(turn).wrapping_add(1);
+            grip.write(8, &turn.to_le_bytes());
+            bytes[28..].copy_from_slice(&turn.to_le_bytes());
+            grip.write(at, &bytes);
+        }
+        free
+    });
+}
+
+/// 프로세스 `known_as`에게 남긴 정보를 온 차례대로 꺼낸다.
+fn take_notes(known_as: u32) -> Vec<(u32, Info)> {
+    let Some(grip) = block().and_then(|block| block.hold().ok()) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    each_note(&grip, |at, note| {
+        let (whose, signal) = note_head(note);
+        if whose == known_as {
+            let turn = u32::from_le_bytes([note[28], note[29], note[30], note[31]]);
+            found.extend(Info::decode(&note[8..]).map(|info| (turn, signal, info)));
+            grip.write(at, &[0; NOTE]);
+        }
+        false
+    });
+    found.sort_by_key(|(turn, ..)| *turn);
+    found
+        .into_iter()
+        .map(|(_, signal, info)| (signal, info))
+        .collect()
+}
+
 /// 명부를 쥐고 고친다.
 fn edit<T>(work: impl FnOnce(&mut Vec<Row>) -> T) -> Option<T> {
     let grip = block()?.hold().ok()?;
@@ -140,7 +230,7 @@ pub(super) fn join(mut member: Member) -> Member {
     let born = process::created(member.process).unwrap_or(0);
     edit(|rows| {
         // `execve`로 프로세스가 바뀌는 사이에 온 신호는 새 프로세스가 받는다.
-        let mut pending = 0;
+        let (mut pending, mut reaper, mut orphan) = (0, false, false);
         let before = rows.iter().position(|row| {
             row.member.known_as == member.known_as && row.member.process != member.process
         });
@@ -150,7 +240,9 @@ pub(super) fn join(mut member: Member) -> Member {
                 member.group = row.member.group;
                 member.session = row.member.session;
                 member.terminal = row.member.terminal;
-                pending = row.pending;
+                // 그사이 부모가 끝났을 수도 있다.
+                member.parent = row.member.parent;
+                (pending, reaper, orphan) = (row.pending, row.reaper, row.orphan);
             }
         }
         // 같은 번호를 쓰던 옛 프로세스의 줄.
@@ -172,9 +264,11 @@ pub(super) fn join(mut member: Member) -> Member {
         }
         rows.push(Row {
             member,
-            gone: false,
             born,
             pending,
+            reaper,
+            orphan,
+            ..Row::default()
         });
     });
     member
@@ -205,7 +299,19 @@ pub(super) fn session_of(group: u32) -> Option<u32> {
 
 /// 부모가 자식을 거뒀다.
 pub(super) fn bury(id: u32) {
-    edit(|rows| rows.retain(|row| row.member.known_as != id));
+    let noted = edit(|rows| {
+        let mut noted = false;
+        rows.retain(|row| {
+            let kept = row.member.known_as != id;
+            noted |= !kept && row.pending != 0;
+            kept
+        });
+        noted
+    });
+    // 받지 못하고 끝난 신호의 정보를 치운다.
+    if noted == Some(true) {
+        take_notes(id);
+    }
 }
 
 /// 그룹 안의 누군가의 부모가 같은 세션의 다른 그룹에 있는가. 아니면 고아다: 멈춰도 다시 돌릴 이가 없다.
@@ -235,13 +341,209 @@ pub(super) fn may_stop(id: u32) -> bool {
     }
 }
 
-/// 끝난다. 이것이 끝나 고아가 된 그룹에 멈춘 것이 있으면 `SIGHUP`과 `SIGCONT`를 보낸다.
-pub(super) fn depart(id: u32) {
+/// 부모가 거두기 전의 자식까지, 그 프로세스가 든 그룹.
+pub(super) fn group_of(known_as: u32) -> Option<u32> {
+    rows()
+        .iter()
+        .find(|row| row.member.known_as == known_as)
+        .map(|row| row.member.group)
+}
+
+/// 끝난 자식이 적어 둔 CPU 시간.
+pub(super) fn usage_of(known_as: u32) -> Option<(u64, u64)> {
+    rows()
+        .iter()
+        .find(|row| row.gone && row.member.known_as == known_as)
+        .map(|row| row.usage)
+}
+
+/// 프로세스 `at`(줄의 자리)의 자식들을 거둘 이: 자손을 거두겠다고 한 가장 가까운 조상. 없으면 `None`이고, 그때는
+/// 1번(`init`)이 거둔다.
+fn heir(rows: &[Row], at: usize) -> Option<usize> {
+    let mut parent = rows[at].member.parent;
+    // 적힌 것이 어긋나 돌고 돌지 않게 한다.
+    for _ in 0..rows.len() {
+        let above = rows.iter().position(|row| !row.gone && row.is(parent))?;
+        if rows[above].reaper && above != at && rows[above].is_alive() {
+            return Some(above);
+        }
+        parent = rows[above].member.parent;
+    }
+    None
+}
+
+/// 프로세스 `at`의 자식들에게 새 부모를 정해 준다. 1번이 맡은, 이미 끝난 것은 바로 거둔다. 새 부모가 있으면 그 번호다.
+fn hand_on(rows: &mut Vec<Row>, at: usize) -> Option<u32> {
+    let (id, known_as) = (rows[at].member.process, rows[at].member.known_as);
+    let heir = heir(rows, at).map(|at| rows[at].member);
+    let mut any = false;
+    for row in rows
+        .iter_mut()
+        .filter(|row| row.member.parent == id || row.member.parent == known_as)
+    {
+        any = true;
+        row.member.parent = heir.map_or(1, |heir| heir.known_as);
+        row.orphan = true;
+    }
+    if heir.is_none() {
+        rows.retain(|row| !(row.gone && row.orphan && row.member.parent == 1));
+    }
+    heir.filter(|_| any).map(|heir| heir.process)
+}
+
+/// `id`가 끝나면 그 자식들을 거둘 프로세스.
+pub(super) fn heir_of(id: u32) -> Option<u32> {
+    let rows = rows();
+    let at = rows.iter().position(|row| !row.gone && row.is(id))?;
+    heir(&rows, at).map(|at| rows[at].member.process)
+}
+
+/// 거둘 이에게 넘긴 자식들의 핸들을 적는다.
+pub(super) fn leave_handles(handles: &[(u32, u64)]) {
+    edit(|rows| {
+        for (known_as, handle) in handles {
+            if let Some(row) = rows.iter_mut().find(|row| row.member.known_as == *known_as) {
+                row.handle = *handle;
+            }
+        }
+    });
+}
+
+/// 자손을 거두는 프로세스 `id`에게 새로 온 자식들: 번호와 핸들.
+pub(super) fn take_orphans(id: u32) -> Vec<(u32, u64)> {
+    settle();
+    edit(|rows| {
+        let known_as = rows
+            .iter()
+            .find(|row| !row.gone && row.is(id))
+            .map_or(id, |row| row.member.known_as);
+        rows.iter_mut()
+            .filter(|row| row.orphan && row.member.parent == known_as)
+            .map(|row| {
+                row.orphan = false;
+                (row.member.known_as, std::mem::take(&mut row.handle))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// 물러난다는 말 없이 죽은 프로세스(작업 관리자가 끝낸 것)를 끝난 것으로 적고, 그 자식들에게 새 부모를 정해 준다.
+pub(super) fn settle() {
+    let heirs = edit(|rows| {
+        let dead: Vec<u32> = rows
+            .iter()
+            .filter(|row| !row.gone && !row.is_alive())
+            .map(|row| row.member.process)
+            .collect();
+        let mut heirs = Vec::new();
+        for id in dead {
+            let Some(at) = rows
+                .iter()
+                .position(|row| !row.gone && row.member.process == id)
+            else {
+                continue;
+            };
+            // `execve`로 자리를 물려주는 사이에는 다음 프로그램이 곧 이 줄을 이어받는다.
+            if process::is_running(rows[at].member.known_as) {
+                continue;
+            }
+            rows[at].gone = true;
+            heirs.extend(hand_on(rows, at));
+        }
+        heirs
+    });
+    for heir in heirs.unwrap_or_default() {
+        let _ = super::windows_host::Mailman.signal(heir, 0);
+    }
+}
+
+/// 지금의 부모. 적힌 부모가 없어졌으면 새로 정한다.
+pub(super) fn parent_of(id: u32) -> Option<u32> {
+    let find = || {
+        let rows = rows();
+        let row = *rows.iter().find(|row| !row.gone && row.is(id))?;
+        let parent = rows
+            .iter()
+            .find(|other| !other.gone && other.is(row.member.parent));
+        Some((row, parent.copied()))
+    };
+    let (row, parent) = find()?;
+    match parent {
+        Some(parent) if !parent.is_alive() => {
+            settle();
+            find().map(|(row, _)| row.member.parent)
+        }
+        // 쉘처럼 명부에 없는 부모다. 그것이 끝났거나 번호를 다른 프로세스가 쓰고 있으면 고아다.
+        None if row.member.parent != 1
+            && process::created(row.member.parent).is_none_or(|born| born > row.born) =>
+        {
+            edit(|rows| {
+                for row in rows.iter_mut().filter(|row| row.is(id)) {
+                    row.member.parent = 1;
+                }
+            });
+            Some(1)
+        }
+        _ => Some(row.member.parent),
+    }
+}
+
+/// 고아가 된 자손을 거둘 것인가를 정한다. `None`이면 묻기만 한다.
+pub(super) fn reaps(id: u32, wanted: Option<bool>) -> bool {
+    edit(|rows| {
+        rows.iter_mut()
+            .find(|row| !row.gone && row.is(id))
+            .is_some_and(|row| {
+                row.reaper = wanted.unwrap_or(row.reaper);
+                row.reaper
+            })
+    })
+    .unwrap_or(false)
+}
+
+/// `id`가 띄운 것들과 그것들이 띄운 것들 가운데 돌고 있는 것.
+pub(super) fn below(id: u32) -> Vec<u32> {
+    let rows = rows();
+    let mut found: Vec<&Row> = rows.iter().filter(|row| !row.gone && row.is(id)).collect();
+    let mut at = 0;
+    while at < found.len() {
+        let above = found[at];
+        for row in rows
+            .iter()
+            .filter(|row| !row.gone && above.is(row.member.parent))
+        {
+            if found.iter().all(|other| !std::ptr::eq(*other, row)) {
+                found.push(row);
+            }
+        }
+        at += 1;
+    }
+    found
+        .iter()
+        .skip(1)
+        .filter(|row| row.is_alive() && jobstate::stopped(row.member.known_as).is_none())
+        .map(|row| row.member.process)
+        .collect()
+}
+
+/// 돌고 있는 Linux 프로세스들.
+pub(super) fn members() -> Vec<Member> {
+    rows()
+        .iter()
+        .filter(|row| !row.gone)
+        .map(|row| row.member)
+        .collect()
+}
+
+/// 끝난다. `usage`는 저와 거둔 자식들이 쓴 CPU 시간이다. 이것이 끝나 고아가 된 그룹에 멈춘 것이 있으면 `SIGHUP`과 `SIGCONT`를 보낸다.
+pub(super) fn depart(id: u32, usage: (u64, u64)) {
     let left = edit(|rows| {
         let at = rows
             .iter()
             .position(|row| !row.gone && row.member.process == id)?;
         rows[at].gone = true;
+        rows[at].usage = usage;
         let (own, known_as) = (rows[at].member, rows[at].member.known_as);
         let mut groups: Vec<u32> = rows
             .iter()
@@ -255,24 +557,50 @@ pub(super) fn depart(id: u32) {
             .collect();
         groups.sort_unstable();
         groups.dedup();
+        let heir = hand_on(rows, at);
         groups.retain(|group| !is_tended(rows, *group));
-        Some((groups, rows.clone()))
+        // 1번이 부모면 거둘 이를 기다릴 것 없이 사라진다.
+        rows.retain(|row| !(row.orphan && row.member.parent == 1 && row.member.process == id));
+        Some((groups, rows.clone(), heir))
     });
-    let Some(Some((groups, rows))) = left else {
+    let Some(Some((groups, rows, heir))) = left else {
         return;
     };
+    if let Some(heir) = heir {
+        // 맡은 자식들이 있으니 보라는 알림.
+        let _ = super::windows_host::Mailman.signal(heir, 0);
+    }
     for group in groups {
         let stopped = rows.iter().any(|row| {
             row.member.group == group && jobstate::stopped(row.member.known_as).is_some()
         });
         if stopped {
-            signal_group(group, SIGHUP, 0);
-            signal_group(group, SIGCONT, 0);
+            signal_group(group, SIGHUP, &Info::from_kernel(), 0);
+            signal_group(group, SIGCONT, &Info::from_kernel(), 0);
         }
     }
 }
 
-fn send(row: &Row, signal: u32) -> bool {
+/// 지금 받지 못하는 프로세스에게 온 신호를 그 줄에 적는다.
+pub(super) fn leave(known_as: u32, signal: u32, info: &Info) {
+    if !(1..=64).contains(&signal) {
+        return;
+    }
+    // 다시 돌리는 신호와 멈추는 신호는 서로 와 있던 상대를 지운다.
+    let opposite: u64 = match signal {
+        SIGCONT => 0b1111 << 18,
+        19..=22 => bit(SIGCONT),
+        _ => 0,
+    };
+    leave_note(known_as, signal, info);
+    edit(|rows| {
+        for other in rows.iter_mut().filter(|other| other.is(known_as)) {
+            other.pending = other.pending & !opposite | bit(signal);
+        }
+    });
+}
+
+fn send(row: &Row, signal: u32, info: &Info) -> bool {
     let courier = super::windows_host::Mailman;
     let known_as = row.member.known_as;
     let wakes = matches!(signal, SIGCONT | SIGKILL);
@@ -284,18 +612,8 @@ fn send(row: &Row, signal: u32) -> bool {
         if !(1..=64).contains(&signal) {
             return true;
         }
-        let mark = 1 << (signal - 1);
-        // 다시 돌리는 신호와 멈추는 신호는 서로 와 있던 상대를 지운다.
-        let opposite: u64 = match signal {
-            SIGCONT => 0b1111 << 18,
-            19..=22 => 1 << (SIGCONT - 1),
-            _ => 0,
-        };
-        edit(|rows| {
-            for other in rows.iter_mut().filter(|other| other.is(known_as)) {
-                other.pending = other.pending & !opposite | mark;
-            }
-        });
+        let mark = bit(signal);
+        self::leave(known_as, signal, info);
         if wakes {
             jobstate::continue_tree(known_as);
             // 스스로 멈춘 프로세스는 깨면서 꺼내 간다. 밖에서 멈춘 것은 꺼낼 때를 모르므로 알려 준다.
@@ -320,8 +638,8 @@ fn send(row: &Row, signal: u32) -> bool {
     if leave() {
         return true;
     }
-    let sent = courier.signal(row.member.process, signal)
-        || known_as != row.member.process && courier.signal(known_as, signal);
+    let sent = courier.send(row.member.process, signal, info)
+        || known_as != row.member.process && courier.send(known_as, signal, info);
     // 보내는 사이에 스스로 멈췄을 수 있다.
     if wakes {
         leave();
@@ -329,14 +647,34 @@ fn send(row: &Row, signal: u32) -> bool {
     sent
 }
 
-/// 멈춰 있는 동안 온 신호들을 꺼낸다.
-pub(super) fn take_pending(id: u32) -> u64 {
-    edit(|rows| {
+/// 멈춰 있는 동안 온 신호들을 꺼낸다. 알면 딸린 정보도.
+pub(super) fn take_pending(id: u32) -> Vec<(u32, Option<Info>)> {
+    let (known_as, pending) = edit(|rows| {
         rows.iter_mut()
             .find(|row| row.is(id))
-            .map_or(0, |row| std::mem::take(&mut row.pending))
+            .map_or((id, 0), |row| {
+                (row.member.known_as, std::mem::take(&mut row.pending))
+            })
     })
-    .unwrap_or(0)
+    .unwrap_or((id, 0));
+    if pending == 0 {
+        return Vec::new();
+    }
+    let notes = take_notes(known_as);
+    (1..=64)
+        .filter(|signal| pending & bit(*signal) != 0)
+        .flat_map(|signal| {
+            let mut told: Vec<_> = notes
+                .iter()
+                .filter(|(other, _)| *other == signal)
+                .map(|(_, info)| (signal, Some(*info)))
+                .collect();
+            if told.is_empty() {
+                told.push((signal, None));
+            }
+            told
+        })
+        .collect()
 }
 
 /// 돌고 있는(멈춰 있지 않은) 프로세스들의 번호.
@@ -351,15 +689,15 @@ pub(super) fn running() -> Vec<u32> {
 }
 
 /// 한 프로세스에게.
-pub(super) fn signal(id: u32, signal: u32) -> bool {
+pub(super) fn signal(id: u32, signal: u32, info: &Info) -> bool {
     rows()
         .iter()
         .find(|row| !row.gone && row.is(id))
-        .is_some_and(|row| send(row, signal))
+        .is_some_and(|row| send(row, signal, info))
 }
 
 /// 그룹의 모두에게(`except`는 빼고). 받은 것이 있으면 `true`다.
-pub(super) fn signal_group(group: u32, signal: u32, except: u32) -> bool {
+pub(super) fn signal_group(group: u32, signal: u32, info: &Info, except: u32) -> bool {
     if group == 0 {
         return false;
     }
@@ -367,7 +705,7 @@ pub(super) fn signal_group(group: u32, signal: u32, except: u32) -> bool {
     let of_group = |row: &&Row| !row.gone && row.member.group == group;
     let mut found = false;
     for row in rows.iter().filter(of_group) {
-        if row.member.process == except || !row.is_alive() {
+        if row.is(except) || !row.is_alive() {
             continue;
         }
         found = true;
@@ -378,7 +716,7 @@ pub(super) fn signal_group(group: u32, signal: u32, except: u32) -> bool {
                 .filter(of_group)
                 .any(|other| other.is(row.member.parent));
         if !follows {
-            send(row, signal);
+            send(row, signal, info);
         }
     }
     found
@@ -422,8 +760,10 @@ mod tests {
             }
         });
         join(member(new));
-        assert_eq!(take_pending(new), 1 << 14);
-        assert_eq!(take_pending(new), 0);
+        let info = Info::sent_by(7, 1000);
+        leave_note(old, 15, &info);
+        assert_eq!(take_pending(new), [(15, Some(info))]);
+        assert_eq!(take_pending(new), []);
         edit(|rows| rows.retain(|row| !row.is(old)));
     }
 
@@ -442,8 +782,45 @@ mod tests {
             gone: true,
             born: 0x1234_5678_9abc_def0,
             pending: 0x8000_0001_0000_0100,
+            reaper: true,
+            orphan: true,
+            handle: 0x1_0000_0004,
+            usage: (7, 0x2_0000_0009),
         };
         assert_eq!(Row::decode(&row.encode()), row);
+    }
+
+    #[test]
+    fn orphans_go_to_the_nearest_reaper() {
+        let own = std::process::id();
+        let row = |process: u32, parent| Row {
+            member: Member {
+                process,
+                known_as: process,
+                parent,
+                ..Member::default()
+            },
+            ..Row::default()
+        };
+        let reaper = Row {
+            reaper: true,
+            born: process::created(own).unwrap(),
+            ..row(own, 1)
+        };
+        // 거두는 이 - 부모(9) - 끝나는 것(17) - 자식(25)과 끝난 자식(33).
+        let zombie = Row {
+            gone: true,
+            ..row(33, 17)
+        };
+        let mut rows = vec![reaper, row(9, own), row(17, 9), row(25, 17), zombie];
+        assert_eq!(hand_on(&mut rows, 2), Some(own));
+        assert_eq!(rows[3].member.parent, own);
+        assert_eq!(rows[4].member.parent, own);
+        // 거두겠다는 조상이 없으면 1번이 맡고, 끝난 것은 사라진다.
+        let mut rows = vec![row(9, 1), row(17, 9), row(25, 17), zombie];
+        assert_eq!(hand_on(&mut rows, 1), None);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].member.parent, 1);
     }
 
     #[test]
@@ -459,9 +836,8 @@ mod tests {
                 session,
                 ..Member::default()
             },
-            gone: false,
             born,
-            pending: 0,
+            ..Row::default()
         };
         let shell = row(own, 1, own, own);
         assert!(is_tended(&[shell, row(8, own, 8, own)], 8));

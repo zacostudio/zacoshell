@@ -9,6 +9,7 @@ pub mod machine;
 mod native;
 mod netlink;
 mod pipe;
+mod pipe_table;
 mod roster;
 mod sockets;
 mod tty;

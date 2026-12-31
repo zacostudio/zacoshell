@@ -248,7 +248,7 @@ impl Kernel {
     /// 명부에 적힌 이 프로세스. 부모가 그룹을 옮겼을 수 있으므로 물을 때마다 본다.
     pub(crate) fn member(&self) -> Member {
         self.courier.member(self.process).unwrap_or(Member {
-            process: self.process,
+            process: self.id,
             known_as: self.known_as,
             parent: self.parent,
             group: self.group,
@@ -260,6 +260,9 @@ impl Kernel {
 
     /// 명부에 이름을 올린다. 프로그램이 돌기 직전에 한 번 부른다.
     pub(crate) fn enroll(&mut self) {
+        if self.launched {
+            self.parent = self.host.parent().unwrap_or(1);
+        }
         // 가상 터미널 안의 Windows 쉘이 띄웠다: 그 쉘을 띄운 Linux 프로그램의 세션에 든다.
         if self.launched
             && let Some(place) = self.host.launched_in()
@@ -269,7 +272,7 @@ impl Kernel {
                 (place.group, place.session, place.terminal);
         }
         let me = self.courier.join(Member {
-            process: self.process,
+            process: self.id,
             known_as: self.known_as,
             parent: self.parent,
             group: self.group,
@@ -314,7 +317,7 @@ impl Kernel {
             }
             target
         };
-        if target.session == target.process {
+        if target.leads() {
             // 세션의 우두머리는 옮기지 못한다. 쉘이 바로 띄운 것은 우두머리인지 알 수 없어 받아 준다.
             if !(own && self.launched) {
                 return Err(Errno::EPERM);
@@ -415,9 +418,11 @@ impl Kernel {
         }
         self.courier.forget_terminal(me.session, me.terminal);
         if front != 0 {
-            self.courier.signal_group(front, SIGHUP, me.process);
+            self.courier
+                .signal_group(front, SIGHUP, &Info::from_kernel(), me.process);
             if !leaving {
-                self.courier.signal_group(front, SIGCONT, me.process);
+                self.courier
+                    .signal_group(front, SIGCONT, &Info::from_kernel(), me.process);
             }
         }
     }
@@ -428,11 +433,20 @@ impl Kernel {
         let Some(me) = self
             .courier
             .member(self.process)
-            .filter(|me| me.process == self.process)
+            .filter(|me| me.process == self.id)
         else {
             return;
         };
-        self.courier.depart(self.process);
+        // 자식들을 거둘 조상이 있으면, 끝난 상태를 볼 수 있게 핸들을 건네 둔다.
+        if !self.children.all().is_empty()
+            && let Some(heir) = self.courier.heir_of(self.id)
+        {
+            let handles = self.children.bequeath(heir);
+            self.courier.leave_handles(&handles);
+        }
+        let (own, reaped) = (self.used(), self.spent[1]);
+        self.courier
+            .depart(self.id, (own.0 + reaped.0, own.1 + reaped.1));
         if me.leads() {
             self.drop_terminal(&me, true);
         }
@@ -464,7 +478,7 @@ impl Kernel {
         if !self.courier.may_stop(self.process) {
             return Err(Errno::EIO);
         }
-        let _ = self.kill_group(me.group, signal);
+        let _ = self.kill_group(me.group, signal, Info::from_kernel());
         Err(Errno::ERESTARTSYS)
     }
 
@@ -655,7 +669,7 @@ impl Kernel {
                     Some(_) => terminal.change(&mut |line| line.state.group = group)?,
                 }
             }
-            // TIOCOUTQ: 가상 터미널은 쌓아 두는 것이 없다고 답한다.
+            // TIOCOUTQ: Linux의 가상 터미널도 언제나 0이라고 답한다.
             0x5411 => self.write_bytes(address, &0u32.to_le_bytes())?,
             // TIOCSTI: 친 것처럼 한 글자를 넣는다.
             0x5412 => {
@@ -788,16 +802,10 @@ impl Kernel {
         if front == 0 {
             return;
         }
-        self.courier.signal_group(front, signal, self.process);
+        self.courier
+            .signal_group(front, signal, &Info::from_kernel(), self.process);
         if self.member().group == front {
-            self.raise(
-                signal,
-                Info {
-                    code: 0x80,
-                    ..Info::default()
-                },
-                None,
-            );
+            self.raise(signal, Info::from_kernel(), None);
         }
     }
 }

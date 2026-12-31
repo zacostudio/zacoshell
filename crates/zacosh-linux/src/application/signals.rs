@@ -10,13 +10,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use zacosh_kernel::domain::exit_status;
+use zacosh_kernel::domain::{account, exit_status};
 
 use super::kernel::{Kernel, Outcome};
 use crate::domain::errno::Errno;
 use crate::domain::port::{
     ASKED, CONSOLE, Children, Courier, Outside, Registers, Repair, SHED, Thread,
 };
+pub(crate) use crate::domain::signals::Info;
+use crate::domain::signals::{Queue, bit};
 
 pub(crate) const SIGHUP: u32 = 1;
 pub(crate) const SIGINT: u32 = 2;
@@ -60,10 +62,6 @@ const CONTEXT_ORDER: [usize; 16] = [8, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 3, 2,
 /// 막을 수 없는 신호: SIGKILL과 SIGSTOP.
 const UNMASKABLE: u64 = 1 << (SIGKILL - 1) | 1 << (SIGSTOP - 1);
 
-fn bit(signal: u32) -> u64 {
-    1 << (signal - 1)
-}
-
 /// 기본 동작이 "무시"인 신호.
 fn ignored_by_default(signal: u32) -> bool {
     matches!(signal, 17 | 18 | 23 | 28)
@@ -74,28 +72,12 @@ fn stops_by_default(signal: u32) -> bool {
     (19..=22).contains(&signal)
 }
 
-/// 신호에 딸린 정보 (`siginfo`). 뜻은 신호마다 다르다.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Info {
-    /// `si_code`: 0은 `kill`, -6은 `tgkill`, -2는 타이머, 양수는 커널이 낸 것.
-    pub(crate) code: i32,
-    /// 16번째 바이트부터의 네 바이트 둘과 여덟 바이트 하나.
-    pub(crate) first: u32,
-    pub(crate) second: u32,
-    pub(crate) third: u64,
+/// `siginfo_t`의 바이트들.
+trait Bytes {
+    fn bytes(&self, signal: u32) -> [u8; INFO_SIZE as usize];
 }
 
-impl Info {
-    /// 프로세스 `sender`가 보냈다.
-    pub(crate) fn sent_by(sender: u32) -> Self {
-        Self {
-            code: 0,
-            first: sender,
-            second: 1000,
-            third: 0,
-        }
-    }
-
+impl Bytes for Info {
     fn bytes(&self, signal: u32) -> [u8; INFO_SIZE as usize] {
         let mut bytes = [0; INFO_SIZE as usize];
         bytes[..4].copy_from_slice(&signal.to_le_bytes());
@@ -113,7 +95,7 @@ pub(crate) struct ThreadSignals {
     /// 막아 둔 신호들.
     pub(crate) mask: u64,
     /// 이 스레드에게 온 신호들.
-    raised: u64,
+    queue: Queue,
     /// 시스템 콜이 잠깐 바꿔 둔 가림(`sigsuspend`, `ppoll`)의 본래 값.
     restore_mask: Option<u64>,
     /// `sigtimedwait`로 기다리는 신호들.
@@ -143,10 +125,9 @@ struct Timer {
 #[derive(Default)]
 pub(crate) struct Signals {
     /// 프로세스에게 온 신호들.
-    raised: u64,
+    queue: Queue,
     /// `signalfd`가 보는, 와 있는 신호들.
     arrived: Arc<super::signalfd::Arrived>,
-    infos: HashMap<u32, Info>,
     pub(crate) threads: HashMap<u32, ThreadSignals>,
     timers: Vec<Timer>,
     next_timer: i32,
@@ -156,8 +137,10 @@ pub(crate) struct Signals {
 
 impl Signals {
     /// `execve` 앞의 프로그램에 와 있던 신호들을 이어받는다.
-    pub(crate) fn inherit(&mut self, pending: u64) {
-        self.raised |= pending;
+    pub(crate) fn inherit(&mut self, pending: &[(u32, Info)]) {
+        for (signal, info) in pending {
+            self.queue.push(*signal, *info);
+        }
     }
 }
 
@@ -277,8 +260,9 @@ pub(crate) struct Pump {
     forwarders: Mutex<Option<Forwarders>>,
 }
 
-/// 신호를 넘기는 길, 자식들, 부모가 이 프로세스를 아는 번호, 부모, 새 프로그램에 물려준 무시하는 신호들.
-type Forwarders = (Arc<dyn Courier>, Arc<dyn Children>, u32, u32, u64);
+/// 신호를 넘기는 길, 자식들, 부모가 이 프로세스를 아는 번호, 부모, 새 프로그램에 물려준 무시하는 신호들, 새 프로그램이
+/// Linux의 것인가.
+type Forwarders = (Arc<dyn Courier>, Arc<dyn Children>, u32, u32, u64, bool);
 
 impl Pump {
     pub(crate) fn new() -> Self {
@@ -292,23 +276,25 @@ impl Pump {
 
     /// 대리인이 받은 신호를 `target`에게 넘긴다. 그 프로세스가 신호를 받지 못하는 것(Windows 프로그램)이고
     /// 죽이는 신호였으면 끝낸다.
-    pub(crate) fn forward(&self, target: u32, signal: u32) {
+    pub(crate) fn forward(&self, target: u32, signal: u32, info: Option<Info>) {
         let forwarders = self
             .forwarders
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let Some((courier, children, known_as, parent, ignored)) = forwarders else {
+        let Some((courier, children, known_as, parent, ignored, linux)) = forwarders else {
             return;
         };
-        if courier.signal(target, signal) {
+        if match &info {
+            Some(info) => courier.send(target, signal, info),
+            None => courier.signal(target, signal),
+        } {
             return;
         }
         if signal == 0 {
             // 멈춰 있는 동안 온 신호를 보라는 알림인데 받을 이가 없다. 대신 꺼내 하나씩 전한다.
-            let pending = courier.take_pending(known_as);
-            for signal in (1..=64).filter(|signal| pending & bit(*signal) != 0) {
-                self.forward(target, signal);
+            for (signal, info) in courier.take_pending(known_as) {
+                self.forward(target, signal, info);
             }
             return;
         }
@@ -325,6 +311,12 @@ impl Pump {
         }
         // 받지 못하는 프로그램(Windows 프로그램)이다. 그룹에 보낸 신호도 이 프로그램이 받을 것이다.
         let signal = signal & !exit_status::TO_GROUP;
+        // 갓 뜬 Linux 프로그램이면 명부에 남겨 둔다. 명부에 오르며 꺼내 가고, 그사이 이미 올랐으면 알림을 받고 꺼낸다.
+        if linux && signal != SIGKILL {
+            courier.leave(known_as, signal, &info.unwrap_or_default());
+            let _ = courier.signal(target, 0);
+            return;
+        }
         if stops_by_default(signal) {
             // 작업 제어를 하는 쉘이 있을 때만 멈춘다. 없으면 다시 돌릴 이가 없다.
             if signal == SIGSTOP || courier.may_stop(known_as) {
@@ -369,7 +361,7 @@ impl Pump {
 }
 
 /// 커널을 잡고 `work`를 한다. 이 프로세스가 대리인이 되었으면(커널은 영영 잡혀 있다) 하지 않고 그 프로세스의 번호를 돌려준다.
-fn with_kernel(
+pub(super) fn with_kernel(
     kernel: &Weak<Mutex<Kernel>>,
     pump: &Pump,
     work: impl FnOnce(&mut Kernel),
@@ -428,20 +420,22 @@ pub(crate) fn inbox(kernel: Weak<Mutex<Kernel>>, pump: Arc<Pump>) -> impl Fn(Out
     move |event| {
         let proxy = with_kernel(&kernel, &pump, |kernel| kernel.outside(event));
         // 대리인이면 새 프로그램을 돌리는 프로세스에게 그대로 넘긴다. 터미널의 Ctrl+C는 그 프로세스도 직접 받는다.
-        if let (Some(target), Outside::Signal { signal, .. }) = (proxy, event) {
-            pump.forward(target, signal);
+        if let (Some(target), Outside::Signal { signal, info, .. }) = (proxy, event) {
+            pump.forward(target, signal, info);
         }
     }
 }
 
 impl Kernel {
     /// 스레드 `thread`가 받을 수 있는, 와 있지만 아직 받지 않은 신호들.
-    pub(crate) fn waiting_signals(&mut self, thread: u32) -> u64 {
-        self.signals.raised | self.signals_of(thread).raised
+    pub(crate) fn waiting_signals(&mut self, thread: u32) -> Vec<(u32, Info)> {
+        let mut waiting = self.signals_of(thread).queue.list().to_vec();
+        waiting.extend(self.signals.queue.list());
+        waiting
     }
 
     /// 이 프로세스는 이제 `child`의 대리인이다: 받는 신호를 그 프로세스에게 넘긴다.
-    pub(crate) fn become_proxy(&mut self, child: u32) {
+    pub(crate) fn become_proxy(&mut self, child: u32, linux: bool) {
         *self
             .pump
             .forwarders
@@ -452,6 +446,7 @@ impl Kernel {
             self.known_as,
             self.parent,
             self.ignored_signals(),
+            linux,
         ));
         self.pump.proxy.store(child, Ordering::SeqCst);
         self.pump.notify();
@@ -486,15 +481,13 @@ impl Kernel {
 
     /// 와 있는 신호가 달라졌다. `signalfd`를 기다리는 쪽이 본다.
     fn show_pending(&self) {
-        let pending = self
-            .signals
-            .threads
-            .values()
-            .fold(self.signals.raised, |all, state| all | state.raised);
-        self.signals
-            .arrived
-            .pending
-            .store(pending, Ordering::SeqCst);
+        self.signals.arrived.show(
+            self.signals.queue.mask(),
+            self.signals
+                .threads
+                .iter()
+                .map(|(thread, state)| (*thread, state.queue.mask())),
+        );
     }
 
     pub(crate) fn forget_thread(&mut self, thread: u32) {
@@ -508,6 +501,13 @@ impl Kernel {
         (word(0), word(8), word(16), word(24))
     }
 
+    /// 끝난 자식을 거두지 않아도 사라지게 했는가.
+    pub(super) fn leaves_no_zombies(&self) -> bool {
+        const NO_CHILD_WAIT: u64 = 2;
+        let (handler, flags, ..) = self.handler_of(SIGCHLD);
+        handler == IGNORE || flags & NO_CHILD_WAIT != 0
+    }
+
     /// 신호를 낸다. `thread`가 있으면 그 스레드에게, 없으면 프로세스에게 온 것이다.
     pub(crate) fn raise(&mut self, signal: u32, info: Info, thread: Option<u32>) {
         if signal == 0 || signal > 64 {
@@ -519,11 +519,15 @@ impl Kernel {
             _ if stops_by_default(signal) => bit(SIGCONT),
             _ => 0,
         };
-        self.signals.raised &= !opposite;
+        self.signals.queue.discard(opposite);
         for state in self.signals.threads.values_mut() {
-            state.raised &= !opposite;
+            state.queue.discard(opposite);
         }
-        let (handler, ..) = self.handler_of(signal);
+        let (handler, flags, ..) = self.handler_of(signal);
+        // `SA_NOCLDSTOP`: 자식이 멈추거나 다시 도는 것은 알리지 않는다.
+        if signal == SIGCHLD && flags & 1 != 0 && matches!(info.code, 5 | 6) {
+            return;
+        }
         // SIGSTOP은 잡지도 무시하지도 못한다.
         let handler = if signal == SIGSTOP { DEFAULT } else { handler };
         if handler == IGNORE || (handler == DEFAULT && ignored_by_default(signal)) {
@@ -552,10 +556,9 @@ impl Kernel {
             }
         }
         match thread {
-            Some(thread) => self.signals_of(thread).raised |= bit(signal),
-            None => self.signals.raised |= bit(signal),
+            Some(thread) => self.signals_of(thread).queue.push(signal, info),
+            None => self.signals.queue.push(signal, info),
         }
-        self.signals.infos.insert(signal, info);
         self.signals.arrived.count.fetch_add(1, Ordering::SeqCst);
         self.show_pending();
         self.pump.notify();
@@ -563,21 +566,14 @@ impl Kernel {
 
     /// 이 스레드가 지금 받을 수 있는 신호 하나를 꺼낸다. `among`에 든 것만 본다.
     pub(crate) fn take(&mut self, thread: u32, among: u64) -> Option<(u32, Info)> {
-        let process = self.signals.raised;
-        let state = self.signals_of(thread);
-        let ready = (state.raised | process) & among;
-        if ready == 0 {
-            return None;
-        }
-        let signal = ready.trailing_zeros() + 1;
-        if state.raised & bit(signal) != 0 {
-            state.raised &= !bit(signal);
-        } else {
-            self.signals.raised &= !bit(signal);
-        }
+        // 이 스레드에게 온 것이 프로세스에게 온 것보다 먼저다.
+        let taken = self
+            .signals_of(thread)
+            .queue
+            .take(among)
+            .or_else(|| self.signals.queue.take(among))?;
         self.show_pending();
-        let info = self.signals.infos.get(&signal).copied().unwrap_or_default();
-        Some((signal, info))
+        Some(taken)
     }
 
     /// 신호 `signal`의 기본 동작으로 프로세스가 멈춘다. 누가 `SIGCONT`로 다시 돌리면 돌아온다.
@@ -588,16 +584,25 @@ impl Kernel {
         if signal != SIGSTOP && !self.courier.may_stop(self.process) {
             return;
         }
-        self.courier.stop_self(self.known_as, signal, self.parent);
+        let files = self.open_list();
+        self.courier
+            .stop_self(self.known_as, signal, self.parent, &files);
+        // 다시 돈다고 부모에게 알린다.
+        let info = Info {
+            code: 6,
+            first: self.process,
+            second: self.user,
+            third: u64::from(SIGCONT),
+        };
+        self.courier.send(self.parent, SIGCHLD, &info);
         // 멈춘 동안 온 신호를 지금 받아야, 하던 일을 다시 하기 전에 그 신호가 먼저 듣는다.
         self.receive_left();
     }
 
     /// 명부에 남겨진 신호들을 받는다: 멈춰 있거나 `execve`로 프로세스가 바뀌는 사이에 온 것이다.
     pub(crate) fn receive_left(&mut self) {
-        let pending = self.courier.take_pending(self.process);
-        for signal in (1..=64).filter(|signal| pending & bit(*signal) != 0) {
-            self.raise(signal, Info::default(), None);
+        for (signal, info) in self.courier.take_pending(self.process) {
+            self.raise(signal, info.unwrap_or_default(), None);
         }
     }
 
@@ -634,13 +639,13 @@ impl Kernel {
             Ok(value) => value,
             Err(errno) => errno.as_result(),
         };
-        if self.signals.raised == 0
+        if self.signals.queue.mask() == 0
             && interrupted.is_none()
             && self
                 .signals
                 .threads
                 .get(&id)
-                .is_none_or(|state| state.raised == 0 && state.restore_mask.is_none())
+                .is_none_or(|state| state.queue.mask() == 0 && state.restore_mask.is_none())
         {
             // 흔한 경우: 살필 것이 없다.
             if let Some(state) = self.signals.threads.get_mut(&id) {
@@ -943,10 +948,10 @@ impl Kernel {
             // 무시하기로 하면 와 있던 것도 버린다.
             let (handler, ..) = self.handler_of(signal as u32);
             if handler == IGNORE || (handler == DEFAULT && ignored_by_default(signal as u32)) {
-                let gone = !bit(signal as u32);
-                self.signals.raised &= gone;
+                let gone = bit(signal as u32);
+                self.signals.queue.discard(gone);
                 for state in self.signals.threads.values_mut() {
-                    state.raised &= gone;
+                    state.queue.discard(gone);
                 }
                 self.show_pending();
             }
@@ -1041,9 +1046,9 @@ impl Kernel {
     /// `rt_sigpending`.
     pub(crate) fn signal_pending(&mut self, address: u64) -> Outcome {
         let thread = self.current_thread;
-        let process = self.signals.raised;
+        let process = self.signals.queue.mask();
         let state = self.signals_of(thread);
-        let pending = (state.raised | process) & state.mask;
+        let pending = (state.queue.mask() | process) & state.mask;
         self.write_bytes(address, &pending.to_le_bytes())?;
         Ok(0)
     }
@@ -1085,20 +1090,74 @@ impl Kernel {
     }
 
     /// 이 프로세스의 스레드 하나에게 신호를 보낸다 (`tkill`, `tgkill`).
-    pub(crate) fn kill_thread(&mut self, thread: u64, signal: u64) -> Outcome {
+    /// 다른 프로세스의 첫 스레드면 그 프로세스에게 보낸다. `group`은 스레드가 든 프로세스다.
+    pub(crate) fn kill_thread(&mut self, group: Option<u64>, thread: u64, signal: u64) -> Outcome {
+        let info = Info {
+            code: -6,
+            ..self.own_info()
+        };
+        self.kill_thread_with(group, thread, signal, info)
+    }
+
+    /// 이 프로세스가 보내는 신호에 딸리는 정보.
+    pub(crate) fn own_info(&self) -> Info {
+        Info::sent_by(self.process, self.user)
+    }
+
+    /// `rt_sigqueueinfo`, `rt_tgsigqueueinfo`: 값을 딸려 보낸다. `thread`가 있으면 그 스레드에게 보낸다.
+    pub(crate) fn queue_signal(
+        &mut self,
+        target: u64,
+        thread: Option<u64>,
+        signal: u64,
+        address: u64,
+    ) -> Outcome {
+        let mut word = [0; 4];
+        self.memory.read(address + 8, &mut word)?;
+        let code = i32::from_le_bytes(word);
+        let info = Info {
+            code,
+            first: self.read_u32(address + 16)?,
+            second: self.read_u32(address + 20)?,
+            third: self.read_u64(address + 24)?,
+        };
+        // 커널이나 `kill`이 낸 것인 척은 자기에게만 할 수 있다.
+        if (code >= 0 || code == -6) && target as i32 != self.process as i32 {
+            return Err(Errno::EPERM);
+        }
+        match thread {
+            Some(thread) => self.kill_thread_with(Some(target), thread, signal, info),
+            None if target as i32 <= 0 => Err(Errno::ESRCH),
+            None => self.kill_process_with(target as i32, signal, info),
+        }
+    }
+
+    fn kill_thread_with(
+        &mut self,
+        group: Option<u64>,
+        thread: u64,
+        signal: u64,
+        info: Info,
+    ) -> Outcome {
         if signal > 64 {
             return Err(Errno::EINVAL);
         }
-        let Some(thread) = u32::try_from(thread)
-            .ok()
-            .filter(|thread| self.threads.contains_key(thread))
-        else {
+        if thread as i32 <= 0 || group.is_some_and(|group| group as i32 <= 0) {
+            return Err(Errno::EINVAL);
+        }
+        let thread = thread as u32;
+        if !self.threads.contains_key(&thread) {
+            let first = group.is_none_or(|group| group as u32 == thread)
+                && self.courier.member(thread).is_some();
+            return if first {
+                self.kill_process_with(thread as i32, signal, info)
+            } else {
+                Err(Errno::ESRCH)
+            };
+        }
+        if group.is_some_and(|group| group as u32 != self.process) {
             return Err(Errno::ESRCH);
-        };
-        let info = Info {
-            code: -6,
-            ..Info::sent_by(self.process)
-        };
+        }
         self.raise(signal as u32, info, Some(thread));
         Ok(0)
     }
@@ -1350,15 +1409,15 @@ impl Kernel {
 
     /// 받을 신호가 있는 스레드들을 깨운다. 그런 스레드가 있었으면 `true`다.
     fn kick_threads(&mut self) -> bool {
-        let mut process = self.signals.raised;
+        let mut process = self.signals.queue.mask();
         // 프로세스에게 온 신호는 첫 스레드가 먼저 받는다.
         let mut threads: Vec<u32> = self.threads.keys().copied().collect();
         threads.sort_by_key(|thread| *thread != self.process);
         let mut any = false;
         for thread in threads {
             let state = self.signals_of(thread);
-            let ready = (state.raised | process) & !state.mask;
-            let waited = (state.raised | process) & state.waiting;
+            let ready = (state.queue.mask() | process) & !state.mask;
+            let waited = (state.queue.mask() | process) & state.waiting;
             if ready | waited == 0 {
                 continue;
             }
@@ -1398,7 +1457,11 @@ impl Kernel {
     /// 프로세스 밖에서 온 일.
     fn outside(&mut self, event: Outside) {
         match event {
-            Outside::Signal { signal, sender } => {
+            Outside::Signal {
+                signal,
+                sender,
+                info,
+            } => {
                 // 터미널이 낸 신호를 이 쉘의 작업(프로세스 그룹 `sender`)에 전해 달라는 부탁이다.
                 // 자식이 프로세스 그룹을 옮겼다는 알림은 명부가 대신한다.
                 if signal & exit_status::TO_GROUP == 0 && signal & exit_status::JOINED_GROUP != 0 {
@@ -1418,53 +1481,36 @@ impl Kernel {
                     return;
                 }
                 if signal & exit_status::TO_GROUP != 0 {
-                    let _ = self.kill_group(sender, signal & !exit_status::TO_GROUP);
+                    let _ = self.kill_group(
+                        sender,
+                        signal & !exit_status::TO_GROUP,
+                        Info::from_kernel(),
+                    );
                     return;
                 }
                 if signal == 0 {
                     // 명부에 남겨진 신호가 있으면 받으라는 알림. 이미 꺼냈으면 아무 일도 없다.
                     self.receive_left();
+                    self.adopt_orphans();
                     return;
                 }
                 if signal == SIGKILL {
                     self.die(SIGKILL);
                 }
-                self.raise(signal, Info::sent_by(sender), None);
+                let info = info.unwrap_or_else(|| match self.courier.member(sender) {
+                    // 보낸 이의 번호는 `execve`를 지나도 바뀌지 않는, 프로그램이 아는 번호다.
+                    Some(member) => Info::sent_by(member.known_as, member.user),
+                    None => Info::sent_by(sender, account::USER),
+                });
+                self.raise(signal, info, None);
             }
             // Windows는 콘솔에 붙은 프로세스 모두에게 알린다. 콘솔이 제어 터미널이 아니면 이 프로세스의 일이 아니다.
             Outside::Interrupt | Outside::Quit | Outside::Resize
                 if self.member().terminal != CONSOLE => {}
-            Outside::Interrupt => self.raise(SIGINT, Info::sent_by(0), None),
-            Outside::Quit => self.raise(SIGQUIT, Info::sent_by(0), None),
-            Outside::HangUp => self.raise(SIGHUP, Info::sent_by(0), None),
-            Outside::Resize => self.raise(SIGWINCH, Info::sent_by(0), None),
+            Outside::Interrupt => self.raise(SIGINT, Info::from_kernel(), None),
+            Outside::Quit => self.raise(SIGQUIT, Info::from_kernel(), None),
+            Outside::HangUp => self.raise(SIGHUP, Info::from_kernel(), None),
+            Outside::Resize => self.raise(SIGWINCH, Info::from_kernel(), None),
         }
-    }
-
-    /// 자식 `id`가 끝나면 `SIGCHLD`를 받게 한다.
-    pub(crate) fn watch_child(&mut self, id: u32) {
-        let (kernel, pump) = (self.this.clone(), Arc::clone(&self.pump));
-        self.children.watch(
-            id,
-            Box::new(move |code| {
-                with_kernel(&kernel, &pump, |kernel| {
-                    let info = match exit_status::signal_of(code as u32) {
-                        Some(signal) => Info {
-                            code: 2,
-                            first: id,
-                            second: 1000,
-                            third: u64::from(signal),
-                        },
-                        None => Info {
-                            code: 1,
-                            first: id,
-                            second: 1000,
-                            third: (code & 0xff) as u64,
-                        },
-                    };
-                    kernel.raise(SIGCHLD, info, None);
-                });
-            }),
-        );
     }
 }

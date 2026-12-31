@@ -61,10 +61,12 @@ pub fn access(handle: BorrowedHandle<'_>) -> (bool, bool) {
 pub enum Found {
     /// 읽을 것이 없다.
     Empty,
-    /// 읽을 것이 있다.
-    Data,
+    /// 읽을 것이 이만큼 있다.
+    Data(u32),
     /// 다른 쪽이 모두 닫혔고 읽을 것도 없다.
     Closed,
+    /// 담을 수 있는 양과 남은 자리.
+    Space(u32, u32),
 }
 
 fn look(reader: BorrowedHandle<'_>) -> Found {
@@ -83,7 +85,7 @@ fn look(reader: BorrowedHandle<'_>) -> Found {
     match (ok, available) {
         (0, _) => Found::Closed,
         (_, 0) => Found::Empty,
-        _ => Found::Data,
+        (_, count) => Found::Data(count),
     }
 }
 
@@ -143,6 +145,18 @@ impl Asker {
                 Found::Empty
             }
         }) == Found::Closed
+    }
+
+    /// 쓰는 쪽 `writer`에서 보아, 담을 수 있는 양과 남은 자리([`crate::io::pipe_space`]). 다른 스레드가 자리를 기다리며
+    /// 쓰고 있어 답이 없으면 `None`이다.
+    pub fn space(&mut self, writer: BorrowedHandle<'_>) -> Option<(u32, u32)> {
+        match self.ask(writer, |writer| match crate::io::pipe_space(writer) {
+            Some((all, left)) => Found::Space(all, left),
+            None => Found::Closed,
+        }) {
+            Found::Space(all, left) => Some((all, left)),
+            _ => None,
+        }
     }
 
     fn ask(&mut self, reader: BorrowedHandle<'_>, look: fn(BorrowedHandle<'_>) -> Found) -> Found {
@@ -216,6 +230,34 @@ pub fn borrow_from(owner: u32, value: u64) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(copy) })
 }
 
+/// 이 프로세스의 핸들 `handle`을 프로세스 `heir`에도 넣어 준다. 그 프로세스 안에서의 값을 돌려준다.
+pub fn give_to(heir: u32, handle: BorrowedHandle<'_>) -> io::Result<u64> {
+    // SAFETY: 접근 권한과 번호만 주는 호출이다. 실패하면 널이다.
+    let process = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, heir) };
+    if process.is_null() {
+        return Err(Win32Error::last().into());
+    }
+    // SAFETY: 방금 연, 이 값만이 가리키는 핸들이다.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut copy: HANDLE = ptr::null_mut();
+    // SAFETY: 두 프로세스 핸들과 베낄 핸들은 살아 있고 `copy`는 쓸 수 있는 변수다.
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            handle.as_raw_handle(),
+            process.as_raw_handle(),
+            &mut copy,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last().into());
+    }
+    Ok(copy as usize as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,13 +283,13 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         writer.write_all(b"ab").unwrap();
         drop(thread.join().unwrap());
-        while asker.look(reader.as_handle()) != Found::Data {
+        while !matches!(asker.look(reader.as_handle()), Found::Data(_)) {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(number(reader.as_handle()).is_some());
         drop(writer);
-        assert_eq!(asker.look(reader.as_handle()), Found::Data);
+        assert_eq!(asker.look(reader.as_handle()), Found::Data(1));
         (&reader).read_exact(&mut [0]).unwrap();
         assert_eq!(asker.look(reader.as_handle()), Found::Closed);
         let (reader, writer) = io::pipe().unwrap();

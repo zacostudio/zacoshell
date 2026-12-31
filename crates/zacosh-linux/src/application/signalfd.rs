@@ -1,5 +1,6 @@
 //! `signalfd`: 막아 둔 신호를 파일처럼 읽는다.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -18,8 +19,47 @@ const CLOSE_ON_EXEC: u64 = 0x8_0000;
 /// 와 있는 신호들과, 지금까지 온 횟수. 기다리는 쪽이 커널을 쥐지 않고 본다.
 #[derive(Debug, Default)]
 pub(crate) struct Arrived {
-    pub(crate) pending: AtomicU64,
+    /// 프로세스에게 온 것.
+    process: AtomicU64,
+    /// 스레드 하나에게 온 것. 그 스레드만 읽을 수 있다. 없는 스레드는 적지 않는다.
+    threads: Mutex<Vec<(u32, u64)>>,
     pub(crate) count: AtomicU64,
+}
+
+thread_local! {
+    /// 이 Windows 스레드가 돌리는 손님 스레드.
+    static CALLER: Cell<u32> = const { Cell::new(0) };
+}
+
+/// 손님 스레드 `thread`가 커널에 들어왔다.
+pub(crate) fn enter(thread: u32) {
+    CALLER.set(thread);
+}
+
+impl Arrived {
+    pub(crate) fn show(&self, process: u64, threads: impl Iterator<Item = (u32, u64)>) {
+        self.process.store(process, Ordering::SeqCst);
+        let mut shown = self.threads();
+        shown.clear();
+        shown.extend(threads.filter(|(_, pending)| *pending != 0));
+    }
+
+    fn threads(&self) -> std::sync::MutexGuard<'_, Vec<(u32, u64)>> {
+        self.threads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 부른 스레드가 읽을 수 있는 신호들.
+    fn pending(&self) -> u64 {
+        let own = CALLER.get();
+        self.process.load(Ordering::SeqCst)
+            | self
+                .threads()
+                .iter()
+                .find(|(thread, _)| *thread == own)
+                .map_or(0, |(_, pending)| *pending)
+    }
 }
 
 pub(crate) struct SignalFile {
@@ -65,8 +105,7 @@ impl File for SignalFile {
 
     fn ready(&mut self) -> Ready {
         Ready {
-            read: self.arrived.pending.load(Ordering::SeqCst) & self.mask.load(Ordering::SeqCst)
-                != 0,
+            read: self.arrived.pending() & self.mask.load(Ordering::SeqCst) != 0,
             write: false,
         }
     }

@@ -1,166 +1,28 @@
 //! 이름 없는 파이프. 바이트는 Windows의 파이프에 있고, Windows가 모르는 것(시각, 누가 어느 끝을 쥐었는지)은 함께 보는
-//! 메모리에 적는다. 쥔 이를 적어 두어서 `/proc/PID/fd/번호`로 다른 프로세스가 쥔 끝까지 다시 열 수 있다.
+//! 표([`super::pipe_table`])에 적는다. 쥔 이를 적어 두어서 `/proc/PID/fd/번호`로 다른 프로세스가 쥔 끝까지 다시 열 수 있다.
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, IntoRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, IntoRawHandle};
 
 use zacosh_win32::pipe::{self as win, Asker, Found};
 use zacosh_win32::process;
-use zacosh_win32::shared::{Block, Grip, coarse_now};
+use zacosh_win32::shared::coarse_now;
 
+use super::pipe_table::{READ, Table, WRITE};
 use super::windows_host::errno;
 use crate::domain::errno::Errno;
 use crate::domain::port::{
     Entry, File, Kind, Open, Passed, Ready, Status, Stream, Whence, filesystem,
 };
 
-/// 시각 셋: 읽은 때, 쓴 때, 만든 때 (1970년부터의 나노초). 읽거나 쓴 적이 없으면 0이다.
-const TIMES: usize = 24;
-/// 끝을 쥔 이들: 프로세스, 어느 끝(1 읽기, 2 쓰기, 0 빈 줄), 태어난 때, 핸들.
-const ROW: usize = 24;
-const ROWS: usize = 128;
-const SIZE: usize = TIMES + ROW * ROWS;
-fn word(bytes: &[u8], at: usize) -> u64 {
-    let mut word = [0; 8];
-    word.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(word)
-}
+/// Linux의 파이프가 담는 양.
+const CAPACITY: usize = 64 << 10;
+/// 이만큼까지는 나뉘지 않고 한꺼번에 쓴다 (`PIPE_BUF`). 빈자리가 이보다 적으면 찬 것으로 친다.
+const ATOMIC: u32 = 4096;
 
-/// 파이프 하나에 대해 적어 둔 것.
-struct Record {
-    block: Block,
-    /// 이 프로세스가 마지막으로 적은 읽은 때와 쓴 때.
-    told: [u64; 2],
-}
-
-impl Record {
-    fn of(number: u64) -> Option<Self> {
-        let (block, fresh) = Block::create(&format!("pipe-{number:x}"), SIZE).ok()?;
-        if fresh {
-            block.hold().ok()?.write(16, &coarse_now().to_le_bytes());
-        }
-        Some(Self {
-            block,
-            told: [0; 2],
-        })
-    }
-
-    /// 읽었거나(0) 썼다(1).
-    fn touch(&mut self, what: usize) {
-        let now = coarse_now();
-        if now == self.told[what] {
-            return;
-        }
-        self.told[what] = now;
-        if let Ok(grip) = self.block.hold() {
-            grip.write(what * 8, &now.to_le_bytes());
-        }
-    }
-
-    /// 읽은 때와 쓴 때.
-    fn times(&self) -> [(i64, u32); 2] {
-        let mut bytes = [0; TIMES];
-        if let Ok(grip) = self.block.hold() {
-            grip.read(0, &mut bytes);
-        }
-        let made = word(&bytes, 16);
-        [word(&bytes, 0), word(&bytes, 8)].map(|time| {
-            let time = time.max(made);
-            ((time / 1_000_000_000) as i64, (time % 1_000_000_000) as u32)
-        })
-    }
-
-    fn row(process: u32, side: u32, born: u64, handle: u64) -> [u8; ROW] {
-        let mut row = [0; ROW];
-        row[..4].copy_from_slice(&process.to_le_bytes());
-        row[4..8].copy_from_slice(&side.to_le_bytes());
-        row[8..16].copy_from_slice(&born.to_le_bytes());
-        row[16..].copy_from_slice(&handle.to_le_bytes());
-        row
-    }
-
-    /// 줄마다 `work`를 하고, 참이면 거기서 멈춘다.
-    fn each(grip: &Grip<'_>, mut work: impl FnMut(usize, &[u8; ROW]) -> bool) {
-        for index in 0..ROWS {
-            let at = TIMES + index * ROW;
-            let mut row = [0; ROW];
-            grip.read(at, &mut row);
-            if work(at, &row) {
-                return;
-            }
-        }
-    }
-
-    fn enlist(&self, side: u32, file: &fs::File) {
-        let own = std::process::id();
-        let new = Self::row(
-            own,
-            side,
-            process::created(own).unwrap_or(0),
-            file.as_raw_handle() as usize as u64,
-        );
-        let Ok(grip) = self.block.hold() else {
-            return;
-        };
-        let mut place = None;
-        Self::each(&grip, |at, row| {
-            let free = word(row, 0) >> 32 == 0;
-            if free {
-                place = Some(at);
-            }
-            free
-        });
-        // 다 찼으면 갑자기 죽은 프로세스의 줄을 쓴다.
-        if place.is_none() {
-            Self::each(&grip, |at, row| {
-                let dead = process::created(word(row, 0) as u32) != Some(word(row, 8));
-                if dead {
-                    place = Some(at);
-                }
-                dead
-            });
-        }
-        if let Some(at) = place {
-            grip.write(at, &new);
-        }
-    }
-
-    fn leave(&self, file: &fs::File) {
-        let (own, handle) = (std::process::id(), file.as_raw_handle() as usize as u64);
-        let Ok(grip) = self.block.hold() else {
-            return;
-        };
-        Self::each(&grip, |at, row| {
-            let mine =
-                word(row, 0) as u32 == own && word(row, 0) >> 32 != 0 && word(row, 16) == handle;
-            if mine {
-                grip.write(at, &[0; ROW]);
-            }
-            mine
-        });
-    }
-
-    /// 어느 프로세스든 쥐고 있는 끝(1 읽기, 2 쓰기)의 복제본.
-    fn borrow(&self, side: u32) -> Option<fs::File> {
-        let mut rows = Vec::new();
-        Self::each(&self.block.hold().ok()?, |_, row| {
-            if word(row, 0) >> 32 == u64::from(side) {
-                rows.push(*row);
-            }
-            false
-        });
-        rows.iter().find_map(|row| {
-            let owner = word(row, 0) as u32;
-            if process::created(owner) != Some(word(row, 8)) {
-                return None;
-            }
-            let copy = win::borrow_from(owner, word(row, 16)).ok()?;
-            // 그사이 닫히고 다른 것이 그 값을 쓰게 되었을 수 있다.
-            let access = win::access(copy.as_handle());
-            (if side == 1 { access.0 } else { access.1 }).then(|| fs::File::from(copy))
-        })
-    }
+fn value(file: &fs::File) -> u64 {
+    file.as_raw_handle() as usize as u64
 }
 
 /// 연 파이프. 한쪽만 쥐는 것이 보통이고, `/proc`으로 읽고 쓰려고 다시 열면 둘 다 쥔다.
@@ -169,42 +31,118 @@ pub(super) struct Pipe {
     writer: Option<fs::File>,
     /// 번호. 두 끝이 같고 어느 프로세스에서 보아도 같다.
     number: u64,
-    record: Option<Record>,
+    /// 이 프로세스가 마지막으로 적은 읽은 때와 쓴 때.
+    told: [u64; 2],
     asker: Asker,
     /// 쓰는 쪽에 묻는 이.
     other: Asker,
 }
 
 impl Pipe {
-    fn new(reader: Option<fs::File>, writer: Option<fs::File>, number: u64) -> Self {
-        let record = Record::of(number);
-        if let Some(record) = &record {
-            for (side, file) in [(1, &reader), (2, &writer)] {
-                if let Some(file) = file {
-                    record.enlist(side, file);
-                }
-            }
+    /// `owner`는 이 파이프를 처음 적을 때의 주인이다.
+    fn new(
+        reader: Option<fs::File>,
+        writer: Option<fs::File>,
+        number: u64,
+        owner: Option<u32>,
+    ) -> Self {
+        let pipe = Self::unlisted(reader, writer, number);
+        if let Some(table) = Table::hold() {
+            table.describe(number, owner, false);
+            pipe.enlist(&table);
         }
+        pipe
+    }
+
+    fn unlisted(reader: Option<fs::File>, writer: Option<fs::File>, number: u64) -> Self {
         Self {
             reader,
             writer,
             number,
-            record,
+            told: [0; 2],
             asker: Asker::default(),
             other: Asker::default(),
         }
     }
 
+    fn enlist(&self, table: &Table) {
+        for (side, file) in [(READ, &self.reader), (WRITE, &self.writer)] {
+            if let Some(file) = file {
+                table.enlist(self.number, side, value(file));
+            }
+        }
+    }
+
+    /// 읽었거나([`READ`]) 썼다([`WRITE`]).
+    fn touch(&mut self, side: u32) {
+        let (now, told) = (coarse_now(), &mut self.told[side as usize - 1]);
+        if now != *told {
+            *told = now;
+            if let Some(table) = Table::hold() {
+                table.touch(self.number, side, now);
+            }
+        }
+    }
+
+    /// 다른 쪽이 모두 닫힌 뒤에 누가 그쪽을 다시 열었으면, 그이가 넣어 준 핸들로 갈아탄다. 갈아탔으면 `true`다.
+    fn switch(&mut self, side: u32) -> bool {
+        let file = if side == READ {
+            &mut self.reader
+        } else {
+            &mut self.writer
+        };
+        let Some(old) = file else {
+            return false;
+        };
+        let new = Table::hold()
+            .and_then(|table| table.switch(self.number, value(old)))
+            .and_then(process::adopt_handle);
+        let Some(new) = new else {
+            return false;
+        };
+        *old = fs::File::from(new);
+        true
+    }
+
+    /// 지금 쓸 수 있는 바이트 수. 읽는 쪽이 어떤지 알 길이 없으면 `None`이다.
+    fn room(&mut self) -> Option<u32> {
+        let writer = self.writer.as_ref()?.as_handle();
+        let Some((all, left)) = self.other.space(writer) else {
+            return Some(0);
+        };
+        if left >= ATOMIC.min(all) {
+            return Some(left);
+        }
+        // 찼거나, 읽는 쪽이 기다리며 자리를 미리 차지하고 있다. 읽는 쪽 하나를 빌려 정말로 남은 것을 본다.
+        let reader = Self::end(&Table::hold()?, self.number, READ)?;
+        match Asker::default().look(reader.as_handle()) {
+            Found::Data(count) => Some(all.saturating_sub(count)),
+            Found::Empty => Some(all),
+            _ => None,
+        }
+    }
+
+    fn look(&mut self) -> Option<Found> {
+        let found = self.asker.look(self.reader.as_ref()?.as_handle());
+        if found == Found::Closed && self.switch(READ) {
+            return Some(self.asker.look(self.reader.as_ref()?.as_handle()));
+        }
+        Some(found)
+    }
+
     /// 새 파이프의 읽는 쪽과 쓰는 쪽.
-    pub(super) fn pair() -> io::Result<(Self, Self)> {
-        let (reader, writer) = io::pipe()?;
-        let (reader, writer) = (OwnedHandle::from(reader), OwnedHandle::from(writer));
+    pub(super) fn pair(owner: u32) -> io::Result<(Self, Self)> {
+        let (reader, writer) = zacosh_win32::io::pipe_holding(CAPACITY)?;
         let number =
             zacosh_win32::io::pipe_number(reader.as_handle()).ok_or(io::ErrorKind::Other)?;
-        Ok((
-            Self::new(Some(reader.into()), None, number),
-            Self::new(None, Some(writer.into()), number),
-        ))
+        let reader = Self::unlisted(Some(reader.into()), None, number);
+        let writer = Self::unlisted(None, Some(writer.into()), number);
+        if let Some(table) = Table::hold() {
+            table.describe(number, Some(owner), true);
+            reader.enlist(&table);
+            writer.enlist(&table);
+        }
+        Ok((reader, writer))
     }
 
     /// 쉘에게서 물려받은 표준 입출력 `number`.
@@ -221,7 +159,7 @@ impl Pipe {
             (Some(own), None)
         };
         Some(Stream {
-            file: Box::new(Self::new(reader, own, id)),
+            file: Box::new(Self::new(reader, own, id, None)),
             path: String::new(),
             flags: u64::from(writer),
         })
@@ -242,29 +180,82 @@ impl Pipe {
                 .map(|handle| Some(fs::File::from(handle)))
                 .ok_or(Errno::EBADF),
         };
-        Ok(Self::new(own(*reader)?, own(*writer)?, *number))
+        Ok(Self::new(own(*reader)?, own(*writer)?, *number, None))
     }
 
-    /// 번호로 찾은 파이프를 연다. 그 끝을 쥔 이가 아무도 없으면 `ENXIO`다: Windows의 파이프는 한쪽이 모두 닫히면 그쪽을 다시 열
-    /// 수 없다.
+    /// 쥔 이가 있는 끝을 베낀다.
+    fn end(table: &Table, number: u64, side: u32) -> Option<fs::File> {
+        table.holders(number, side).into_iter().find_map(|holder| {
+            let copy = win::borrow_from(holder.process, holder.handle).ok()?;
+            // 그사이 닫히고 다른 것이 그 값을 쓰게 되었을 수 있다.
+            let access = win::access(copy.as_handle());
+            (if side == READ { access.0 } else { access.1 }).then(|| fs::File::from(copy))
+        })
+    }
+
+    /// 번호로 찾은 파이프를 연다. 쥔 이가 있는 끝은 그 핸들을 베낀다. Windows의 파이프는 한쪽이 모두 닫히면 그쪽을 다시 열 수
+    /// 없으므로, 아무도 쥐지 않은 끝을 열면 파이프를 새로 만들어 다른 쪽을 쥔 이들에게 새 핸들을 넣어 준다. 그들은 옛 파이프가
+    /// 끊긴 것을 볼 때 갈아탄다([`Pipe::switch`]).
     pub(super) fn find(number: u64, read: bool, write: bool) -> Result<Self, Errno> {
-        let record = Record::of(number).ok_or(Errno::ENXIO)?;
-        let end = |wanted: bool, side| {
-            wanted
-                .then(|| record.borrow(side).ok_or(Errno::ENXIO))
-                .transpose()
-        };
-        let (reader, writer) = (end(read, 1)?, end(write, 2)?);
-        Ok(Self::new(reader, writer, number))
+        let table = Table::hold().ok_or(Errno::ENXIO)?;
+        let end = |side: u32| Self::end(&table, number, side);
+        let (mut reader, mut writer) = (
+            if read { end(READ) } else { None },
+            if write { end(WRITE) } else { None },
+        );
+        if read && reader.is_none() || write && writer.is_none() {
+            let missing = if write && writer.is_none() {
+                WRITE
+            } else {
+                READ
+            };
+            let (new_reader, new_writer) =
+                zacosh_win32::io::pipe_holding(CAPACITY).map_err(|error| errno(error.into()))?;
+            let (ours, theirs) = if missing == WRITE {
+                (new_writer, new_reader)
+            } else {
+                (new_reader, new_writer)
+            };
+            let mut any = false;
+            for holder in table.holders(number, READ + WRITE - missing) {
+                let Ok(handle) = win::give_to(holder.process, theirs.as_handle()) else {
+                    continue;
+                };
+                any |= table.replace(holder, handle);
+            }
+            if !any {
+                // 양쪽 다 쥔 이가 없으면 없어진 파이프다.
+                return Err(Errno::ENXIO);
+            }
+            let (ours, theirs) = (Some(ours.into()), Some(theirs.into()));
+            if missing == WRITE {
+                writer = ours;
+                if read {
+                    reader = theirs;
+                }
+            } else {
+                reader = ours;
+                if write {
+                    writer = theirs;
+                }
+            }
+        }
+        let pipe = Self::unlisted(reader, writer, number);
+        table.describe(number, None, false);
+        pipe.enlist(&table);
+        Ok(pipe)
     }
 }
 
 impl Drop for Pipe {
     fn drop(&mut self) {
         // 핸들이 닫히기 전에 줄을 지운다. 그 값은 곧 다른 것이 쓸 수 있다.
-        if let Some(record) = &self.record {
-            for file in [&self.reader, &self.writer].into_iter().flatten() {
-                record.leave(file);
+        let Some(table) = Table::hold() else {
+            return;
+        };
+        for file in [&self.reader, &self.writer].into_iter().flatten() {
+            if let Some(unused) = table.leave(self.number, value(file)) {
+                drop(process::adopt_handle(unused));
             }
         }
     }
@@ -272,42 +263,66 @@ impl Drop for Pipe {
 
 impl File for Pipe {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Errno> {
-        let reader = self.reader.as_mut().ok_or(Errno::EBADF)?;
-        match reader.read(buffer) {
-            Ok(count) => {
-                if count > 0
-                    && let Some(record) = &mut self.record
-                {
-                    record.touch(0);
+        loop {
+            let reader = self.reader.as_mut().ok_or(Errno::EBADF)?;
+            // 쓰는 쪽이 모두 닫혔으면 0이거나 오류다.
+            let count = match reader.read(buffer) {
+                Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+                    return Err(errno(error));
                 }
-                Ok(count)
+                count => count.unwrap_or(0),
+            };
+            if count == 0 && !buffer.is_empty() && self.switch(READ) {
+                continue;
             }
-            // 쓰는 쪽이 모두 닫혔다: 끝이다.
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(0),
-            Err(error) => Err(errno(error)),
+            if count > 0 {
+                self.touch(READ);
+            }
+            return Ok(count);
         }
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
-        let writer = self.writer.as_mut().ok_or(Errno::EBADF)?;
-        match writer.write(bytes) {
-            Ok(count) => {
-                if count > 0
-                    && let Some(record) = &mut self.record
-                {
-                    record.touch(1);
+        loop {
+            let writer = self.writer.as_mut().ok_or(Errno::EBADF)?;
+            return match writer.write(bytes) {
+                Ok(count) => {
+                    if count > 0 {
+                        self.touch(WRITE);
+                    }
+                    Ok(count)
                 }
-                Ok(count)
-            }
-            // 읽는 쪽이 모두 닫혔다 (ERROR_NO_DATA, ERROR_BROKEN_PIPE).
-            Err(error)
-                if error.kind() == io::ErrorKind::BrokenPipe
-                    || matches!(error.raw_os_error(), Some(109 | 232)) =>
-            {
-                Err(Errno::EPIPE)
-            }
-            Err(error) => Err(errno(error)),
+                // 읽는 쪽이 모두 닫혔다 (ERROR_NO_DATA, ERROR_BROKEN_PIPE).
+                Err(error)
+                    if error.kind() == io::ErrorKind::BrokenPipe
+                        || matches!(error.raw_os_error(), Some(109 | 232)) =>
+                {
+                    if self.switch(WRITE) {
+                        continue;
+                    }
+                    Err(Errno::EPIPE)
+                }
+                Err(error) => Err(errno(error)),
+            };
         }
+    }
+
+    fn write_now(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
+        let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+        let fits = match self.room() {
+            None => length,
+            Some(room) if length <= room => length,
+            // 작은 것은 나누지 않고, 큰 것은 쪽 단위로 들어가는 만큼만 쓴다.
+            Some(room) if length > ATOMIC && room >= ATOMIC => room / ATOMIC * ATOMIC,
+            Some(_) => return Err(Errno::EAGAIN),
+        };
+        self.write(&bytes[..fits as usize])
+    }
+
+    fn capacity(&mut self) -> Option<u32> {
+        let end = self.writer.as_ref().or(self.reader.as_ref())?;
+        let known = Asker::default().space(end.as_handle());
+        Some(known.map_or(CAPACITY as u32, |(all, _)| all))
     }
 
     fn seek(&mut self, _offset: i64, _whence: Whence) -> Result<u64, Errno> {
@@ -323,11 +338,21 @@ impl File for Pipe {
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
-        let [accessed, modified] = self.record.as_ref().map_or([(0, 0); 2], Record::times);
+        let [accessed, modified] = Table::hold()
+            .map_or([0; 2], |table| table.times(self.number))
+            .map(|time| ((time / 1_000_000_000) as i64, (time % 1_000_000_000) as u32));
         Ok(Status {
             accessed,
             ..Status::plain(Kind::Pipe, 0o600, self.number, filesystem::PIPES).at(modified)
         })
+    }
+
+    fn marks(&self) -> Option<(u32, u32, u32)> {
+        Table::hold()?.marks(self.number)
+    }
+
+    fn set_marks(&mut self, user: u32, group: u32, mode: u32) -> bool {
+        Table::hold().is_some_and(|table| table.set_marks(self.number, (user, group, mode)))
     }
 
     fn again(&self, options: Open) -> Result<Box<dyn File + Send>, Errno> {
@@ -335,13 +360,24 @@ impl File for Pipe {
             .map(|pipe| Box::new(pipe) as Box<dyn File + Send>)
     }
 
+    fn unread(&mut self) -> Result<u32, Errno> {
+        let found = match &self.reader {
+            Some(_) => self.look(),
+            // 쓰는 쪽은 읽는 쪽 하나를 잠깐 빌려 묻는다.
+            None => Self::end(&Table::hold().ok_or(Errno::ENOTTY)?, self.number, READ)
+                .map(|reader| Asker::default().look(reader.as_handle())),
+        };
+        Ok(match found {
+            Some(Found::Data(count)) => count,
+            _ => 0,
+        })
+    }
+
     fn ready(&mut self) -> Ready {
         Ready {
-            read: self
-                .reader
-                .as_ref()
-                .is_some_and(|reader| self.asker.look(reader.as_handle()) == Found::Data),
-            write: self.writer.is_some(),
+            read: matches!(self.look(), Some(Found::Data(_))),
+            write: self.writer.is_some()
+                && (self.room().is_none_or(|room| room >= ATOMIC) || self.hang_up() != 0),
         }
     }
 
@@ -349,14 +385,13 @@ impl File for Pipe {
         /// `POLLERR`, `POLLHUP`.
         const FAILED: u16 = 0x8;
         const HUNG_UP: u16 = 0x10;
-        let closed = self
-            .reader
-            .as_ref()
-            .is_some_and(|reader| self.asker.look(reader.as_handle()) == Found::Closed);
-        let broken = self
-            .writer
-            .as_ref()
-            .is_some_and(|writer| self.other.is_broken(writer.as_handle()));
+        let closed = self.look() == Some(Found::Closed);
+        let broken = |pipe: &mut Self| {
+            pipe.writer
+                .as_ref()
+                .is_some_and(|writer| pipe.other.is_broken(writer.as_handle()))
+        };
+        let broken = broken(self) && !(self.switch(WRITE) && !broken(self));
         (u16::from(closed) * HUNG_UP) | (u16::from(broken) * FAILED)
     }
 
@@ -413,7 +448,7 @@ mod tests {
 
     #[test]
     fn either_end_opens_both_while_somebody_holds_them() {
-        let (reader, mut writer) = Pipe::pair().unwrap();
+        let (reader, mut writer) = Pipe::pair(1000).unwrap();
         let mut both = reader.again(open(true, true)).unwrap();
         writer.write(b"a").unwrap();
         both.write(b"b").unwrap();
@@ -421,13 +456,35 @@ mod tests {
         assert_eq!(both.read(&mut buffer), Ok(2));
         assert_eq!(&buffer[..2], b"ab");
         drop((both, reader));
-        assert_eq!(writer.again(open(true, false)).err(), Some(Errno::ENXIO));
         assert_eq!(writer.write(b"c"), Err(Errno::EPIPE));
+        // 아무도 쥐지 않은 끝도 다시 열린다.
+        let mut again = writer.again(open(true, false)).unwrap();
+        assert_eq!(writer.hang_up(), 0);
+        assert_eq!(writer.write(b"d"), Ok(1));
+        assert_eq!(again.read(&mut buffer), Ok(1));
+        let mut third = writer.again(open(true, false)).unwrap();
+        drop(writer);
+        assert_eq!(third.read(&mut buffer), Ok(0));
+        let mut writer = third.again(open(false, true)).unwrap();
+        assert_eq!(writer.write(b"e"), Ok(1));
+        assert_eq!(buffer[0], b'd');
+        assert!(again.ready().read);
+        assert_eq!((third.read(&mut buffer), buffer[0]), (Ok(1), b'e'));
+        drop(writer);
+        assert_eq!(again.read(&mut buffer), Ok(0));
+    }
+
+    #[test]
+    fn a_pipe_belongs_to_who_made_it() {
+        let (reader, mut writer) = Pipe::pair(12).unwrap();
+        assert_eq!(reader.marks(), Some((12, 12, 0o010_600)));
+        assert!(writer.set_marks(12, 13, 0o640));
+        assert_eq!(reader.marks(), Some((12, 13, 0o010_640)));
     }
 
     #[test]
     fn times_move_when_bytes_do() {
-        let (mut reader, mut writer) = Pipe::pair().unwrap();
+        let (mut reader, mut writer) = Pipe::pair(1000).unwrap();
         let made = reader.status().unwrap();
         assert_eq!(made.accessed, made.modified);
         std::thread::sleep(std::time::Duration::from_millis(40));

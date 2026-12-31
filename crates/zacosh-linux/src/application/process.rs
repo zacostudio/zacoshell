@@ -11,6 +11,7 @@ use zacosh_kernel::domain::account;
 
 use super::devices::Device;
 use super::handover::{Fork, Handover, PassedFile};
+use super::signals::Info;
 use zacosh_kernel::domain::exit_status;
 
 use super::kernel::{Descriptor, Kernel, Opened, Outcome, Stones};
@@ -97,7 +98,7 @@ impl Kernel {
 
     pub(crate) fn pipe(&mut self, address: u64, flags: u64) -> Outcome {
         const CLOSE_ON_EXEC: u64 = 0x8_0000;
-        let (reader, writer) = self.host.pipe()?;
+        let (reader, writer) = self.host.pipe(self.user)?;
         let mut numbers = [0u8; 8];
         for (index, (file, access)) in [(reader, 0), (writer, 1)].into_iter().enumerate() {
             let descriptor = Descriptor {
@@ -532,15 +533,23 @@ impl Kernel {
         self.terminal = handover.terminal;
         self.launched = false;
         if handover.known_as != 0 {
+            // 프로그램이 바뀌어도 프로세스의 번호는 그대로다. 첫 스레드의 번호도 같다.
             self.known_as = handover.known_as;
+            self.process = handover.known_as;
+            self.current_thread = self.process;
+            self.threads = std::collections::HashMap::from([(self.process, 0)]);
         }
+        self.death = handover.death;
+        self.spent = handover.spent;
+        self.inherited.clone_from(&handover.children);
         self.user = handover.user;
         self.mask = u64::from(handover.mask);
         self.directory.clone_from(&handover.directory);
+        self.root.clone_from(&handover.root);
         self.host.adopt_lock_owner(handover.keeper);
         self.locked = handover.locked.iter().copied().collect();
         self.blocked = handover.blocked;
-        self.signals.inherit(handover.pending);
+        self.signals.inherit(&handover.pending);
         // 무시하기로 한 신호는 새 프로그램에서도 무시한다. 처리기를 둔 것은 기본 동작으로 돌아간다.
         for (slot, action) in self.actions.iter_mut().zip(&handover.actions) {
             if action[..8] == 1u64.to_le_bytes() {
@@ -568,7 +577,7 @@ impl Kernel {
         if flags & SET_TLS != 0 {
             registers.fs_base = tls;
         }
-        let (mut reader, writer) = self.host.pipe()?;
+        let (mut reader, writer) = self.host.pipe(self.user)?;
         let ready = writer.pass()?;
         let Passed::Pipe {
             writer: handle,
@@ -596,6 +605,10 @@ impl Kernel {
             user: self.user,
             mask: self.mask as u32,
             directory: self.directory.clone(),
+            root: self.root.clone(),
+            children: Vec::new(),
+            death: 0,
+            spent: Default::default(),
             keeper: (0, 0),
             locked: Vec::new(),
             files,
@@ -603,7 +616,7 @@ impl Kernel {
             actions: self.actions.clone(),
             blocked: self.signals_of(thread.id()).mask,
             // 부모에게 와 있는 신호는 자식의 것이 아니다.
-            pending: 0,
+            pending: Vec::new(),
             fork: Some(Fork {
                 executable: self.executable.clone(),
                 heap: self.heap,
@@ -638,7 +651,7 @@ impl Kernel {
         let arguments: Vec<String> = std::iter::once("--linux-fork".to_string())
             .chain(
                 [
-                    u64::from(self.process),
+                    u64::from(self.id),
                     bytes.as_ptr() as u64,
                     bytes.len() as u64,
                     self.layout.low.start,
@@ -699,8 +712,9 @@ impl Kernel {
             return Err(Errno::EINVAL);
         };
         let mut kernel = Self::new(memory, host, layout, handover.directory.clone(), process);
+        kernel.root.clone_from(&handover.root);
         kernel.adopt_files(&handover);
-        kernel.parent = parent;
+        kernel.parent = handover.parent;
         kernel.group = handover.group;
         kernel.session = handover.session;
         kernel.terminal = handover.terminal;
@@ -798,8 +812,10 @@ impl Kernel {
         path.split(':')
             .filter(|folder| folder.starts_with('/'))
             .find_map(|folder| {
-                let candidate = format!("{}/{name}", folder.trim_end_matches('/'));
-                let head = self.host.peek(&candidate, 4).ok()?;
+                let inner = format!("{}/{name}", folder.trim_end_matches('/'));
+                let candidate = format!("{}{inner}", self.root);
+                let real = self.resolve(super::files::HERE, &inner).ok()?;
+                let head = self.host.peek(&real, 4).ok()?;
                 (head.starts_with(b"\x7fELF") || head.starts_with(b"#!")).then_some(candidate)
             })
     }
@@ -822,7 +838,7 @@ impl Kernel {
         let named = zacosh_kernel::domain::links::normalize(&format!(
             "{}/{path}",
             if path.starts_with('/') {
-                ""
+                &self.root
             } else {
                 &self.directory
             }
@@ -863,6 +879,10 @@ impl Kernel {
                 break;
             }
             if head.starts_with(b"MZ") {
+                // Windows 프로그램은 바뀐 최상위를 모른다. 거기 가두지 못하므로 실행하지 않는다.
+                if !self.root.is_empty() {
+                    return Err(Errno::ENOEXEC);
+                }
                 break;
             }
             if !head.starts_with(b"#!") || depth == 4 {
@@ -892,7 +912,7 @@ impl Kernel {
             {
                 let mut replaced = vec![name.to_string()];
                 replaced.extend(words.map(str::to_string));
-                replaced.push(program.clone());
+                replaced.push(self.shown(program.clone()));
                 replaced.extend(arguments.drain(..).skip(1));
                 arguments = replaced;
                 program = found;
@@ -902,7 +922,7 @@ impl Kernel {
             if !argument.is_empty() {
                 replaced.push(argument.to_string());
             }
-            replaced.push(program.clone());
+            replaced.push(self.shown(program.clone()));
             replaced.extend(arguments.drain(..).skip(1));
             arguments = replaced;
             program = self.runnable(interpreter)?;
@@ -935,6 +955,16 @@ impl Kernel {
         if keeper.1 != 0 {
             passed.push(Passed::Keeper { handle: keeper.1 });
         }
+        let children = if linux {
+            self.children.pass()
+        } else {
+            Vec::new()
+        };
+        passed.extend(
+            children
+                .iter()
+                .map(|(_, handle)| Passed::Keeper { handle: *handle }),
+        );
         let standard = |number: u32| {
             files
                 .iter()
@@ -951,20 +981,24 @@ impl Kernel {
             user: self.user,
             mask: self.mask as u32,
             directory: self.directory.clone(),
+            root: self.root.clone(),
+            children,
+            death: self.death,
+            spent: [self.used(), self.spent[1]],
             keeper,
             locked: self.locked.iter().copied().collect(),
             files: files.clone(),
             opened,
             actions: self.actions.clone(),
             blocked,
-            pending: waiting,
+            pending: waiting.clone(),
             fork: None,
         }
         .encode();
         let spawned = if linux {
             environment.push((
                 STATE_VARIABLE.to_string(),
-                format!("{}:{}:{}", self.process, bytes.as_ptr() as u64, bytes.len()),
+                format!("{}:{}:{}", self.id, bytes.as_ptr() as u64, bytes.len()),
             ));
             let mut line = vec![
                 "--linux-exec-as".to_string(),
@@ -1004,11 +1038,13 @@ impl Kernel {
         let id = spawned?;
         // 여기서부터 이 프로세스는 새 프로그램의 대리인이다: 쥐고 있던 것을 놓고, 끝나기를 기다렸다가 같은 상태로 끝난다.
         // 그동안 받는 신호는 새 프로그램에게 넘긴다.
-        self.become_proxy(id);
+        self.become_proxy(id, linux);
         if !linux {
             // Windows 프로그램은 와 있던 신호를 물려받지 못한다. 대신 넘긴다.
-            for signal in (1..=64).filter(|signal| waiting & !blocked & 1 << (signal - 1) != 0) {
-                self.pump.forward(id, signal);
+            for (signal, info) in &waiting {
+                if blocked & 1 << (signal - 1) == 0 {
+                    self.pump.forward(id, *signal, Some(*info));
+                }
             }
         }
         self.files.clear();
@@ -1038,111 +1074,32 @@ impl Kernel {
 
     // ---- 자식 기다리기와 신호 보내기 ----
 
-    /// `wait4`: 끝난 자식을 거둔다.
-    pub(crate) fn wait_child(&mut self, id: u64, status: u64, options: u64) -> Outcome {
-        const NO_HANG: u64 = 1;
-        /// `WUNTRACED`: 멈춘 자식도 알린다.
-        const STOPPED: u64 = 2;
-        let which = u32::try_from(id as i32).ok().filter(|id| *id != 0);
-        let children = Arc::clone(&self.children);
-        // 멈춘 자식: 다시 돌기 전까지 한 번만 알린다.
-        let courier = Arc::clone(&self.courier);
-        self.stops.retain(|child| courier.stopped(*child).is_some());
-        let told = self.stops.clone();
-        let stopped = {
-            let children = Arc::clone(&children);
-            move || {
-                if options & STOPPED == 0 {
-                    return None;
-                }
-                let candidates = match which {
-                    Some(child) => vec![child],
-                    None => children.all(),
-                };
-                candidates
-                    .into_iter()
-                    .filter(|child| !told.contains(child))
-                    .find_map(|child| courier.stopped(child).map(|signal| (child, signal)))
-            }
-        };
-        let report = move |kernel: &mut Kernel, (child, signal): (u32, u32)| {
-            kernel.stops.push(child);
-            if status != 0 {
-                let word: u32 = (signal << 8) | 0x7f;
-                kernel.write_bytes(status, &word.to_le_bytes())?;
-            }
-            Ok(u64::from(child))
-        };
-        if let Some(found) = stopped() {
-            return report(self, found);
-        }
-        let finish = move |kernel: &mut Kernel, reaped: Result<Option<(u32, i32)>, Errno>| {
-            let Some((id, code)) = reaped? else {
-                return Ok(0);
-            };
-            kernel.courier.bury(id);
-            // 신호로 죽은 자식은 그 신호로 죽었다고 알리고, 나머지는 종료 코드를 알린다.
-            let signal = kernel
-                .killed
-                .remove(&id)
-                .map(|signal| signal as u32)
-                .or_else(|| exit_status::signal_of(code as u32));
-            let word: u32 = match signal {
-                Some(signal) => signal & 0x7f,
-                None => (code as u32 & 0xff) << 8,
-            };
-            // 끝난 자식이 디렉터리나 권한을 바꿨을 수 있다.
-            kernel.forget_directories();
-            zacosh_kernel::domain::permission::forget();
-            if status != 0 {
-                kernel.write_bytes(status, &word.to_le_bytes())?;
-            }
-            Ok(u64::from(id))
-        };
-        let reaped = children.reap(which, false);
-        if options & NO_HANG != 0 || !matches!(reaped, Ok(None)) {
-            return finish(self, reaped);
-        }
-        let wake = Arc::clone(&self.current);
-        self.block(Box::new(move || {
-            // 자식이 끝나기를 기다리되, 신호가 왔는지 가끔 본다.
-            let mut round = 0u32;
-            let reaped = loop {
-                match children.reap(which, false) {
-                    Ok(None) if wake.kicked() => break Err(Errno::ERESTARTSYS),
-                    Ok(None) => {
-                        // 멈춘 자식은 가끔만 본다 (자식마다 파일을 하나씩 열어 본다). 멈춘 자식은 SIGCHLD로도
-                        // 알리므로, 그것을 받는 쉘은 여기까지 기다리지 않는다.
-                        round += 1;
-                        if round % 5 == 0
-                            && let Some(found) = stopped()
-                        {
-                            return Box::new(move |kernel: &mut Kernel| report(kernel, found));
-                        }
-                        children.pause(which, Duration::from_millis(10));
-                    }
-                    reaped => break reaped,
-                }
-            };
-            Box::new(move |kernel: &mut Kernel| finish(kernel, reaped))
-        }))
-    }
-
     /// `kill`: 프로세스에게 신호를 보낸다. 0 이하의 번호는 프로세스 그룹인데, 그룹을 따로 두지 않으므로
     /// 자기 자신과 자식들에게 보낸다.
     pub(crate) fn kill_process(&mut self, target: u64, signal: u64) -> Outcome {
+        self.kill_process_with(target as i32, signal, self.own_info())
+    }
+
+    pub(crate) fn kill_process_with(&mut self, target: i32, signal: u64, info: Info) -> Outcome {
         if signal > 64 {
             return Err(Errno::EINVAL);
         }
-        let (target, signal) = (target as i32, signal as u32);
+        let signal = signal as u32;
         if target == self.process as i32 {
-            return self.kill(u64::from(signal));
+            self.raise(signal, info, None);
+            return Ok(0);
         }
         if target == -1 {
-            for child in self.children.all() {
-                let _ = self.send(child, signal);
+            // 보낼 수 있는 모두에게. 부른 프로세스 자신은 뺀다.
+            let mut found = false;
+            for other in self.courier.members() {
+                if other.known_as != self.process
+                    && (self.user == account::ROOT || other.user == self.user)
+                {
+                    found |= self.send(other.known_as, signal, &info).is_ok();
+                }
             }
-            return self.kill(u64::from(signal));
+            return if found { Ok(0) } else { Err(Errno::ESRCH) };
         }
         if target <= 0 {
             let group = if target == 0 {
@@ -1150,26 +1107,32 @@ impl Kernel {
             } else {
                 target.unsigned_abs()
             };
-            return self.kill_group(group, signal);
+            return self.kill_group(group, signal, info);
         }
-        self.send(target as u32, signal)
+        // 남의 프로세스에게는 보내지 못한다. 같은 세션이면 다시 돌리는 신호는 보낼 수 있다.
+        if self.user != account::ROOT
+            && let Some(other) = self.courier.member(target as u32)
+            && other.user != self.user
+            && !(signal == 18 && other.session == self.member().session)
+        {
+            return Err(Errno::EPERM);
+        }
+        self.send(target as u32, signal, &info)
     }
 
     /// 프로세스 그룹에 신호를 보낸다: 명부에서 그 그룹에 든 모두에게.
-    pub(crate) fn kill_group(&mut self, group: u32, signal: u32) -> Outcome {
+    pub(crate) fn kill_group(&mut self, group: u32, signal: u32, info: Info) -> Outcome {
         const SIGCONT: u32 = 18;
         if signal == SIGCONT {
-            // 다시 멈추면 `wait4`가 또 알려야 한다.
             let courier = Arc::clone(&self.courier);
-            self.stops.retain(|child| {
-                courier
-                    .member(*child)
-                    .is_some_and(|member| member.group != group)
-            });
+            self.resume_children(|child| courier.group_of(child) == Some(group));
         }
-        let found = self.courier.signal_group(group, signal, self.process);
+        let found = self
+            .courier
+            .signal_group(group, signal, &info, self.process);
         if self.member().group == group {
-            return self.kill(u64::from(signal));
+            self.raise(signal, info, None);
+            return Ok(0);
         }
         if found || self.courier.session_of(group).is_some() {
             Ok(0)
@@ -1180,22 +1143,21 @@ impl Kernel {
 
     /// 다른 프로세스에게 신호를 보낸다. Linux 프로그램이면 그 프로그램이 받고, Windows 프로그램인 자식이면
     /// 죽이는 신호일 때 끝낸다(그 신호로 죽은 것으로 적어 둔다).
-    fn send(&mut self, id: u32, signal: u32) -> Outcome {
+    fn send(&mut self, id: u32, signal: u32, info: &Info) -> Outcome {
         const SIGKILL: u32 = 9;
         const SIGCONT: u32 = 18;
         if signal == SIGCONT {
-            // 다시 멈추면 `wait4`가 또 알려야 한다.
-            self.stops.retain(|child| *child != id);
+            self.resume_children(|child| child == id);
         }
         // Linux 프로그램이면 멈춰 있어도 받는다.
-        if self.courier.deliver(id, signal) {
+        if self.courier.deliver(id, signal, info) {
             return Ok(0);
         }
         // 멈춘 프로세스는 편지를 읽지 못한다. 다시 돌리는 신호와 죽이는 신호는 먼저 깨운다.
         if signal == SIGCONT || (signal == SIGKILL && self.courier.stopped(id).is_some()) {
             self.courier.resume(id);
         }
-        if self.courier.signal(id, signal) {
+        if self.courier.send(id, signal, info) {
             return Ok(0);
         }
         if !self.children.has(id) {
@@ -1206,7 +1168,12 @@ impl Kernel {
             self.courier.stop(id, id, signal);
             self.raise(
                 super::signals::SIGCHLD,
-                super::signals::Info::sent_by(id),
+                Info {
+                    code: 5,
+                    first: id,
+                    second: self.user,
+                    third: u64::from(signal),
+                },
                 None,
             );
             return Ok(0);

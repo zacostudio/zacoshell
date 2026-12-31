@@ -4,7 +4,9 @@
 //! 그래야 다른 스레드가 동시에 만드는 자식에게 파이프 핸들이 새어 나가지 않는다.
 
 use std::ffi::OsStr;
-use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{
+    AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle,
+};
 use std::path::Path;
 use std::ptr;
 
@@ -102,6 +104,56 @@ impl Child {
 }
 
 impl Child {
+    /// 다른 프로세스가 건넨 자식. `handle`은 그 프로세스가 [`Child::give`]나 [`Child::pass`]로 알려 준 값이고, 한 번만 넘겨야
+    /// 한다. 0이면 번호로 연다: 이미 끝난 프로세스면 열 수 없다.
+    pub fn adopt(id: u32, handle: u64) -> Option<Self> {
+        let process = match handle {
+            0 => open(
+                id,
+                SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+            )
+            .ok()?,
+            handle => adopt_handle(handle)?,
+        };
+        Some(Self {
+            process,
+            id,
+            counted: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// 물려줄 수 있는 사본의 값.
+    pub fn pass(&self) -> Result<u64, Win32Error> {
+        inheritable(self.process.as_handle()).map(|copy| copy.into_raw_handle() as usize as u64)
+    }
+
+    /// 프로세스 `heir`에 이 자식의 핸들을 넣어 준다. 그 프로세스 안에서의 값을 돌려준다.
+    pub fn give(&self, heir: u32) -> Result<u64, Win32Error> {
+        let heir = open(heir, PROCESS_DUP_HANDLE)?;
+        let mut copy: HANDLE = ptr::null_mut();
+        // SAFETY: 두 프로세스 핸들과 베낄 핸들은 이 호출 동안 살아 있고, `copy`는 쓸 수 있는 자리다.
+        let ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                self.process.as_raw_handle(),
+                heir.as_raw_handle(),
+                &mut copy,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == 0 {
+            return Err(Win32Error::last());
+        }
+        Ok(copy as usize as u64)
+    }
+
+    /// 자식이 쓴 CPU 시간.
+    pub fn times(&self) -> Option<CpuTimes> {
+        times_of(self.process.as_raw_handle())
+    }
+
     /// 자식이 끝나기를 `timeout`까지 기다린다. 그때까지 끝나지 않았으면 `None`이다.
     pub fn wait_for(&self, timeout: std::time::Duration) -> Result<Option<u32>, Win32Error> {
         let handle = self.process.as_raw_handle();
@@ -177,8 +229,31 @@ pub fn terminate(process_id: u32, exit_code: u32) -> Result<(), Win32Error> {
 
 /// 이 프로세스를 만든 프로세스의 ID. 알 수 없으면 `None`이다.
 pub fn parent_id() -> Option<u32> {
-    // SAFETY: GetCurrentProcessId는 인자가 없고 실패하지 않는다.
-    parent_of(unsafe { GetCurrentProcessId() })
+    // `ProcessBasicInformation`: 마지막 칸이 만든 프로세스의 ID다. 프로세스를 모두 훑는 것보다 훨씬 빠르다.
+    let mut basic = [0usize; 6];
+    // SAFETY: 의사 핸들은 언제나 유효하고, `basic`은 PROCESS_BASIC_INFORMATION(포인터 여섯)만 한 지역 변수다.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            GetCurrentProcess(),
+            0,
+            basic.as_mut_ptr().cast(),
+            size_of_val(&basic) as u32,
+            ptr::null_mut(),
+        )
+    };
+    (status >= 0).then_some(basic[5] as u32)
+}
+
+// SAFETY: ntdll이 내보내는 함수의 선언이다. 인자의 뜻은 Windows의 문서와 같다.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process: HANDLE,
+        class: u32,
+        information: *mut core::ffi::c_void,
+        length: u32,
+        written: *mut u32,
+    ) -> i32;
 }
 
 /// 그 프로세스를 만든 프로세스의 ID. 알 수 없으면 `None`이다.
@@ -282,6 +357,35 @@ pub fn own_cpu_times() -> CpuTimes {
     times_of(unsafe { GetCurrentProcess() }).unwrap_or_default()
 }
 
+/// 부른 스레드가 지금까지 쓴 CPU 시간.
+pub fn thread_cpu_times() -> CpuTimes {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: 의사 핸들은 언제나 유효하고, 네 포인터는 이 호출 동안 살아 있는 쓰기 가능한 FILETIME이다.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return CpuTimes::default();
+    }
+    let whole =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    CpuTimes {
+        user: whole(user),
+        kernel: whole(kernel),
+    }
+}
+
 /// 기다려서 끝난 것을 확인한 자식들이 쓴 CPU 시간의 합.
 pub fn children_cpu_times() -> CpuTimes {
     CpuTimes {
@@ -383,6 +487,8 @@ pub fn take_handle(owner: u32, value: u64) -> Result<u64, Win32Error> {
     Ok(duplicate as usize as u64)
 }
 
+/// 프로세스가 끝나기를 기다릴 권한.
+const SYNCHRONIZE: u32 = 0x0010_0000;
 /// 그 프로세스의 핸들을 베낄 권한.
 const PROCESS_DUP_HANDLE: u32 = 0x0040;
 

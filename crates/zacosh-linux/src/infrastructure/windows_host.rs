@@ -27,6 +27,7 @@ use crate::domain::port::{
     Outside, Passed, Program, Ready, Socket, Spawn, Status, Stream, Terminal, Waiter, Whence,
     device_number, filesystem,
 };
+use crate::domain::signals::Info;
 
 #[derive(Default)]
 pub struct WindowsHost {
@@ -146,6 +147,46 @@ impl Children for WindowsChildren {
                 }
             });
     }
+
+    fn ended(&self, among: &[u32]) -> Option<(u32, i32)> {
+        self.list()
+            .iter()
+            .filter(|child| among.contains(&child.id()))
+            .find_map(|child| Some((child.id(), child.try_wait().ok()?? as i32)))
+    }
+
+    fn usage(&self, id: u32) -> (u64, u64) {
+        self.list()
+            .iter()
+            .find(|child| child.id() == id)
+            .and_then(|child| child.times())
+            .map_or((0, 0), |times| (times.user, times.kernel))
+    }
+
+    fn bequeath(&self, heir: u32) -> Vec<(u32, u64)> {
+        self.list()
+            .iter()
+            .filter_map(|child| Some((child.id(), child.give(heir).ok()?)))
+            .collect()
+    }
+
+    fn pass(&self) -> Vec<(u32, u64)> {
+        self.list()
+            .iter()
+            .filter_map(|child| Some((child.id(), child.pass().ok()?)))
+            .collect()
+    }
+
+    fn adopt(&self, id: u32, handle: u64) -> bool {
+        let Some(child) = Child::adopt(id, handle) else {
+            return false;
+        };
+        let mut list = self.list();
+        if list.iter().all(|other| other.id() != id) {
+            list.push(Arc::new(child));
+        }
+        true
+    }
 }
 
 /// 신호를 다른 프로세스의 우편함에 넣는다.
@@ -158,6 +199,20 @@ impl Courier for Mailman {
         // Linux 프로그램이면 그 우편함으로, 쉘(zacosh)이면 쉘의 우편함으로 간다.
         post(exit_status::signal_box(target))
             || (exit_status::shell_takes(signal) && post(exit_status::shell_box(target)))
+    }
+
+    fn send(&self, target: u32, signal: u32, info: &Info) -> bool {
+        let mut letter = exit_status::signal_letter(signal, std::process::id()).to_vec();
+        letter.extend(info.encode());
+        zacosh_win32::mailbox::post_to(target, &exit_status::signal_box(target), &letter).is_ok()
+            || (exit_status::shell_takes(signal)
+                && zacosh_win32::mailbox::post_to(
+                    target,
+                    &exit_status::shell_box(target),
+                    // 쉘은 딸린 정보를 모른다.
+                    &letter[..8],
+                )
+                .is_ok())
     }
 
     fn join(&self, member: Member) -> Member {
@@ -176,8 +231,54 @@ impl Courier for Mailman {
         roster::session_of(group)
     }
 
-    fn depart(&self, process: u32) {
-        roster::depart(process);
+    fn depart(&self, process: u32, usage: (u64, u64)) {
+        roster::depart(process, usage);
+    }
+
+    fn group_of(&self, known_as: u32) -> Option<u32> {
+        roster::group_of(known_as)
+    }
+
+    fn usage_of(&self, known_as: u32) -> Option<(u64, u64)> {
+        roster::usage_of(known_as)
+    }
+
+    fn parent_of(&self, process: u32) -> Option<u32> {
+        roster::parent_of(process)
+    }
+
+    fn reaps(&self, process: u32, wanted: Option<bool>) -> bool {
+        roster::reaps(process, wanted)
+    }
+
+    fn heir_of(&self, process: u32) -> Option<u32> {
+        roster::heir_of(process)
+    }
+
+    fn leave_handles(&self, handles: &[(u32, u64)]) {
+        roster::leave_handles(handles);
+    }
+
+    fn take_orphans(&self, process: u32) -> Vec<(u32, u64)> {
+        roster::take_orphans(process)
+    }
+
+    fn watch(&self, process: u32, gone: Box<dyn FnOnce() + Send>) {
+        let Some(watched) = Child::adopt(process, 0) else {
+            return;
+        };
+        // 기다리기만 하는 스레드다. 스택은 작게 잡는다.
+        let _ = std::thread::Builder::new()
+            .stack_size(64 << 10)
+            .spawn(move || {
+                if process::wait_any(&[&watched], None).is_some() {
+                    gone();
+                }
+            });
+    }
+
+    fn members(&self) -> Vec<Member> {
+        roster::members()
     }
 
     fn bury(&self, known_as: u32) {
@@ -200,16 +301,20 @@ impl Courier for Mailman {
         super::inquiry::shed_question(asker, question)
     }
 
-    fn deliver(&self, process: u32, signal: u32) -> bool {
-        roster::signal(process, signal)
+    fn deliver(&self, process: u32, signal: u32, info: &Info) -> bool {
+        roster::signal(process, signal, info)
     }
 
-    fn take_pending(&self, process: u32) -> u64 {
+    fn leave(&self, process: u32, signal: u32, info: &Info) {
+        roster::leave(process, signal, info);
+    }
+
+    fn take_pending(&self, process: u32) -> Vec<(u32, Option<Info>)> {
         roster::take_pending(process)
     }
 
-    fn signal_group(&self, group: u32, signal: u32, except: u32) -> bool {
-        roster::signal_group(group, signal, except)
+    fn signal_group(&self, group: u32, signal: u32, info: &Info, except: u32) -> bool {
+        roster::signal_group(group, signal, info, except)
     }
 
     fn forget_terminal(&self, session: u32, terminal: u32) {
@@ -220,17 +325,28 @@ impl Courier for Mailman {
         roster::may_stop(process)
     }
 
-    fn stop_self(&self, known_as: u32, signal: u32, parent: u32) {
+    fn stop_self(&self, known_as: u32, signal: u32, parent: u32, files: &[(u32, String)]) {
         const SIGCHLD: u32 = 17;
+        // 다시 돌 때까지 쥐고 있는다.
+        let _shown = super::inquiry::leave(process::own_id(), files);
         zacosh_win32::jobstate::mark_stopped(known_as, signal as u8);
-        let _ = self.signal(parent, SIGCHLD);
+        let me = roster::member(process::own_id()).unwrap_or_default();
+        let info = Info {
+            code: 5,
+            first: known_as,
+            second: me.user,
+            third: u64::from(signal),
+        };
+        let _ = roster::signal(parent, SIGCHLD, &info) || self.signal(parent, SIGCHLD);
         // 함께 보는 메모리를 쥔 프로세스를 멈추면 다른 프로세스가 모두 기다리게 된다. 명부와 제 터미널을 먼저 쥐고 멈춘다.
         let terminal = roster::member(process::own_id())
             .filter(Member::has_pseudo)
             .and_then(|member| tty::Shared::existing(member.terminal));
-        roster::quietly(|| match &terminal {
-            Some(terminal) => terminal.quietly(zacosh_win32::jobstate::stop_below),
-            None => zacosh_win32::jobstate::stop_below(),
+        roster::quietly(|| {
+            super::pipe_table::quietly(|| match &terminal {
+                Some(terminal) => terminal.quietly(zacosh_win32::jobstate::stop_below),
+                None => zacosh_win32::jobstate::stop_below(),
+            });
         });
         zacosh_win32::jobstate::halt(known_as);
     }
@@ -245,6 +361,10 @@ impl Courier for Mailman {
     }
 
     fn stopped(&self, process: u32) -> Option<u32> {
+        zacosh_win32::jobstate::stopped(process).map(u32::from)
+    }
+
+    fn stopped_child(&self, process: u32) -> Option<u32> {
         zacosh_win32::jobstate::watched(process).map(u32::from)
     }
 
@@ -2541,6 +2661,20 @@ impl Host for WindowsHost {
         Some(Arc::new(SharedSignal(signal)))
     }
 
+    fn parent(&self) -> Option<u32> {
+        process::parent_id()
+    }
+
+    fn usage(&self) -> (u64, u64) {
+        let times = process::own_cpu_times();
+        (times.user, times.kernel)
+    }
+
+    fn thread_usage(&self) -> (u64, u64) {
+        let times = process::thread_cpu_times();
+        (times.user, times.kernel)
+    }
+
     fn monotonic(&self) -> (i64, u32) {
         static START: OnceLock<Instant> = OnceLock::new();
         // 0에서 시작하면 "아직 정해지지 않음"으로 읽는 프로그램이 있어 조금 더해 둔다.
@@ -2578,8 +2712,8 @@ impl Host for WindowsHost {
         std::process::exit(status)
     }
 
-    fn pipe(&mut self) -> Result<Ends, Errno> {
-        let (reader, writer) = Pipe::pair().map_err(errno)?;
+    fn pipe(&mut self, owner: u32) -> Result<Ends, Errno> {
+        let (reader, writer) = Pipe::pair(owner).map_err(errno)?;
         Ok((Box::new(reader), Box::new(writer)))
     }
 
@@ -2962,12 +3096,15 @@ impl Host for WindowsHost {
                         continue;
                     };
                     failures = 0;
-                    if let Some((signal, sender)) = letter.split_at_checked(4)
-                        && let (Ok(signal), Ok(sender)) = (signal.try_into(), sender.try_into())
-                    {
+                    let word = |at: usize| {
+                        let word = letter.get(at..at + 4)?.try_into().ok()?;
+                        Some(u32::from_le_bytes(word))
+                    };
+                    if let (Some(signal), Some(sender)) = (word(0), word(4)) {
                         inbox(Outside::Signal {
-                            signal: u32::from_le_bytes(signal),
-                            sender: u32::from_le_bytes(sender),
+                            signal,
+                            sender,
+                            info: Info::decode(&letter[8..]),
                         });
                     }
                 }

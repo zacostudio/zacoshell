@@ -13,10 +13,12 @@ mod memory;
 mod mounts;
 mod process;
 mod procfs;
+mod root;
 mod signalfd;
 mod signals;
 mod sockets;
 mod terminals;
+mod waiting;
 
 pub use kernel::{Kernel, LoadError, Shared, Start};
 pub use process::STATE_VARIABLE;

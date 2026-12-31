@@ -7,5 +7,6 @@ pub mod locks;
 pub mod netlink;
 pub mod port;
 pub mod seals;
+pub mod signals;
 pub mod terminal;
 pub mod x86;

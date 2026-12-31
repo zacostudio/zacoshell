@@ -32,7 +32,7 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         self.shared_count += 1;
-        let place = format!("/dev/shm/.memfd-{}-{}", self.process, self.shared_count);
+        let place = format!("/dev/shm/.memfd-{}-{}", self.id, self.shared_count);
         let options = Open {
             read: true,
             write: true,

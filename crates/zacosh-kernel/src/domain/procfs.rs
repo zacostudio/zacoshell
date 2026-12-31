@@ -27,6 +27,19 @@ pub struct Running {
     pub kernel_time: u64,
     pub resident: u64,
     pub size: u64,
+    /// 작업 제어. Linux 프로그램이 아니면 `None`이다.
+    pub place: Option<Place>,
+}
+
+/// 프로세스가 든 그룹과 세션.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Place {
+    pub group: u32,
+    pub session: u32,
+    /// 제어 터미널의 장치 번호. 없으면 0이다.
+    pub terminal: u64,
+    /// 신호로 멈춰 있다.
+    pub stopped: bool,
 }
 
 /// 네트워크 장치로 오간 양.
@@ -415,10 +428,16 @@ pub fn process_stat(process: &Running, running: bool) -> String {
     let mut set = |number: usize, value: String| fields[number - 1] = value;
     set(1, process.id.to_string());
     set(2, format!("({})", short_name(process)));
-    set(3, if running { "R" } else { "S" }.to_string());
+    set(3, state(process, running).0.to_string());
     set(4, process.parent.to_string());
-    set(5, process.id.to_string());
-    set(6, process.id.to_string());
+    let place = process.place.unwrap_or(Place {
+        group: process.id,
+        session: process.id,
+        ..Place::default()
+    });
+    set(5, place.group.to_string());
+    set(6, place.session.to_string());
+    set(7, place.terminal.to_string());
     set(8, "-1".to_string());
     set(14, process.user_time.to_string());
     set(15, process.kernel_time.to_string());
@@ -432,6 +451,17 @@ pub fn process_stat(process: &Running, running: bool) -> String {
     fields.join(" ") + "\n"
 }
 
+/// 프로세스의 상태: `stat`의 글자와 `status`의 글.
+fn state(process: &Running, running: bool) -> (char, &'static str) {
+    if process.place.is_some_and(|place| place.stopped) {
+        ('T', "T (stopped)")
+    } else if running {
+        ('R', "R (running)")
+    } else {
+        ('S', "S (sleeping)")
+    }
+}
+
 /// `/proc/<번호>/status`.
 pub fn process_status(process: &Running, running: bool) -> String {
     let user = process.user;
@@ -441,11 +471,7 @@ pub fn process_status(process: &Running, running: bool) -> String {
          FDSize:\t64\nGroups:\t{user}\nVmPeak:\t{size:>8} kB\nVmSize:\t{size:>8} kB\n\
          VmHWM:\t{resident:>8} kB\nVmRSS:\t{resident:>8} kB\nThreads:\t{}\n",
         short_name(process),
-        if running {
-            "R (running)"
-        } else {
-            "S (sleeping)"
-        },
+        state(process, running).1,
         process.parent,
         process.threads.max(1),
         id = process.id,
@@ -933,6 +959,7 @@ mod tests {
                 kernel_time: 34,
                 resident: 8 << 20,
                 size: 64 << 20,
+                place: None,
             }],
         }
     }

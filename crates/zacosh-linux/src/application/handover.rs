@@ -3,6 +3,7 @@
 //! 부모가 이것을 바이트로 적어 자기 메모리에 두면, 자식이 부모의 메모리에서 읽어 간다.
 
 use crate::domain::port::{Access, Passed, Registers, Sharing};
+use crate::domain::signals::Info;
 
 pub(crate) struct PassedFile {
     pub(crate) passed: Passed,
@@ -56,9 +57,17 @@ pub(crate) struct Handover {
     pub(crate) actions: Vec<[u8; 32]>,
     pub(crate) blocked: u64,
     /// 와 있지만 아직 받지 않은 신호들. `execve`를 해도 남는다.
-    pub(crate) pending: u64,
+    pub(crate) pending: Vec<(u32, Info)>,
     /// 현재 디렉터리. Windows의 현재 폴더로 넘기지 않는다: 그러면 다른 프로세스가 그것을 지우지 못한다.
     pub(crate) directory: String,
+    /// `execve`에서만: 물려받을 자식들 (번호와 핸들).
+    pub(crate) children: Vec<(u32, u64)>,
+    /// `execve`에서만: 부모가 끝나면 받을 신호.
+    pub(crate) death: u32,
+    /// `execve`에서만: 지금까지 이 프로세스가 쓴 CPU 시간과, 거둔 자식들이 쓴 것 (사용자, 커널).
+    pub(crate) spent: [(u64, u64); 2],
+    /// 최상위 디렉터리 (`chroot`).
+    pub(crate) root: String,
     /// 이 프로세스가 쥔 잠금의 번호와 핸들, 그리고 잠근 파일들 (`execve`).
     pub(crate) keeper: (u64, u64),
     pub(crate) locked: Vec<(u64, u64)>,
@@ -324,8 +333,24 @@ impl Handover {
             out.0.extend_from_slice(action);
         }
         out.number(self.blocked);
-        out.number(self.pending);
+        out.number(self.pending.len() as u64);
+        for (signal, info) in &self.pending {
+            out.number(u64::from(*signal) | u64::from(info.code as u32) << 32);
+            out.number(u64::from(info.first) | u64::from(info.second) << 32);
+            out.number(info.third);
+        }
         out.text(&self.directory);
+        out.text(&self.root);
+        out.number(self.children.len() as u64);
+        for (id, handle) in &self.children {
+            out.number(u64::from(*id));
+            out.number(*handle);
+        }
+        out.number(u64::from(self.death));
+        for (user, kernel) in self.spent {
+            out.number(user);
+            out.number(kernel);
+        }
         out.number(self.keeper.0);
         out.number(self.keeper.1);
         out.number(self.locked.len() as u64);
@@ -419,8 +444,28 @@ impl Handover {
             actions.push(*head);
         }
         let blocked = input.number()?;
-        let pending = input.number()?;
+        let mut pending = Vec::new();
+        for _ in 0..input.count()? {
+            let (head, who, third) = (input.number()?, input.number()?, input.number()?);
+            let info = Info {
+                code: (head >> 32) as i32,
+                first: who as u32,
+                second: (who >> 32) as u32,
+                third,
+            };
+            pending.push((head as u32, info));
+        }
         let directory = input.text()?;
+        let root = input.text()?;
+        let mut children = Vec::new();
+        for _ in 0..input.count()? {
+            children.push((input.number()? as u32, input.number()?));
+        }
+        let death = input.number()? as u32;
+        let spent = [
+            (input.number()?, input.number()?),
+            (input.number()?, input.number()?),
+        ];
         let keeper = (input.number()?, input.number()?);
         let mut locked = Vec::new();
         for _ in 0..input.count()? {
@@ -508,6 +553,10 @@ impl Handover {
             blocked,
             pending,
             directory,
+            root,
+            children,
+            death,
+            spent,
             keeper,
             locked,
             fork,
@@ -601,8 +650,12 @@ mod tests {
             ],
             actions: vec![[7; 32]; 3],
             blocked: 0x4000,
-            pending: 0x200,
+            pending: vec![(10, Info::sent_by(77, 1000))],
             directory: "/home/user".to_string(),
+            root: "/srv/jail".to_string(),
+            children: vec![(12, 0x44)],
+            death: 15,
+            spent: [(1, 2), (3, 4)],
             keeper: (7, 0x2d0),
             locked: vec![(1, 2)],
             fork: Some(Fork {

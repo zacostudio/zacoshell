@@ -148,7 +148,7 @@ impl Kernel {
         match target {
             None if shared && !access.execute => {
                 self.shared_count += 1;
-                let name = format!("anon-{}-{}", self.process, self.shared_count);
+                let name = format!("anon-{}-{}", self.id, self.shared_count);
                 self.memory.map_shared(address, length, access, &name)?;
             }
             None => self.memory.map(address, length, access)?,

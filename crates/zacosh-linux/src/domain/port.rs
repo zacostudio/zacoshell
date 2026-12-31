@@ -2,6 +2,7 @@
 
 use crate::domain::errno::Errno;
 use crate::domain::locks::Lock;
+use crate::domain::signals::Info;
 
 /// 쪽의 접근 권한 (`PROT_READ`, `PROT_WRITE`, `PROT_EXEC`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +148,8 @@ pub trait SystemCalls: Send + Sync {
     /// 손님 코드가 잘못을 저질렀다(`signal`은 `SIGSEGV` 등, `address`는 잘못된 주소, `write`는 쓰려고 했는가). 고쳤거나
     /// 프로그램의 처리기로 보냈으면 0, 아니면 죽을 신호다.
     fn fault(&self, signal: u32, address: u64, write: bool, thread: &mut dyn Thread) -> u32;
+    /// 첫 스레드의 번호: 프로세스의 번호와 같다. `execve`를 지나도 그대로라 Windows의 번호와 다를 수 있다.
+    fn first_thread(&self) -> u32;
 }
 
 /// 다른 스레드를 건드리는 방법. 스레드는 [`Thread::id`]의 번호로 가리킨다.
@@ -569,6 +572,16 @@ pub trait Children: Send + Sync {
     fn pause(&self, id: Option<u32>, limit: std::time::Duration);
     /// 그 자식이 끝나면 `gone`을 종료 코드와 함께 부른다 (다른 스레드에서). 거두지는 않는다.
     fn watch(&self, id: u32, gone: Box<dyn FnOnce(i32) + Send>);
+    /// 끝난 자식 하나를 거두지 않고 본다: (번호, 종료 코드). `among`에 든 것만 본다.
+    fn ended(&self, among: &[u32]) -> Option<(u32, i32)>;
+    /// 자식이 쓴 CPU 시간 (사용자, 커널). 100나노초.
+    fn usage(&self, id: u32) -> (u64, u64);
+    /// 자식들을 프로세스 `heir`에게 건넨다: 번호와, 그 프로세스 안에서의 핸들.
+    fn bequeath(&self, heir: u32) -> Vec<(u32, u64)>;
+    /// `execve`로 이어질 프로세스가 물려받을 자식들: 번호와, 물려줄 수 있는 핸들.
+    fn pass(&self) -> Vec<(u32, u64)>;
+    /// 다른 프로세스가 건넨 자식을 받는다. 핸들이 0이면 번호로 찾는다. 받지 못했으면 `false`다.
+    fn adopt(&self, id: u32, handle: u64) -> bool;
 }
 
 /// 가상 터미널 안에서 도는 Windows 프로그램에게 그 터미널과 세션을 알리는 환경 변수. 그 프로그램이 Linux 프로그램을 띄우면
@@ -623,6 +636,11 @@ pub trait Courier: Send + Sync {
     /// 그 프로세스가 Linux 프로그램이 아니면(받는 곳이 없으면) `false`다. 신호 0은 받는 곳이 있는지만 본다.
     fn signal(&self, process: u32, signal: u32) -> bool;
 
+    /// [`Courier::signal`]처럼 보내되 딸린 정보까지 보낸다.
+    fn send(&self, process: u32, signal: u32, _info: &Info) -> bool {
+        self.signal(process, signal)
+    }
+
     // ---- 작업 제어 ----
 
     /// 돌고 있는 Linux 프로세스의 명부에 이름을 올린다. 그사이 부모가 고친 것이 있으면 고친 것을 돌려준다.
@@ -642,25 +660,69 @@ pub trait Courier: Send + Sync {
         None
     }
 
-    /// 프로세스가 끝난다. 부모가 거둘 때까지는 이름이 남는다.
-    fn depart(&self, _process: u32) {}
+    /// 프로세스가 끝난다. 부모가 거둘 때까지는 이름이 남는다. `usage`는 저와 거둔 자식들이 쓴 CPU 시간이다.
+    fn depart(&self, _process: u32, _usage: (u64, u64)) {}
+
+    /// 거두지 않은 자식까지, 그 프로세스가 든 그룹.
+    fn group_of(&self, _known_as: u32) -> Option<u32> {
+        None
+    }
+
+    /// 끝난 자식이 적어 둔 CPU 시간 (사용자, 커널). 100나노초.
+    fn usage_of(&self, _known_as: u32) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// 지금의 부모. 부모가 먼저 끝났으면 고아를 거두는 이(없으면 1번)다. 명부에 없으면 `None`이다.
+    fn parent_of(&self, _process: u32) -> Option<u32> {
+        None
+    }
+
+    /// 고아가 된 자손을 거둘 것인가를 정한다 (`PR_SET_CHILD_SUBREAPER`). `None`이면 묻기만 한다.
+    fn reaps(&self, _process: u32, _wanted: Option<bool>) -> bool {
+        false
+    }
+
+    /// 그 프로세스가 끝나면 자식들을 거둘 프로세스 (Windows의 번호). 1번이 거둘 것이면 `None`이다.
+    fn heir_of(&self, _process: u32) -> Option<u32> {
+        None
+    }
+
+    /// 거둘 이에게 건넨 자식들의 핸들을 적어 둔다.
+    fn leave_handles(&self, _handles: &[(u32, u64)]) {}
+
+    /// 자손을 거두는 프로세스에게 새로 맡겨진 자식들: 번호와 [`Children::bequeath`]가 건넨 핸들.
+    fn take_orphans(&self, _process: u32) -> Vec<(u32, u64)> {
+        Vec::new()
+    }
+
+    /// 프로세스가 끝나면 `gone`을 부른다 (다른 스레드에서). 이미 없으면 부르지 않는다.
+    fn watch(&self, _process: u32, _gone: Box<dyn FnOnce() + Send>) {}
+
+    /// 돌고 있는 Linux 프로세스들.
+    fn members(&self) -> Vec<Member> {
+        Vec::new()
+    }
 
     /// 부모가 끝난 자식을 거뒀다.
     fn bury(&self, _known_as: u32) {}
 
     /// 명부에 있는 프로세스에게 신호를 보낸다. 멈춰 있어도 전해진다.
-    fn deliver(&self, _process: u32, _signal: u32) -> bool {
+    fn deliver(&self, _process: u32, _signal: u32, _info: &Info) -> bool {
         false
     }
 
     /// 그룹의 모두에게(`except`는 빼고) 신호를 보낸다. 받은 것이 있으면 `true`다.
-    fn signal_group(&self, _group: u32, _signal: u32, _except: u32) -> bool {
+    fn signal_group(&self, _group: u32, _signal: u32, _info: &Info, _except: u32) -> bool {
         false
     }
 
-    /// 멈춰 있는 동안 온 신호들을 꺼낸다 (신호 번호 `n`의 비트는 `n - 1`).
-    fn take_pending(&self, _process: u32) -> u64 {
-        0
+    /// `execve`로 바뀌는 중인 프로세스에게 온 신호를 명부에 남긴다. 새 프로그램이 [`Courier::take_pending`]으로 꺼낸다.
+    fn leave(&self, _process: u32, _signal: u32, _info: &Info) {}
+
+    /// 멈춰 있는 동안 온 신호들을 꺼낸다 과, 알면 딸린 정보.
+    fn take_pending(&self, _process: u32) -> Vec<(u32, Option<Info>)> {
+        Vec::new()
     }
 
     /// 다른 Linux 프로세스가 열어 둔 파일들: 번호와 가리키는 것. 답이 없으면 `None`이다.
@@ -689,7 +751,8 @@ pub trait Courier: Send + Sync {
 
     /// 이 프로세스가 `signal`로 멈춘다: 부모(`parent`)가 `known_as`라는 번호로 아는 프로세스가 멈췄다고
     /// 적고, 부모에게 알리고, 이 프로세스가 띄운 것들과 이 프로세스를 멈춘다. 누가 다시 돌리면 돌아온다.
-    fn stop_self(&self, _known_as: u32, _signal: u32, _parent: u32) {}
+    /// 멈춘 동안에는 물음에 답하지 못하므로, 열어 둔 파일들(`files`)을 다른 프로세스가 볼 수 있게 내놓고 멈춘다.
+    fn stop_self(&self, _known_as: u32, _signal: u32, _parent: u32, _files: &[(u32, String)]) {}
 
     /// 신호를 받지 못하는 프로세스(Windows 프로그램)와 그것이 띄운 것들을 멈춘다. 멈춘 것은 `known_as`라는
     /// 번호로 적는다.
@@ -701,6 +764,12 @@ pub trait Courier: Send + Sync {
     /// 그 프로세스가 멈춰 있으면 멈춘 신호.
     fn stopped(&self, _process: u32) -> Option<u32> {
         None
+    }
+
+    /// 자식을 기다리는 부모가 묻는 [`Courier::stopped`]. 멈춘 자식이 이 프로세스가 끝난 뒤에 홀로 남지 않게 묶어 둔다. 자식이
+    /// 아닌 것을 이것으로 물으면, 묻고 끝난 프로세스가 남의 멈춘 프로그램까지 끝내게 된다.
+    fn stopped_child(&self, process: u32) -> Option<u32> {
+        self.stopped(process)
     }
 
     /// 터미널의 앞쪽에 있는 프로세스 그룹과 그렇게 정한 쉘. 작업 제어를 하는 쉘이 없으면 `None`이다.
@@ -716,7 +785,12 @@ pub trait Courier: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outside {
     /// 다른 프로세스가 보낸 신호.
-    Signal { signal: u32, sender: u32 },
+    Signal {
+        signal: u32,
+        sender: u32,
+        /// 딸린 정보. 쉘이 보낸 것에는 없다.
+        info: Option<Info>,
+    },
     /// 터미널에서 Ctrl+C.
     Interrupt,
     /// 터미널에서 Ctrl+Break.
@@ -748,6 +822,14 @@ pub trait Pause: Send {
 pub trait File {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Errno>;
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno>;
+    /// 기다리지 않고 쓸 수 있는 만큼만 쓴다. 하나도 못 쓰면 `EAGAIN`이다.
+    fn write_now(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
+        self.write(bytes)
+    }
+    /// 파이프면 담을 수 있는 바이트 수 (`F_GETPIPE_SZ`).
+    fn capacity(&mut self) -> Option<u32> {
+        None
+    }
     fn seek(&mut self, offset: i64, whence: Whence) -> Result<u64, Errno>;
     /// 파일 위치를 바꾸지 않고 `offset`에서 읽는다.
     fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, Errno>;
@@ -780,6 +862,10 @@ pub trait File {
     /// 읽기와 쓰기가 기다리지 않고 `EAGAIN`을 주는 파일(FIFO)이면, 기다리는 손잡이.
     fn pause(&self) -> Option<Box<dyn Pause>> {
         None
+    }
+    /// 읽지 않고 남은 바이트 수 (`FIONREAD`). 셀 수 없는 파일이면 `ENOTTY`다.
+    fn unread(&mut self) -> Result<u32, Errno> {
+        Err(Errno::ENOTTY)
     }
     /// 여는 일이 끝났는가. FIFO는 상대 쪽이 열릴 때까지 끝나지 않는다.
     fn is_met(&self) -> bool {
@@ -1020,6 +1106,18 @@ pub trait Host {
     fn hard_link(&mut self, from: &str, to: &str) -> Result<(), Errno>;
     /// 1970년부터의 초와 나노초.
     fn real_time(&self) -> (i64, u32);
+    /// 이 프로세스를 띄운 프로세스의 Windows 번호.
+    fn parent(&self) -> Option<u32> {
+        None
+    }
+    /// 이 프로세스가 쓴 CPU 시간 (사용자, 커널). 100나노초.
+    fn usage(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    /// 이 스레드가 쓴 CPU 시간.
+    fn thread_usage(&self) -> (u64, u64) {
+        (0, 0)
+    }
     /// 멈추지 않고 흐르는 시계.
     fn monotonic(&self) -> (i64, u32);
     fn random(&mut self, buffer: &mut [u8]);
@@ -1048,7 +1146,7 @@ pub trait Host {
         None
     }
     /// 파이프를 만든다: (읽는 쪽, 쓰는 쪽).
-    fn pipe(&mut self) -> Result<Ends, Errno>;
+    fn pipe(&mut self, owner: u32) -> Result<Ends, Errno>;
     /// 부모가 넘겨준 파일을 되살린다.
     fn adopt(&mut self, passed: &Passed) -> Result<Box<dyn File + Send>, Errno>;
     /// 넘기려고 복제해 둔 핸들을 닫는다.

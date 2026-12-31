@@ -803,7 +803,7 @@ impl Kernel {
                 }
             }
         }
-        let letter = super::handover::encode_letter(self.process, &files);
+        let letter = super::handover::encode_letter(self.id, &files);
         if let Err(errno) = socket.attach(&letter, bytes.len()) {
             self.release_files(&files);
             return Err(errno);

@@ -13,7 +13,7 @@ use super::kernel::{Descriptor, Kernel, Opened, Outcome};
 use super::mounts;
 use super::process::Watch;
 use super::procfs::{self, Node};
-use super::signals::{Info, SIGPIPE};
+use super::signals::SIGPIPE;
 use super::terminals::{Named, terminal_in};
 use crate::domain::errno::Errno;
 use crate::domain::locks::Family;
@@ -22,7 +22,7 @@ use crate::domain::port::{
 };
 
 /// `AT_FDCWD`.
-const HERE: u64 = -100i64 as u64;
+pub(crate) const HERE: u64 = -100i64 as u64;
 /// `O_NONBLOCK`: 읽을 것이 없으면 기다리지 않고 `EAGAIN`으로 돌아온다.
 pub(crate) const NON_BLOCKING: u64 = 0x800;
 /// `O_PATH`: 파일을 열지 않고 자리만 가리킨다.
@@ -581,12 +581,14 @@ impl Kernel {
 
     /// 방금 본, 링크가 아닌 디렉터리인가. 최상위는 빈 글이다.
     fn is_plain(&self, path: &str, now: Instant) -> bool {
-        path.is_empty() || self.known(path, now).is_some()
+        path.is_empty() || path == self.root || self.known(path, now).is_some()
     }
 
     /// 방금 최상위에서부터 지나온 디렉터리인가.
     fn is_rooted(&self, path: &str, now: Instant) -> bool {
-        path.is_empty() || self.known(path, now).is_some_and(|known| known.rooted)
+        path.is_empty()
+            || path == self.root
+            || self.known(path, now).is_some_and(|known| known.rooted)
     }
 
     fn known(&self, path: &str, now: Instant) -> Option<&Known> {
@@ -740,10 +742,10 @@ impl Kernel {
         let floor = if scoped {
             current.clone()
         } else {
-            String::new()
+            self.root.clone()
         };
         if path.starts_with('/') && !scoped {
-            current.clear();
+            current.clone_from(&floor);
         }
         let mut rooted = !loose && self.is_rooted(&current, now);
         let mut marks = if linked { vec![0] } else { Vec::new() };
@@ -761,7 +763,8 @@ impl Kernel {
                 break;
             };
             if name == ".." {
-                if current == floor {
+                // 제 최상위 밖에 있어도(`chroot` 전에 들어가 있던 곳) 쉘의 최상위에서는 멈춘다.
+                if current == floor || current.is_empty() {
                     if rules.has(Rules::BENEATH) {
                         return Err(Errno::EXDEV);
                     }
@@ -904,7 +907,12 @@ impl Kernel {
                 if rules.has(Rules::BENEATH) {
                     return Err(Errno::EXDEV);
                 }
-                current.clone_from(&floor);
+                // 커널이 만들어 보여 주는 이름(`/proc/self/root`, `/dev/fd`)이 가리키는 것은 이미 전체 경로다.
+                if !scoped && (procfs::covers(&next) || merged(&next).is_some()) {
+                    current.clear();
+                } else {
+                    current.clone_from(&floor);
+                }
                 rooted = !loose && self.is_rooted(&current, now);
             } else if procfs::covers(&next) {
                 // 파이프나 소켓(`pipe:[3]`)은 지나갈 수 없다.
@@ -1148,9 +1156,16 @@ impl Kernel {
         }
     }
 
-    /// 링크를 모두 푼 절대 경로. 풀 수 없으면 그대로다.
+    /// 전체 경로 `path`의 링크를 모두 푼 것. 풀 수 없으면 그대로다. 절대 경로가 적힌 링크는 제 최상위에서 푼다.
     pub(crate) fn real_path(&mut self, path: String) -> String {
-        self.resolve(HERE, &path).unwrap_or(path)
+        if let Some(inner) = self.within(&path) {
+            return self.resolve(HERE, &inner).unwrap_or(path);
+        }
+        // 제 최상위 밖의 것이다.
+        let root = std::mem::take(&mut self.root);
+        let real = self.resolve(HERE, &path);
+        self.root = root;
+        real.unwrap_or(path)
     }
 
     /// 새로 만들 이름을 푼다 (`symlink`, `link`, `mknod`). 디렉터리가 아닌 것은 `/`를 붙인 이름으로 만들 수 없다.
@@ -1197,7 +1212,7 @@ impl Kernel {
     /// `path`를 풀기 시작할 디렉터리.
     fn base(&mut self, directory: u64, path: &str) -> Result<String, Errno> {
         if path.starts_with('/') {
-            return Ok(String::new());
+            return Ok(self.root.clone());
         }
         if path.is_empty() {
             return Err(Errno::ENOENT);
@@ -1741,6 +1756,24 @@ impl Kernel {
             36 => self.test_lock(&descriptor.opened, argument, Family::Open),
             6 | 7 => self.record_lock(&descriptor.opened, argument, Family::Process, command == 7),
             37 | 38 => self.record_lock(&descriptor.opened, argument, Family::Open, command == 38),
+            // F_SETPIPE_SZ, F_GETPIPE_SZ: Windows의 파이프는 만든 뒤에 크기를 바꿀 수 없다. 이미 그만큼 담으면 된 것이다.
+            1031 | 1032 => {
+                let opened = self.opened(number)?;
+                let all = opened
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .file
+                    .capacity()
+                    .ok_or(Errno::EBADF)?;
+                if command == 1031 && argument > u64::from(all) {
+                    return Err(if argument > 1 << 31 {
+                        Errno::EINVAL
+                    } else {
+                        Errno::EPERM
+                    });
+                }
+                Ok(u64::from(all))
+            }
             // F_ADD_SEALS, F_GET_SEALS
             1033 => self.add_seals(number, argument),
             1034 => self.seals(number),
@@ -1930,7 +1963,12 @@ impl Kernel {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     while done < bytes.len() {
-                        match opened.file.write(&bytes[done..]) {
+                        let result = if opened.flags & NON_BLOCKING == 0 {
+                            opened.file.write(&bytes[done..])
+                        } else {
+                            opened.file.write_now(&bytes[done..])
+                        };
+                        match result {
                             Ok(0) => {
                                 // 더 받지 않는 파일이다. 쓴 만큼만 알린다.
                                 refused = true;
@@ -2017,7 +2055,7 @@ impl Kernel {
 
     /// 읽는 쪽이 닫힌 파이프에 썼다. Linux는 `SIGPIPE`를 보낸다: 프로그램이 따로 정하지 않았으면 죽는다.
     pub(crate) fn broken_pipe(&mut self) {
-        let (info, thread) = (Info::sent_by(self.process), self.current_thread);
+        let (info, thread) = (self.own_info(), self.current_thread);
         self.raise(SIGPIPE, info, Some(thread));
     }
 
@@ -2799,7 +2837,12 @@ impl Kernel {
         };
         let target = if procfs::covers(&path) {
             match self.made(&path)? {
-                Node::Link(target) => target,
+                // 커널은 이 둘을 상대 경로로 적는다.
+                Node::Link(target) if path == "/proc/self" => {
+                    target.trim_start_matches("/proc/").to_string()
+                }
+                Node::Link(_) if path == "/proc/mounts" => "self/mounts".to_string(),
+                Node::Link(target) => self.shown(target),
                 _ => return Err(Errno::EINVAL),
             }
         } else if let Some(real) = merged(&path) {
@@ -3256,7 +3299,11 @@ impl Kernel {
     }
 
     pub(crate) fn current_directory(&mut self, address: u64, size: u64) -> Outcome {
-        let mut bytes = self.real_directory()?.into_bytes();
+        let directory = self.real_directory()?;
+        let mut bytes = self
+            .within(&directory)
+            .unwrap_or_else(|| format!("(unreachable){directory}"))
+            .into_bytes();
         bytes.push(0);
         if bytes.len() as u64 > size {
             return Err(Errno::ERANGE);
@@ -3281,16 +3328,21 @@ impl Kernel {
         if status.kind != Kind::Directory {
             return Err(Errno::ENOTDIR);
         }
-        // 들어갈 권한이 있어야 한다.
-        self.may(Wish::Execute, &path)?;
+        self.may_enter(&path)?;
         self.directory = path;
         self.settled = true;
         Ok(0)
     }
 
+    /// 디렉터리 `path`에 들어갈 권한이 있는가.
+    pub(crate) fn may_enter(&mut self, path: &str) -> Result<(), Errno> {
+        self.may(Wish::Execute, path)
+    }
+
     /// 목록의 `..`이 가상 경로의 위를 가리키게 한다.
     fn point_above(&mut self, path: &str, entries: &mut [Entry]) {
         let above = match parted(path).0 {
+            _ if path == self.root => path,
             "" => "/",
             above => above,
         };
@@ -3505,6 +3557,27 @@ impl Kernel {
             }
             // FIONREAD: 소켓에 와 있는 바이트 수.
             0x541B if self.is_socket(number) => return self.socket_pending(number, address),
+            // 파이프는 들어 있는 바이트 수, 보통 파일은 지금 위치부터 끝까지의 길이.
+            0x541B if terminal_in(&opened).is_none() => {
+                let count = {
+                    let mut opened = opened
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let file = &mut opened.file;
+                    if !file.is_terminal() && file.status()?.kind == Kind::Regular {
+                        let at = file.seek(0, Whence::Current)?;
+                        Some(file.status()?.size.wrapping_sub(at) as u32)
+                    } else if file.is_terminal() {
+                        None
+                    } else {
+                        Some(file.unread()?)
+                    }
+                };
+                if let Some(count) = count {
+                    self.write_bytes(address, &count.to_le_bytes())?;
+                    return Ok(0);
+                }
+            }
             // SIOCGIF…: 네트워크 장치를 묻는다. 어느 소켓으로든 묻는다.
             0x8910..=0x8933 if self.is_socket(number) => {
                 return self.interface_control(request, address);

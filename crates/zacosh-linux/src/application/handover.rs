@@ -96,6 +96,132 @@ fn access_bits(access: Access) -> u64 {
     u64::from(access.read) | u64::from(access.write) << 1 | u64::from(access.execute) << 2
 }
 
+fn put_file(out: &mut Writer, file: &PassedFile) {
+    match &file.passed {
+        Passed::Standard(number) => {
+            out.number(0);
+            out.number(u64::from(*number));
+        }
+        Passed::Regular {
+            handle,
+            path,
+            append,
+        } => {
+            out.number(1);
+            out.number(*handle);
+            out.text(path);
+            out.number(u64::from(*append));
+        }
+        Passed::Pipe { handle, writer } => {
+            out.number(2);
+            out.number(*handle);
+            out.number(u64::from(*writer));
+        }
+        Passed::Directory { path } => {
+            out.number(3);
+            out.text(path);
+        }
+        Passed::Device { kind, state } => {
+            out.number(4);
+            out.number(u64::from(*kind));
+            out.number(*state);
+        }
+        Passed::Made { path, position } => {
+            out.number(6);
+            out.text(path);
+            out.number(*position);
+        }
+        Passed::Socket {
+            handle,
+            domain,
+            kind,
+            protocol,
+            paired,
+            name,
+            sent,
+            received,
+        } => {
+            out.number(5);
+            out.number(*handle);
+            out.number(u64::from(*domain));
+            out.number(u64::from(*kind));
+            out.number(u64::from(*protocol));
+            out.number(u64::from(*paired));
+            out.text(name);
+            out.number(*sent);
+            out.number(*received);
+        }
+    }
+    out.text(&file.path);
+    out.number(file.flags);
+    out.number(file.entry_at);
+}
+
+fn take_file(input: &mut Reader<'_>) -> Option<PassedFile> {
+    let passed = match input.number()? {
+        0 => Passed::Standard(input.number()? as u32),
+        1 => Passed::Regular {
+            handle: input.number()?,
+            path: input.text()?,
+            append: input.number()? != 0,
+        },
+        2 => Passed::Pipe {
+            handle: input.number()?,
+            writer: input.number()? != 0,
+        },
+        3 => Passed::Directory {
+            path: input.text()?,
+        },
+        4 => Passed::Device {
+            kind: input.number()? as u8,
+            state: input.number()?,
+        },
+        6 => Passed::Made {
+            path: input.text()?,
+            position: input.number()?,
+        },
+        5 => Passed::Socket {
+            handle: input.number()?,
+            domain: input.number()? as u32,
+            kind: input.number()? as u32,
+            protocol: input.number()? as u32,
+            paired: input.number()? != 0,
+            name: input.text()?,
+            sent: input.number()?,
+            received: input.number()?,
+        },
+        _ => return None,
+    };
+    Some(PassedFile {
+        passed,
+        path: input.text()?,
+        flags: input.number()?,
+        entry_at: input.number()?,
+    })
+}
+
+/// 소켓에 딸려 보내는 파일들(`SCM_RIGHTS`)을 적은 글: 보내는 프로세스의 번호와 파일들.
+pub(crate) fn encode_letter(sender: u32, files: &[PassedFile]) -> Vec<u8> {
+    let mut out = Writer::default();
+    out.number(u64::from(sender));
+    out.number(files.len() as u64);
+    for file in files {
+        put_file(&mut out, file);
+    }
+    out.0
+}
+
+/// [`encode_letter`]가 적은 글을 읽는다. 다른 프로세스가 쓴 것이므로 망가졌으면 `None`이다.
+pub(crate) fn decode_letter(bytes: &[u8]) -> Option<(u32, Vec<PassedFile>)> {
+    let mut input = Reader(bytes);
+    let sender = u32::try_from(input.number()?).ok()?;
+    let mut files = Vec::new();
+    for _ in 0..input.count()? {
+        files.push(take_file(&mut input)?);
+    }
+    Some((sender, files))
+}
+
 impl Handover {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Writer::default();
@@ -111,60 +237,7 @@ impl Handover {
         }
         out.number(self.opened.len() as u64);
         for file in &self.opened {
-            match &file.passed {
-                Passed::Standard(number) => {
-                    out.number(0);
-                    out.number(u64::from(*number));
-                }
-                Passed::Regular {
-                    handle,
-                    path,
-                    append,
-                } => {
-                    out.number(1);
-                    out.number(*handle);
-                    out.text(path);
-                    out.number(u64::from(*append));
-                }
-                Passed::Pipe { handle, writer } => {
-                    out.number(2);
-                    out.number(*handle);
-                    out.number(u64::from(*writer));
-                }
-                Passed::Directory { path } => {
-                    out.number(3);
-                    out.text(path);
-                }
-                Passed::Device { kind, state } => {
-                    out.number(4);
-                    out.number(u64::from(*kind));
-                    out.number(*state);
-                }
-                Passed::Made { path, position } => {
-                    out.number(6);
-                    out.text(path);
-                    out.number(*position);
-                }
-                Passed::Socket {
-                    handle,
-                    domain,
-                    kind,
-                    protocol,
-                    paired,
-                    name,
-                } => {
-                    out.number(5);
-                    out.number(*handle);
-                    out.number(u64::from(*domain));
-                    out.number(u64::from(*kind));
-                    out.number(u64::from(*protocol));
-                    out.number(u64::from(*paired));
-                    out.text(name);
-                }
-            }
-            out.text(&file.path);
-            out.number(file.flags);
-            out.number(file.entry_at);
+            put_file(&mut out, file);
         }
         out.number(self.actions.len() as u64);
         for action in &self.actions {
@@ -236,44 +309,7 @@ impl Handover {
         }
         let mut opened = Vec::new();
         for _ in 0..input.count()? {
-            let passed = match input.number()? {
-                0 => Passed::Standard(input.number()? as u32),
-                1 => Passed::Regular {
-                    handle: input.number()?,
-                    path: input.text()?,
-                    append: input.number()? != 0,
-                },
-                2 => Passed::Pipe {
-                    handle: input.number()?,
-                    writer: input.number()? != 0,
-                },
-                3 => Passed::Directory {
-                    path: input.text()?,
-                },
-                4 => Passed::Device {
-                    kind: input.number()? as u8,
-                    state: input.number()?,
-                },
-                6 => Passed::Made {
-                    path: input.text()?,
-                    position: input.number()?,
-                },
-                5 => Passed::Socket {
-                    handle: input.number()?,
-                    domain: input.number()? as u32,
-                    kind: input.number()? as u32,
-                    protocol: input.number()? as u32,
-                    paired: input.number()? != 0,
-                    name: input.text()?,
-                },
-                _ => return None,
-            };
-            opened.push(PassedFile {
-                passed,
-                path: input.text()?,
-                flags: input.number()?,
-                entry_at: input.number()?,
-            });
+            opened.push(take_file(&mut input)?);
         }
         let mut actions = Vec::new();
         for _ in 0..input.count()? {
@@ -350,6 +386,53 @@ impl Handover {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_letter_of_files_survives_the_trip_and_a_broken_one_is_refused() {
+        let files = vec![
+            PassedFile {
+                passed: Passed::Regular {
+                    handle: 0x1234,
+                    path: "C:/data/log.txt".to_string(),
+                    append: true,
+                },
+                path: "/var/log/log.txt".to_string(),
+                flags: 0o2001,
+                entry_at: 0,
+            },
+            PassedFile {
+                passed: Passed::Socket {
+                    handle: 0x88,
+                    domain: 1,
+                    kind: 1,
+                    protocol: 0,
+                    paired: true,
+                    name: String::new(),
+                    sent: 320,
+                    received: 16,
+                },
+                path: String::new(),
+                flags: 2,
+                entry_at: 0,
+            },
+        ];
+        let letter = encode_letter(4321, &files);
+        let (sender, read) = decode_letter(&letter).expect("the letter reads back");
+        assert_eq!(sender, 4321);
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].passed, files[0].passed);
+        assert_eq!(read[0].path, "/var/log/log.txt");
+        assert_eq!(read[1].passed, files[1].passed);
+        // 잘린 글, 수를 부풀린 글, 모르는 종류는 읽지 않는다.
+        assert!(decode_letter(&letter[..letter.len() - 3]).is_none());
+        let mut many = letter.clone();
+        many[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decode_letter(&many).is_none());
+        let mut unknown = letter;
+        unknown[16..24].copy_from_slice(&99u64.to_le_bytes());
+        assert!(decode_letter(&unknown).is_none());
+        assert!(decode_letter(&[]).is_none());
+    }
 
     #[test]
     fn a_handover_survives_the_trip() {

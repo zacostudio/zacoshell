@@ -30,6 +30,8 @@ struct Interest {
     told: u16,
     /// 한 번만 알리는 방식(`EPOLLONESHOT`)에서, 알리고 난 뒤다.
     spent: bool,
+    /// 가장자리 방식에서, 마지막으로 알릴 때의 [`File::edges`].
+    edges: u64,
 }
 
 #[derive(Default)]
@@ -129,6 +131,19 @@ impl Poller {
                 }
                 // 가장자리 방식: 되지 않던 것이 되게 된 때만 알린다. 되지 않는 것을 보았으면 잊는다.
                 entry.told &= *found;
+                // 읽을 것이 남아 있어도 그사이에 새로 생겼으면(`eventfd`에 또 썼으면) 새 일이다.
+                let edges = entry
+                    .opened
+                    .upgrade()
+                    .and_then(|opened| opened.try_lock().ok().map(|opened| opened.file.edges()));
+                if let Some(edges) = edges
+                    && edges != entry.edges
+                {
+                    entry.told &= !0x1;
+                    if commit {
+                        entry.edges = edges;
+                    }
+                }
                 if let Some(socket) = &entry.socket
                     && let Some(seen) = drained.get(&socket.token()).copied()
                 {
@@ -215,6 +230,7 @@ impl Kernel {
                     data,
                     told: 0,
                     spent: false,
+                    edges: 0,
                 });
                 Ok(0)
             }
@@ -299,6 +315,7 @@ impl Kernel {
                 file: Box::new(Device::Counter {
                     count: initial & 0xFFFF_FFFF,
                     semaphore: flags & 1 != 0,
+                    writes: 0,
                 }),
                 path: String::new(),
                 flags: 2 | flags & NON_BLOCKING,

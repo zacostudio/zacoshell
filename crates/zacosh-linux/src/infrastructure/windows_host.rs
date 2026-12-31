@@ -1493,6 +1493,7 @@ impl Host for WindowsHost {
 
     fn exit(&mut self, status: i32) -> ! {
         let _ = io::stdout().flush();
+        super::sockets::linger(std::time::Duration::from_millis(500));
         std::process::exit(status)
     }
 
@@ -1541,6 +1542,15 @@ impl Host for WindowsHost {
             }
             Passed::Socket { handle, .. } => super::sockets::release(*handle),
             _ => {}
+        }
+    }
+
+    fn claim(&mut self, sender: u32, passed: &Passed) -> Result<Passed, Errno> {
+        match passed.handle() {
+            Some(handle) => process::take_handle(sender, handle)
+                .map(|handle| passed.with_handle(handle))
+                .map_err(|_| Errno::EBADF),
+            None => Ok(passed.clone()),
         }
     }
 

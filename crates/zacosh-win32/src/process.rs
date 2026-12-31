@@ -311,6 +311,43 @@ pub fn adopt_handle(value: u64) -> Option<OwnedHandle> {
     Some(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
+/// 프로세스 `owner`가 가진 핸들 `value`를 이 프로세스로 옮겨 온다: 복제본을 받고 그쪽의 것은 닫는다.
+/// 받은 값은 [`adopt_handle`]에 한 번 넘겨 소유한다.
+///
+/// 그쪽이 "가져가라"고 알려 준 값에만 쓴다 (소켓에 딸려 보낸 파일).
+pub fn take_handle(owner: u32, value: u64) -> Result<u64, Win32Error> {
+    const PROCESS_DUP_HANDLE: u32 = 0x0040;
+    const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
+    if owner == std::process::id() {
+        return Ok(value);
+    }
+    // SAFETY: 번호로 프로세스를 연다. 실패하면 빈 핸들이 온다.
+    let source = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, owner) };
+    if source.is_null() {
+        return Err(Win32Error::last());
+    }
+    // SAFETY: 방금 받은, 우리만 가진 핸들이다.
+    let source = unsafe { OwnedHandle::from_raw_handle(source) };
+    let mut duplicate: HANDLE = ptr::null_mut();
+    // SAFETY: `source`는 살아 있는 프로세스 핸들이고 `duplicate`는 이 호출 동안 쓸 수 있는 자리다.
+    // `value`가 그 프로세스의 핸들이 아니면 실패를 돌려준다.
+    let ok = unsafe {
+        DuplicateHandle(
+            source.as_raw_handle(),
+            value as usize as HANDLE,
+            GetCurrentProcess(),
+            &mut duplicate,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE,
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(duplicate as usize as u64)
+}
+
 /// 다른 프로세스의 메모리를 읽으려고 연 것.
 #[derive(Debug)]
 pub struct Foreign(OwnedHandle);

@@ -18,6 +18,7 @@ pub mod network;
 pub mod privilege;
 pub mod process;
 pub mod pty;
+pub mod queue;
 pub mod random;
 pub mod registry;
 pub mod signal;

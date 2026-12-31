@@ -5,6 +5,9 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 ## 0.1.22 (unreleased)
 
 - A shell script now runs its `trap` when another program sends it a signal (`kill`, `systemctl stop`, a `kill` typed in zsh). Before, the script was ended at once and the trap never ran. `kill -USR1` and the other signals can now be sent to a script too.
+- Linux programs can hand an open file to another program over a socket pair (`SCM_RIGHTS`). nginx no longer writes `sendmsg() failed` to its error log at every start.
+- Linux asynchronous file I/O (`io_setup`, `io_submit`, `io_getevents`) works. nginx no longer logs `io_setup() failed`, and `aio on;` in its configuration serves files correctly.
+- A program waiting on an `eventfd` with edge-triggered `epoll` is now told about every new event (it could miss the second one).
 
 ## 0.1.21 (2026-12-31)
 

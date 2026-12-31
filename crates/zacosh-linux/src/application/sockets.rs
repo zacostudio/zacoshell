@@ -103,6 +103,18 @@ pub(crate) fn opened(socket: &Arc<dyn Socket>, flags: u64) -> Opened {
     }
 }
 
+const SOL_SOCKET: u32 = 1;
+const SCM_RIGHTS: u32 = 1;
+/// `recvmsg`의 `MSG_CMSG_CLOEXEC`.
+const CMSG_CLOEXEC: u64 = 0x4000_0000;
+/// 메시지 하나에 딸려 보낼 수 있는 파일의 수 (Linux의 `SCM_MAX_FD`).
+const RIGHTS_LIMIT: usize = 253;
+/// 딸린 자료에서 들여다보는 가장 긴 길이.
+const CONTROL_LIMIT: u64 = 1 << 16;
+
+/// 보낼 메시지에서 꺼낸 것: 보낼 글, 받는 곳, 함께 보낼 파일 번호들.
+type Outgoing = (Vec<u8>, Option<Address>, Vec<u64>);
+
 /// `msghdr`에서 읽은 것.
 struct Message {
     name: u64,
@@ -726,17 +738,40 @@ impl Kernel {
         })
     }
 
-    /// 메시지에서 보낼 것과 받는 곳을 꺼낸다.
-    fn outgoing(&self, message: u64) -> Result<(Vec<u8>, Option<Address>), Errno> {
-        let message = self.read_message(message)?;
-        // 파일 번호를 딸려 보내는 것(SCM_RIGHTS)은 할 수 없다. 조용히 빼면 받는 쪽이 헤매므로 실패로 알린다.
-        if message.control != 0
-            && message.control_length >= 16
-            && self.read_u32(message.control + 8)? == 1
-            && self.read_u32(message.control + 12)? == 1
-        {
-            return Err(Errno::EINVAL);
+    /// 메시지에 딸린 자료에서 함께 보낼 파일 번호들을 꺼낸다 (`SCM_RIGHTS`). 다른 종류는 넘어간다.
+    fn rights_of(&self, message: &Message) -> Result<Vec<u64>, Errno> {
+        let mut numbers = Vec::new();
+        if message.control == 0 {
+            return Ok(numbers);
         }
+        let end = message
+            .control
+            .checked_add(message.control_length.min(CONTROL_LIMIT))
+            .ok_or(Errno::EFAULT)?;
+        let mut at = message.control;
+        while at + 16 <= end {
+            let length = self.read_u64(at)?;
+            if length < 16 || at + length > end {
+                return Err(Errno::EINVAL);
+            }
+            if self.read_u32(at + 8)? == SOL_SOCKET && self.read_u32(at + 12)? == SCM_RIGHTS {
+                for index in 0..(length - 16) / 4 {
+                    let number = self.read_u32(at + 16 + index * 4)?;
+                    numbers.push(u64::from(number));
+                }
+                if numbers.len() > RIGHTS_LIMIT {
+                    return Err(Errno::EINVAL);
+                }
+            }
+            at += (length + 7) & !7;
+        }
+        Ok(numbers)
+    }
+
+    /// 메시지에서 보낼 것과 받는 곳, 함께 보낼 파일 번호들을 꺼낸다.
+    fn outgoing(&self, message: u64) -> Result<Outgoing, Errno> {
+        let message = self.read_message(message)?;
+        let rights = self.rights_of(&message)?;
         let to = if message.name == 0 || message.name_room == 0 {
             None
         } else {
@@ -746,13 +781,117 @@ impl Kernel {
                 Errno::ECONNREFUSED,
             )?)
         };
-        Ok((self.gather(&message.vectors)?, to))
+        Ok((self.gather(&message.vectors)?, to, rights))
     }
 
     pub(crate) fn send_message(&mut self, number: u64, message: u64, flags: u64) -> Outcome {
         let (socket, waits) = self.socket_of(number)?;
-        let (bytes, to) = self.outgoing(message)?;
-        self.transmit(socket, waits, bytes, to, flags)
+        let (bytes, to, rights) = self.outgoing(message)?;
+        if rights.is_empty() {
+            return self.transmit(socket, waits, bytes, to, flags);
+        }
+        // 파일을 딸려 보낸다: 넘길 꼴로 만들어 적어 두고, 그다음에 글을 보낸다. 받는 쪽이 그 자리의 글을
+        // 받을 때 적어 둔 것을 보고 이 프로세스에서 파일을 가져간다.
+        let mut files = Vec::new();
+        for number in rights {
+            match self.pass_file(number) {
+                Ok(file) => files.push(file),
+                Err(errno) => {
+                    self.release_files(&files);
+                    return Err(errno);
+                }
+            }
+        }
+        let letter = super::handover::encode_letter(self.process, &files);
+        if let Err(errno) = socket.attach(&letter, bytes.len()) {
+            self.release_files(&files);
+            return Err(errno);
+        }
+        match socket.send(&bytes, to.as_ref()) {
+            Ok(sent) => Ok(sent as u64),
+            // 기다리는 소켓이 꽉 찼다: 적어 둔 것은 그대로 두고 기다려 보낸다.
+            Err(Errno::EAGAIN) if waits && flags & DONT_WAIT == 0 => {
+                self.transmit(socket, waits, bytes, to, flags)
+            }
+            Err(errno) => {
+                if socket.detach() {
+                    self.release_files(&files);
+                }
+                if errno == Errno::EPIPE && flags & NO_SIGNAL == 0 {
+                    return self.transmit(socket, waits, bytes, to, flags);
+                }
+                Err(errno)
+            }
+        }
+    }
+
+    /// 넘기려고 복제해 둔 것들을 닫는다 (넘기지 못했다).
+    fn release_files(&mut self, files: &[super::handover::PassedFile]) {
+        for file in files {
+            self.host.release(&file.passed);
+        }
+    }
+
+    /// 딸려 온 글에 적힌 파일들을 이 프로세스로 가져와 파일 번호를 준다. 가져오지 못한 것은 뺀다.
+    fn take_rights(&mut self, letter: &[u8], close_on_exec: bool) -> Vec<u32> {
+        let Some((sender, files)) = super::handover::decode_letter(letter) else {
+            return Vec::new();
+        };
+        let mut numbers = Vec::new();
+        for file in files.into_iter().take(RIGHTS_LIMIT) {
+            let Ok(passed) = self.host.claim(sender, &file.passed) else {
+                continue;
+            };
+            let file = super::handover::PassedFile { passed, ..file };
+            let Some((opened, socket)) = self.reopen(&file) else {
+                self.host.release(&file.passed);
+                continue;
+            };
+            let descriptor = Descriptor {
+                opened,
+                close_on_exec,
+                socket,
+                poller: None,
+            };
+            if let Ok(number) = self.install(descriptor, 0) {
+                numbers.push(number as u32);
+            }
+        }
+        numbers
+    }
+
+    /// 받은 파일 번호들을 메시지의 딸린 자료 칸에 적는다. 칸이 모자라면 들어가는 만큼만 적고 나머지는
+    /// 닫는다. 적은 길이와, 잘렸는가를 돌려준다.
+    fn write_rights(&mut self, message: &Message, numbers: &[u32]) -> Result<(u64, bool), Errno> {
+        let room = if message.control == 0 {
+            0
+        } else {
+            message.control_length.min(CONTROL_LIMIT)
+        };
+        let fits = (room.saturating_sub(16) / 4).min(numbers.len() as u64) as usize;
+        for number in &numbers[fits..] {
+            let _ = self.close(u64::from(*number));
+        }
+        if fits == 0 {
+            return Ok((0, !numbers.is_empty()));
+        }
+        let length = 16 + 4 * fits as u64;
+        let mut bytes = length.to_le_bytes().to_vec();
+        bytes.extend(SOL_SOCKET.to_le_bytes());
+        bytes.extend(SCM_RIGHTS.to_le_bytes());
+        for number in &numbers[..fits] {
+            bytes.extend(number.to_le_bytes());
+        }
+        // 다음 머리말이 올 자리까지(8바이트 맞춤) 0으로 채운다. 칸이 거기까지 안 되면 적은 데까지만.
+        let padded = ((length + 7) & !7).min(room);
+        bytes.resize(padded as usize, 0);
+        if let Err(errno) = self.write_bytes(message.control, &bytes) {
+            for number in &numbers[..fits] {
+                let _ = self.close(u64::from(*number));
+            }
+            return Err(errno);
+        }
+        Ok((padded, fits < numbers.len()))
     }
 
     /// `sendmmsg`: 메시지 여럿. 기다리지 않고 보낼 수 있는 데까지 보내고, 하나도 못 보냈으면 첫 것을 기다려 보낸다.
@@ -767,7 +906,11 @@ impl Kernel {
         let mut sent = 0;
         for index in 0..count.min(1024) {
             let at = messages + index * 64;
-            let (bytes, to) = self.outgoing(at)?;
+            let (bytes, to, rights) = self.outgoing(at)?;
+            // 여러 메시지를 한꺼번에 보낼 때는 파일을 딸려 보내지 못한다.
+            if !rights.is_empty() {
+                return Err(Errno::EINVAL);
+            }
             match socket.send(&bytes, to.as_ref()) {
                 Ok(done) => {
                     self.write_bytes(at + 56, &(done as u32).to_le_bytes())?;
@@ -811,6 +954,37 @@ impl Kernel {
     }
 
     // ---- 받기 ----
+
+    /// [`Self::collect`]와 같되, 받은 것에 딸린 글(`SCM_RIGHTS`)도 함께 넘긴다.
+    fn collect_with_letter(
+        &mut self,
+        socket: Arc<dyn Socket>,
+        waits: bool,
+        length: usize,
+        flags: u64,
+        finish: impl FnOnce(&mut Kernel, Vec<u8>, Address, Option<Vec<u8>>) -> Outcome + Send + 'static,
+    ) -> Outcome {
+        let waits = waits && flags & DONT_WAIT == 0;
+        let peek = flags & PEEK != 0;
+        let limit = socket.limit(false);
+        let mut buffer = vec![0u8; length.min(CHUNK)];
+        self.attempt(
+            socket,
+            READABLE,
+            waits,
+            limit,
+            move |socket| {
+                let (count, from, letter) = socket.receive_with_letter(&mut buffer, peek)?;
+                let mut bytes = std::mem::take(&mut buffer);
+                bytes.truncate(count);
+                Ok((bytes, from, letter))
+            },
+            move |kernel, result| {
+                let (bytes, from, letter) = result?;
+                finish(kernel, bytes, from, letter)
+            },
+        )
+    }
 
     /// 길어야 `length`바이트를 받아 `finish`에 넘긴다.
     fn collect(
@@ -906,13 +1080,22 @@ impl Kernel {
         let domain = socket.shape().0;
         let room: u64 = message.vectors.iter().map(|(_, length)| *length).sum();
         let whole = Self::whole_length(&*socket, flags);
-        self.collect(
+        self.collect_with_letter(
             socket,
             waits,
             room.min(CHUNK as u64) as usize,
             flags,
-            move |kernel, bytes, from| {
+            move |kernel, bytes, from, letter| {
                 kernel.fill_message(at, &message, &bytes, &from, domain)?;
+                if let Some(letter) = letter {
+                    let numbers = kernel.take_rights(&letter, flags & CMSG_CLOEXEC != 0);
+                    let (length, cut) = kernel.write_rights(&message, &numbers)?;
+                    kernel.write_bytes(at + 40, &length.to_le_bytes())?;
+                    if cut {
+                        // 딸린 자료가 잘렸다 (MSG_CTRUNC).
+                        kernel.write_bytes(at + 48, &0x8u32.to_le_bytes())?;
+                    }
+                }
                 if whole > bytes.len() as u64 {
                     // 잘렸다고 알린다 (MSG_TRUNC).
                     kernel.write_bytes(at + 48, &0x20u32.to_le_bytes())?;

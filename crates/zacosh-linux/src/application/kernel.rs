@@ -157,6 +157,8 @@ pub struct Kernel {
     /// `epoll`을 쓰는 프로그램인가, 그리고 그 가장자리 방식을 위한 기록.
     pub(crate) polling: bool,
     pub(crate) drained: super::epoll::Drained,
+    /// 비동기 입출력의 문맥들 (`io_setup`).
+    pub(crate) aio: super::aio::Contexts,
 }
 
 /// 징검돌을 두는 메모리 한 덩이. 맨 앞 8바이트에는 문(시스템 콜을 받는 곳)의 주소가 적혀 있다.
@@ -258,6 +260,7 @@ impl Kernel {
             ready: None,
             polling: false,
             drained: Default::default(),
+            aio: Default::default(),
         }
     }
 
@@ -778,6 +781,11 @@ impl Kernel {
             302 => self.limit(a[1], a[3]),
             318 => self.random(a[0], a[1]),
             332 => self.extended_stat(a[0], a[1], a[2], a[4]),
+            206 => self.aio_setup(a[0], a[1]),
+            207 => self.aio_destroy(a[0]),
+            208 => self.aio_events(a[0], a[1], a[2], a[3]),
+            209 => self.aio_submit(a[0], a[1], a[2]),
+            210 => self.aio_cancel(a[0]),
             _ => Err(Errno::ENOSYS),
         }
     }

@@ -221,7 +221,44 @@ pub enum Passed {
         paired: bool,
         /// 묶인 경로 (유닉스 소켓). 없으면 빈 글.
         name: String,
+        /// 이 끝으로 지금까지 보내고 받은 양 (`socketpair`로 만든 것만 센다). 딸려 보낸 파일이 어느
+        /// 자리의 것인지 맞추는 데 쓴다.
+        sent: u64,
+        received: u64,
     },
+}
+
+impl Passed {
+    /// 핸들을 `handle`로 바꾼 것. 핸들이 없는 종류는 그대로다.
+    #[must_use]
+    pub fn with_handle(&self, new: u64) -> Self {
+        let mut passed = self.clone();
+        match &mut passed {
+            Self::Regular { handle, .. }
+            | Self::Pipe { handle, .. }
+            | Self::Socket { handle, .. } => {
+                *handle = new;
+            }
+            Self::Standard(_)
+            | Self::Directory { .. }
+            | Self::Device { .. }
+            | Self::Made { .. } => {}
+        }
+        passed
+    }
+
+    /// 넘기려고 복제해 둔 핸들.
+    pub fn handle(&self) -> Option<u64> {
+        match self {
+            Self::Regular { handle, .. }
+            | Self::Pipe { handle, .. }
+            | Self::Socket { handle, .. } => Some(*handle),
+            Self::Standard(_)
+            | Self::Directory { .. }
+            | Self::Device { .. }
+            | Self::Made { .. } => None,
+        }
+    }
 }
 
 /// 소켓의 주소.
@@ -265,6 +302,24 @@ pub trait Socket: Send + Sync {
     fn send(&self, bytes: &[u8], to: Option<&Address>) -> Result<usize, Errno>;
     /// 받는다. `peek`이면 꺼내지 않고 보기만 한다. 보낸 쪽을 모르면 [`Address::None`]이다.
     fn receive(&self, buffer: &mut [u8], peek: bool) -> Result<(usize, Address), Errno>;
+    /// 다음에 보낼 `length`바이트에 딸려 보낼 글을 적어 둔다 (`SCM_RIGHTS`). 받는 쪽은 그 자리의 것을
+    /// 받을 때 [`Socket::receive_with_letter`]로 함께 받는다. 그렇게 할 수 없는 소켓이면 `EINVAL`이다.
+    fn attach(&self, _letter: &[u8], _length: usize) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+    /// 방금 [`Socket::attach`]로 적어 둔 것을 무른다 (보내지 못했다). 이미 받아 갔으면 `false`다.
+    fn detach(&self) -> bool {
+        false
+    }
+    /// 받는다. 받은 것에 딸린 글이 있으면 함께 준다. 글이 딸린 것은 앞뒤의 다른 것과 섞어 받지 않는다.
+    fn receive_with_letter(
+        &self,
+        buffer: &mut [u8],
+        peek: bool,
+    ) -> Result<(usize, Address, Option<Vec<u8>>), Errno> {
+        self.receive(buffer, peek)
+            .map(|(count, from)| (count, from, None))
+    }
     /// 한쪽 방향을 닫는다: 0은 받기, 1은 보내기, 2는 둘 다.
     fn shutdown(&self, how: u32) -> Result<(), Errno>;
     fn local(&self) -> Result<Address, Errno>;
@@ -431,6 +486,11 @@ pub trait File {
     }
     /// 이 파일을 자식 프로세스에게 넘길 때의 모습. 넘길 수 없는 것이면 `EBADF`다.
     fn pass(&self) -> Result<Passed, Errno>;
+    /// 읽을 것이 새로 생길 때마다 달라지는 수 (`eventfd`에 쓴 횟수). 가장자리 방식의 `epoll`은 읽을 것이
+    /// 남아 있어도 이것이 달라지면 새 일로 알린다. 그런 것이 없는 파일은 늘 0이다.
+    fn edges(&self) -> u64 {
+        0
+    }
     /// 읽기나 쓰기가 오래 멈춰 있을 수 있는가 (터미널, 파이프). 그런 파일은 다른 스레드를 막지 않게 다룬다.
     fn may_block(&self) -> bool {
         false
@@ -524,6 +584,11 @@ pub trait Host {
     fn adopt(&mut self, passed: &Passed) -> Result<Box<dyn File + Send>, Errno>;
     /// 넘기려고 복제해 둔 핸들을 닫는다.
     fn release(&mut self, passed: &Passed);
+    /// 프로세스 `sender`가 넘기려고 복제해 둔 것을 이 프로세스로 가져온다. 그쪽의 것은 닫힌다.
+    /// 돌려준 것은 [`Host::adopt`]나 [`Host::adopt_socket`]에 넘긴다.
+    fn claim(&mut self, _sender: u32, _passed: &Passed) -> Result<Passed, Errno> {
+        Err(Errno::ENOSYS)
+    }
     /// 자식 프로세스를 만들고 그 번호를 돌려준다. 자식은 [`Host::children`]에 들어간다.
     fn spawn(&mut self, request: &Spawn<'_>) -> Result<u32, Errno>;
     fn children(&self) -> std::sync::Arc<dyn Children>;

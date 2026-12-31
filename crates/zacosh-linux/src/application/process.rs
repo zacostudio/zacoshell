@@ -84,6 +84,9 @@ fn check(watches: &[Watch]) -> Vec<u16> {
 
 type Reported = Box<dyn FnOnce(&mut Kernel, &[u16]) -> Outcome + Send>;
 
+/// 되살린 파일: 열린 파일과, 소켓이면 그 소켓.
+pub(crate) type Adopted = (Arc<Mutex<Opened>>, Option<Arc<dyn Socket>>);
+
 impl Kernel {
     // ---- 파이프 ----
 
@@ -406,34 +409,46 @@ impl Kernel {
         }
     }
 
+    /// 다른 프로세스가 넘겨준 파일 하나를 되살린다. 핸들은 이미 이 프로세스의 것이어야 한다.
+    pub(crate) fn reopen(&mut self, passed: &PassedFile) -> Option<Adopted> {
+        let file: Box<dyn File + Send> = match &passed.passed {
+            Passed::Device { kind, state } => Box::new(Device::revive(*kind, *state)?),
+            Passed::Made { path, position } => Box::new(self.open_made(path, *position).ok()?),
+            socket @ Passed::Socket { .. } => {
+                let socket = self.host.adopt_socket(socket).ok()?;
+                let opened = super::sockets::opened(&socket, passed.flags);
+                return Some((Arc::new(Mutex::new(opened)), Some(socket)));
+            }
+            other => self.host.adopt(other).ok()?,
+        };
+        let opened = Opened {
+            file,
+            path: passed.path.clone(),
+            flags: passed.flags,
+            entries: None,
+            entry_at: passed.entry_at as usize,
+        };
+        Some((Arc::new(Mutex::new(opened)), None))
+    }
+
+    /// 열린 파일 하나를 다른 프로세스에게 넘길 꼴로 만든다. 다른 스레드가 그 파일에서 멈춰 있으면 못 한다.
+    pub(crate) fn pass_file(&self, number: u64) -> Result<PassedFile, Errno> {
+        let descriptor = self.descriptor(number)?;
+        let file = descriptor.opened.try_lock().map_err(|_| Errno::EAGAIN)?;
+        Ok(PassedFile {
+            passed: file.file.pass()?,
+            path: file.path.clone(),
+            flags: file.flags,
+            entry_at: file.entry_at as u64,
+        })
+    }
+
     /// 부모가 넘겨준 파일들로 파일 표를 새로 꾸민다.
     fn adopt_files(&mut self, handover: &Handover) {
-        type Adopted = (Arc<Mutex<Opened>>, Option<Arc<dyn Socket>>);
         let opened: Vec<Option<Adopted>> = handover
             .opened
             .iter()
-            .map(|passed| {
-                let file: Box<dyn File + Send> = match &passed.passed {
-                    Passed::Device { kind, state } => Box::new(Device::revive(*kind, *state)?),
-                    Passed::Made { path, position } => {
-                        Box::new(self.open_made(path, *position).ok()?)
-                    }
-                    socket @ Passed::Socket { .. } => {
-                        let socket = self.host.adopt_socket(socket).ok()?;
-                        let opened = super::sockets::opened(&socket, passed.flags);
-                        return Some((Arc::new(Mutex::new(opened)), Some(socket)));
-                    }
-                    other => self.host.adopt(other).ok()?,
-                };
-                let opened = Opened {
-                    file,
-                    path: passed.path.clone(),
-                    flags: passed.flags,
-                    entries: None,
-                    entry_at: passed.entry_at as usize,
-                };
-                Some((Arc::new(Mutex::new(opened)), None))
-            })
+            .map(|passed| self.reopen(passed))
             .collect();
         self.files.clear();
         for (number, close_on_exec, at) in &handover.files {

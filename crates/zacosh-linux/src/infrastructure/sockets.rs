@@ -3,10 +3,12 @@
 //! Windows의 소켓은 모두 기다리지 않는 상태로 둔다. 기다리는 일은 번역 계층이 맡는다(신호로 깨울 수 있게).
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use zacosh_kernel::domain::vpath;
+use zacosh_win32::queue::SharedQueue;
 use zacosh_win32::socket as win;
 
 use crate::domain::errno::Errno;
@@ -97,7 +99,57 @@ pub(crate) struct WinSocket {
     /// `socketpair`로 만든 것: 안은 이 컴퓨터 안의 TCP/UDP 연결이고, 손님에게는 이름 없는 유닉스 소켓이다.
     paired: bool,
     state: Mutex<State>,
+    /// 이 끝으로 보내고 받은 양 (`socketpair`로 만든 것만 센다): 흐름 소켓은 바이트, 데이터그램은 개수.
+    sent: AtomicU64,
+    received: AtomicU64,
+    rights: Mutex<Rights>,
 }
+
+/// 딸려 보내는 파일(`SCM_RIGHTS`)을 적는 대기열들. 보내는 방향마다 하나씩이고, 처음 쓸 때 만든다.
+#[derive(Default)]
+struct Rights {
+    outbox: Option<SharedQueue>,
+    inbox: Option<SharedQueue>,
+    /// 마지막으로 적은 것의 표 ([`SharedQueue::withdraw`]).
+    last: Option<u32>,
+    /// 받는 방향 대기열의 이름. 한 번만 알아본다 (알 수 없으면 빈 글).
+    inbox_name: Option<String>,
+}
+
+/// 닫힌 소켓이 남긴, 아직 받아 가지 않은 글이 든 대기열들. 받는 쪽은 이 프로세스에서 파일을 가져가야 하므로,
+/// 프로세스가 끝나기 전에 [`linger`]가 잠깐 기다려 준다.
+static LINGERING: Mutex<Vec<SharedQueue>> = Mutex::new(Vec::new());
+
+impl Drop for WinSocket {
+    fn drop(&mut self) {
+        let outbox = self.rights().outbox.take();
+        if let Some(outbox) = outbox
+            && outbox.front().is_some()
+            && let Ok(mut lingering) = LINGERING.lock()
+        {
+            lingering.push(outbox);
+        }
+    }
+}
+
+/// 딸려 보낸 파일을 받는 쪽이 가져갈 때까지 기다린다. 길어야 `limit`이다. 프로세스가 끝나기 직전에 부른다:
+/// 파일을 보내자마자 끝나는 프로그램이 있다.
+pub(crate) fn linger(limit: Duration) {
+    let Ok(lingering) = LINGERING.lock() else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    while lingering.iter().any(|outbox| outbox.front().is_some()) && started.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// 대기열의 열쇠: 위쪽은 글이 딸린 것이 시작하는 자리, 아래 16비트는 그것의 길이다 (다 찬 값은 "모른다").
+const LENGTH_BITS: u32 = 16;
+const LENGTH_MASK: u64 = (1 << LENGTH_BITS) - 1;
+
+/// 대기열 하나의 크기. 글 하나는 파일마다 수십 바이트에 경로가 더해진다.
+const RIGHTS_ROOM: usize = 64 << 10;
 
 /// 새 소켓. 인자는 Linux의 번호다.
 pub(crate) fn create(domain: u32, kind: u32, protocol: u32) -> Result<Arc<dyn Socket>, Errno> {
@@ -189,12 +241,16 @@ pub(crate) fn adopt(passed: &Passed) -> Result<Arc<dyn Socket>, Errno> {
         protocol,
         paired,
         name,
+        sent,
+        received,
     } = passed
     else {
         return Err(Errno::EBADF);
     };
     let socket = win::Socket::inherited(*handle).ok_or(Errno::EBADF)?;
     let adopted = WinSocket::new(socket, *domain, *kind, *protocol, *paired);
+    adopted.sent.store(*sent, Ordering::SeqCst);
+    adopted.received.store(*received, Ordering::SeqCst);
     adopted.state().name = (!name.is_empty()).then(|| name.clone());
     Ok(Arc::new(adopted))
 }
@@ -331,6 +387,47 @@ impl WinSocket {
             protocol,
             paired,
             state: Mutex::new(State::default()),
+            sent: AtomicU64::new(0),
+            received: AtomicU64::new(0),
+            rights: Mutex::new(Rights::default()),
+        }
+    }
+
+    fn rights(&self) -> MutexGuard<'_, Rights> {
+        self.rights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 한쪽 방향의 대기열 이름. 쌍의 두 끝은 이 컴퓨터 안의 포트 둘로 이어져 있어서, 살아 있는 동안
+    /// 그 두 번호가 그 쌍을 가리킨다. `outgoing`이면 이 끝에서 저 끝으로 가는 방향이다.
+    fn rights_name(&self, outgoing: bool) -> Option<String> {
+        let port = |address: io::Result<Vec<u8>>| {
+            let address = address.ok()?;
+            let port = u16::from_be_bytes([*address.get(2)?, *address.get(3)?]);
+            (port != 0).then_some(port)
+        };
+        let (own, other) = (
+            port(self.socket.local_address())?,
+            port(self.socket.peer_address())?,
+        );
+        let (from, to) = if outgoing { (own, other) } else { (other, own) };
+        Some(format!("Local\\zacosh-rights-{}-{from}-{to}", self.kind))
+    }
+
+    /// 받은 것에 딸린 글을 꺼낸다: 맨 앞의 것이 `before`보다 앞자리의 것이면.
+    fn letter_before(inbox: &SharedQueue, before: u64) -> Option<Vec<u8>> {
+        (inbox.front()? >> LENGTH_BITS < before)
+            .then(|| inbox.pop())
+            .flatten()
+            .map(|(_, letter)| letter)
+    }
+
+    /// 보내거나 받은 양을 적는다.
+    fn count(&self, counter: &AtomicU64, bytes: usize) {
+        if self.paired {
+            let amount = if self.kind == STREAM { bytes as u64 } else { 1 };
+            counter.fetch_add(amount, Ordering::SeqCst);
         }
     }
 
@@ -460,6 +557,7 @@ impl Socket for WinSocket {
         };
         self.socket
             .send(bytes, 0, to.as_deref())
+            .inspect(|sent| self.count(&self.sent, *sent))
             .map_err(|error| match error.raw_os_error() {
                 // 끊긴 연결에 쓰는 것은 Linux에서는 `EPIPE`다.
                 Some(10053 | 10058) if self.kind == STREAM => Errno::EPIPE,
@@ -467,11 +565,110 @@ impl Socket for WinSocket {
             })
     }
 
+    fn attach(&self, letter: &[u8], length: usize) -> Result<(), Errno> {
+        if !self.paired {
+            return Err(Errno::EINVAL);
+        }
+        let mut rights = self.rights();
+        if rights.outbox.is_none() {
+            let name = self.rights_name(true).ok_or(Errno::ENOTCONN)?;
+            rights.outbox = Some(SharedQueue::create(&name, RIGHTS_ROOM).map_err(errno)?);
+        }
+        let token = rights
+            .outbox
+            .as_ref()
+            .and_then(|outbox| {
+                let length = (length as u64).min(LENGTH_MASK);
+                outbox.push(
+                    self.sent.load(Ordering::SeqCst) << LENGTH_BITS | length,
+                    letter,
+                )
+            })
+            .ok_or(Errno::ENOBUFS)?;
+        rights.last = Some(token);
+        Ok(())
+    }
+
+    fn detach(&self) -> bool {
+        let mut rights = self.rights();
+        match (rights.last.take(), &rights.outbox) {
+            (Some(token), Some(outbox)) => outbox.withdraw(token),
+            _ => false,
+        }
+    }
+
+    fn receive_with_letter(
+        &self,
+        buffer: &mut [u8],
+        peek: bool,
+    ) -> Result<(usize, Address, Option<Vec<u8>>), Errno> {
+        if !self.paired || peek {
+            return self
+                .receive(buffer, peek)
+                .map(|(count, from)| (count, from, None));
+        }
+        let mut rights = self.rights();
+        let start = self.received.load(Ordering::SeqCst);
+        if rights.inbox_name.is_none() {
+            rights.inbox_name = Some(self.rights_name(false).unwrap_or_default());
+        }
+        // 보내는 쪽이 처음으로 파일을 딸려 보낼 때 대기열이 생긴다. 생겼는지 받을 때마다 알아본다.
+        let find = |rights: &mut Rights| {
+            if rights.inbox.is_none()
+                && let Some(name) = rights.inbox_name.as_deref().filter(|name| !name.is_empty())
+            {
+                rights.inbox = SharedQueue::open(name, RIGHTS_ROOM);
+            }
+        };
+        // 흐름 소켓은 먼저 들여다보기만 한다: 파일이 딸린 것은 앞뒤의 다른 것과 섞어 받지 않아야 한다.
+        // 보내는 쪽은 글을 적은 다음에 보내므로, 들여다본 것에 딸린 글은 이미 적혀 있다.
+        let mut limit = buffer.len();
+        if self.kind == STREAM {
+            let (seen, _) = self.receive(buffer, true)?;
+            find(&mut rights);
+            let seen = seen.max(1).min(buffer.len());
+            let boundary = rights
+                .inbox
+                .as_ref()
+                .and_then(SharedQueue::front)
+                .map(|key| (key >> LENGTH_BITS, key & LENGTH_MASK));
+            limit = match boundary {
+                // 파일이 딸린 것이 뒤에 있다: 그 앞까지만 받는다.
+                Some((at, _)) if at > start => seen.min((at - start).min(1 << 30) as usize),
+                // 지금 받을 것에 파일이 딸려 있다: 그것까지만 받는다 (아주 긴 것은 길이를 적지 않는다).
+                Some((at, length)) if length != LENGTH_MASK => {
+                    seen.min(length.saturating_sub(start - at).max(1) as usize)
+                }
+                _ => seen,
+            };
+        }
+        let (count, from) = self.receive(&mut buffer[..limit], false)?;
+        if self.kind != STREAM {
+            find(&mut rights);
+        }
+        let end = self.received.load(Ordering::SeqCst).max(start + 1);
+        // 끝(0바이트)에는 딸린 것이 없다.
+        let letter = if self.kind != STREAM || count > 0 {
+            rights
+                .inbox
+                .as_ref()
+                .and_then(|inbox| Self::letter_before(inbox, end))
+        } else {
+            None
+        };
+        Ok((count, from, letter))
+    }
+
     fn receive(&self, buffer: &mut [u8], peek: bool) -> Result<(usize, Address), Errno> {
         let flags = if peek { 2 } else { 0 };
         let with_address = self.kind == DATAGRAM && !self.paired;
         match self.socket.receive(buffer, flags, with_address) {
-            Ok((count, address)) => Ok((count, linux(&address))),
+            Ok((count, address)) => {
+                if !peek && (count > 0 || self.kind != STREAM) {
+                    self.count(&self.received, count);
+                }
+                Ok((count, linux(&address)))
+            }
             Err(error) => Err(match error.raw_os_error() {
                 // 받는 쪽을 닫아 둔 소켓: 끝을 읽은 것이다.
                 Some(10058) => return Ok((0, Address::None)),
@@ -676,6 +873,8 @@ impl Socket for WinSocket {
             protocol: self.protocol,
             paired: self.paired,
             name: self.state().name.clone().unwrap_or_default(),
+            sent: self.sent.load(Ordering::SeqCst),
+            received: self.received.load(Ordering::SeqCst),
         })
     }
 }

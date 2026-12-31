@@ -13,6 +13,8 @@ pub(crate) enum Device {
     Counter {
         count: u64,
         semaphore: bool,
+        /// 지금까지 쓴 횟수. 가장자리 방식의 `epoll`이 쓸 때마다 새 일로 알린다.
+        writes: u64,
     },
 }
 
@@ -36,6 +38,7 @@ impl Device {
             3 => Self::Counter {
                 count: state >> 1,
                 semaphore: state & 1 != 0,
+                writes: 0,
             },
             _ => return None,
         })
@@ -76,7 +79,9 @@ impl File for Device {
                 }
                 Ok(buffer.len())
             }
-            Self::Counter { count, semaphore } => {
+            Self::Counter {
+                count, semaphore, ..
+            } => {
                 if buffer.len() < 8 {
                     return Err(Errno::EINVAL);
                 }
@@ -92,7 +97,7 @@ impl File for Device {
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
-        if let Self::Counter { count, .. } = self {
+        if let Self::Counter { count, writes, .. } = self {
             let added = bytes
                 .get(..8)
                 .and_then(|bytes| bytes.try_into().ok())
@@ -104,6 +109,7 @@ impl File for Device {
                 .checked_add(added)
                 .filter(|count| *count < u64::MAX)
                 .ok_or(Errno::EAGAIN)?;
+            *writes = writes.wrapping_add(1);
             return Ok(8);
         }
         Ok(bytes.len())
@@ -118,6 +124,13 @@ impl File for Device {
 
     fn polls(&self) -> bool {
         matches!(self, Self::Counter { .. })
+    }
+
+    fn edges(&self) -> u64 {
+        match self {
+            Self::Counter { writes, .. } => *writes,
+            _ => 0,
+        }
     }
 
     fn seek(&mut self, _offset: i64, _whence: Whence) -> Result<u64, Errno> {
@@ -146,7 +159,9 @@ impl File for Device {
                 state: state.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15,
             },
             // 자식은 그때의 값을 따로 가진다 (프로세스 사이에 나눠 쓰지는 못한다).
-            Self::Counter { count, semaphore } => Passed::Device {
+            Self::Counter {
+                count, semaphore, ..
+            } => Passed::Device {
                 kind: 3,
                 state: count << 1 | u64::from(*semaphore),
             },

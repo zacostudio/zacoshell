@@ -35,6 +35,19 @@ pub(crate) fn aliased(path: String) -> String {
     }
 }
 
+/// 프로세스의 것을 가리키는 `/proc` 안의 링크(`cwd`, `root`, `exe`, `fd/3`)를 지나 더 들어가는 경로인가.
+pub(crate) fn passes_link(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/proc/") else {
+        return false;
+    };
+    let mut parts = rest.split('/').skip(1);
+    match parts.next() {
+        Some("cwd" | "root" | "exe") => parts.next().is_some(),
+        Some("fd") => parts.nth(1).is_some(),
+        _ => false,
+    }
+}
+
 /// 만들어 보여 주는 파일이나 디렉터리를 연 것.
 pub(crate) struct Made {
     path: String,
@@ -253,8 +266,22 @@ impl Kernel {
 
     /// `path`에 만들어 보여 줄 것. [`covers`]가 참인 경로에만 부른다.
     pub(crate) fn made(&mut self, path: &str) -> Result<Node, Errno> {
-        self.viewed(path, |view| shared::node(path, view))
-            .ok_or(Errno::ENOENT)
+        // `root`: 이 프로세스가 보는 최상위 디렉터리로 가는 링크. 바꿀 수 없으므로 언제나 `/`다.
+        let own = |name: &str| name == "self" || name.parse() == Ok(self.process);
+        let mut parts = path.strip_prefix("/proc/").unwrap_or("").split('/');
+        let inside = parts.next().is_some_and(own);
+        let rooted = match (parts.next(), parts.next()) {
+            (Some("root"), None) if inside => return Ok(Node::Link("/".to_string())),
+            (None, None) => inside && path != "/proc/self",
+            _ => false,
+        };
+        let mut node = self
+            .viewed(path, |view| shared::node(path, view))
+            .ok_or(Errno::ENOENT)?;
+        if rooted && let Node::Directory(names) = &mut node {
+            names.push(("root".to_string(), shared::Kind::Link));
+        }
+        Ok(node)
     }
 
     /// 열어 둔 채 처음부터 다시 읽는 파일이면 내용을 새로 만든다 (`top`이 `/proc/stat`을 그렇게 읽는다).
@@ -312,5 +339,32 @@ impl Kernel {
             taken: false,
             entries,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_paths_beyond_a_link_pass_it() {
+        for path in [
+            "/proc/self/cwd/a",
+            "/proc/12/root/etc/passwd",
+            "/proc/self/exe/a",
+            "/proc/self/fd/3/a",
+        ] {
+            assert!(passes_link(path), "{path}");
+        }
+        for path in [
+            "/proc/self/cwd",
+            "/proc/self/fd",
+            "/proc/self/fd/3",
+            "/proc/cwd/a",
+            "/proc/self/status",
+            "/tmp/proc/self/cwd/a",
+        ] {
+            assert!(!passes_link(path), "{path}");
+        }
     }
 }

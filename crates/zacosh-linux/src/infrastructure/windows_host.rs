@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, IntoRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1362,9 +1362,11 @@ impl Host for WindowsHost {
         };
         match metadata {
             // 링크를 대신해 놓아 둔 파일이면 링크라고 답한다 (권한이 없어 진짜 링크를 만들지 못한 것).
+            // 디렉터리를 대신하는 것은 언제나 정션이다. 진짜 디렉터리면 장부가 낡은 것이다 (쉘이 지웠다).
             Ok(metadata)
                 if !follow
                     && !metadata.file_type().is_symlink()
+                    && !metadata.is_dir()
                     && !links::is_empty()
                     && let Some(target) = links::target_of(path) =>
             {
@@ -1419,7 +1421,11 @@ impl Host for WindowsHost {
         }
         match fs::read_link(&native) {
             Ok(target) => Ok(vpath::mounts().to_virtual(&target.to_string_lossy())),
-            Err(_) if !links::is_empty() && links::target_of(path).is_some() => {
+            Err(_)
+                if !links::is_empty()
+                    && links::target_of(path).is_some()
+                    && !fs::symlink_metadata(&native).is_ok_and(|metadata| metadata.is_dir()) =>
+            {
                 links::target_of(path).ok_or(Errno::EINVAL)
             }
             // 있지만 링크가 아니다.
@@ -1434,8 +1440,8 @@ impl Host for WindowsHost {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                 Err(Errno::EISDIR)
             }
-            // 정션(디렉터리 링크를 대신한 것)은 디렉터리를 지우듯 지운다.
-            Ok(metadata) if metadata.is_dir() => {
+            // 디렉터리로 가는 링크와 정션(그것을 대신한 것)은 디렉터리를 지우듯 지운다. 가리키는 것은 그대로다.
+            Ok(metadata) if metadata.file_type().is_symlink_dir() => {
                 fs::remove_dir(&native).map_err(errno)?;
                 if !links::is_empty() {
                     links::forget(path);

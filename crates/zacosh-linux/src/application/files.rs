@@ -109,10 +109,79 @@ fn overlong(path: &str) -> Option<usize> {
     None
 }
 
-/// 경로가 디렉터리를 가리켜야만 하는가: `/`나 `/.`으로 끝난다. 새로 만들 이름(`fresh`)은 `/`로 끝나도 된다.
-fn wants_directory(path: &str, fresh: bool) -> bool {
-    let name = path.trim_end_matches('/');
-    name == "." || name.ends_with("/.") || (!fresh && name.len() < path.len())
+/// 링크를 따라가는 횟수의 끝 (Linux의 `MAXSYMLINKS`).
+const MOST_LINKS: usize = 40;
+
+/// 경로가 무엇으로 끝나는가. 이름을 만들고 지우는 시스템 콜은 끝이 보통 이름일 때만 뜻이 있고, 나머지는
+/// 이름 뒤의 `/`까지 링크를 따라가 디렉터리여야 한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    Name,
+    /// `/`가 붙은 이름.
+    Slash,
+    /// `.`
+    Here,
+    /// `..`
+    Above,
+    /// `/`만 있다.
+    Root,
+}
+
+impl Last {
+    fn of(path: &str) -> Self {
+        let name = path.trim_end_matches('/');
+        match name.rsplit('/').next().unwrap_or("") {
+            "" => Self::Root,
+            "." => Self::Here,
+            ".." => Self::Above,
+            _ if name.len() < path.len() => Self::Slash,
+            _ => Self::Name,
+        }
+    }
+
+    /// 만들거나 지울 이름이 아닌가 (`.`, `..`, `/`).
+    fn is_place(self) -> bool {
+        matches!(self, Self::Here | Self::Above | Self::Root)
+    }
+}
+
+/// 경로에 `..`이 있는가. 거의 모든 경로는 첫 검사에서 끝난다.
+fn climbs(path: &str) -> bool {
+    path.contains("..") && path.split('/').any(|part| part == "..")
+}
+
+/// 경로를 이루는 이름들을 거꾸로. 뒤에서부터 꺼내 쓴다.
+fn steps(path: &str) -> impl Iterator<Item = String> + '_ {
+    path.rsplit('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(str::to_string)
+}
+
+/// 디렉터리의 경로와 그 안의 이름. 최상위의 경로는 빈 글이다.
+fn parted(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// 다른 곳이 붙은 자리인가 (`/tmp`, `/c`, 사용자의 홈): 그 Windows 폴더가 바로 위 폴더 안의 같은 이름이 아니다.
+/// 그 폴더가 Windows의 링크여도 여기서는 붙은 자리일 뿐이고, 그 위는 글에 적힌 위다.
+fn is_mount(path: &str) -> bool {
+    let mounts = permission::world().mounts;
+    let native = mounts.to_windows(path);
+    let above = mounts.to_windows(match parted(path).0 {
+        "" => "/",
+        above => above,
+    });
+    parted(native.trim_end_matches('/')).0 != above.trim_end_matches('/')
+}
+
+/// Linux 배포판에서 `/usr` 아래로 가는 링크인 것들 (`/bin`, `/lib64` 등)이면 그 진짜 자리.
+fn merged(path: &str) -> Option<String> {
+    if !matches!(path, "/bin" | "/sbin" | "/lib" | "/lib64") {
+        return None;
+    }
+    let mounts = permission::world().mounts;
+    let real = format!("/usr{path}");
+    (mounts.to_windows(path) == mounts.to_windows(&real)).then_some(real)
 }
 
 /// 파일에 하려는 일.
@@ -222,20 +291,25 @@ impl Kernel {
         Ok(index as u64)
     }
 
-    /// 경로를 절대 경로로 푼다. 상대 경로는 `directory`(파일 번호나 `AT_FDCWD`)에서 시작한다.
+    /// 있는 것을 찾는 경로를 절대 경로로 푼다. 상대 경로는 `directory`(파일 번호나 `AT_FDCWD`)에서 시작한다.
+    /// 끝 이름이 링크여도 따라가지 않은 채로 준다: 끝에 `/`가 붙었으면([`Last`]) 부르는 쪽이 따라간다.
     pub(crate) fn resolve(&mut self, directory: u64, path: &str) -> Result<String, Errno> {
-        self.resolve_as(directory, path, false)
+        self.resolve_as(directory, path, Last::of(path) != Last::Name)
     }
 
-    /// 새로 만들 이름을 푼다 (`mkdir`, `symlink`, `link`): 있는 파일 뒤에 `/`가 붙었으면 `EEXIST`가 될 일이라
-    /// 여기서 막지 않는다.
-    fn resolve_new(&mut self, directory: u64, path: &str) -> Result<String, Errno> {
-        self.resolve_as(directory, path, true)
+    /// 만들거나 지우거나 이름을 바꿀 이름을 푼다. 이름 뒤의 `/`는 부르는 쪽이 저마다의 규칙으로 다룬다.
+    fn resolve_entry(&mut self, directory: u64, path: &str) -> Result<(String, Last), Errno> {
+        let last = Last::of(path);
+        Ok((self.resolve_as(directory, path, last.is_place())?, last))
     }
 
-    fn resolve_as(&mut self, directory: u64, path: &str, fresh: bool) -> Result<String, Errno> {
-        let full = self.absolute(directory, path)?;
-        if let Some(at) = overlong(path) {
+    /// `within`이면 그 경로가 디렉터리여야 한다.
+    fn resolve_as(&mut self, directory: u64, path: &str, within: bool) -> Result<String, Errno> {
+        let mut full = self.absolute(directory, path)?;
+        if climbs(path) || procfs::passes_link(&full) {
+            let base = self.base(directory, path)?;
+            full = self.walk(&base, path, false)?;
+        } else if let Some(at) = overlong(path) {
             // 그 앞에서 먼저 막히면 그것부터 알린다. `/proc`에는 이름의 길이 제한이 없다.
             let above = match &path[..at] {
                 "" => self.absolute(directory, ".")?,
@@ -246,17 +320,152 @@ impl Kernel {
                 return Err(self.obstacle(&inside).unwrap_or(Errno::ENAMETOOLONG));
             }
         }
-        if full != "/"
-            && wants_directory(path, fresh)
-            && self
-                .status_of(&full, true)
-                .is_ok_and(|status| status.kind != Kind::Directory)
-            && self.reaches(&full)
-        {
+        self.walked.push(full.clone());
+        // 지나갈 수 없는 디렉터리 안의 것은 있는지도 알 수 없다.
+        if !self.reaches(&full) {
+            return Err(Errno::EACCES);
+        }
+        if within && full != "/" && self.status_of(&full, true)?.kind != Kind::Directory {
             return Err(Errno::ENOTDIR);
         }
-        self.walked.push(full.clone());
         Ok(full)
+    }
+
+    /// `base`에서 `path`를 이름 하나씩 밟아 간다. Linux처럼 `..`은 지금까지 닿은 진짜 디렉터리의 위이고,
+    /// `/proc` 안의 링크(`/proc/self/cwd`)는 거기서 갈아탄다.
+    ///
+    /// 그 밖의 링크는 `..`이 그것을 되짚을 때만 푼다. 나머지는 적힌 이름 그대로 두어 Windows가 따라가게 한다:
+    /// 같은 파일은 어떻게 가든 같은 이름(그리고 거기서 만든 번호)으로 보여야 한다. `real`이면 모두 푼다.
+    fn walk(&mut self, base: &str, path: &str, real: bool) -> Result<String, Errno> {
+        // 최상위는 빈 글로 둔다.
+        let mut current = String::new();
+        let mut rest: Vec<String> = steps(path).collect();
+        if !path.starts_with('/') {
+            if real {
+                rest.extend(steps(base));
+            } else {
+                current.push_str(base.trim_end_matches('/'));
+            }
+        }
+        let mut links = 0;
+        while let Some(name) = rest.pop() {
+            let up = name == "..";
+            if up {
+                if current.is_empty() {
+                    continue;
+                }
+                if !real && !self.reaches(&current) {
+                    return Err(self.stuck(current, Errno::EACCES));
+                }
+            } else {
+                if overlong(&name).is_some() && !procfs::covers(&current) {
+                    let inside = format!("{current}/_");
+                    return Err(self.obstacle(&inside).unwrap_or(Errno::ENAMETOOLONG));
+                }
+                current = procfs::aliased(format!("{current}/{name}"));
+                let jumps = !rest.is_empty() && procfs::passes_link(&format!("{current}/_"));
+                if !real && !jumps {
+                    continue;
+                }
+            }
+            let target = match self.link_at(&current) {
+                Ok(target) => target,
+                Err(_) if real && !up => None,
+                Err(error) => return Err(self.stuck(current, error)),
+            };
+            let Some(target) = target else {
+                if up {
+                    // `..`도 그 디렉터리 안의 이름이라, 지나갈 권한이 있어야 한다.
+                    if !real && !self.reaches(&format!("{current}/_")) {
+                        return Err(self.stuck(current, Errno::EACCES));
+                    }
+                    current.truncate(parted(&current).0.len());
+                }
+                continue;
+            };
+            links += 1;
+            if links > MOST_LINKS {
+                return Err(Errno::ELOOP);
+            }
+            if up {
+                rest.push(name);
+            }
+            if target.starts_with('/') {
+                current.clear();
+            } else if procfs::covers(&current) {
+                // 파이프나 소켓(`pipe:[3]`)은 지나갈 수 없다.
+                return Err(Errno::ENOTDIR);
+            } else {
+                current.truncate(parted(&current).0.len());
+            }
+            rest.extend(steps(&target));
+        }
+        if current.is_empty() {
+            current.push('/');
+        }
+        Ok(current)
+    }
+
+    /// `path`에서 막혔다. 까닭을 짚어 볼 수 있게([`Kernel::blamed`]) 적어 둔다.
+    fn stuck(&mut self, path: String, error: Errno) -> Errno {
+        self.walked.push(path);
+        error
+    }
+
+    /// `path`가 링크면 가리키는 곳이고, 디렉터리면 `None`이다. 둘 다 아니면 `ENOTDIR`이다.
+    fn link_at(&mut self, path: &str) -> Result<Option<String>, Errno> {
+        if let Some(real) = merged(path) {
+            return Ok(Some(real));
+        }
+        let made = procfs::covers(path);
+        let kind = self.status_of(path, !made && is_mount(path))?.kind;
+        if kind == Kind::Directory {
+            return Ok(None);
+        }
+        if kind != Kind::Link {
+            return Err(Errno::ENOTDIR);
+        }
+        if made {
+            return match self.made(path)? {
+                Node::Link(target) => Ok(Some(target)),
+                _ => Err(Errno::ENOTDIR),
+            };
+        }
+        let target = self.host.read_link(path)?;
+        // 드라이브 글자가 없는 볼륨이나 네트워크로 가는 Windows의 링크: 가상 경로로 적을 수 없다. 거기 붙은
+        // 자리로 본다.
+        let foreign = target.starts_with("//")
+            || ["Volume{", "UNC/"]
+                .iter()
+                .any(|head| target.starts_with(head))
+                && self
+                    .host
+                    .status(&format!("{}/{target}", parted(path).0), true)
+                    .is_err();
+        if foreign && self.host.status(path, true)?.kind == Kind::Directory {
+            return Ok(None);
+        }
+        Ok(Some(target))
+    }
+
+    /// 링크를 모두 푼 현재 디렉터리 (`getcwd`, `/proc/self/cwd`). 풀 수 없으면 적힌 그대로다.
+    fn real_directory(&mut self) -> String {
+        let path = self.directory.clone();
+        self.walk("/", &path, true).unwrap_or(path)
+    }
+
+    /// 새로 만들 이름을 푼다 (`symlink`, `link`). 디렉터리가 아닌 것은 `/`를 붙인 이름으로 만들 수 없다.
+    /// 보통 이름이 이미 있는지는 만드는 쪽이 본다.
+    fn resolve_new(&mut self, directory: u64, path: &str) -> Result<String, Errno> {
+        let (path, last) = self.resolve_entry(directory, path)?;
+        if last.is_place() {
+            return Err(Errno::EEXIST);
+        }
+        if last == Last::Slash {
+            self.status_of(&path, false)?;
+            return Err(Errno::EEXIST);
+        }
+        Ok(path)
     }
 
     fn reaches(&self, path: &str) -> bool {
@@ -334,19 +543,26 @@ impl Kernel {
         if path.starts_with('/') {
             return Ok(procfs::aliased(normalize(path)));
         }
-        let base = if directory == HERE || directory as i32 == -100 {
-            self.directory.clone()
-        } else {
-            let opened = self.opened(directory)?;
-            let opened = opened
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if opened.path.is_empty() {
-                return Err(Errno::ENOTDIR);
-            }
-            opened.path.clone()
-        };
+        let base = self.base(directory, path)?;
         Ok(procfs::aliased(normalize(&format!("{base}/{path}"))))
+    }
+
+    /// `path`를 풀기 시작할 디렉터리.
+    fn base(&self, directory: u64, path: &str) -> Result<String, Errno> {
+        if path.starts_with('/') {
+            return Ok("/".to_string());
+        }
+        if directory as i32 == -100 {
+            return Ok(self.directory.clone());
+        }
+        let opened = self.opened(directory)?;
+        let opened = opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if opened.path.is_empty() {
+            return Err(Errno::ENOTDIR);
+        }
+        Ok(opened.path.clone())
     }
 
     pub(crate) fn status_of(&mut self, path: &str, follow: bool) -> Result<Status, Errno> {
@@ -406,16 +622,19 @@ impl Kernel {
         permissions: u64,
     ) -> Outcome {
         let text = self.read_text(path)?;
-        // 있는 것의 이름 뒤에 `/`를 붙여 만들려 하면 디렉터리라고 답한다 (`O_CREAT`).
-        let mut path = if flags & 0x40 != 0 && text.ends_with('/') {
-            let path = self.resolve_new(directory, &text)?;
-            if self.reaches(&path) && self.status_of(&path, true).is_ok() {
-                return Err(Errno::EISDIR);
-            }
-            path
-        } else {
-            self.resolve(directory, &text)?
-        };
+        let last = Last::of(&text);
+        // `/`나 `.`으로 끝나는 이름의 파일은 만들 수 없다 (`O_CREAT`). 그 이름이 있든 없든 디렉터리라고 답한다.
+        if flags & 0x40 != 0 && last != Last::Name {
+            let (path, _) = self.resolve_entry(directory, &text)?;
+            return Err(if !last.is_place() {
+                self.obstacle(&path).unwrap_or(Errno::EISDIR)
+            } else if flags & 0x80 != 0 {
+                Errno::EEXIST
+            } else {
+                Errno::EISDIR
+            });
+        }
+        let mut path = self.resolve(directory, &text)?;
         // 열어 둔 파일을 가리키는 이름(`/dev/stdin`, `/dev/fd/3`). 경로가 있는 보통 파일과 디렉터리는
         // Linux처럼 그 경로를 새로 연다(자리와 깃발을 나눠 쓰지 않고, 권한도 다시 본다). 파이프, 터미널,
         // 소켓처럼 다시 열 수 없는 것은 그 파일을 하나 더 가리킨다.
@@ -1244,6 +1463,11 @@ impl Kernel {
             if flags & 0x1000 == 0 {
                 return Err(Errno::ENOENT);
             }
+            if directory as i32 == -100 {
+                let path = self.directory.clone();
+                let status = self.status_of(&path, true)?;
+                return Ok(self.owned(status, &path));
+            }
             let opened = self.opened(directory)?;
             let (status, path) = {
                 let mut opened = opened
@@ -1254,19 +1478,13 @@ impl Kernel {
             return Ok(self.owned(status, &path));
         }
         let path = self.resolve(directory, &text)?;
-        // 지나갈 수 없는 디렉터리 안의 것은 있는지도 알 수 없다.
-        if !procfs::covers(&path)
-            && self.user != account::ROOT
-            && permission::world().reach(&self.who(), &path).is_err()
-        {
-            return Err(Errno::EACCES);
-        }
-        let status = self.status_of(&path, flags & 0x100 == 0)?;
+        let follow = flags & 0x100 == 0 || Last::of(&text) != Last::Name;
+        let status = self.status_of(&path, follow)?;
         // 현재 디렉터리에서 풀었거나 절대 경로일 때만 적어 둔다 (확장 속성 호출이 푸는 방식과 같다).
         // 손님은 번호를 32비트로 주기도 한다.
         if directory as u32 as i32 == -100 || text.starts_with('/') {
             // 링크가 아니면 따라가서 본 것과 같다.
-            self.seen = Some((text, flags & 0x100 == 0 || status.kind != Kind::Link));
+            self.seen = Some((text, follow || status.kind != Kind::Link));
         }
         Ok(self.owned(status, &path))
     }
@@ -1302,6 +1520,7 @@ impl Kernel {
         const NOW: u64 = 0x3fff_ffff;
         const OMIT: u64 = 0x3fff_fffe;
         const NO_FOLLOW: u64 = 0x100;
+        let mut follow = flags & NO_FOLLOW == 0;
         // 경로가 없으면 열린 파일 `directory` 자체다 (`futimens`). 현재 디렉터리에서 푸는 것이면 잘못된 주소다.
         let target = if path == 0 && directory as i32 != -100 {
             let opened = self.opened(directory)?;
@@ -1316,6 +1535,7 @@ impl Kernel {
             path
         } else {
             let path = self.read_text(path)?;
+            follow |= Last::of(&path) != Last::Name;
             self.resolve(directory, &path)?
         };
         let now = self.host.real_time();
@@ -1345,8 +1565,7 @@ impl Kernel {
         {
             return Err(Errno::EACCES);
         }
-        self.host
-            .set_times(&target, wanted[0], wanted[1], flags & NO_FOLLOW == 0)?;
+        self.host.set_times(&target, wanted[0], wanted[1], follow)?;
         Ok(0)
     }
 
@@ -1376,9 +1595,23 @@ impl Kernel {
         Ok(0)
     }
 
-    /// 경로나 열린 파일이 가리키는 것. `path`가 없으면 `directory`가 열린 파일의 번호다.
-    fn target(&mut self, directory: u64, path: Option<u64>, follow: bool) -> Result<String, Errno> {
-        let Some(path) = path else {
+    /// 경로나 열린 파일이 가리키는 것과, 링크를 따라가서 볼 것인지. `path`가 없으면 `directory`가 열린 파일의
+    /// 번호다. `empty`(`AT_EMPTY_PATH`)면 빈 글인 경로도 그렇다.
+    fn target(
+        &mut self,
+        directory: u64,
+        path: Option<u64>,
+        follow: bool,
+        empty: bool,
+    ) -> Result<(String, bool), Errno> {
+        let text = match path {
+            Some(path) => self.read_text(path)?,
+            None => String::new(),
+        };
+        if text.is_empty() && (path.is_none() || empty) {
+            if path.is_some() && directory as i32 == -100 {
+                return Ok((self.directory.clone(), true));
+            }
             let opened = self.opened(directory)?;
             let opened = opened
                 .lock()
@@ -1386,21 +1619,21 @@ impl Kernel {
             if !opened.path.starts_with('/') {
                 return Err(Errno::EINVAL);
             }
-            return Ok(opened.path.clone());
-        };
-        let path = self.read_text(path)?;
-        let path = self.resolve(directory, &path)?;
+            return Ok((opened.path.clone(), true));
+        }
+        let path = self.resolve(directory, &text)?;
+        let follow = follow || Last::of(&text) != Last::Name;
         self.status_of(&path, follow)?;
         // 주인, 권한, 시각을 바꾸는 일은 `/proc`에 하지 못한다.
         if procfs::covers(&path) {
             return Err(Errno::EPERM);
         }
-        Ok(path)
+        Ok((path, follow))
     }
 
     /// `chmod`와 그 친척들: 주인과 `root`만 권한을 바꾼다.
     pub(crate) fn change_mode(&mut self, directory: u64, path: Option<u64>, mode: u64) -> Outcome {
-        let path = self.target(directory, path, true)?;
+        let (path, _) = self.target(directory, path, true, false)?;
         let world = permission::world();
         if world.owned(&self.who(), &path).is_err() {
             return Err(Errno::EPERM);
@@ -1411,16 +1644,18 @@ impl Kernel {
     }
 
     /// `chown`과 그 친척들: 주인은 `root`만 바꾸고, 그룹은 주인이 자기가 든 그룹으로만 바꾼다.
-    /// 번호가 -1이면 그대로 둔다.
+    /// 번호가 -1이면 그대로 둔다. `flags`는 `fchownat`의 것이다: `AT_SYMLINK_NOFOLLOW`(0x100),
+    /// `AT_EMPTY_PATH`(0x1000).
     pub(crate) fn change_owner(
         &mut self,
         directory: u64,
         path: Option<u64>,
         user: u64,
         group: u64,
-        follow: bool,
+        flags: u64,
     ) -> Outcome {
-        let path = self.target(directory, path, follow)?;
+        let (path, follow) =
+            self.target(directory, path, flags & 0x100 == 0, flags & 0x1000 != 0)?;
         let pick = |value: u64| (value as u32 != u32::MAX).then_some(value as u32);
         let (user, group) = (pick(user), pick(group));
         let world = permission::world();
@@ -1454,10 +1689,15 @@ impl Kernel {
         address: u64,
         size: u64,
     ) -> Outcome {
-        let path = self.read_text(path)?;
-        let path = self.resolve(directory, &path)?;
+        let text = self.read_text(path)?;
+        let path = self.resolve(directory, &text)?;
+        // 끝의 `/`가 링크를 따라가게 했다: 디렉터리다.
+        if Last::of(&text) != Last::Name {
+            return Err(Errno::EINVAL);
+        }
         let target = if procfs::covers(&path) {
             match self.made(&path)? {
+                Node::Link(_) if path.ends_with("/cwd") => self.real_directory(),
                 Node::Link(target) => target,
                 _ => return Err(Errno::EINVAL),
             }
@@ -1471,11 +1711,29 @@ impl Kernel {
 
     pub(crate) fn remove(&mut self, directory: u64, path: u64, is_directory: bool) -> Outcome {
         let path = self.read_text(path)?;
-        let path = self.resolve(directory, &path)?;
-        if self.host.status(&path, false).is_ok() && !self.may(Wish::ChangeEntry, &path) {
+        let (path, last) = self.resolve_entry(directory, &path)?;
+        match last {
+            Last::Name | Last::Slash => {}
+            _ if !is_directory => return Err(Errno::EISDIR),
+            Last::Here => return Err(Errno::EINVAL),
+            Last::Above => return Err(Errno::ENOTEMPTY),
+            Last::Root => return Err(Errno::EBUSY),
+        }
+        let kind = self.host.status(&path, false).map(|status| status.kind);
+        // 링크를 따라가지 않으므로, `/`가 붙은 링크는 디렉터리가 아니다.
+        if !is_directory && last == Last::Slash {
+            return Err(match kind? {
+                Kind::Directory => Errno::EISDIR,
+                _ => Errno::ENOTDIR,
+            });
+        }
+        if kind.is_ok() && !self.may(Wish::ChangeEntry, &path) {
             return Err(Errno::EACCES);
         }
         if is_directory {
+            if kind? != Kind::Directory {
+                return Err(Errno::ENOTDIR);
+            }
             self.host.remove_directory(&path)?;
         } else {
             self.host.unlink(&path)?;
@@ -1491,7 +1749,10 @@ impl Kernel {
         permissions: u64,
     ) -> Outcome {
         let path = self.read_text(path)?;
-        let path = self.resolve_new(directory, &path)?;
+        let (path, last) = self.resolve_entry(directory, &path)?;
+        if last.is_place() {
+            return Err(Errno::EEXIST);
+        }
         if self.host.status(&path, false).is_err() && !self.may(Wish::ChangeEntry, &path) {
             return Err(Errno::EACCES);
         }
@@ -1509,9 +1770,21 @@ impl Kernel {
         to: u64,
     ) -> Outcome {
         let from = self.read_text(from)?;
-        let from = self.resolve(from_directory, &from)?;
         let to = self.read_text(to)?;
-        let to = self.resolve(to_directory, &to)?;
+        let (from, from_last) = self.resolve_entry(from_directory, &from)?;
+        let (to, to_last) = self.resolve_entry(to_directory, &to)?;
+        if from_last.is_place() || to_last.is_place() {
+            return Err(Errno::EBUSY);
+        }
+        // 이름 뒤의 `/`는 디렉터리를 옮길 때만 된다. 링크는 디렉터리가 아니다.
+        if (from_last == Last::Slash || to_last == Last::Slash)
+            && (self.status_of(&from, false)?.kind != Kind::Directory
+                || self
+                    .status_of(&to, false)
+                    .is_ok_and(|status| status.kind != Kind::Directory))
+        {
+            return Err(Errno::ENOTDIR);
+        }
         if !self.may(Wish::ChangeEntry, &from) || !self.may(Wish::ChangeEntry, &to) {
             return Err(Errno::EACCES);
         }
@@ -1544,18 +1817,24 @@ impl Kernel {
         to: u64,
     ) -> Outcome {
         let from = self.read_text(from)?;
-        let from = self.resolve(from_directory, &from)?;
         let to = self.read_text(to)?;
+        let within = Last::of(&from) != Last::Name;
+        let from = self.resolve(from_directory, &from)?;
+        let kind = self.status_of(&from, within)?.kind;
         let to = self.resolve_new(to_directory, &to)?;
         if !self.may(Wish::ChangeEntry, &to) {
             return Err(Errno::EACCES);
+        }
+        // 디렉터리에는 이름을 더 붙일 수 없다.
+        if kind == Kind::Directory {
+            return Err(Errno::EPERM);
         }
         self.host.hard_link(&from, &to)?;
         Ok(0)
     }
 
     pub(crate) fn current_directory(&mut self, address: u64, size: u64) -> Outcome {
-        let mut bytes = self.directory.clone().into_bytes();
+        let mut bytes = self.real_directory().into_bytes();
         bytes.push(0);
         if bytes.len() as u64 > size {
             return Err(Errno::ERANGE);
@@ -1570,6 +1849,10 @@ impl Kernel {
         let path = self.through_made(path)?;
         if self.status_of(&path, true)?.kind != Kind::Directory {
             return Err(Errno::ENOTDIR);
+        }
+        // 들어갈 권한이 있어야 한다.
+        if !self.may(Wish::Execute, &path) {
+            return Err(Errno::EACCES);
         }
         self.directory = path;
         Ok(0)
@@ -1795,15 +2078,39 @@ mod tests {
     }
 
     #[test]
-    fn a_trailing_slash_wants_a_directory() {
-        for path in ["/a/", "/a//", "a/.", ".", "./", "/a/./"] {
-            assert!(wants_directory(path, false), "{path}");
+    fn a_path_ends_in_a_name_or_a_place() {
+        for (path, last) in [
+            ("/a", Last::Name),
+            ("a", Last::Name),
+            ("/a.", Last::Name),
+            ("/a/.b", Last::Name),
+            ("..a", Last::Name),
+            ("/a/", Last::Slash),
+            ("a//", Last::Slash),
+            (".", Last::Here),
+            ("a/./", Last::Here),
+            ("..", Last::Above),
+            ("/a/../", Last::Above),
+            ("/", Last::Root),
+            ("//", Last::Root),
+        ] {
+            assert_eq!(Last::of(path), last, "{path}");
         }
-        for path in ["/a", "a", "/a/..", "/a.", "/a/.b"] {
-            assert!(!wants_directory(path, false), "{path}");
-        }
-        assert!(!wants_directory("/a/", true));
-        assert!(wants_directory("/a/.", true));
+    }
+
+    #[test]
+    fn only_whole_names_climb() {
+        assert!(climbs("..") && climbs("/a/../b") && climbs("a/.."));
+        assert!(!climbs("/a..b/c...d/..e") && !climbs("/a/./b"));
+    }
+
+    #[test]
+    fn steps_come_from_the_end() {
+        assert_eq!(
+            steps("/a//b/./../c/").collect::<Vec<_>>(),
+            ["c", "..", "b", "a"]
+        );
+        assert_eq!(steps("/").count(), 0);
     }
 
     #[test]

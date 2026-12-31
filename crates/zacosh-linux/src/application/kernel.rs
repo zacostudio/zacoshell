@@ -597,10 +597,10 @@ impl Kernel {
             91 => self.change_mode(a[0], None, a[1]),
             268 => self.change_mode(a[0], Some(a[1]), a[2]),
             // chown, fchown, lchown, fchownat.
-            92 => self.change_owner(HERE, Some(a[0]), a[1], a[2], true),
-            93 => self.change_owner(a[0], None, a[1], a[2], true),
-            94 => self.change_owner(HERE, Some(a[0]), a[1], a[2], false),
-            260 => self.change_owner(a[0], Some(a[1]), a[2], a[3], a[4] & 0x100 == 0),
+            92 => self.change_owner(HERE, Some(a[0]), a[1], a[2], 0),
+            93 => self.change_owner(a[0], None, a[1], a[2], 0),
+            94 => self.change_owner(HERE, Some(a[0]), a[1], a[2], 0x100),
+            260 => self.change_owner(a[0], Some(a[1]), a[2], a[3], a[4]),
             95 => Ok(std::mem::replace(&mut self.mask, a[0] & 0o777)),
             // setuid, setreuid, setresuid, setfsuid: `root`는 다른 사용자가 될 수 있고, 다른 사용자는
             // 지금의 자기 번호로만 "바꿀" 수 있다.

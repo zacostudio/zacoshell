@@ -27,14 +27,6 @@ fn kind(kind: shared::Kind) -> Kind {
 /// 터미널에 이어진 파일이 가리키는 이름. 터미널마다 하나씩인 Linux의 이름(`/dev/pts/0`)을 따른다.
 pub(crate) const TERMINAL: &str = "/dev/pts/0";
 
-/// `/dev` 안의 이름 가운데 열어 둔 파일을 가리키는 것을 `/proc/self/fd`의 이름으로 바꾼다.
-pub(crate) fn aliased(path: String) -> String {
-    match shared::aliased(&path) {
-        std::borrow::Cow::Borrowed(same) if same.len() == path.len() => path,
-        other => other.into_owned(),
-    }
-}
-
 /// 프로세스의 것을 바로 가리키는 `/proc` 안의 링크(`cwd`, `root`, `exe`, `fd/3`)인가.
 pub(crate) fn is_magic(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/proc/") else {
@@ -50,6 +42,7 @@ pub(crate) fn is_magic(path: &str) -> bool {
 /// 만들어 보여 주는 파일이나 디렉터리를 연 것.
 pub(crate) struct Made {
     path: String,
+    inode: u64,
     bytes: Vec<u8>,
     at: u64,
     /// 이 내용을 읽어 간 적이 있다. 처음부터 다시 읽으면 새로 만든다.
@@ -67,8 +60,26 @@ impl Made {
     }
 }
 
+/// 만들어 보여 주는 것의 inode 번호. 이름에서 만든다: 볼 때마다 같고, 목록과 `stat`이 같은 값을 보여 준다.
+pub(crate) fn number(path: &str, process: u32) -> u64 {
+    // `/proc/self` 안의 것은 `/proc/번호` 안의 것과 같다.
+    let (head, rest) = match path.strip_prefix("/proc/self/") {
+        Some(rest) => (format!("/proc/{process}/"), rest),
+        None => (String::new(), path),
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in head.bytes().chain(rest.bytes()) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    // Linux의 `/proc`처럼 32비트 안에 둔다.
+    (hash ^ hash >> 32) & 0xffff_ffff | 1
+}
+
+/// 만들어 보여 주는 곳의 장치 번호. 실제 파일 시스템의 것과 겹치지 않는다.
+pub(crate) const DEVICE: u64 = 21;
+
 /// 만든 것의 `stat`.
-pub(crate) fn status(kind: Kind) -> Status {
+pub(crate) fn status(kind: Kind, inode: u64) -> Status {
     Status {
         kind,
         permissions: match kind {
@@ -78,9 +89,8 @@ pub(crate) fn status(kind: Kind) -> Status {
         },
         size: 0,
         links: 1,
-        inode: 1,
-        // 실제 파일 시스템의 것과 겹치지 않는 장치 번호.
-        device: 21,
+        inode,
+        device: DEVICE,
         modified: (0, 0),
         accessed: (0, 0),
         changed: (0, 0),
@@ -136,11 +146,12 @@ impl File for Made {
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
-        Ok(status(if self.entries.is_some() {
+        let kind = if self.entries.is_some() {
             Kind::Directory
         } else {
             Kind::Regular
-        }))
+        };
+        Ok(status(kind, self.inode))
     }
 
     fn is_terminal(&self) -> bool {
@@ -203,14 +214,24 @@ impl Kernel {
             let Some(descriptor) = descriptor else {
                 continue;
             };
+            // Linux처럼 `fstat`이 답하는 inode 번호를 적는다.
+            let inode = |opened: &mut crate::application::kernel::Opened| {
+                opened
+                    .file
+                    .status()
+                    .map_or(number as u64, |status| status.inode)
+            };
             let target = if descriptor.socket.is_some() {
-                format!("socket:[{number}]")
+                match descriptor.opened.try_lock() {
+                    Ok(mut opened) => format!("socket:[{}]", inode(&mut opened)),
+                    Err(_) => format!("socket:[{number}]"),
+                }
             } else {
                 // 다른 스레드가 읽으며 쥐고 있으면 기다리지 않는다.
                 match descriptor.opened.try_lock() {
                     Ok(opened) if opened.file.is_terminal() => TERMINAL.to_string(),
                     Ok(opened) if !opened.path.is_empty() => opened.path.clone(),
-                    Ok(_) => format!("pipe:[{number}]"),
+                    Ok(mut opened) => format!("pipe:[{}]", inode(&mut opened)),
                     Err(_) => format!("anon_inode:[{number}]"),
                 }
             };
@@ -261,6 +282,17 @@ impl Kernel {
     /// `/proc` 안의 것의 주인: 프로세스의 디렉터리는 그 프로세스의 주인, 나머지는 `root`다.
     pub(crate) fn made_owner(&mut self, path: &str) -> u32 {
         self.viewed(path, |view| shared::owner(path, view))
+    }
+
+    /// 만들어 보여 주는 것 `path`의 상태.
+    pub(crate) fn made_status(&mut self, path: &str) -> Result<Status, Errno> {
+        // Linux의 `/proc`은 링크의 길이를 알려 주지 않는다.
+        let kind = match self.made(path)? {
+            Node::Link(_) => Kind::Link,
+            Node::Directory(_) => Kind::Directory,
+            Node::Text(_) => Kind::Regular,
+        };
+        Ok(status(kind, number(path, self.process)))
     }
 
     /// `path`에 만들어 보여 줄 것. [`covers`]가 참인 경로에만 부른다.
@@ -314,35 +346,30 @@ impl Kernel {
 
     /// 만들어 보여 주는 파일이나 디렉터리를 연다. 링크는 부르는 쪽이 먼저 따라간다.
     pub(crate) fn open_made(&mut self, path: &str, position: u64) -> Result<Made, Errno> {
-        let (bytes, entries) =
-            match self.made(path)? {
-                Node::Text(text) => (text.into_bytes(), None),
-                Node::Directory(names) => {
-                    let mut entries = vec![
-                        Entry {
-                            name: ".".to_string(),
-                            kind: Kind::Directory,
-                            inode: 1,
-                        },
-                        Entry {
-                            name: "..".to_string(),
-                            kind: Kind::Directory,
-                            inode: 1,
-                        },
-                    ];
-                    entries.extend(names.into_iter().enumerate().map(|(index, (name, found))| {
-                        Entry {
-                            name,
-                            kind: kind(found),
-                            inode: index as u64 + 2,
-                        }
-                    }));
-                    (Vec::new(), Some(entries))
-                }
-                Node::Link(_) => return Err(Errno::ELOOP),
-            };
+        let (bytes, entries) = match self.made(path)? {
+            Node::Text(text) => (text.into_bytes(), None),
+            Node::Directory(names) => {
+                let above = path.rsplit_once('/').map_or("", |(above, _)| above);
+                let mut entries: Vec<Entry> = [(".", path), ("..", above)]
+                    .into_iter()
+                    .map(|(name, path)| Entry {
+                        name: name.to_string(),
+                        kind: Kind::Directory,
+                        inode: number(path, self.process),
+                    })
+                    .collect();
+                entries.extend(names.into_iter().map(|(name, found)| Entry {
+                    inode: number(&format!("{path}/{name}"), self.process),
+                    name,
+                    kind: kind(found),
+                }));
+                (Vec::new(), Some(entries))
+            }
+            Node::Link(_) => return Err(Errno::ELOOP),
+        };
         Ok(Made {
             path: path.to_string(),
+            inode: number(path, self.process),
             bytes,
             at: position,
             taken: false,

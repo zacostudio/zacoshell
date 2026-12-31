@@ -1,10 +1,10 @@
 //! 손님이 보는 파일과 시계를 Windows의 것으로 댄다. 경로는 쉘과 같은 가상 경로다.
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::{FileExt, FileTypeExt, OpenOptionsExt};
+use std::os::windows::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, IntoRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zacosh_kernel::domain::{exit_status, vpath};
+use zacosh_win32::io::FileFacts;
 use zacosh_win32::process::{self, Child, SpawnRequest};
 
 use super::links;
@@ -302,8 +303,8 @@ fn time(time: io::Result<SystemTime>) -> (i64, u32) {
         })
 }
 
-/// 경로에서 만든 번호. 같은 파일이면 같은 번호가 나온다(대소문자를 가리지 않는다).
-fn inode(path: &str) -> u64 {
+/// 글에서 만든 번호(대소문자를 가리지 않는다). 파일 시스템이 번호를 주지 않는 것의 inode로 쓴다.
+pub(super) fn hashed(path: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in path.bytes() {
         let byte = if byte == b'\\' {
@@ -314,6 +315,89 @@ fn inode(path: &str) -> u64 {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
     hash | 1
+}
+
+/// 볼륨의 장치 번호. 주 번호는 12비트, 부 번호는 8비트에 담는다: `stat`과 `statx`가 같은 값을 보여 주는 크기다.
+/// 만들어 보여 주는 것들(`/proc`, 터미널, 파이프)의 주 번호는 0이고 볼륨의 것은 0이 아니다.
+fn device_of(volume: u64) -> u64 {
+    let mixed = (volume ^ volume >> 32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((mixed >> 32) % 0xfff + 1) << 8 | mixed >> 56
+}
+
+/// 경로를 한 번만 열어 알아낸 것.
+struct Look {
+    metadata: fs::Metadata,
+    /// 파일 번호와 이름의 수. 열지 못했으면 없다.
+    facts: Option<FileFacts>,
+}
+
+impl Look {
+    /// `follow`면 링크를 따라간다.
+    fn at(native: &str, follow: bool) -> io::Result<Self> {
+        let flags = if follow {
+            0x0200_0000
+        } else {
+            0x0200_0000 | 0x0020_0000
+        };
+        let opened = fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(flags)
+            .open(native);
+        match opened {
+            Ok(file) => Self::of(&file),
+            // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION: 열 수 없는 파일(`pagefile.sys`)도 디렉터리의 목록에서는
+            // 알 수 있다.
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) => {
+                let metadata = if follow {
+                    fs::metadata(native)?
+                } else {
+                    fs::symlink_metadata(native)?
+                };
+                Ok(Self {
+                    metadata,
+                    facts: listed_facts(native),
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn of(file: &fs::File) -> io::Result<Self> {
+        Ok(Self {
+            metadata: file.metadata()?,
+            facts: zacosh_win32::io::file_facts(file.as_handle()).ok(),
+        })
+    }
+
+    /// 그 자리에 놓인 것의 (볼륨, 번호).
+    fn identity(&self) -> Option<(u64, u64)> {
+        self.facts.map(|facts| (facts.volume, facts.index))
+    }
+}
+
+/// 열 수 없는 파일의 번호를 그것이 든 디렉터리의 목록에서 찾는다.
+fn listed_facts(native: &str) -> Option<FileFacts> {
+    let (above, name) = native.rsplit_once('/')?;
+    let folder = open_directory(&format!("{above}/")).ok()?;
+    let facts = zacosh_win32::io::file_facts(folder.as_handle()).ok()?;
+    let listed = zacosh_win32::io::list_with_ids(folder.as_handle()).ok()?;
+    let entry = listed
+        .into_iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(name))?;
+    Some(FileFacts {
+        volume: facts.volume,
+        index: entry.index,
+        links: 1,
+    })
+}
+
+/// 목록을 읽을 수 있게 디렉터리를 연다.
+fn open_directory(native: &str) -> io::Result<fs::File> {
+    // 1: FILE_LIST_DIRECTORY. 0x0200_0000: 디렉터리를 연다.
+    fs::OpenOptions::new()
+        .access_mode(1)
+        .custom_flags(0x0200_0000)
+        .open(native)
 }
 
 /// 실행할 수 있는 파일인가. Windows의 파일에는 실행 권한이 없어서 첫머리로 알아본다: Linux 프로그램,
@@ -341,7 +425,8 @@ fn runs(path: &str, length: u64) -> bool {
     head.starts_with(b"\x7fELF") || head.starts_with(b"MZ") || head.starts_with(b"#!")
 }
 
-fn status(path: &str, metadata: &fs::Metadata) -> Status {
+fn status(path: &str, look: &Look) -> Status {
+    let metadata = &look.metadata;
     let kind = if metadata.file_type().is_symlink() {
         Kind::Link
     } else if metadata.is_dir() {
@@ -359,6 +444,14 @@ fn status(path: &str, metadata: &fs::Metadata) -> Status {
     if metadata.permissions().readonly() {
         permissions &= !0o222;
     }
+    let mut links = look.facts.map_or(1, |facts| u64::from(facts.links));
+    if links > 1
+        && let Some((volume, index)) = look.identity()
+        && !links::is_empty()
+    {
+        // 링크를 대신해 놓은 하드 링크는 이름으로 치지 않는다.
+        links = links.saturating_sub(links::stand_ins(volume, index));
+    }
     Status {
         kind,
         permissions,
@@ -367,9 +460,13 @@ fn status(path: &str, metadata: &fs::Metadata) -> Status {
         } else {
             metadata.len()
         },
-        links: 1,
-        inode: inode(path),
-        device: 2,
+        links,
+        inode: look
+            .facts
+            .map(|facts| facts.index)
+            .filter(|index| *index != 0)
+            .unwrap_or_else(|| hashed(path)),
+        device: look.facts.map_or(2, |facts| device_of(facts.volume)),
         modified: time(metadata.modified()),
         accessed: time(metadata.accessed()),
         changed: time(metadata.modified()),
@@ -427,8 +524,7 @@ impl File for Regular {
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
-        let metadata = self.file.metadata().map_err(errno)?;
-        Ok(status(&self.path, &metadata))
+        Ok(status(&self.path, &Look::of(&self.file).map_err(errno)?))
     }
 
     fn identity(&self) -> Option<(u64, u64)> {
@@ -481,6 +577,74 @@ impl File for Regular {
     }
 }
 
+/// Windows 폴더 하나의 목록. 번호는 `stat`이 답하는 것과 같다.
+fn entries_of(path: &str) -> Result<Vec<Entry>, Errno> {
+    /// AF_UNIX: 유닉스 소켓이 묶인 자리.
+    const SOCKET: u32 = 0x8000_0023;
+    let folder = open_directory(path).map_err(errno)?;
+    let own = Look::of(&folder).map_err(errno)?;
+    let own = status(path, &own).inode;
+    let above = path.trim_end_matches('/');
+    let number = |name: &str, index: u64| match index {
+        0 => hashed(&format!("{above}/{name}")),
+        index => index,
+    };
+    let mut entries = vec![
+        Entry {
+            name: ".".to_string(),
+            kind: Kind::Directory,
+            inode: own,
+        },
+        Entry {
+            name: "..".to_string(),
+            kind: Kind::Directory,
+            inode: own,
+        },
+    ];
+    let Ok(listed) = zacosh_win32::io::list_with_ids(folder.as_handle()) else {
+        // 번호를 함께 주지 못하는 파일 시스템: `stat`과 같은 번호가 나오게 하나씩 연다.
+        for entry in fs::read_dir(path).map_err(errno)? {
+            let name = entry.map_err(errno)?.file_name();
+            let name = name.to_string_lossy();
+            let native = format!("{above}/{name}");
+            let Ok(look) = Look::at(&native, false) else {
+                continue;
+            };
+            let status = status(&native, &look);
+            entries.push(Entry {
+                name: vpath::shown_name(&name),
+                kind: status.kind,
+                inode: status.inode,
+            });
+        }
+        return Ok(entries);
+    };
+    for entry in listed {
+        if entry.name == "." {
+            continue;
+        }
+        if entry.name == ".." {
+            entries[1].inode = number("..", entry.index);
+            continue;
+        }
+        entries.push(Entry {
+            kind: if entry.tag & 0x2000_0000 != 0 {
+                // 다른 이름을 가리키는 재분석 지점: 심볼릭 링크와 정션.
+                Kind::Link
+            } else if entry.tag == SOCKET {
+                Kind::Socket
+            } else if entry.attributes & 0x10 != 0 {
+                Kind::Directory
+            } else {
+                Kind::Regular
+            },
+            inode: number(&entry.name, entry.index),
+            name: vpath::shown_name(&entry.name),
+        });
+    }
+    Ok(entries)
+}
+
 /// 열어 둔 디렉터리. Windows에서는 디렉터리를 파일처럼 열 수 없어서 경로만 쥐고 있는다.
 struct Directory {
     path: String,
@@ -508,8 +672,10 @@ impl File for Directory {
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
-        let metadata = fs::metadata(&self.path).map_err(errno)?;
-        Ok(status(&self.path, &metadata))
+        Ok(status(
+            &self.path,
+            &Look::at(&self.path, true).map_err(errno)?,
+        ))
     }
 
     fn pass(&self) -> Result<Passed, Errno> {
@@ -527,33 +693,7 @@ impl File for Directory {
     }
 
     fn entries(&mut self) -> Result<Vec<Entry>, Errno> {
-        let own = inode(&self.path);
-        let mut entries = vec![
-            Entry {
-                name: ".".to_string(),
-                kind: Kind::Directory,
-                inode: own,
-            },
-            Entry {
-                name: "..".to_string(),
-                kind: Kind::Directory,
-                inode: own,
-            },
-        ];
-        for entry in fs::read_dir(&self.path).map_err(errno)? {
-            let entry = entry.map_err(errno)?;
-            let kind = match entry.file_type() {
-                Ok(kind) if kind.is_symlink() => Kind::Link,
-                Ok(kind) if kind.is_dir() => Kind::Directory,
-                _ => Kind::Regular,
-            };
-            entries.push(Entry {
-                name: vpath::shown_name(&entry.file_name().to_string_lossy()),
-                kind,
-                inode: inode(&entry.path().to_string_lossy()),
-            });
-        }
-        Ok(entries)
+        entries_of(&self.path)
     }
 
     fn truncate(&mut self, _length: u64) -> Result<(), Errno> {
@@ -1239,8 +1379,63 @@ fn replace_junctions(arrived: &[String]) {
             if fs::metadata(&pointed).is_ok() {
                 let _ = stand_in(&pointed, &native);
             }
-            links::record(link, &target);
+            links::record(link, &target, links::number_of(link));
         }
+    }
+}
+
+/// 링크를 만든다. `number`는 이미 있는 링크에 이름을 더 붙일 때 그 링크의 번호다.
+fn make_link(target: &str, link: &str, number: Option<u64>) -> Result<(), Errno> {
+    /// ERROR_PRIVILEGE_NOT_HELD: 개발자 모드도 관리자 권한도 없다.
+    const PRIVILEGE_NOT_HELD: i32 = 1314;
+    let native = windows(link);
+    if fs::symlink_metadata(&native).is_ok() {
+        return Err(Errno::EEXIST);
+    }
+    let pointed = pointed(link, target);
+    let written = if target.starts_with('/') {
+        windows(target).replace('/', "\\")
+    } else {
+        target.replace('/', "\\")
+    };
+    // 권한이 없음을 한 번 알았으면 다시 해 보지 않는다. 해 볼 때마다 Windows는 파일을 만들었다 지우고, 그
+    // 이름은 바이러스 검사가 놓을 때까지 쓸 수 없다.
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    let found = fs::metadata(&pointed);
+    let exists = found.is_ok();
+    let directory = found.is_ok_and(|metadata| metadata.is_dir());
+    let refused = REFUSED.load(Ordering::Relaxed);
+    let made = if refused {
+        Err(io::Error::from_raw_os_error(PRIVILEGE_NOT_HELD))
+    } else if directory {
+        std::os::windows::fs::symlink_dir(&written, &native)
+    } else {
+        std::os::windows::fs::symlink_file(&written, &native)
+    };
+    match made {
+        // 링크를 만들 권한이 없다. 가리키는 파일이 있으면 같은 파일을 가리키는 하드 링크나
+        // 복사본을 대신 둔다 (`rpm`이 패키지의 링크를 놓을 때와 같은 방식이다).
+        Err(error) if error.raw_os_error() == Some(PRIVILEGE_NOT_HELD) => {
+            // 장부에 적어 둔다: `readlink`와 `lstat`가 링크라고 답하고, 가리키는 것이 아직 없으면
+            // 생겼을 때 대신할 것을 놓는다. 장부를 쓸 수 없으면(쉘의 루트가 없다) 전처럼 한다.
+            REFUSED.store(true, Ordering::Relaxed);
+            if exists {
+                let mut round = 0;
+                while let Err(error) = stand_in(&pointed, &native) {
+                    round += 1;
+                    if refused || round > 40 || error.kind() != io::ErrorKind::PermissionDenied {
+                        return Err(errno(error));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            if !links::record(link, target, number) && !exists {
+                return Err(Errno::EPERM);
+            }
+            settle_links(links::Which::Into(link));
+            Ok(())
+        }
+        result => result.map_err(errno),
     }
 }
 
@@ -1323,7 +1518,11 @@ impl Host for WindowsHost {
             .create_new(options.create && options.exclusive)
             .truncate(options.truncate && options.write)
             .open(&native)
-            .map_err(errno)?;
+            .map_err(|error| match error.raw_os_error() {
+                // ERROR_CANT_ACCESS_FILE: 유닉스 소켓이 묶인 자리다.
+                Some(1920) => Errno::ENXIO,
+                _ => errno(error),
+            })?;
         if options.create && !links::is_empty() {
             settle_links(links::Which::To(path));
         }
@@ -1350,10 +1549,21 @@ impl Host for WindowsHost {
         if path == "/dev/tty" || path == "/dev/pts/0" {
             return Ok(terminal_status());
         }
-        let native = existing(path);
+        let mut native = windows(path);
+        let mut look = Look::at(&native, follow);
+        if look
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            let other = existing(path);
+            if other != native {
+                look = Look::at(&other, follow);
+                native = other;
+            }
+        }
         // 만들어 보여 주는 시간대 파일: 여는 것과 같은 값으로 답한다. glibc는 시각을 바꿀 때마다 이 파일이
         // 그대로인지 `stat`으로 본다. 없다고 답하면 그때마다 파일을 다시 읽는다.
-        if path == "/etc/localtime" && fs::symlink_metadata(&native).is_err() {
+        if path == "/etc/localtime" && look.is_err() && fs::symlink_metadata(&native).is_err() {
             return match zone_target() {
                 Some(target) if follow => self.status(&target, true),
                 Some(target) => Ok(Status {
@@ -1373,47 +1583,63 @@ impl Host for WindowsHost {
                 .status(),
             };
         }
-        let metadata = if follow {
-            fs::metadata(&native)
-        } else {
-            fs::symlink_metadata(&native)
-        };
-        match metadata {
-            // 정션이나 진짜 링크. 크기는 묻는 쪽이 채운다 (링크를 지나갈 때마다 읽지 않는다).
-            Ok(metadata) if metadata.file_type().is_symlink() => Ok(Status {
-                permissions: 0o777,
-                size: 0,
-                ..status(&native, &metadata)
-            }),
-            // 링크를 대신해 놓아 둔 파일이면 링크라고 답한다 (권한이 없어 진짜 링크를 만들지 못한 것).
-            Ok(metadata)
+        match look {
+            // 링크를 대신해 놓아 둔 것이면 링크라고 답한다 (권한이 없어 진짜 링크를 만들지 못한 것). 진짜 디렉터리는
+            // 링크를 대신한 것이 아니다.
+            Ok(mut look)
                 if !follow
-                    && !metadata.is_dir()
+                    && (look.metadata.file_type().is_symlink() || !look.metadata.is_dir())
                     && !links::is_empty()
-                    && let Some((target, _)) = links::found(path) =>
+                    && let Some(shown) = links::shown(path, look.identity().or(Some((0, 0)))) =>
             {
+                // 이름의 수는 장부가 안다. 놓인 파일의 것은 세지 않는다.
+                if let Some(facts) = &mut look.facts {
+                    facts.links = 1;
+                }
                 Ok(Status {
                     kind: Kind::Link,
                     permissions: 0o777,
-                    size: target.len() as u64,
-                    ..status(&native, &metadata)
+                    size: shown.length,
+                    links: shown.names,
+                    inode: shown.number,
+                    ..status(&native, &look)
                 })
             }
-            Ok(metadata) => Ok(status(&native, &metadata)),
+            // 정션이나 진짜 링크. 크기는 묻는 쪽이 채운다 (링크를 지나갈 때마다 읽지 않는다).
+            Ok(look) if look.metadata.file_type().is_symlink() => Ok(Status {
+                permissions: 0o777,
+                size: 0,
+                ..status(&native, &look)
+            }),
+            // 링크가 아닌 재분석 지점 가운데 열 수 없는 것은 유닉스 소켓이 묶인 자리다.
+            Ok(look)
+                if look.metadata.file_attributes() & 0x400 != 0
+                    && !look.metadata.is_dir()
+                    && Look::at(&native, true)
+                        .is_err_and(|error| error.raw_os_error() == Some(1920)) =>
+            {
+                Ok(Status {
+                    kind: Kind::Socket,
+                    permissions: 0o755,
+                    size: 0,
+                    ..status(&native, &look)
+                })
+            }
+            Ok(look) => Ok(status(&native, &look)),
             // 아직 없는 곳을 가리키는 링크는 장부에만 있다.
             Err(error)
                 if !follow
                     && error.kind() == io::ErrorKind::NotFound
                     && !links::is_empty()
-                    && let Some((target, _)) = links::found(path) =>
+                    && let Some(shown) = links::shown(path, None) =>
             {
                 Ok(Status {
                     kind: Kind::Link,
                     permissions: 0o777,
-                    size: target.len() as u64,
-                    links: 1,
-                    inode: inode(&native),
-                    device: 2,
+                    size: shown.length,
+                    links: shown.names,
+                    inode: shown.number,
+                    device: shown.volume.map_or(2, device_of),
                     modified: (0, 0),
                     accessed: (0, 0),
                     changed: (0, 0),
@@ -1421,12 +1647,12 @@ impl Host for WindowsHost {
             }
             // ERROR_CANT_ACCESS_FILE: 유닉스 소켓이 묶인 자리다. 열 수는 없고 있는 것만 안다.
             Err(error) if error.raw_os_error() == Some(1920) => {
-                let metadata = fs::symlink_metadata(&native).map_err(errno)?;
+                let look = Look::at(&native, false).map_err(errno)?;
                 Ok(Status {
                     kind: Kind::Socket,
                     permissions: 0o755,
                     size: 0,
-                    ..status(&native, &metadata)
+                    ..status(&native, &look)
                 })
             }
             Err(error) => Err(errno(error)),
@@ -1503,8 +1729,9 @@ impl Host for WindowsHost {
         }
         // 장부에만 있는 링크도 그 안에 든 것이다.
         let native = windows(path);
-        if !links::hidden(path, |name| {
-            fs::symlink_metadata(format!("{native}/{name}")).is_ok()
+        if !links::inside(path, |name| {
+            let look = Look::at(&format!("{native}/{name}"), false).ok()?;
+            Some(look.identity().map_or(0, |(_, index)| index))
         })
         .is_empty()
         {
@@ -1515,25 +1742,61 @@ impl Host for WindowsHost {
         Ok(())
     }
 
-    fn hidden_links(&mut self, path: &str, listed: &[Entry]) -> Vec<Entry> {
-        if links::is_empty() {
-            return Vec::new();
+    fn complete(&mut self, path: &str, mut listed: Vec<Entry>) -> Vec<Entry> {
+        if let Some(other) = vpath::mounts().overlay(path) {
+            // 어느 폴더의 것이 보이는지는 그 이름을 푸는 쪽(`to_windows`)이 정한다.
+            let shows = |name: &str, folder: &str| {
+                windows(&format!("{path}/{name}"))
+                    .rsplit_once('/')
+                    .is_some_and(|(above, _)| above == folder)
+            };
+            let tools = windows(path);
+            for entry in &mut listed {
+                // 쉘의 도구는 `.exe`를 뗀 이름으로 보인다.
+                if let Some(name) = entry.name.strip_suffix(".exe")
+                    && windows(&format!("{path}/{name}")) == format!("{tools}/{}", entry.name)
+                {
+                    entry.name = name.to_string();
+                }
+            }
+            listed.retain(|entry| {
+                matches!(entry.name.as_str(), "." | "..") || shows(&entry.name, &tools)
+            });
+            let others = entries_of(&other).unwrap_or_default();
+            listed.extend(others.into_iter().filter(|entry| {
+                !matches!(entry.name.as_str(), "." | "..") && shows(&entry.name, &other)
+            }));
         }
-        let above = windows(path);
-        let above = above.trim_end_matches('/');
-        let names: OnceCell<HashSet<&str>> = OnceCell::new();
-        links::hidden(path, |name| {
-            names
-                .get_or_init(|| listed.iter().map(|entry| entry.name.as_str()).collect())
-                .contains(name)
-        })
-        .into_iter()
-        .map(|name| Entry {
-            kind: Kind::Link,
-            inode: inode(&format!("{above}/{name}")),
-            name,
-        })
-        .collect()
+        if links::is_empty() {
+            return listed;
+        }
+        let places: OnceCell<HashMap<String, usize>> = OnceCell::new();
+        let find = |listed: &[Entry], name: &str| {
+            places
+                .get_or_init(|| {
+                    listed
+                        .iter()
+                        .enumerate()
+                        .map(|(at, entry)| (entry.name.clone(), at))
+                        .collect()
+                })
+                .get(name)
+                .copied()
+        };
+        let links = links::inside(path, |name| find(&listed, name).map(|at| listed[at].inode));
+        for (name, inode) in links {
+            let at = find(&listed, &name);
+            let link = Entry {
+                kind: Kind::Link,
+                inode,
+                name,
+            };
+            match at {
+                Some(at) => listed[at] = link,
+                None => listed.push(link),
+            }
+        }
+        listed
     }
 
     fn drop_doubtful_link(&mut self, path: &str) -> bool {
@@ -1552,18 +1815,24 @@ impl Host for WindowsHost {
         // 정션은 디렉터리의 한 가지라, 디렉터리가 아닌 것으로 덮지 못한다. Linux의 링크는 덮인다: 치우고 옮긴다.
         let covered = fs::symlink_metadata(&target)
             .is_ok_and(|found| found.file_type().is_symlink_dir())
-            .then(|| (fs::read_link(&target), links::trusted(to)));
+            .then(|| {
+                (
+                    fs::read_link(&target),
+                    links::trusted(to),
+                    links::number_of(to),
+                )
+            });
         let carry = || -> io::Result<()> {
             if covered.is_some() {
                 fs::remove_dir(&target)?;
             }
             let moved = fs::rename(&source, &target);
             if moved.is_err()
-                && let Some((Ok(pointed), _)) = &covered
+                && let Some((Ok(pointed), ..)) = &covered
                 && stand_in(pointed, &target).is_ok()
-                && let Some((_, Some(text))) = &covered
+                && let Some((_, Some(text), number)) = &covered
             {
-                links::record(to, text);
+                links::record(to, text, *number);
             }
             moved
         };
@@ -1593,58 +1862,22 @@ impl Host for WindowsHost {
     }
 
     fn symbolic_link(&mut self, target: &str, link: &str) -> Result<(), Errno> {
-        /// ERROR_PRIVILEGE_NOT_HELD: 개발자 모드도 관리자 권한도 없다.
-        const PRIVILEGE_NOT_HELD: i32 = 1314;
-        let native = windows(link);
-        if fs::symlink_metadata(&native).is_ok() {
-            return Err(Errno::EEXIST);
+        make_link(target, link, None)
+    }
+
+    fn link_again(&mut self, from: &str, to: &str) -> Result<(), Errno> {
+        let number = (!links::is_empty())
+            .then(|| links::number_of(from))
+            .flatten();
+        // 진짜 심볼릭 링크에는 Windows도 이름을 더 붙인다. 디렉터리로 가는 것은 안 된다.
+        if number.is_none()
+            && fs::symlink_metadata(windows(from))
+                .is_ok_and(|found| found.file_type().is_symlink_file())
+        {
+            return fs::hard_link(windows(from), windows(to)).map_err(errno);
         }
-        let pointed = pointed(link, target);
-        let written = if target.starts_with('/') {
-            windows(target).replace('/', "\\")
-        } else {
-            target.replace('/', "\\")
-        };
-        // 권한이 없음을 한 번 알았으면 다시 해 보지 않는다. 해 볼 때마다 Windows는 파일을 만들었다 지우고, 그
-        // 이름은 바이러스 검사가 놓을 때까지 쓸 수 없다.
-        static REFUSED: AtomicBool = AtomicBool::new(false);
-        let found = fs::metadata(&pointed);
-        let exists = found.is_ok();
-        let directory = found.is_ok_and(|metadata| metadata.is_dir());
-        let refused = REFUSED.load(Ordering::Relaxed);
-        let made = if refused {
-            Err(io::Error::from_raw_os_error(PRIVILEGE_NOT_HELD))
-        } else if directory {
-            std::os::windows::fs::symlink_dir(&written, &native)
-        } else {
-            std::os::windows::fs::symlink_file(&written, &native)
-        };
-        match made {
-            // 링크를 만들 권한이 없다. 가리키는 파일이 있으면 같은 파일을 가리키는 하드 링크나
-            // 복사본을 대신 둔다 (`rpm`이 패키지의 링크를 놓을 때와 같은 방식이다).
-            Err(error) if error.raw_os_error() == Some(PRIVILEGE_NOT_HELD) => {
-                // 장부에 적어 둔다: `readlink`와 `lstat`가 링크라고 답하고, 가리키는 것이 아직 없으면
-                // 생겼을 때 대신할 것을 놓는다. 장부를 쓸 수 없으면(쉘의 루트가 없다) 전처럼 한다.
-                REFUSED.store(true, Ordering::Relaxed);
-                if exists {
-                    let mut round = 0;
-                    while let Err(error) = stand_in(&pointed, &native) {
-                        round += 1;
-                        if refused || round > 40 || error.kind() != io::ErrorKind::PermissionDenied
-                        {
-                            return Err(errno(error));
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                }
-                if !links::record(link, target) && !exists {
-                    return Err(Errno::EPERM);
-                }
-                settle_links(links::Which::Into(link));
-                Ok(())
-            }
-            result => result.map_err(errno),
-        }
+        let target = self.read_link(from)?;
+        make_link(&target, to, number)
     }
 
     fn hard_link(&mut self, from: &str, to: &str) -> Result<(), Errno> {

@@ -554,9 +554,10 @@ pub trait Host {
     /// `link` 자리에 `target`을 가리키는 심볼릭 링크를 만든다. `target`은 프로그램이 적은 그대로다
     /// (`/`로 시작하지 않으면 링크가 놓인 디렉터리에서 본 상대 경로다).
     fn symbolic_link(&mut self, target: &str, link: &str) -> Result<(), Errno>;
-    /// 디렉터리 `path` 안의 링크 가운데 Windows의 목록(`listed`)에 링크로 나오지 않는 것들.
-    fn hidden_links(&mut self, _path: &str, _listed: &[Entry]) -> Vec<Entry> {
-        Vec::new()
+    /// 디렉터리 `path`에 놓인 것들의 목록(`listed`)을 Linux에서 보일 목록으로 고친다: 링크를 대신해 놓은 것은 링크로,
+    /// 아무것도 놓지 못한 링크도 넣고, `/usr/bin`이면 겹쳐 보여 주는 두 폴더의 것을 모은다.
+    fn complete(&mut self, _path: &str, listed: Vec<Entry>) -> Vec<Entry> {
+        listed
     }
     /// `path`에 링크가 있다고 적혀 있지만 정말인지 알 수 없으면(예전 방식의 기록이고 놓인 것이 없다) 그 기록을
     /// 버리고 `true`를 준다. 그 이름을 새로 만들려 할 때 부른다.
@@ -567,6 +568,11 @@ pub trait Host {
     /// 시각이나 주인을 적을 수 없다.
     fn shares_target(&mut self, _path: &str) -> bool {
         false
+    }
+    /// 링크 `from` 자체에 이름 `to`를 더 붙인다. 가리키는 곳은 보지 않는다.
+    fn link_again(&mut self, from: &str, to: &str) -> Result<(), Errno> {
+        let target = self.read_link(from)?;
+        self.symbolic_link(&target, to)
     }
     /// `from`과 같은 파일을 가리키는 이름 `to`를 만든다.
     fn hard_link(&mut self, from: &str, to: &str) -> Result<(), Errno>;

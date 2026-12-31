@@ -6,7 +6,7 @@
 //! 링크라고 답하고, 가리키는 것이 나중에 생겼을 때 대신할 것을 놓을 수 있다 (`alternatives`가 링크를 그런
 //! 차례로 만든다).
 //!
-//! 장부는 쉘의 루트 안 `/var/lib/zacosh/links`에 둔다. 한 줄이 `링크<TAB>가리키는 곳<TAB>표시`이다. 바뀐 것은 끝에
+//! 장부는 쉘의 루트 안 `/var/lib/zacosh/links`에 둔다. 한 줄이 `링크<TAB>가리키는 곳<TAB>표시<TAB>번호`이다. 바뀐 것은 끝에
 //! 덧붙이고(뒤의 줄이 이긴다, 가리키는 곳이 비었으면 지운 것이다) 줄이 많이 쌓이면 새로 쓴다. 링크가 많아도 하나를
 //! 만들고 지우는 값이 늘지 않게 하려는 것이다.
 //!
@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use zacosh_kernel::domain::vpath;
 
+use super::windows_host::hashed;
 use crate::application::normalize;
 
 /// 다른 프로세스가 장부를 고쳤는지 다시 보는 사이.
@@ -33,6 +34,15 @@ const RECHECK: Duration = Duration::from_millis(200);
 struct Row {
     target: String,
     mark: Option<Mark>,
+    /// 링크의 inode 번호. 대신 놓은 것의 번호는 가리키는 파일의 것이거나 다시 놓을 때 바뀌므로 따로 정해 둔다.
+    /// 같은 번호의 줄들은 한 링크의 여러 이름(하드 링크)이다. 예전에 적은 줄에는 없다.
+    number: Option<u64>,
+}
+
+impl Row {
+    fn number(&self, link: &str) -> u64 {
+        self.number.unwrap_or_else(|| hashed(link))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,6 +68,12 @@ struct Ledger {
     entries: HashMap<String, Row>,
     /// 디렉터리마다 그 안의 링크 이름들. 처음 물을 때 만든다.
     inside: Option<HashMap<String, Vec<String>>>,
+    /// 번호마다 그 번호의 링크들. 처음 물을 때 만든다.
+    numbered: Option<HashMap<u64, Vec<String>>>,
+    /// 대신 놓은 파일의 (볼륨, 번호)마다 그 링크들. 처음 물을 때 만든다.
+    placed: Option<HashMap<(u64, u64), Vec<String>>>,
+    /// 파일마다 센 [`stand_ins`]와 그때. 링크가 많이 걸린 파일을 볼 때마다 하나씩 열어 보지 않는다.
+    counted: HashMap<(u64, u64), (Instant, u64)>,
     /// 놓지 못한 링크들: 가리키는 가상 경로에서 링크로.
     waiting: HashMap<String, Vec<String>>,
     /// 파일에 쌓인 줄의 수.
@@ -94,18 +110,28 @@ fn parse(line: &str) -> Option<(String, Row)> {
             _ => None,
         }
     });
-    let target = target.to_string();
-    Some((link.to_string(), Row { target, mark }))
+    let number = parts
+        .next()
+        .and_then(|number| u64::from_str_radix(number, 16).ok());
+    let row = Row {
+        target: target.to_string(),
+        mark,
+        number,
+    };
+    Some((link.to_string(), row))
 }
 
 fn line(link: &str, row: &Row) -> String {
-    let target = &row.target;
-    match row.mark {
-        Some(Mark::Placed(volume, index)) => format!("{link}\t{target}\tf{volume:x}:{index:x}\n"),
-        Some(Mark::Junction(volume, index)) => format!("{link}\t{target}\td{volume:x}:{index:x}\n"),
-        Some(Mark::Missing(volume, index)) => format!("{link}\t{target}\tp{volume:x}:{index:x}\n"),
-        None => format!("{link}\t{target}\n"),
-    }
+    let mark = match row.mark {
+        Some(Mark::Placed(volume, index)) => format!("f{volume:x}:{index:x}"),
+        Some(Mark::Junction(volume, index)) => format!("d{volume:x}:{index:x}"),
+        Some(Mark::Missing(volume, index)) => format!("p{volume:x}:{index:x}"),
+        None => String::new(),
+    };
+    let number = row
+        .number
+        .map_or_else(String::new, |number| format!("{number:x}"));
+    format!("{link}\t{}\t{mark}\t{number}\n", row.target)
 }
 
 impl Ledger {
@@ -130,6 +156,9 @@ impl Ledger {
         let mut ledger = Self {
             entries,
             inside: None,
+            numbered: None,
+            placed: None,
+            counted: HashMap::new(),
             waiting: HashMap::new(),
             lines,
             seen,
@@ -141,6 +170,9 @@ impl Ledger {
 
     fn index(&mut self) {
         self.inside = None;
+        self.numbered = None;
+        self.placed = None;
+        self.counted.clear();
         self.waiting.clear();
         for (link, row) in &self.entries {
             if !matches!(row.mark, Some(Mark::Placed(..) | Mark::Junction(..))) {
@@ -361,8 +393,126 @@ pub(super) fn is_doubtful(link: &str) -> bool {
         .is_some_and(|row| row.mark.is_none() && state(link, &row) == Some(State::Missing))
 }
 
-/// 장부에 적는다. 대신할 것은 이미 놓여 있어야 한다. 적었으면 `true`다.
-pub(super) fn record(link: &str, target: &str) -> bool {
+/// 링크를 보여 줄 때 쓰는 것.
+pub(super) struct Shown {
+    /// 가리키는 글의 길이.
+    pub(super) length: u64,
+    pub(super) number: u64,
+    /// 이 링크의 이름의 수.
+    pub(super) names: u64,
+    pub(super) volume: Option<u64>,
+}
+
+/// `link`가 장부에 있고 지금도 맞으면 그것. `seen`은 그 자리에 놓여 있는 것의 (볼륨, 번호)이고, 아무것도 없으면
+/// `None`이다: 부르는 쪽이 이미 열어 본 것을 다시 열지 않는다.
+pub(super) fn shown(link: &str, seen: Option<(u64, u64)>) -> Option<Shown> {
+    let row = with(|ledger, _| ledger.entries.get(link).cloned()).flatten()?;
+    let volume = match (row.mark, seen) {
+        (Some(Mark::Placed(volume, index) | Mark::Junction(volume, index)), Some(seen)) => {
+            (seen == (volume, index)).then_some(Some(volume))?
+        }
+        (Some(Mark::Placed(..) | Mark::Junction(..)), None) => return None,
+        (mark, seen) => {
+            let state = state(link, &row)?;
+            if (state == State::Placed) != seen.is_some() {
+                return None;
+            }
+            match mark {
+                Some(Mark::Missing(volume, _)) => Some(volume),
+                _ => seen.map(|(volume, _)| volume),
+            }
+        }
+    };
+    let number = row.number(link);
+    let others = with(|ledger, _| {
+        let entries = &ledger.entries;
+        let index = ledger.numbered.get_or_insert_with(|| {
+            let mut index: HashMap<u64, Vec<String>> = HashMap::new();
+            for (link, row) in entries {
+                index
+                    .entry(row.number(link))
+                    .or_default()
+                    .push(link.clone());
+            }
+            index
+        });
+        let links = index.get(&number).map_or(&[][..], Vec::as_slice);
+        links
+            .iter()
+            .filter(|other| *other != link)
+            .filter_map(|other| Some((other.clone(), entries.get(other)?.clone())))
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    let others = others
+        .iter()
+        .filter(|(other, row)| state(other, row).is_some())
+        .count();
+    Some(Shown {
+        length: row.target.len() as u64,
+        number,
+        names: 1 + others as u64,
+        volume,
+    })
+}
+
+/// 그 파일의 이름 가운데 링크를 대신해 놓은 것의 수. Linux에는 없는 이름이다.
+pub(super) fn stand_ins(volume: u64, index: u64) -> u64 {
+    let counted = with(|ledger, _| ledger.counted.get(&(volume, index)).copied()).flatten();
+    if let Some((at, count)) = counted
+        && at.elapsed() < RECHECK
+    {
+        return count;
+    }
+    let rows = with(|ledger, _| {
+        let entries = &ledger.entries;
+        let placed = ledger.placed.get_or_insert_with(|| {
+            let mut placed: HashMap<(u64, u64), Vec<String>> = HashMap::new();
+            for (link, row) in entries {
+                if let Some(Mark::Placed(volume, index)) = row.mark {
+                    placed
+                        .entry((volume, index))
+                        .or_default()
+                        .push(link.clone());
+                }
+            }
+            placed
+        });
+        let links = placed.get(&(volume, index)).map_or(&[][..], Vec::as_slice);
+        links
+            .iter()
+            .filter_map(|link| Some((link.clone(), entries.get(link)?.clone())))
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    if rows.is_empty() {
+        return 0;
+    }
+    let count = rows
+        .iter()
+        .filter(|(link, row)| state(link, row).is_some())
+        .count() as u64;
+    with(|ledger, _| {
+        ledger
+            .counted
+            .insert((volume, index), (Instant::now(), count))
+    });
+    count
+}
+
+/// 장부에 적힌 링크의 번호.
+pub(super) fn number_of(link: &str) -> Option<u64> {
+    with(|ledger, _| Some(ledger.entries.get(link)?.number(link))).flatten()
+}
+
+/// 새 링크의 번호.
+fn fresh_number() -> Option<u64> {
+    let mut bytes = [0; 8];
+    zacosh_win32::random::fill(&mut bytes).then(|| u64::from_ne_bytes(bytes) | 1)
+}
+
+/// 장부에 적는다. 대신할 것은 이미 놓여 있어야 한다. `number`가 없으면 새 링크다. 적었으면 `true`다.
+pub(super) fn record(link: &str, target: &str, number: Option<u64>) -> bool {
     if !writable(link) || !writable(target) {
         return false;
     }
@@ -370,6 +520,7 @@ pub(super) fn record(link: &str, target: &str) -> bool {
         let row = Row {
             target: target.to_string(),
             mark: mark(link),
+            number: number.or_else(fresh_number),
         };
         ((), vec![(link.to_string(), Some(row))])
     })
@@ -437,6 +588,7 @@ pub(super) fn moved(from: &str, to: &str) -> Vec<String> {
                 continue;
             }
             let mut row = row.clone();
+            row.number = Some(row.number(name));
             // 놓지 못한 링크 하나를 옮겼으면 든 디렉터리가 달라졌다. 디렉터리째 옮겼으면 그대로다.
             if name == from && matches!(row.mark, Some(Mark::Missing(..))) {
                 row.mark = mark(&fresh);
@@ -491,6 +643,7 @@ pub(super) fn settle(which: Which<'_>, place: impl Fn(&str, &str) -> bool) -> Ve
                 let row = Row {
                     target: row.target.clone(),
                     mark: mark(&link),
+                    number: Some(row.number(&link)),
                 };
                 rows.push((link.clone(), Some(row)));
                 placed.push(link);
@@ -501,9 +654,9 @@ pub(super) fn settle(which: Which<'_>, place: impl Fn(&str, &str) -> bool) -> Ve
     .unwrap_or_default()
 }
 
-/// 디렉터리 `path` 안의 링크들 가운데 Windows의 목록에 링크로 나오지 않는 것의 이름. `listed`는 그 목록에 있는
-/// 이름인지 답한다.
-pub(super) fn hidden(path: &str, listed: impl Fn(&str) -> bool) -> Vec<String> {
+/// 디렉터리 `path` 안의 링크들의 이름과 번호. `listed`는 Windows의 목록에 있는 이름이면 그 파일 번호를 준다:
+/// 파일을 하나씩 열지 않고 그것으로 맞는 줄인지 안다.
+pub(super) fn inside(path: &str, listed: impl Fn(&str) -> Option<u64>) -> Vec<(String, u64)> {
     let rows = with(|ledger, _| {
         let entries = &ledger.entries;
         let index = ledger.inside.get_or_insert_with(|| {
@@ -527,23 +680,21 @@ pub(super) fn hidden(path: &str, listed: impl Fn(&str) -> bool) -> Vec<String> {
     if rows.is_empty() {
         return Vec::new();
     }
-    let here = identity(&windows(path)).ok();
+    let here = std::cell::OnceCell::new();
     rows.into_iter()
         .filter_map(|(link, row)| {
             let name = link.rsplit('/').next()?.to_string();
-            let hidden = match row.mark {
-                Some(Mark::Junction(..)) => false,
+            let found = listed(&name);
+            let holds = match row.mark {
+                Some(Mark::Placed(_, index) | Mark::Junction(_, index)) => found == Some(index),
                 Some(Mark::Missing(volume, index)) => {
-                    !listed(&name) && here == Some((volume, index))
+                    found.is_none()
+                        && *here.get_or_init(|| identity(&windows(path)).ok())
+                            == Some((volume, index))
                 }
-                Some(Mark::Placed(..)) => state(&link, &row).is_some(),
-                None => {
-                    state(&link, &row).is_some()
-                        && !fs::symlink_metadata(windows(&link))
-                            .is_ok_and(|found| found.file_type().is_symlink())
-                }
+                None => state(&link, &row).is_some(),
             };
-            hidden.then_some(name)
+            holds.then(|| (name, row.number(&link)))
         })
         .collect()
 }
@@ -568,6 +719,7 @@ mod tests {
             let row = Row {
                 target: "../b".to_string(),
                 mark,
+                number: mark.map(|_| 0xfeed),
             };
             let text = line("/a/l", &row);
             assert_eq!(parse(text.trim_end()), Some(("/a/l".to_string(), row)));

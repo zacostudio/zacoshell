@@ -190,17 +190,14 @@ struct Found {
     status: Option<Result<Status, Errno>>,
 }
 
-/// 링크의 상태. 권한은 언제나 `rwxrwxrwx`이고 크기는 가리키는 글의 길이다.
-fn link_status(size: usize) -> Status {
-    Status {
-        size: size as u64,
-        ..procfs::status(Kind::Link)
-    }
-}
-
 /// 다른 곳이 붙은 자리인가 (`/tmp`, `/c`, 사용자의 홈): 그 Windows 폴더가 바로 위 폴더 안의 같은 이름이 아니다.
 /// 그 폴더가 Windows의 링크여도 여기서는 붙은 자리일 뿐이고, 그 위는 글에 적힌 위다.
+///
+/// `/usr/bin`은 쉘의 도구 폴더와 루트의 폴더를 겹쳐 보여 주는 곳이라, 그 안의 파일은 어느 쪽에 있든 붙은 자리가 아니다.
 fn is_mount(path: &str) -> bool {
+    if parted(path).0 == "/usr/bin" {
+        return false;
+    }
     let mounts = permission::world().mounts;
     let native = mounts.to_windows(path);
     let above = mounts.to_windows(match parted(path).0 {
@@ -210,14 +207,34 @@ fn is_mount(path: &str) -> bool {
     parted(native.trim_end_matches('/')).0 != above.trim_end_matches('/')
 }
 
-/// Linux 배포판에서 `/usr` 아래로 가는 링크인 것들 (`/bin`, `/lib64` 등)이면 그 진짜 자리.
+/// 언제나 링크인 것들이면 그것이 가리키는 곳: Linux 배포판에서 `/usr` 아래로 가는 `/bin`, `/lib64` 등과, 열어 둔
+/// 파일을 가리키는 `/dev/fd`, `/dev/stdin` 등. 앞의 것은 적힌 글이 상대 경로다([`merged_text`]).
 fn merged(path: &str) -> Option<String> {
+    let open = match path {
+        "/dev/fd" => Some("/proc/self/fd"),
+        "/dev/stdin" => Some("/proc/self/fd/0"),
+        "/dev/stdout" => Some("/proc/self/fd/1"),
+        "/dev/stderr" => Some("/proc/self/fd/2"),
+        _ => None,
+    };
+    if let Some(open) = open {
+        return Some(open.to_string());
+    }
     if !matches!(path, "/bin" | "/sbin" | "/lib" | "/lib64") {
         return None;
     }
     let mounts = permission::world().mounts;
     let real = format!("/usr{path}");
     (mounts.to_windows(path) == mounts.to_windows(&real)).then_some(real)
+}
+
+/// [`merged`]인 링크에 적힌 글.
+fn merged_text(real: &str) -> &str {
+    if real.starts_with("/usr/") {
+        &real[1..]
+    } else {
+        real
+    }
 }
 
 /// 파일에 하려는 일.
@@ -406,7 +423,6 @@ impl Kernel {
             let full = normalize(&format!("{base}/{path}"));
             let (above, name) = parted(&full);
             if self.is_plain(above, Instant::now()) && !overlong(name) && !procfs::covers(&full) {
-                let full = procfs::aliased(full);
                 if !follow {
                     return Ok(Found {
                         path: full,
@@ -556,7 +572,7 @@ impl Kernel {
             if overlong(&name) && !procfs::covers(&current) {
                 return Err(Errno::ENAMETOOLONG);
             }
-            let next = procfs::aliased(format!("{current}/{name}"));
+            let next = format!("{current}/{name}");
             if rules.has(Rules::NO_CROSSING)
                 && (is_mount(&next) || procfs::covers(&next) != procfs::covers(&current))
             {
@@ -646,7 +662,7 @@ impl Kernel {
                 current.truncate(parted(&current).0.len());
                 continue;
             }
-            let next = procfs::aliased(format!("{current}/{name}"));
+            let next = format!("{current}/{name}");
             let Some(target) = self.pass_through(&next, now)? else {
                 current = next;
                 continue;
@@ -869,23 +885,26 @@ impl Kernel {
 
     /// 그 이름의 상태. 링크면 따라가지 않고 링크라고 답한다.
     pub(crate) fn status_of(&mut self, path: &str) -> Result<Status, Errno> {
-        if Device::at(path, || 0).is_some() {
-            return Ok(Device::status());
+        if let Some(device) = Device::at(path, || 0) {
+            return Ok(device.shown());
         }
         if procfs::covers(path) {
-            return Ok(match self.made(path)? {
-                // Linux의 `/proc`은 링크의 길이를 알려 주지 않는다.
-                Node::Link(_) => link_status(0),
-                Node::Directory(_) => procfs::status(Kind::Directory),
-                Node::Text(_) => procfs::status(Kind::Regular),
-            });
+            return self.made_status(path);
         }
         if let Some(real) = merged(path) {
+            if procfs::covers(&real) {
+                return Ok(Status {
+                    size: real.len() as u64,
+                    device: Device::status().device,
+                    ..procfs::status(Kind::Link, procfs::number(path, self.process))
+                });
+            }
             let status = self.host.status(&real, true)?;
             return Ok(Status {
                 kind: Kind::Link,
                 permissions: 0o777,
-                size: real.len() as u64 - 1,
+                size: merged_text(&real).len() as u64,
+                links: 1,
                 // 가리키는 디렉터리와는 다른 것이다.
                 inode: status.inode ^ 2,
                 ..status
@@ -1778,7 +1797,7 @@ impl Kernel {
     /// 파일의 주인과 그룹을 정하고 권한을 입힌다: 파일에 적힌 것, 없으면 경로로 정한 것.
     /// 경로가 없는 것(파이프, 소켓)은 지금 사용자의 것이다.
     fn owned(&mut self, mut status: Status, path: &str) -> (Status, Owner) {
-        if procfs::covers(path) && status.device == procfs::status(Kind::Regular).device {
+        if procfs::covers(path) && status.device == procfs::DEVICE {
             let user = self.made_owner(path);
             return (status, (user, user));
         }
@@ -2139,7 +2158,7 @@ impl Kernel {
                 _ => return Err(Errno::EINVAL),
             }
         } else if let Some(real) = merged(&path) {
-            real[1..].to_string()
+            merged_text(&real).to_string()
         } else {
             self.host.read_link(&path)?
         };
@@ -2240,7 +2259,8 @@ impl Kernel {
                 Errno::EBUSY
             });
         }
-        let source = self.status_of(&from)?.kind;
+        let from_status = self.status_of(&from)?;
+        let source = from_status.kind;
         // 이름 뒤의 `/`는 디렉터리를 옮길 때만 된다. 링크는 디렉터리가 아니다.
         if source != Kind::Directory
             && (from_last == Last::Slash || flags & EXCHANGE == 0 && to_last == Last::Slash)
@@ -2289,6 +2309,14 @@ impl Kernel {
                 (true, false) => return Err(Errno::ENOTDIR),
                 (false, true) => return Err(Errno::EISDIR),
                 _ => {}
+            }
+            // 한 파일의 두 이름이면 아무것도 하지 않는다. 대소문자만 바꾸는 것은 Windows에서 같은 이름이라 옮긴다.
+            if source != Kind::Directory
+                && status.links > 1
+                && (status.device, status.inode) == (from_status.device, from_status.inode)
+                && from.to_lowercase() != to.to_lowercase()
+            {
+                return Ok(0);
             }
         }
         let moved = if flags & EXCHANGE != 0 {
@@ -2365,9 +2393,8 @@ impl Kernel {
             return Err(Errno::EPERM);
         }
         if status.kind == Kind::Link {
-            // 링크 자체에 이름을 더 붙인다. 같은 곳을 가리키는 링크를 하나 더 두는 것으로 대신한다.
-            let target = self.host.read_link(&from)?;
-            self.host.symbolic_link(&target, &to)?;
+            // 링크 자체에 이름을 더 붙인다.
+            self.host.link_again(&from, &to)?;
         } else {
             self.host.hard_link(&from, &to)?;
         }
@@ -2547,9 +2574,25 @@ impl Kernel {
         Ok(0)
     }
 
+    /// 목록의 `..`이 가상 경로의 위를 가리키게 한다.
+    fn point_above(&mut self, path: &str, entries: &mut [Entry]) {
+        let above = match parted(path).0 {
+            "" => "/",
+            above => above,
+        };
+        if let Ok(status) = self.status_of(above)
+            && let Some(entry) = entries.iter_mut().find(|entry| entry.name == "..")
+        {
+            entry.inode = status.inode;
+        }
+    }
+
     /// Windows의 목록에 Linux에서만 보이는 것들을 보탠다: 장치, `/bin` 같은 링크, 장부에 적힌 링크.
     fn with_unlisted(&mut self, path: &str, mut entries: Vec<Entry>) -> Vec<Entry> {
         if procfs::covers(path) {
+            if matches!(path, "/proc" | "/sys") {
+                self.point_above(path, &mut entries);
+            }
             return entries;
         }
         // 장치들은 폴더에 파일로 놓여 있지 않다. Linux에서 보이는 이름으로 보탠다.
@@ -2565,32 +2608,36 @@ impl Kernel {
                 ("urandom", Kind::Character),
                 ("zero", Kind::Character),
             ];
-            for (index, (name, kind)) in devices.into_iter().enumerate() {
+            for (name, kind) in devices {
                 if !entries.iter().any(|entry| entry.name == name) {
+                    let status = self.status_of(&format!("/dev/{name}"));
                     entries.push(Entry {
                         name: name.to_string(),
                         kind,
-                        inode: index as u64 + 16,
+                        inode: status.map_or(1, |status| status.inode),
                     });
                 }
             }
         }
-        let mut links = self.host.hidden_links(path, &entries);
-        if path == "/" {
-            for name in ["bin", "lib", "lib64", "sbin", "tmp"] {
-                if let Ok(status) = self.status_of(&format!("/{name}"))
-                    && (status.kind == Kind::Link || name == "tmp")
-                {
-                    links.push(Entry {
-                        name: name.to_string(),
-                        kind: status.kind,
-                        inode: status.inode,
-                    });
-                }
-            }
+        // 다른 곳이 붙은 자리의 `..`은 Windows의 위 폴더가 아니라 가상 경로의 위다.
+        if path == "/" || is_mount(path) {
+            self.point_above(path, &mut entries);
         }
-        if links.is_empty() {
+        let mut entries = self.host.complete(path, entries);
+        if path != "/" {
             return entries;
+        }
+        let mut links = Vec::new();
+        for name in ["bin", "lib", "lib64", "proc", "sbin", "sys", "tmp"] {
+            if let Ok(status) = self.status_of(&format!("/{name}"))
+                && (status.kind == Kind::Link || matches!(name, "proc" | "sys" | "tmp"))
+            {
+                links.push(Entry {
+                    name: name.to_string(),
+                    kind: status.kind,
+                    inode: status.inode,
+                });
+            }
         }
         let places: HashMap<String, usize> = entries
             .iter()

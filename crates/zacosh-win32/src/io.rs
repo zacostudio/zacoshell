@@ -4,8 +4,10 @@ use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::ptr;
 
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, LockFileEx, SetFileInformationByHandle, UnlockFileEx,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
+    FILE_STANDARD_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileStandardInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, LockFileEx,
+    SetFileInformationByHandle, UnlockFileEx,
 };
 use windows_sys::Win32::System::IO::{CancelSynchronousIo, DeviceIoControl, OVERLAPPED};
 
@@ -339,6 +341,22 @@ pub fn delete_running(path: &std::path::Path) -> Result<(), Win32Error> {
 
 /// 파일이 누구인지: (볼륨의 일련번호, 볼륨 안의 파일 번호). 같은 파일이면 어느 이름으로 열어도 같다.
 pub fn file_identity(file: BorrowedHandle<'_>) -> Result<(u64, u64), Win32Error> {
+    file_facts(file).map(|facts| (facts.volume, facts.index))
+}
+
+/// 열린 파일이 누구이고 이름이 몇 개인지.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FileFacts {
+    /// 볼륨의 일련번호.
+    pub volume: u64,
+    /// 볼륨 안의 파일 번호. 번호가 없는 파일 시스템이면 0이다.
+    pub index: u64,
+    /// 이 파일의 이름(하드 링크)의 수.
+    pub links: u32,
+}
+
+/// 파일의 번호와 이름의 수. 한 번만 묻는다.
+pub fn file_facts(file: BorrowedHandle<'_>) -> Result<FileFacts, Win32Error> {
     // SAFETY: 모든 비트가 0이어도 되는, 수와 시각만 든 구조체다.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, `info`는 쓸 수 있는 지역 변수다.
@@ -346,10 +364,113 @@ pub fn file_identity(file: BorrowedHandle<'_>) -> Result<(u64, u64), Win32Error>
     if ok == 0 {
         return Err(Win32Error::last());
     }
-    Ok((
-        u64::from(info.dwVolumeSerialNumber),
-        u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
-    ))
+    Ok(FileFacts {
+        volume: u64::from(info.dwVolumeSerialNumber),
+        index: u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+        links: info.nNumberOfLinks,
+    })
+}
+
+/// 디렉터리 목록의 한 항목.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Listed {
+    pub name: String,
+    /// `FILE_ATTRIBUTE_*`.
+    pub attributes: u32,
+    /// 재분석 지점이면 그 태그, 아니면 0.
+    pub tag: u32,
+    /// [`FileFacts::index`]와 같은 번호. 재분석 지점이면 그것 자신의 것이다.
+    pub index: u64,
+}
+
+/// 디렉터리의 목록을 파일 번호와 함께 준다. 파일을 하나씩 열지 않고도 번호를 안다. `.`과 `..`도 들어 있다(드라이브의
+/// 최상위에는 없다). `directory`는 목록을 읽을 권한(`FILE_LIST_DIRECTORY`)으로 연 핸들이다.
+pub fn list_with_ids(directory: BorrowedHandle<'_>) -> Result<Vec<Listed>, Win32Error> {
+    /// ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES.
+    const ENDS: [u32; 2] = [2, 18];
+    // 기록은 8바이트에 맞춰 놓인다.
+    let mut buffer = vec![0u64; 8 * 1024];
+    let size = size_of_val(buffer.as_slice());
+    let mut found = Vec::new();
+    let mut class = FileIdBothDirectoryRestartInfo;
+    loop {
+        // SAFETY: `directory`는 부른 쪽이 살려 둔 유효한 핸들이다. 버퍼는 `size`바이트만큼 쓸 수 있고 8바이트에
+        // 맞춰져 있으며, 이 호출 동안 다른 곳에서 쓰지 않는다.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                directory.as_raw_handle(),
+                class,
+                buffer.as_mut_ptr().cast(),
+                size as u32,
+            )
+        };
+        if ok == 0 {
+            let error = Win32Error::last();
+            return if ENDS.contains(&error.code()) {
+                Ok(found)
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: `buffer`는 `size`바이트의 초기화된 메모리이고, `u8`은 어떤 값과 맞춤이든 된다. 이 조각은 다음
+        // 호출이 버퍼를 고치기 전에 버려진다.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size) };
+        take_listed(bytes, &mut found);
+        class = FileIdBothDirectoryInfo;
+    }
+}
+
+/// 이어진 `FILE_ID_BOTH_DIR_INFO` 기록들을 읽는다. 버퍼를 벗어나는 기록을 만나면 거기서 그만둔다.
+fn take_listed(buffer: &[u8], found: &mut Vec<Listed>) {
+    use std::mem::offset_of;
+    type Record = FILE_ID_BOTH_DIR_INFO;
+    const NAME: usize = offset_of!(Record, FileName);
+    let mut rest = buffer;
+    loop {
+        // 이름 앞의 정해진 부분이 다 들어 있어야 한다. 아래의 자리는 모두 그 안이다.
+        let Some(head) = rest.get(..NAME) else {
+            return;
+        };
+        let word = |at: usize| {
+            let bytes = head.get(at..at + 4).and_then(|bytes| bytes.try_into().ok());
+            u32::from_ne_bytes(bytes.unwrap_or_default())
+        };
+        let index = head
+            .get(offset_of!(Record, FileId)..offset_of!(Record, FileId) + 8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map_or(0, u64::from_ne_bytes);
+        let length = word(offset_of!(Record, FileNameLength)) as usize;
+        let Some(name) = NAME.checked_add(length).and_then(|end| rest.get(NAME..end)) else {
+            return;
+        };
+        let name: Vec<u16> = name
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|unit| u16::from_ne_bytes(*unit))
+            .collect();
+        let attributes = word(offset_of!(Record, FileAttributes));
+        found.push(Listed {
+            name: String::from_utf16_lossy(&name),
+            attributes,
+            // 재분석 지점에는 확장 속성이 없고, 그 크기 칸에 태그가 온다.
+            tag: if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                word(offset_of!(Record, EaSize))
+            } else {
+                0
+            },
+            index,
+        });
+        let next = word(offset_of!(Record, NextEntryOffset)) as usize;
+        // 0이면 마지막이다. 앞으로 나아가지 않는 것은 망가진 기록이다.
+        if next < NAME {
+            return;
+        }
+        let Some(after) = rest.get(next..) else {
+            return;
+        };
+        rest = after;
+    }
 }
 
 /// 지금 읽으면 멈추지 않고 돌아오는가. 파이프는 들어 있는 것이 있거나 쓰는 쪽이 닫혔을 때,
@@ -466,4 +587,85 @@ pub fn pipe_holding(
             OwnedHandle::from_raw_handle(write),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsHandle;
+
+    fn open(path: &std::path::Path, access: u32) -> std::fs::File {
+        // 0x0200_0000: 디렉터리도 연다. 0x0020_0000: 링크 자체를 연다.
+        std::fs::OpenOptions::new()
+            .access_mode(access)
+            .custom_flags(0x0220_0000)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_listing_carries_the_numbers_of_the_files() {
+        let folder = std::env::temp_dir().join(format!("zacosh-win32-ids-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("one"), "x").unwrap();
+        std::fs::hard_link(folder.join("one"), folder.join("두 번째")).unwrap();
+        // 버퍼 하나에 다 들어가지 않게 한다.
+        let long = "n".repeat(200);
+        for number in 0..300 {
+            std::fs::write(folder.join(format!("{long}{number}")), "").unwrap();
+        }
+        let listed = list_with_ids(open(&folder, 1).as_handle()).unwrap();
+        assert_eq!(listed.len(), 305);
+        for entry in listed.iter().filter(|entry| entry.name != "..") {
+            let facts = file_facts(open(&folder.join(&entry.name), 0).as_handle()).unwrap();
+            assert_eq!(facts.index, entry.index, "{}", entry.name);
+            let names = if ["one", "두 번째"].contains(&entry.name.as_str()) {
+                2
+            } else {
+                1
+            };
+            assert_eq!(facts.links, names, "{}", entry.name);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn broken_records_are_not_read_past_the_buffer() {
+        use std::mem::offset_of;
+        type Record = FILE_ID_BOTH_DIR_INFO;
+        const NAME: usize = offset_of!(Record, FileName);
+        let record = |next: u32, length: u32| {
+            let mut bytes = vec![0u8; NAME + 8];
+            let at = offset_of!(Record, NextEntryOffset);
+            bytes[at..at + 4].copy_from_slice(&next.to_ne_bytes());
+            let at = offset_of!(Record, FileNameLength);
+            bytes[at..at + 4].copy_from_slice(&length.to_ne_bytes());
+            bytes[NAME] = b'a';
+            bytes[NAME + 2] = b'b';
+            bytes
+        };
+        let names = |bytes: &[u8]| {
+            let mut found = Vec::new();
+            take_listed(bytes, &mut found);
+            found
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+        };
+        let size = (NAME + 8) as u32;
+        assert_eq!(names(&record(0, 4)), ["ab"]);
+        assert_eq!(
+            names(&[record(size, 4), record(0, 2)].concat()),
+            ["ab", "a"]
+        );
+        // 이름이 버퍼를 넘는다.
+        assert!(names(&record(0, 10)).is_empty());
+        assert!(names(&record(0, u32::MAX)).is_empty());
+        // 다음 기록이 버퍼 밖이거나, 거기서 잘렸거나, 제자리를 맴돈다.
+        assert_eq!(names(&record(u32::MAX, 4)), ["ab"]);
+        assert_eq!(names(&[record(size, 4), vec![0; 20]].concat()), ["ab"]);
+        assert_eq!(names(&record(4, 4)), ["ab"]);
+        assert!(names(&[]).is_empty());
+    }
 }

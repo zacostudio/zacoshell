@@ -44,6 +44,19 @@ impl Device {
         })
     }
 
+    /// 장치마다 다른 번호를 붙인 상태.
+    pub(crate) fn shown(&self) -> Status {
+        Status {
+            inode: match self {
+                Self::Null => 11,
+                Self::Zero => 12,
+                Self::Random(_) => 13,
+                Self::Counter { .. } => 1,
+            },
+            ..Self::status()
+        }
+    }
+
     pub(crate) fn status() -> Status {
         Status {
             kind: Kind::Character,
@@ -146,7 +159,7 @@ impl File for Device {
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
-        Ok(Self::status())
+        Ok(self.shown())
     }
 
     fn pass(&self) -> Result<Passed, Errno> {

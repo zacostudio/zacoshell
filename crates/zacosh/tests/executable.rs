@@ -1192,7 +1192,10 @@ fn a_background_group_sees_the_state_of_the_shell() {
              exec 3>&-; cat \"$OLDPWD/fd3.txt\"\n\
              { exit 7; } & wait $!; echo \"rc=$?\"\n\
              { trap 'echo trapped; exit 9' TERM; echo ready > \"$OLDPWD/ready\"; while :; do sleep 0.1; done; } &\n\
-             while [ ! -f \"$OLDPWD/ready\" ]; do sleep 0.05; done; kill $!; wait $!; echo \"rc=$?\"",
+             while [ ! -f \"$OLDPWD/ready\" ]; do sleep 0.05; done; kill $!; wait $!; echo \"rc=$?\"\n\
+             rm \"$OLDPWD/ready\"\n\
+             ( trap 'echo inside; exit 4' TERM; echo ready > \"$OLDPWD/ready\"; while :; do sleep 0.1; done ) &\n\
+             while [ ! -f \"$OLDPWD/ready\" ]; do sleep 0.05; done; kill %+; wait $!; echo \"rc=$?\"",
         ])
         .current_dir(&folder)
         .output()
@@ -1211,7 +1214,9 @@ fn a_background_group_sees_the_state_of_the_shell() {
          fd3\n\
          rc=7\n\
          trapped\n\
-         rc=9\n"
+         rc=9\n\
+         inside\n\
+         rc=4\n"
     );
     assert_eq!(output.status.code(), Some(0));
     let _ = std::fs::remove_dir_all(&folder);
@@ -1258,5 +1263,29 @@ fn an_exec_redirection_inside_a_compound_command_or_function_stays() {
          j.txt: \n\
          k.txt: sub|\n"
     );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// 새 프로세스의 서브쉘은 스크립트의 이름이 도구나 설치 파일의 이름과 같아도 쉘로 뜬다.
+#[test]
+fn a_background_group_runs_in_a_script_named_like_a_tool() {
+    let folder = background_folder("names");
+    for name in ["test", "setup.sh", "sort"] {
+        std::fs::write(
+            folder.join(name),
+            "{ echo \"group in $0\"; } & wait\nf() { echo function; }; f & wait\n",
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+            .arg(name)
+            .current_dir(&folder)
+            .output()
+            .unwrap();
+        assert_eq!(text(&output.stderr), "", "{name}");
+        assert_eq!(
+            text(&output.stdout).replace("\r\n", "\n"),
+            format!("group in {name}\nfunction\n")
+        );
+    }
     let _ = std::fs::remove_dir_all(&folder);
 }

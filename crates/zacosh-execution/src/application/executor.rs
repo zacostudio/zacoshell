@@ -265,8 +265,22 @@ pub fn resume(
     let mut executor = Executor::new(&mut state, host, &name, depth);
     executor.line = line;
     executor.fixed_line = fixed_line;
+    let mut wrapped = false;
     let result = match work {
-        Work::List(node) => executor.run_and_or(&node),
+        Work::List(node) => {
+            // `( … ) &`에서는 그 괄호가 곧 이 서브쉘이다 (`run_background`의 규칙과 같다). 그 안의 `trap`이
+            // 이 프로세스가 받는 신호를 맡는다.
+            if node.rest.is_empty()
+                && matches!(
+                    node.first.commands.as_slice(),
+                    [Command::Compound(CompoundCommand::Subshell(_), _, _)]
+                )
+            {
+                executor.state.root_depth += 1;
+                wrapped = true;
+            }
+            executor.run_and_or(&node)
+        }
         Work::Call {
             arguments,
             lookup,
@@ -277,10 +291,11 @@ pub fn resume(
         }
         Work::Call { .. } => Ok(ExitStatus::SUCCESS),
     };
-    // 마지막 명령이 도는 동안 온 신호에 `trap`이 있으면 끝나기 전에 실행한다.
+    // 마지막 명령이 도는 동안 온 신호에 `trap`이 있으면 끝나기 전에 실행한다. 괄호가 곧 이 서브쉘이었으면
+    // 신호는 그 안에서 이미 다루었다.
     let result = match executor.check_signals() {
-        Ok(()) => result,
-        Err(interrupt) => Err(interrupt),
+        Err(interrupt) if !wrapped => Err(interrupt),
+        _ => result,
     };
     let status = executor.conclude(result);
     super::finish_background(&mut state);
@@ -1259,8 +1274,11 @@ impl<'e> Executor<'e> {
         let state = packer.finish();
         let request = ProcessRequest {
             program,
+            // 첫 인자는 늘 `zacosh`다. `$0`(스크립트 이름일 수 있다)을 쓰면 안 된다: 실행 파일은 첫 인자의
+            // 이름으로 제가 도구인지 설치 파일인지를 가린다 (`bash ./test`, `zacosh setup.sh`). `$0`은
+            // 건네는 상태에 들어 있다.
             command_line: CommandLine::Arguments(vec![
-                self.state.shell_name.clone(),
+                "zacosh".to_string(),
                 SUBSHELL_OPTION.to_string(),
             ]),
             environment: self.state.environment(),

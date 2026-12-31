@@ -422,7 +422,19 @@ pub fn kill(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
                 context.error("kill", format_args!("({}) - No such process", job.pid));
                 status = FAILURE;
             } else if signal != 9 && context.launcher.signal(job.pid, signal) {
-                // Linux 프로그램이다: 프로그램이 신호를 받는다 (처리기가 있으면 처리기가 돈다).
+                // Linux 프로그램이거나 새 프로세스의 서브쉘이다: 그것이 신호를 받는다 (처리기나 `trap`이
+                // 있으면 그것이 돈다). 유닉스에서는 작업의 프로세스 모두가 그 신호를 받는다. 여기서는 받은
+                // 것이 그 신호로 끝나면, 그것이 띄워 둔 것들도 끝낸다 (`{ ping -t 호스트; … } &`의 `ping`).
+                if matches!(signal, 1 | 2 | 3 | 6 | 15)
+                    && let Some(group) = job.control.group().cloned()
+                {
+                    let job = job.clone();
+                    let _ = std::thread::Builder::new().spawn(move || {
+                        if job.wait_for(std::time::Duration::from_secs(2)).is_some() {
+                            group.terminate(128 + u32::from(signal));
+                        }
+                    });
+                }
                 // 멈춘 작업은 bash처럼 다시 돌려서 그 신호를 받게 한다.
                 if job.is_stopped() && matches!(signal, 1 | 15) {
                     job.set_stopped(false);

@@ -69,7 +69,9 @@ impl ProcessGroup for Win32ProcessGroup {
 /// 갓 띄운 프로세스가 신호 우편함을 열 때까지 잠깐 기다린다. 끝났거나 끝내 열지 않으면 그만둔다.
 fn await_mailbox(child: &zacosh_win32::process::Child) {
     let process = child.id();
-    for _ in 0..300 {
+    // 횟수가 아니라 시각으로 끊는다: `sleep(1ms)`는 타이머 간격에 따라 15ms까지 걸린다.
+    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+    while std::time::Instant::now() < deadline {
         if zacosh_win32::mailbox::exists(&exit_status::shell_box(process))
             || zacosh_win32::mailbox::exists(&exit_status::signal_box(process))
             || !matches!(child.try_wait(), Ok(None))
@@ -256,9 +258,11 @@ impl ProcessLauncher for Win32ProcessLauncher {
         // 상태는 파이프로 건넨다. 읽는 쪽 끝을 새 프로세스가 물려받고, 그 값을 명령줄로 알린다. 파이프의
         // 버퍼를 상태보다 크게 잡아, 새 프로세스가 읽어 가기를 기다리지 않고 다 써 둔다. 이 쉘이 바로 끝나도
         // (`{ … } & exit`) 써 둔 것은 남는다.
-        let (reader, writer) = zacosh_win32::io::pipe_holding(state.len() + 1)?;
+        let (source, writer) = zacosh_win32::io::pipe_holding(state.len() + 1)?;
         let mut writer = std::fs::File::from(writer);
-        let reader = zacosh_win32::process::inheritable(reader.as_handle())?;
+        let reader = zacosh_win32::process::inheritable(source.as_handle())?;
+        // 물려줄 사본만 남긴다. 이쪽에 읽는 끝이 남아 있으면, 새 프로세스가 죽어도 쓰기가 실패하지 않는다.
+        drop(source);
         let mut places = vec![value(&reader).to_string()];
         let mut handles = vec![reader];
         for (fd, stream) in extra {

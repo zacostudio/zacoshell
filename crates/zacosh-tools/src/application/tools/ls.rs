@@ -2018,7 +2018,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let checks_links = printer.checks_links();
     for name in operands {
         let path = context.resolve(name);
-        let mut follow = matches!(options.follow, Follow::Always | Follow::Operands);
+        // `이름/`은 링크가 가리키는 디렉터리다.
+        let mut follow = matches!(options.follow, Follow::Always | Follow::Operands)
+            || name.len() > 1 && name.ends_with('/');
         let mut found = super::unix::look(context, name, follow);
         match options.follow {
             Follow::DirectoryOperands
@@ -2027,10 +2029,6 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                     && target.is_directory() =>
             {
                 (follow, found) = (true, Ok(target));
-            }
-            // 끊어진 링크는 링크 자체를 보여 준다.
-            Follow::Always if found.is_err() => {
-                found = super::unix::look(context, name, false).or(found);
             }
             _ => {}
         }

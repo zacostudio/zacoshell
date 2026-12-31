@@ -253,6 +253,25 @@ fn path_options<'a>(
     Ok(rest)
 }
 
+/// 디렉터리가 아니어서 들어갈 수 없는 `path`에 대해 bash가 적는 까닭.
+fn closed(context: &BuiltinContext<'_>, path: &str) -> String {
+    let through_file = || {
+        zacosh_kernel::domain::permission::world().reach(&context.state.identity(), path)
+            == Err(zacosh_kernel::domain::permission::Refusal::NotDirectory)
+    };
+    if context.files.is_file(path) || through_file() {
+        return "Not a directory".to_string();
+    }
+    // 도는 링크나 빈 드라이브처럼 있지만 볼 수 없는 것도 있다.
+    if let Err(error) = zacosh_kernel::domain::links::followed(path) {
+        return describe(&error);
+    }
+    match context.files.read_directory(path) {
+        Err(error) => describe(&error),
+        Ok(_) => "No such file or directory".to_string(),
+    }
+}
+
 fn cd(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
     let mut physical = context.state.options.enabled("physical");
     let arguments = match path_options("cd", arguments, &mut physical) {
@@ -285,17 +304,7 @@ fn cd(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
     };
     let resolved = path::resolve(context.state.directory(), &target);
     if !context.files.is_directory(&resolved) {
-        let reason = if context.files.is_file(&resolved)
-            || zacosh_kernel::domain::permission::world()
-                .reach(&context.state.identity(), &resolved)
-                == Err(zacosh_kernel::domain::permission::Refusal::NotDirectory)
-        {
-            "Not a directory"
-        } else if zacosh_kernel::domain::links::followed(&resolved).is_err() {
-            "Too many levels of symbolic links"
-        } else {
-            "No such file or directory"
-        };
+        let reason = closed(context, &resolved);
         context.error("cd", format_args!("{target}: {reason}"));
         return Ok(FAILURE);
     }

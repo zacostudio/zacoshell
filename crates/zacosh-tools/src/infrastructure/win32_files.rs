@@ -218,9 +218,23 @@ fn known(path: &str) -> std::borrow::Cow<'_, str> {
     zacosh_kernel::domain::procfs::aliased(path)
 }
 
-/// 만들어 보여 주는 것(`/proc`, `/sys`)의 정보. 고칠 수 없고, 크기는 0으로 보인다.
+/// [`known`]과 같되 `follow`가 아니면 링크 자체의 이름은 그대로 둔다.
+fn named(path: &str, follow: bool) -> std::borrow::Cow<'_, str> {
+    if path == links::MOUNT_TABLE && !follow {
+        return path.into();
+    }
+    known(path)
+}
+
+/// 만들어 보여 주는 것(`/proc`, `/sys`)의 정보. 고칠 수 없고, 크기는 0으로 보인다. 시각은 컴퓨터를 켠 때다.
 fn made_metadata(kind: Kind) -> Metadata {
     let now = SystemTime::now();
+    let since = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    // Linux 층이 알리는 것과 같이 초까지만 센다.
+    let booted = (since.as_millis() as u64).saturating_sub(zacosh_win32::time::uptime()) / 1000;
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(booted);
     Metadata {
         kind,
         size: 0,
@@ -280,7 +294,7 @@ impl Files for Win32Files {
     }
 
     fn link_metadata(&self, path: &str) -> io::Result<Metadata> {
-        let path = &*known(path);
+        let path = &*named(path, false);
         if is_character_device(path) {
             return Ok(made_metadata(Kind::Character));
         }
@@ -391,7 +405,7 @@ impl Files for Win32Files {
     }
 
     fn identity(&self, path: &str, follow: bool) -> io::Result<FileIdentity> {
-        let path = &*known(path);
+        let path = &*named(path, follow);
         // 만들어 보여 주는 것에는 볼륨도 번호도 없다. 볼륨의 일련번호(32비트)와 겹치지 않는 수를 쓴다.
         let invented = |device: u64, path: &str| {
             let mut hasher = std::hash::DefaultHasher::new();
@@ -401,11 +415,21 @@ impl Files for Win32Files {
                 file: hasher.finish(),
             }
         };
+        let shown = |path: &str| {
+            // `/proc/self` 안의 것은 `/proc/번호` 안의 것과 같다.
+            let own = path
+                .strip_prefix("/proc/self/")
+                .map(|rest| format!("/proc/{}/{rest}", std::process::id()));
+            FileIdentity {
+                device: 1 << 32,
+                file: links::made_number(own.as_deref().unwrap_or(path)),
+            }
+        };
         let outside;
         let path = if follow {
             match made(path) {
                 Some(found) => match found? {
-                    Ok(_) => return Ok(invented(0, path)),
+                    Ok(_) => return Ok(shown(path)),
                     Err(target) => {
                         outside = target;
                         outside.as_str()
@@ -414,7 +438,7 @@ impl Files for Win32Files {
                 None => path,
             }
         } else if zacosh_kernel::domain::procfs::covers(path) {
-            return Ok(invented(0, path));
+            return Ok(shown(path));
         } else {
             path
         };
@@ -435,7 +459,7 @@ impl Files for Win32Files {
     }
 
     fn change_time(&self, path: &str, follow: bool) -> io::Result<SystemTime> {
-        let path = &*known(path);
+        let path = &*named(path, follow);
         if zacosh_kernel::domain::procfs::covers(path) || is_character_device(path) {
             return Err(io::ErrorKind::Unsupported.into());
         }
@@ -468,7 +492,7 @@ impl Files for Win32Files {
     }
 
     fn links(&self, path: &str, follow: bool) -> io::Result<u64> {
-        let path = &*known(path);
+        let path = &*named(path, follow);
         if zacosh_kernel::domain::procfs::covers(path) || is_character_device(path) {
             return Ok(1);
         }
@@ -581,7 +605,14 @@ impl Files for Win32Files {
             }
         }
         // 가상 폴더(`/`, `/mnt`, `/usr`, `/dev`)는 실제 폴더에 없는 이름도 품는다.
-        let drives = zacosh_win32::io::logical_drives();
+        let drives = if links::normalize(shown) == "/mnt" {
+            // 비어 있는 드라이브는 붙어 있지 않은 것이다.
+            let mut drives = zacosh_win32::io::logical_drives();
+            drives.retain(|drive| fs::metadata(format!("{drive}:/")).is_ok());
+            drives
+        } else {
+            Vec::new()
+        };
         for name in vpath::mounts()
             .virtual_children(shown, &drives)
             .unwrap_or_default()
@@ -625,6 +656,9 @@ impl Files for Win32Files {
         if zacosh_kernel::domain::procfs::covers(path) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        if links::is_standing(path) {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
         let link = links::entry(path);
         if !link
             .as_ref()
@@ -641,6 +675,9 @@ impl Files for Win32Files {
     fn remove_directory(&self, path: &str) -> io::Result<()> {
         if zacosh_kernel::domain::procfs::covers(path) {
             return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if links::is_standing(path) {
+            return Err(io::ErrorKind::ResourceBusy.into());
         }
         if links::is_empty() {
             return fs::remove_dir(real(path));
@@ -746,7 +783,7 @@ impl Files for Win32Files {
     }
 
     fn read_link(&self, path: &str) -> io::Result<String> {
-        let path = &*known(path);
+        let path = &*named(path, false);
         if zacosh_kernel::domain::procfs::covers(path) {
             return match zacosh_kernel::domain::procfs::shown_at(path) {
                 Some(Node::Link(target)) => Ok(target),
@@ -859,6 +896,9 @@ fn owner() -> (u32, u32) {
 
 /// 이름을 바꾸고, 장부의 줄도 따라 옮긴다.
 fn rename(from: &str, to: &str) -> io::Result<()> {
+    if links::is_standing(from) || links::is_standing(to) {
+        return Err(io::ErrorKind::ResourceBusy.into());
+    }
     let (source, target) = (real(from), real(to));
     // 링크와 얽힌 것이 없으면 이름만 바꾼다. 되지 않으면 아래에서 덮이는 것이 무엇인지부터 본다.
     if !links::concerns(from) && !links::concerns(to) && fs::rename(&source, &target).is_ok() {

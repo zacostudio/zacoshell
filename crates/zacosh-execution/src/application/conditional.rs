@@ -169,10 +169,9 @@ pub fn unary(op: &str, operand: &str, state: &ShellState, files: &dyn FileSystem
         "-d" => info().is_some_and(|info| info.is_directory),
         "-s" => info().is_some_and(|info| info.is_directory || info.size > 0),
         "-L" | "-h" => {
-            !operand.is_empty() && !names_directory(operand) && {
-                let name = zacosh_kernel::domain::procfs::aliased(operand);
-                files.is_link(&path::resolve(state.directory(), &name))
-            }
+            !operand.is_empty()
+                && !names_directory(operand)
+                && files.is_link(&path::resolve(state.directory(), operand))
         }
         "-r" => is_device(operand) || (info().is_some() && may(Wish::Read)),
         "-w" => is_device(operand) || (info().is_some() && may(Wish::Write)),

@@ -337,7 +337,7 @@ impl Mounts {
 
     /// 가상 뿌리 폴더가 품은 것으로 보여 줄 이름들 (`/`, `/usr`, `/mnt`). 그런 폴더가 아니면 `None`이다.
     ///
-    /// `drives`는 지금 있는 드라이브 글자들이다.
+    /// `drives`는 지금 붙어 있는(비어 있지 않은) 드라이브 글자들이다.
     pub fn virtual_children(&self, path: &str, drives: &[char]) -> Option<Vec<String>> {
         if !is_virtual(path) {
             return None;
@@ -352,18 +352,16 @@ impl Mounts {
                 _ => parts.push(part),
             }
         }
-        let letters = || {
-            drives
-                .iter()
-                .map(|drive| drive.to_ascii_lowercase().to_string())
-        };
         match parts.as_slice() {
+            // 드라이브(`/c`)는 이름을 대면 열리지만 목록에는 없다: Linux의 최상위와 같아야 한다. `/mnt`에는 보인다.
+            // 쉘의 루트가 있으면 다른 폴더들은 거기에 있다.
             [] => {
-                let mut names: Vec<String> = letters().collect();
-                names.push("dev".to_string());
+                let mut names = vec!["dev".to_string(), "proc".to_string(), "sys".to_string()];
+                if !self.root.is_empty() {
+                    names.extend((!self.temp.is_empty()).then(|| "tmp".to_string()));
+                    return Some(names);
+                }
                 names.push("mnt".to_string());
-                names.push("proc".to_string());
-                names.push("sys".to_string());
                 if !self.home.is_empty() {
                     names.push("home".to_string());
                 }
@@ -376,7 +374,12 @@ impl Mounts {
                 }
                 Some(names)
             }
-            ["mnt"] => Some(letters().collect()),
+            ["mnt"] => Some(
+                drives
+                    .iter()
+                    .map(|drive| drive.to_ascii_lowercase().to_string())
+                    .collect(),
+            ),
             ["home"] if self.keeps_homes() => Some(vec![self.own_home.clone()]),
             ["usr"] if !self.tools.is_empty() => Some(vec!["bin".to_string()]),
             ["dev"] => Some(
@@ -767,9 +770,17 @@ mod tests {
     fn virtual_folders_list_their_roots() {
         let m = mounts();
         let root = m.virtual_children("/", &['C', 'D']).unwrap();
-        for name in ["c", "d", "home", "tmp", "bin", "usr", "mnt", "dev"] {
+        // 나머지(`home`, `usr`)는 루트 폴더에 정말로 있다.
+        assert_eq!(root, ["dev", "proc", "sys", "tmp"]);
+        let bare = Mounts {
+            root: String::new(),
+            ..mounts()
+        };
+        let root = bare.virtual_children("/", &['C', 'D']).unwrap();
+        for name in ["home", "tmp", "bin", "usr", "mnt", "dev"] {
             assert!(root.contains(&name.to_string()), "{name}");
         }
+        assert!(!root.contains(&"c".to_string()));
         assert_eq!(m.virtual_children("/mnt", &['C']).unwrap(), ["c"]);
         assert_eq!(m.virtual_children("/./mnt/x/..", &['C']).unwrap(), ["c"]);
         assert_eq!(m.virtual_children("/usr", &[]).unwrap(), ["bin"]);

@@ -156,6 +156,13 @@ pub fn hashed(path: &str) -> u64 {
     hash | 1
 }
 
+/// 만들어 보여 주는 것(`/proc`, `/sys`, `/etc/mtab`)의 inode. Linux의 `/proc`처럼 32비트 안에 두고, Linux 층이 주는
+/// 번호와 같다.
+pub fn made_number(path: &str) -> u64 {
+    let hash = hashed(path);
+    (hash ^ hash >> 32) & 0xffff_ffff | 1
+}
+
 /// 다른 프로세스가 장부를 고쳤는지 다시 보는 사이.
 const RECHECK: Duration = Duration::from_millis(200);
 
@@ -1460,6 +1467,37 @@ fn directory_name(path: &str) -> Option<String> {
     Some(vpath::mounts().to_virtual(&disk()?.real(&windows(path))?))
 }
 
+/// Linux 배포판에서 언제나 링크인 것들과 거기 적힌 글. 디스크에는 없고, `/lib`는 Windows의 `usr/lib`로 바로 이어진다.
+/// 배포판이 진짜 링크를 놓아 두었으면 그것이 먼저다.
+const STANDING: [(&str, &str); 5] = [
+    ("/bin", "usr/bin"),
+    ("/lib", "usr/lib"),
+    ("/lib64", "usr/lib64"),
+    ("/sbin", "usr/sbin"),
+    (MOUNT_TABLE, "../proc/self/mounts"),
+];
+/// 붙어 있는 파일 시스템들의 표.
+pub const MOUNT_TABLE: &str = "/etc/mtab";
+
+/// `plain`이 언제나 있는 링크면 거기 적힌 글.
+fn standing(plain: &str) -> Option<&'static str> {
+    // 파일마다 묻는 것이라, 이름을 견주어 거의 모든 경로를 바로 돌려보낸다.
+    let (_, target) = STANDING.iter().find(|(link, _)| *link == plain)?;
+    let mounts = vpath::mounts();
+    let holds = if plain == MOUNT_TABLE {
+        look(plain).is_none() && look("/etc").is_some()
+    } else {
+        mounts.to_windows(plain) == mounts.to_windows(&format!("/{target}"))
+            && look(plain).is_some()
+    };
+    holds.then_some(target)
+}
+
+/// 언제나 있어서 지우거나 옮길 수 없는 링크(`/bin`)인가.
+pub fn is_standing(path: &str) -> bool {
+    path != MOUNT_TABLE && standing(&normalize(path)).is_some()
+}
+
 /// `path`에 있는 링크. 링크를 풀지 않은 경로를 주는 쪽(쉘과 그 도구)이 쓴다.
 pub fn entry(path: &str) -> Option<Entry> {
     let plain = normalize(path);
@@ -1467,8 +1505,24 @@ pub fn entry(path: &str) -> Option<Entry> {
     if plain == "/" {
         return None;
     }
-    let hint = with(|ledger, _| ledger.hint(&plain))?;
-    known(plain, hint)
+    if let Some(target) = standing(&plain) {
+        // 표는 디스크에 없다. 장부에 적어 둔 링크가 있으면 그것이 먼저다.
+        let table = plain == MOUNT_TABLE;
+        let written = if table { known_entry(&plain) } else { None };
+        return written.or_else(|| {
+            Some(Entry {
+                path: plain,
+                target: target.to_string(),
+                state: if table { State::Missing } else { State::Placed },
+            })
+        });
+    }
+    known_entry(&plain)
+}
+
+fn known_entry(plain: &str) -> Option<Entry> {
+    let hint = with(|ledger, _| ledger.hint(plain))?;
+    known(plain.to_string(), hint)
 }
 
 /// 장부를 한 번 보고 아는 것. 장부를 볼 때마다 시계를 읽는데 그 값이 싸지 않은 컴퓨터가 있어, 파일마다 부르는 곳에서는
@@ -1612,6 +1666,26 @@ fn through_missing(path: &str, (link, target): (String, String)) -> Option<Strin
 /// `path`에 있는 링크를 보여 줄 때 쓰는 것과, 그것이 가리키는 곳.
 pub fn described(path: &str) -> Option<(Shown, String)> {
     let link = entry(path)?;
+    if standing(&link.path).is_some() && row_of(&link.path).is_none() {
+        let table = link.path == MOUNT_TABLE;
+        let seen = look(if table { "/etc" } else { &link.path })?.identity;
+        // 번호는 Linux 층이 주는 것과 같다. 디렉터리로 가는 것은 그 디렉터리와 다른 번호다.
+        let number = match seen {
+            Some((_, index)) if !table => index ^ 2,
+            _ => made_number(&link.path),
+        };
+        return Some((
+            Shown {
+                length: link.target.len() as u64,
+                number,
+                names: 1,
+                volume: seen.map(|(volume, _)| volume),
+                times: None,
+                owner: None,
+            },
+            link.target,
+        ));
+    }
     let seen = match link.state {
         // 놓인 것은 방금 장부의 번호와 견주어 보았으므로 다시 열지 않는다.
         State::Placed => Some(match row_of(&link.path)?.mark {
@@ -1625,6 +1699,25 @@ pub fn described(path: &str) -> Option<(Shown, String)> {
 
 /// 디렉터리 `path`에 있지만 Windows의 목록(`listed`)에는 없는 링크들의 이름.
 pub fn unlisted(path: &str, listed: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut names = written(path, &listed);
+    let plain = normalize(path);
+    if matches!(plain.as_str(), "/" | "/etc") {
+        for (link, _) in STANDING {
+            let name = &link[above(link).len()..].trim_start_matches('/');
+            if above(link) == plain
+                && !listed(name)
+                && !names.iter().any(|known| known == name)
+                && standing(link).is_some()
+            {
+                names.push((*name).to_string());
+            }
+        }
+    }
+    names
+}
+
+/// [`unlisted`] 가운데 장부에만 적힌 것.
+fn written(path: &str, listed: &impl Fn(&str) -> bool) -> Vec<String> {
     // 거의 모든 디렉터리에는 없다. 디렉터리를 열어 보기 전에 장부만 보고 안다.
     if with(|ledger, _| ledger.absent().is_some_and(HashSet::is_empty)) != Some(false) {
         return Vec::new();

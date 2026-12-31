@@ -417,6 +417,56 @@ fn libraries_beside_the_program_are_not_loaded() {
 /// 장치 파일은 Linux에서 보이는 대로 보인다: 글자 장치이고 `root`의 것이며, 표준 입출력을 가리키는 이름도 있다.
 /// 링크를 만들 권한이 없는 컴퓨터에서도 (장부에만 적힌 것도) 쉘과 도구에게 링크로 보인다. 기대하는 출력은 GNU 도구와
 /// bash의 것이다.
+/// 최상위는 Linux의 최상위로 보인다: 드라이브는 이름을 대면 열리지만 목록에는 없고, `/lib` 등은 링크다.
+#[test]
+fn the_top_folder_looks_like_the_one_of_linux() {
+    let base = home_directory("top");
+    let root = base.join("root");
+    for name in ["etc", "mnt", "usr/lib", "usr/lib64", "usr/sbin"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args([
+            "-c",
+            "ls /; echo /*; stat -c '%N %F' /lib64 /etc/mtab; [ -L /sbin ] && echo link; ls -ld /lib/ | cut -c1
+            ls /etc; ln -s x none/l; cd none/l; ls /c > /dev/null && echo open",
+        ])
+        .env("ZACOSH_ROOT", &root)
+        .env_remove("ZACOSH_EUID")
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    let shown = text(&output.stdout);
+    let errors = text(&output.stderr);
+    let mut lines: Vec<&str> = shown.lines().collect();
+    let top: Vec<&str> = lines
+        .drain(..lines.iter().position(|l| l.starts_with('/')).unwrap())
+        .collect();
+    for name in ["etc", "lib", "lib64", "mnt", "proc", "sbin", "sys", "usr"] {
+        assert!(top.contains(&name), "{name}: {shown}{errors}");
+    }
+    assert!(top.iter().all(|name| name.len() > 1), "{shown}");
+    let expanded: Vec<String> = top.iter().map(|name| format!("/{name}")).collect();
+    assert_eq!(lines[0], expanded.join(" "));
+    assert_eq!(
+        lines[1..5],
+        [
+            "'/lib64' -> 'usr/lib64' symbolic link",
+            "'/etc/mtab' -> '../proc/self/mounts' symbolic link",
+            "link",
+            "d",
+        ]
+    );
+    assert!(lines[5..].contains(&"mtab"), "{shown}");
+    assert_eq!(lines.last(), Some(&"open"));
+    assert_eq!(
+        errors.matches("No such file or directory").count(),
+        2,
+        "{errors}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// 임시 폴더에 둔 쉘과 루트가 지킬 폴더를 대신한다. 진짜 시스템 폴더에는 아무것도 시도하지 않는다.
 #[test]
 fn protected_folders_survive_the_tools_that_work_on_whole_trees() {
@@ -962,7 +1012,7 @@ stat -c '%A %U %G %n' /etc/passwd /tmp d; sudo chmod 700 /etc; ls /etc; cat /etc
          -rw-r--r-- root root /etc/passwd\n\
          drwxrwxrwt root root /tmp\n\
          drwxrwsr-x me wheel d\n\
-         fstab group passwd shadow skel sudoers sudoers.d \n"
+         fstab group mtab passwd shadow skel sudoers sudoers.d \n"
     );
     assert_eq!(
         text(&output.stderr).replace("\r\n", "\n"),

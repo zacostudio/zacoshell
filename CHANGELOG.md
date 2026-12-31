@@ -23,6 +23,8 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - `cd -P`, `pwd -P` and `set -P` follow links to the real folder. `*` lists links whose target is missing, and `**` does not go into links, as in bash.
 - `ls`, `stat` and `find` show the real inode number and the real number of hard links instead of made-up ones, and `stat %z`, `ls -c`, `find -ctime`, `-cmin`, `-cnewer` and `-newercX` use the time the status changed, not the time the contents changed.
 - Fixed: `ln -s` into a folder that does not exist reported success and made nothing. It now fails, as in GNU. The messages of `ln`, and those of `cp`, `mv` and `ln` for a target folder that cannot be used, are the same as in GNU.
+- The top folder looks like the one of Linux: `/bin`, `/lib`, `/lib64`, `/sbin` and `/etc/mtab` are links in `ls`, `stat`, `find` and `[ -L ]`, and drive letters are no longer listed in `/`. `/c` still works, and `/mnt` lists the drives, without empty CD drives.
+- Fixed: `ls -ld link/` shows the folder and not the link, `ls -L` of a link with no target is an error, and `cd` says why a folder cannot be entered, as in GNU and bash.
 - Fixed: an error of Windows could appear in the language of Windows. All of them now have the wording of Linux ("No medium found" for an empty CD drive).
 - `du`, `ls -s` and `stat %b` count in units of 4 KiB as Linux file systems do, so a small file takes 4 KiB. A sparse file counts what it really takes.
 - `ls` has all kinds of `LS_COLORS`, `--hyperlink`, `-D` and `-Z`. `ls -c` and `ls -u` without `-l` sort by that time, as in GNU. Fixed: `ls -l` and `[ -x ]` changed the access time of files they looked at.

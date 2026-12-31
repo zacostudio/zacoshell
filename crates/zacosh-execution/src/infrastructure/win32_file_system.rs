@@ -35,7 +35,15 @@ fn made(path: &str) -> Option<Option<Result<Node, String>>> {
 
 /// 가상 폴더(`/`, `/mnt`, `/usr`, `/dev`)가 품은 것으로 보여 줄 이름들.
 fn virtual_children(path: &str) -> Option<Vec<String>> {
-    vpath::mounts().virtual_children(path, &zacosh_win32::io::logical_drives())
+    // 비어 있는 드라이브는 붙어 있지 않은 것이다.
+    let drives = if links::normalize(path) == "/mnt" {
+        let mut drives = zacosh_win32::io::logical_drives();
+        drives.retain(|drive| fs::metadata(format!("{drive}:/")).is_ok());
+        drives
+    } else {
+        Vec::new()
+    };
+    vpath::mounts().virtual_children(path, &drives)
 }
 
 /// 종류를 알아보려고 파일을 연다. 여느 읽기와 달리 접근 시각이 바뀌지 않는다.
@@ -156,7 +164,8 @@ impl FileSystem for Win32FileSystem {
         }
         // 가리키는 것이 없는 링크는 장부에만 있다.
         for name in links::unlisted(path, |name| entries.iter().any(|entry| entry.name == name)) {
-            let is_directory = self.is_directory(&format!("{path}/{name}"));
+            let above = path.trim_end_matches('/');
+            let is_directory = self.is_directory(&format!("{above}/{name}"));
             entries.push(DirectoryEntry {
                 name,
                 is_directory,
@@ -171,6 +180,9 @@ impl FileSystem for Win32FileSystem {
     }
 
     fn is_link(&self, path: &str) -> bool {
+        if path == links::MOUNT_TABLE {
+            return true;
+        }
         let path = &*zacosh_kernel::domain::procfs::aliased(path);
         if zacosh_kernel::domain::procfs::covers(path) {
             return matches!(

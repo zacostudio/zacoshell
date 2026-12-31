@@ -8,7 +8,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, INVALID_HANDLE_VALUE, SetLastError};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     OpenFileMappingW, UnmapViewOfFile,
@@ -68,10 +68,22 @@ impl SharedQueue {
 
     /// 이름이 `name`인 대기열을 연다. 없으면 `size` 바이트로 만든다. `size`는 여는 쪽 모두가 같아야 한다.
     pub fn create(name: &str, size: usize) -> io::Result<Self> {
+        Self::make(name, size).map(|(queue, _)| queue)
+    }
+
+    /// 이름이 `name`인 대기열을 새로 만든다. 이미 있으면 `None`이다.
+    pub fn create_new(name: &str, size: usize) -> io::Result<Option<Self>> {
+        Self::make(name, size).map(|(queue, fresh)| fresh.then_some(queue))
+    }
+
+    /// 만들거나 연다. 새로 만들었으면 `true`다.
+    fn make(name: &str, size: usize) -> io::Result<(Self, bool)> {
         if size <= HEADER + ENTRY || size > u32::MAX as usize {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let name = wide(name);
+        // SAFETY: 앞의 호출은 이 스레드의 오류 번호를 지울 뿐이다: 새로 만들었을 때 옛 번호가 남아 있지 않게 한다.
+        unsafe { SetLastError(0) };
         // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다. 파일 핸들 자리의 값은
         // "쪽 파일로 받친다"는 뜻의 약속된 값이다. 새 섹션은 0으로 채워져 있다.
         let handle = unsafe {
@@ -87,8 +99,10 @@ impl SharedQueue {
         if handle.is_null() {
             return Err(Win32Error::last().into());
         }
+        // 이미 있던 것이면 핸들과 함께 이 오류가 남는다. 다른 것을 부르기 전에 읽는다.
+        let fresh = Win32Error::last().code() != ERROR_ALREADY_EXISTS;
         // SAFETY: 방금 받은, 우리만 가진 핸들이다.
-        Self::map(unsafe { OwnedHandle::from_raw_handle(handle) }, size)
+        Self::map(unsafe { OwnedHandle::from_raw_handle(handle) }, size).map(|queue| (queue, fresh))
     }
 
     /// 이미 있는 대기열을 연다. 없으면 `None`이다.
@@ -220,6 +234,52 @@ impl SharedQueue {
             .map(|(key, _, _)| key)
     }
 
+    /// 열쇠가 `wanted`에 맞는 첫 항목을 꺼낸다. 어느 자리에 있든 되고, 뒤의 것들을 당겨 자리를 메운다. 그래서 이것을 쓰는
+    /// 대기열에서는 [`Self::push`]가 준 표를 쓰지 않는다.
+    pub fn take(&self, wanted: impl Fn(u64) -> bool) -> Option<Vec<u8>> {
+        let _held = self.hold();
+        let (head, tail) = self.bounds();
+        let mut at = head;
+        while at < tail {
+            let (key, length, next) = self.entry(at, tail)?;
+            if wanted(key) {
+                let text = self.text(at, length)?;
+                let (to, from) = (self.bytes(at, 0)?, self.bytes(next, tail - next)?);
+                // SAFETY: 두 자리 모두 자료 칸 안임을 `bytes`가 확인했다 (`at`은 `next`보다 앞이다). 겹쳐도 되는
+                // 복사이고, 잠금을 쥐고 있다.
+                unsafe { std::ptr::copy(from, to, tail - next) };
+                self.word(2)
+                    .store((tail - (next - at)) as u32, Ordering::Relaxed);
+                return Some(text);
+            }
+            at = next;
+        }
+        None
+    }
+
+    /// 열쇠가 `wanted`인 첫 항목의 글. 꺼내지 않는다.
+    pub fn look(&self, wanted: u64) -> Option<Vec<u8>> {
+        let _held = self.hold();
+        let (mut at, tail) = self.bounds();
+        while at < tail {
+            let (key, length, next) = self.entry(at, tail)?;
+            if key == wanted {
+                return self.text(at, length);
+            }
+            at = next;
+        }
+        None
+    }
+
+    /// `at`에 있는 항목의 글. 잠금을 쥐고 부른다.
+    fn text(&self, at: usize, length: usize) -> Option<Vec<u8>> {
+        let start = self.bytes(at.checked_add(ENTRY)?, length)?;
+        let mut text = vec![0u8; length];
+        // SAFETY: `bytes`가 그만큼 읽을 수 있음을 확인했다. 잠금을 쥐고 있다.
+        unsafe { std::ptr::copy_nonoverlapping(start, text.as_mut_ptr(), length) };
+        Some(text)
+    }
+
     /// 맨 앞 항목을 꺼낸다.
     pub fn pop(&self) -> Option<(u64, Vec<u8>)> {
         let _held = self.hold();
@@ -232,10 +292,7 @@ impl SharedQueue {
             self.word(1).store(tail as u32, Ordering::Relaxed);
             return None;
         };
-        let start = self.bytes(head + ENTRY, length)?;
-        let mut text = vec![0u8; length];
-        // SAFETY: `entry`와 `bytes`가 그만큼 읽을 수 있음을 확인했다. 잠금을 쥐고 있다.
-        unsafe { std::ptr::copy_nonoverlapping(start, text.as_mut_ptr(), length) };
+        let text = self.text(head, length)?;
         self.word(1).store(next as u32, Ordering::Relaxed);
         Some((key, text))
     }
@@ -298,8 +355,42 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_can_be_taken_from_the_middle() {
+        let queue = SharedQueue::create(&name("middle"), 160).unwrap();
+        for (key, text) in [(1, "hello"), (2, "a much longer text"), (3, "last")] {
+            queue.push(key, text.as_bytes()).unwrap();
+        }
+        assert_eq!(
+            queue.take(|key| key == 2),
+            Some(b"a much longer text".to_vec())
+        );
+        assert_eq!(queue.take(|key| key == 2), None);
+        assert_eq!(queue.look(3), Some(b"last".to_vec()));
+        // 메운 자리를 다시 쓴다.
+        for round in 0..50 {
+            queue.push(9, &[round; 40]).unwrap();
+            assert_eq!(queue.take(|key| key == 9), Some(vec![round; 40]));
+        }
+        assert_eq!(queue.pop(), Some((1, b"hello".to_vec())));
+        assert_eq!(queue.pop(), Some((3, b"last".to_vec())));
+    }
+
+    #[test]
     fn a_missing_queue_does_not_open() {
         assert!(SharedQueue::open(&name("missing"), 4096).is_none());
+        let first = SharedQueue::create_new(&name("new"), 4096).unwrap();
+        assert!(first.is_some());
+        assert!(
+            SharedQueue::create_new(&name("new"), 4096)
+                .unwrap()
+                .is_none()
+        );
+        drop(first);
+        assert!(
+            SharedQueue::create_new(&name("new"), 4096)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

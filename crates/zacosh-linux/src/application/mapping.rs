@@ -66,20 +66,20 @@ impl Kernel {
             return Err(Errno::ENODEV);
         }
         let opened = Arc::clone(&descriptor.opened);
-        let (mode, status) = {
+        let (mode, kind) = {
             let mut opened = opened
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if opened.flags & super::files::PATH_ONLY != 0 {
                 return Err(Errno::EBADF);
             }
-            (opened.flags & 3, opened.file.status()?)
+            (opened.flags & 3, opened.file.kind()?)
         };
         // 쓰기만 하려고 연 파일은 붙이지 못하고, 함께 쓰려면 쓸 수 있게 열었어야 한다.
         if mode == 1 || shared && access.write && mode != 2 {
             return Err(Errno::EACCES);
         }
-        if !matches!(status.kind, Kind::Regular | Kind::Character) {
+        if !matches!(kind, Kind::Regular | Kind::Character) {
             return Err(Errno::ENODEV);
         }
         let seals = opened
@@ -95,7 +95,7 @@ impl Kernel {
         Ok(Target {
             opened,
             writable: mode == 2 && !sealed,
-            kind: status.kind,
+            kind,
         })
     }
 

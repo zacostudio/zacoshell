@@ -886,9 +886,10 @@ impl Session {
     }
 }
 
-/// 화면 없이 도는 가상 콘솔: 글쇠를 적어 넣고 화면에 나온 것을 읽는다. 터미널에서 도는 프로그램을 시험할 때 쓴다.
+/// 글쇠와 화면을 부르는 쪽이 직접 옮기는 가상 콘솔: 글쇠를 적어 넣고 화면에 나온 것을 읽는다. 다른 터미널(Linux 프로그램의 가상
+/// 터미널)에 이어 줄 때와, 터미널에서 도는 프로그램을 시험할 때 쓴다.
 pub struct Headless {
-    console: Hpcon,
+    console: usize,
     /// 적으면 친 것이 된다.
     pub keys: File,
 }
@@ -898,8 +899,16 @@ impl Headless {
     /// 콘솔이 멈춘다.
     pub fn spawn(
         request: &SpawnRequest<'_>,
-        (columns, rows): (i16, i16),
+        size: (i16, i16),
     ) -> Result<(Child, Self, File), Win32Error> {
+        let (headless, output) = Self::open(size, false)?;
+        let child = headless.run(request)?;
+        Ok((child, headless, output))
+    }
+
+    /// 빈 가상 콘솔을 연다. `inherit`면 화면을 지우지 않고 지금의 커서 자리에서 시작한다: 콘솔이 그 자리를 묻고(`ESC [ 6 n`)
+    /// 답을 기다리므로, 화면과 글쇠를 옮기기 시작한 뒤에 프로그램을 띄워야 한다.
+    pub fn open((columns, rows): (i16, i16), inherit: bool) -> Result<(Self, File), Win32Error> {
         let api = api().ok_or(Win32Error::from_code(50))?;
         let (feed_read, keys) = pipe()?;
         let (output, output_write) = pipe()?;
@@ -914,16 +923,34 @@ impl Headless {
                 },
                 feed_read.as_raw_handle(),
                 output_write.as_raw_handle(),
-                0,
+                if inherit {
+                    PSEUDOCONSOLE_INHERIT_CURSOR
+                } else {
+                    0
+                },
                 &mut console,
             )
         };
         if result < 0 || console.is_null() {
             return Err(Win32Error::from_code(result as u32 & 0xffff));
         }
-        let headless = Self { console, keys };
-        let child = process::spawn_apart(request, console)?;
-        Ok((child, headless, output))
+        let console = console as usize;
+        Ok((Self { console, keys }, output))
+    }
+
+    pub fn run(&self, request: &SpawnRequest<'_>) -> Result<Child, Win32Error> {
+        process::spawn_apart(request, self.console as HANDLE)
+    }
+
+    pub fn resize(&self, (columns, rows): (i16, i16)) {
+        if let Some(api) = api() {
+            let size = COORD {
+                X: columns,
+                Y: rows,
+            };
+            // SAFETY: `console`은 이 값이 만들어 가진, 아직 닫지 않은 가상 콘솔이다.
+            unsafe { (api.resize)(self.console as Hpcon, size) };
+        }
     }
 }
 
@@ -931,8 +958,50 @@ impl Drop for Headless {
     fn drop(&mut self) {
         if let Some(api) = api() {
             // SAFETY: `console`은 이 값이 만들어 가진 가상 콘솔이고, 여기서 한 번만 닫는다.
-            unsafe { (api.close)(self.console) };
+            unsafe { (api.close)(self.console as Hpcon) };
         }
+    }
+}
+
+/// 가상 콘솔이 쓴 것을 다른 터미널에 옮길 때 거르는 것.
+#[derive(Debug, Default)]
+pub struct Relay {
+    scanner: Scanner,
+    modes: Modes,
+}
+
+impl Relay {
+    /// 옮길 바이트들. 창의 크기를 바꿔 달라는 것과, 글쇠를 Windows의 기록으로 달라는 것(9001), 창이 앞에 왔는지 알려 달라는
+    /// 것(1004)은 뺀다: 터미널의 주인에게 할 부탁이 아니다. 커서의 자리를 물었으면 `true`를 함께 준다.
+    pub fn pass(&mut self, bytes: &[u8]) -> (Vec<u8>, bool) {
+        let mut out = Vec::new();
+        let mut asks = false;
+        for piece in self.scanner.scan(bytes) {
+            match piece {
+                Piece::Plain(bytes) => out.extend(bytes),
+                Piece::Sequence(sequence) => {
+                    if asks_to_resize(&sequence)
+                        || sequence.starts_with(b"\x1b[?9001")
+                        || sequence.starts_with(b"\x1b[?1004")
+                    {
+                        continue;
+                    }
+                    asks |= sequence == b"\x1b[6n";
+                    self.modes.see(&sequence);
+                    out.extend(sequence);
+                }
+            }
+        }
+        (out, asks)
+    }
+
+    /// 콘솔이 끝난 뒤에 쓸 것: 끊긴 채 남은 것과, 프로그램이 켜 둔 것을 끄는 순서.
+    pub fn finish(&mut self) -> Vec<u8> {
+        let mut out = std::mem::take(&mut self.scanner.pending);
+        if !self.modes.set.is_empty() || self.modes.hidden {
+            out.extend(self.modes.leaving().into_bytes());
+        }
+        out
     }
 }
 

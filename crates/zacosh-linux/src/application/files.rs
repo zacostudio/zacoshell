@@ -544,6 +544,11 @@ impl Kernel {
         )
     }
 
+    /// 지금 사용자가 `path`에 쓸 수 있는가.
+    pub(super) fn may_write(&mut self, path: &str) -> Result<(), Errno> {
+        self.may(Wish::Write, path)
+    }
+
     /// 있어야 하는 것을 따라가 찾는다.
     pub(crate) fn existing(
         &mut self,
@@ -1169,7 +1174,7 @@ impl Kernel {
     }
 
     /// 새로 만들 이름을 푼다 (`symlink`, `link`, `mknod`). 디렉터리가 아닌 것은 `/`를 붙인 이름으로 만들 수 없다.
-    fn resolve_new(&mut self, directory: u64, path: &str) -> Result<String, Errno> {
+    pub(super) fn resolve_new(&mut self, directory: u64, path: &str) -> Result<String, Errno> {
         let (path, last) = self.resolve_entry(directory, path)?;
         if last.is_place() || self.is_taken(&path) {
             return Err(Errno::EEXIST);
@@ -1516,7 +1521,7 @@ impl Kernel {
             Some(device) => Box::new(device),
             None if synthetic => {
                 let mut file = self.open_made(&path, 0)?;
-                if options.directory && file.status()?.kind != Kind::Directory {
+                if options.directory && file.kind()? != Kind::Directory {
                     return Err(Errno::ENOTDIR);
                 }
                 Box::new(file)
@@ -1683,6 +1688,28 @@ impl Kernel {
         self.files[number as usize] = None;
         if number < 3 {
             self.host.let_go(number as u32);
+        }
+        Ok(0)
+    }
+
+    /// `close_range`: 번호가 `first`부터 `last`까지인 파일을 모두 닫거나, `execve`에서 닫히게 한다.
+    pub(crate) fn close_range(&mut self, first: u64, last: u64, flags: u64) -> Outcome {
+        /// `CLOSE_RANGE_UNSHARE`. 파일 표를 다른 프로세스와 나눠 쓰는 일이 없으므로 하는 일이 없다.
+        const UNSHARE: u32 = 2;
+        const CLOSE_ON_EXEC: u32 = 4;
+        let (first, last, flags) = (first as u32, last as u32, flags as u32);
+        if flags & !(UNSHARE | CLOSE_ON_EXEC) != 0 || first > last {
+            return Err(Errno::EINVAL);
+        }
+        let end = self.files.len().min(last as usize + 1);
+        for number in first as usize..end {
+            match &mut self.files[number] {
+                Some(descriptor) if flags & CLOSE_ON_EXEC != 0 => descriptor.close_on_exec = true,
+                Some(_) => {
+                    self.close(number as u64)?;
+                }
+                None => {}
+            }
         }
         Ok(0)
     }
@@ -2180,10 +2207,7 @@ impl Kernel {
         let mut opened = opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if (length as i64) < 0
-            || opened.flags & 3 == 0
-            || opened.file.status()?.kind != Kind::Regular
-        {
+        if (length as i64) < 0 || opened.flags & 3 == 0 || opened.file.kind()? != Kind::Regular {
             return Err(Errno::EINVAL);
         }
         self.shrinking(opened.file.as_mut(), |file| file.truncate(length))?;
@@ -2211,10 +2235,12 @@ impl Kernel {
             ZERO => Allocate::Zero,
             PUNCH if mode & KEEP != 0 => Allocate::Hole,
             COLLAPSE | INSERT if mode & KEEP != 0 => return Err(Errno::EINVAL),
-            // 조각을 빼내거나 끼워 넣는 것은 NTFS가 하지 못한다.
+            COLLAPSE => Allocate::Collapse,
+            INSERT => Allocate::Insert,
+            // `FALLOC_FL_UNSHARE_RANGE`: 자리를 나눠 쓰는 파일이 없는 파일 시스템의 답이다.
             _ if mode & !(KEEP | PUNCH | COLLAPSE | ZERO | INSERT | UNSHARE) != 0
                 || mode & PUNCH != 0
-                || matches!(mode & !KEEP, COLLAPSE | INSERT | UNSHARE) =>
+                || mode & !KEEP == UNSHARE =>
             {
                 return Err(Errno::EOPNOTSUPP);
             }
@@ -2223,7 +2249,7 @@ impl Kernel {
         if opened.flags & 3 == 0 {
             return Err(Errno::EBADF);
         }
-        match opened.file.status()?.kind {
+        match opened.file.kind()? {
             Kind::Regular => {}
             Kind::Pipe => return Err(Errno::ESPIPE),
             Kind::Directory => return Err(Errno::EISDIR),
@@ -2339,7 +2365,7 @@ impl Kernel {
     }
 
     /// 지금 사용자가 `path`에 새로 만드는 것의 주인과 그룹. setgid가 있는 디렉터리 안이면 그 그룹을 물려받는다.
-    fn new_owner(&mut self, path: &str) -> Owner {
+    pub(super) fn new_owner(&mut self, path: &str) -> Owner {
         let who = self.who();
         let group = self
             .directory_facts(parted(path).0, Instant::now())
@@ -2349,7 +2375,7 @@ impl Kernel {
     }
 
     /// 이름 붙은 파이프나 소켓의 주인과 권한을 적는다. 따라가지 않고 그 자리에 적는다.
-    fn mark_node(&self, path: &str, (user, group): Owner, mode: u32) {
+    pub(super) fn mark_node(&self, path: &str, (user, group): Owner, mode: u32) {
         let world = permission::world();
         // 적을 수 없는 파일 시스템이면 기본값으로 보일 뿐이다.
         let _ = world
@@ -2850,7 +2876,12 @@ impl Kernel {
         } else {
             match self.host.read_link(&path) {
                 Err(Errno::ENOENT) if path == MOUNT_TABLE => MOUNT_TABLE_TEXT.to_string(),
-                target => target?,
+                Ok(target) => target,
+                // Windows에 없는 장치이거나 링크가 아니다. 있는 것이면 `EINVAL`이다.
+                Err(errno) => match self.status_of(&path) {
+                    Ok(status) if status.kind != Kind::Link => return Err(Errno::EINVAL),
+                    _ => return Err(errno),
+                },
             }
         };
         let bytes = &target.as_bytes()[..target.len().min(size as usize)];
@@ -3229,7 +3260,7 @@ impl Kernel {
                 return Err(Errno::EINVAL);
             }
             let mut opened = lock(opened);
-            match opened.file.status()?.kind {
+            match opened.file.kind()? {
                 Kind::Regular => {}
                 Kind::Directory => return Err(Errno::EISDIR),
                 _ => return Err(Errno::EINVAL),
@@ -3564,7 +3595,7 @@ impl Kernel {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let file = &mut opened.file;
-                    if !file.is_terminal() && file.status()?.kind == Kind::Regular {
+                    if !file.is_terminal() && file.kind()? == Kind::Regular {
                         let at = file.seek(0, Whence::Current)?;
                         Some(file.status()?.size.wrapping_sub(at) as u32)
                     } else if file.is_terminal() {

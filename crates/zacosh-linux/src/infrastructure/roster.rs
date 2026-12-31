@@ -14,7 +14,7 @@ use crate::domain::signals::{Info, bit};
 const MOST: usize = 2048;
 /// 머리말: 쓰인 줄의 수.
 const HEADER: usize = 16;
-const ROW: usize = 72;
+const ROW: usize = 88;
 /// 멈춘 프로세스에게 온 신호들에 딸린 정보. 줄마다: 받을 이, 신호, 정보, 0.
 const NOTES: usize = HEADER + MOST * ROW;
 const NOTE: usize = 32;
@@ -43,6 +43,8 @@ struct Row {
     handle: u64,
     /// 끝나면서 적은 CPU 시간: 저와 거둔 자식들이 쓴 것 (사용자, 커널). 100나노초.
     usage: (u64, u64),
+    /// 스스로 지은 짧은 이름 (`PR_SET_NAME`). 없으면 모두 0이다.
+    name: [u8; 16],
 }
 
 impl Row {
@@ -72,6 +74,7 @@ impl Row {
             let at = 40 + index * 8;
             bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
         }
+        bytes[72..].copy_from_slice(&self.name);
         bytes
     }
 
@@ -98,6 +101,7 @@ impl Row {
             pending: long(10),
             handle: long(12),
             usage: (long(14), long(16)),
+            name: std::array::from_fn(|index| bytes[72 + index]),
         }
     }
 
@@ -113,7 +117,7 @@ impl Row {
 }
 
 /// 덩이의 이름. 줄의 꼴을 바꾸면 끝의 수를 올린다: 판이 다른 쉘이 함께 돌 때 서로의 줄을 잘못 읽지 않게 한다.
-const NAME: &str = "roster-2";
+const NAME: &str = "roster-3";
 
 fn block() -> Option<&'static Block> {
     static BLOCK: OnceLock<Option<Block>> = OnceLock::new();
@@ -262,8 +266,14 @@ pub(super) fn join(mut member: Member) -> Member {
                 alive.next().unwrap_or(false) || !crowded && parents.contains(&row.member.parent)
             });
         }
+        // `fork`로 태어났으면 부모의 이름을 물려받는다. `execve`를 하면 지어 둔 이름은 없어진다.
+        let name = rows
+            .iter()
+            .find(|row| before.is_none() && !row.gone && row.is(member.parent))
+            .map_or([0; 16], |row| row.name);
         rows.push(Row {
             member,
+            name,
             born,
             pending,
             reaper,
@@ -278,6 +288,36 @@ pub(super) fn member(id: u32) -> Option<Member> {
     rows()
         .iter()
         .find(|row| !row.gone && row.is(id))
+        .map(|row| row.member)
+}
+
+/// 프로세스 `id`의 짧은 이름을 짓는다.
+pub(super) fn rename(id: u32, name: [u8; 16]) {
+    edit(|rows| {
+        if let Some(row) = rows.iter_mut().find(|row| !row.gone && row.is(id)) {
+            row.name = name;
+        }
+    });
+}
+
+/// 스스로 지은 이름이 있는 프로세스들.
+pub(super) fn names() -> Vec<(u32, String)> {
+    rows()
+        .iter()
+        .filter(|row| !row.gone && row.name[0] != 0)
+        .map(|row| {
+            let length = row.name.iter().position(|byte| *byte == 0).unwrap_or(16);
+            let name = String::from_utf8_lossy(&row.name[..length]).into_owned();
+            (row.member.known_as, name)
+        })
+        .collect()
+}
+
+/// [`member`]이되, 적힌 프로세스가 지금도 그 프로세스일 때만.
+pub(super) fn living(id: u32) -> Option<Member> {
+    rows()
+        .iter()
+        .find(|row| !row.gone && row.is(id) && row.is_alive())
         .map(|row| row.member)
 }
 
@@ -786,6 +826,7 @@ mod tests {
             orphan: true,
             handle: 0x1_0000_0004,
             usage: (7, 0x2_0000_0009),
+            name: *b"a name, 15 long\0",
         };
         assert_eq!(Row::decode(&row.encode()), row);
     }

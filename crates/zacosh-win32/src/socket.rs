@@ -248,6 +248,27 @@ impl Socket {
         }
     }
 
+    /// 이어진 유닉스 소켓의 상대 프로세스.
+    pub fn peer_process(&self) -> Option<u32> {
+        const SIO_AF_UNIX_GETPEERPID: u32 = 0x5800_0100;
+        let (mut process, mut returned) = (0u32, 0u32);
+        // SAFETY: 입력은 없고 출력은 4바이트 값 하나다. 모두 호출 동안 살아 있다.
+        let result = unsafe {
+            WSAIoctl(
+                self.0,
+                SIO_AF_UNIX_GETPEERPID,
+                std::ptr::null(),
+                0,
+                (&raw mut process).cast(),
+                4,
+                &raw mut returned,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        (result == 0 && process != 0).then_some(process)
+    }
+
     /// 여럿을 함께 기다릴 때 이 소켓을 가리키는 값 ([`wait`]).
     pub fn token(&self) -> u64 {
         self.0 as u64

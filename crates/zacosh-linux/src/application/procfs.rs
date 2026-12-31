@@ -214,6 +214,15 @@ impl Kernel {
                 own.name = self.executable.rsplit('/').next().unwrap_or("").to_string();
             }
         }
+        for (id, name) in self.courier.names() {
+            if let Some(running) = machine
+                .processes
+                .iter_mut()
+                .find(|running| running.id == id)
+            {
+                running.name = name;
+            }
+        }
         let machine = Arc::new(machine);
         self.machine = Some((now, Arc::clone(&machine)));
         machine

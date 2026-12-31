@@ -316,6 +316,22 @@ pub fn set_case_sensitive(directory: BorrowedHandle<'_>) -> Result<(), Win32Erro
     Ok(())
 }
 
+/// 디렉터리가 이름의 대소문자를 가리는가.
+pub fn is_case_sensitive(directory: BorrowedHandle<'_>) -> bool {
+    let mut flags = 0u32;
+    // SAFETY: `directory`는 부른 쪽이 살려 둔 유효한 핸들이고, `flags`는 적은 크기만큼 쓸 수 있는 지역 변수다.
+    // 23은 FileCaseSensitiveInfo다.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            directory.as_raw_handle(),
+            23,
+            (&raw mut flags).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    ok != 0 && flags & 1 != 0
+}
+
 /// 돌고 있는 실행 파일을 지운다. 제거 프로그램이 자기 자신을 지울 때 쓴다.
 ///
 /// Windows는 실행 중인 파일을 그냥은 지우게 두지 않는다. 파일의 내용을 다른 이름의 스트림으로 옮기면

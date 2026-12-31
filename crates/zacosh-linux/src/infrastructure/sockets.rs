@@ -4,15 +4,17 @@
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use zacosh_kernel::domain::vpath;
+use zacosh_kernel::domain::{account, vpath};
 use zacosh_win32::queue::SharedQueue;
 use zacosh_win32::socket as win;
 
 use crate::domain::errno::Errno;
-use crate::domain::port::{Address, FAILED, Passed, READABLE, Socket, WRITABLE, Waiter};
+use crate::domain::port::{
+    Address, Credentials, FAILED, Passed, READABLE, Received, Socket, WRITABLE, Waiter,
+};
 
 // Linux의 번호.
 const UNIX: u32 = 1;
@@ -20,7 +22,12 @@ const INET: u32 = 2;
 const INET6: u32 = 10;
 const STREAM: u32 = 1;
 const DATAGRAM: u32 = 2;
+const SEQUENCED: u32 = 5;
+/// `SOCK_SEQPACKET`의 덩어리 하나의 가장 큰 크기 (Linux의 `SO_SNDBUF` 기본값에서 덤을 뺀 것).
+const MOST_SEQUENCED: usize = 212_960;
 const SOL_SOCKET: u32 = 1;
+const SO_PASSCRED: u32 = 16;
+const SO_PEERCRED: u32 = 17;
 const SOL_IP: u32 = 0;
 const SOL_TCP: u32 = 6;
 const SOL_IPV6: u32 = 41;
@@ -73,7 +80,7 @@ fn code(error: i32) -> Errno {
     }
 }
 
-fn errno(error: io::Error) -> Errno {
+pub(super) fn errno(error: io::Error) -> Errno {
     error
         .raw_os_error()
         .map_or_else(|| Errno::from_io(&error), code)
@@ -84,11 +91,195 @@ struct State {
     /// 묶인 경로와 연결한 상대의 경로 (유닉스 소켓).
     name: Option<String>,
     peer: Option<String>,
+    /// 묶인 자리 (`name`은 프로그램이 준 그대로다).
+    place: Option<Address>,
     /// 기다리지 않는 연결을 시작해 두었다.
     connecting: bool,
     reuse: bool,
     receive_limit: Option<Duration>,
     send_limit: Option<Duration>,
+    /// 이 소켓을 쓰는 프로세스와, 이어진 상대.
+    own: Option<Credentials>,
+    other: Option<Credentials>,
+    /// 받을 때마다 보낸 이를 함께 알려 달라고 했다.
+    credentials: bool,
+    /// 아직 끝나지 않은 연결을 위해 문 앞에 적어 둔 것과 그 열쇠.
+    knocked: Option<(SharedQueue, u64)>,
+}
+
+impl State {
+    /// 잇지 못했다: 문 앞에 적어 둔 것을 거둔다.
+    fn leave_the_gate(&mut self) {
+        if let Some((gate, key)) = self.knocked.take() {
+            gate.take(|other| other == key);
+        }
+    }
+}
+
+/// 이어진 두 끝이 저희끼리 아는 것. 있으면 파일을 딸려 보낼 수 있다.
+struct Bond {
+    /// 두 끝만 아는 난수. 대기열의 이름에 넣는다.
+    secret: String,
+    /// 이름으로 이은 것이면 이은 쪽([`CALLER`])인가 받은 쪽([`ANSWERER`])인가. 처음부터 한 쌍이면 0이다.
+    end: u32,
+}
+
+const CALLER: u32 = 1;
+const ANSWERER: u32 = 2;
+
+/// 연결을 받는 소켓의 문 앞: 잇는 쪽이 이으면서 저를 알리는 대기열. Windows의 유닉스 소켓은 상대의 프로세스 번호밖에 알려
+/// 주지 않으므로, 받는 쪽은 그 번호로 여기에 적힌 것을 찾는다. 받는 쪽이 살아 있는 동안만 있다.
+pub(super) const GATE_ROOM: usize = 64 << 10;
+
+/// 유닉스 소켓의 문 앞의 이름. 파일이면 그것이 누구인지로 짓는다: 어느 이름으로 찾아와도 같다.
+pub(super) fn gate_name(address: &Address) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsHandle;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`와 `FILE_FLAG_BACKUP_SEMANTICS`.
+    const ITSELF: u32 = 0x0220_0000;
+    let path = match address {
+        Address::Path(path) => path,
+        Address::Abstract(name) => return Some(format!("Local\\zacosh-gate-{}", spelled(name))),
+        _ => return None,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(ITSELF)
+        .open(vpath::mounts().to_windows(path))
+        .ok()?;
+    let (volume, number) = zacosh_win32::io::file_identity(file.as_handle()).ok()?;
+    Some(format!("Local\\zacosh-gate-{volume:x}-{number:x}"))
+}
+
+/// 파일이 아닌 이름을 이름으로 쓸 수 있는 글자로 적은 것. 길어야 107바이트이므로 겹치지 않게 그대로 적는다.
+fn spelled(name: &[u8]) -> String {
+    let digits: String = name.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("abstract-{digits}")
+}
+
+/// 파일이 아닌 이름을 차지한다. 문 앞이 곧 이름의 임자이고, 쥔 프로세스가 모두 끝나면 저절로 없어진다.
+pub(super) fn claim(address: &Address) -> Result<(String, SharedQueue), Errno> {
+    let name = gate_name(address).ok_or(Errno::EINVAL)?;
+    let queue = SharedQueue::create_new(&name, GATE_ROOM)
+        .map_err(errno)?
+        .ok_or(Errno::EADDRINUSE)?;
+    Ok((name, queue))
+}
+
+/// 문 앞은 있는데 `kind`의 소켓이 아니다: 다른 종류이면 `EPROTOTYPE`, 받지 않는 것이면 `ECONNREFUSED`다. 받는 쪽은 제 종류를
+/// 열쇠로 저를 적어 둔다.
+pub(super) fn other_kind(gate: &SharedQueue, kind: u32) -> Errno {
+    if [STREAM, DATAGRAM, SEQUENCED]
+        .iter()
+        .any(|other| *other != kind && gate.look(u64::from(*other)).is_some())
+    {
+        Errno::EPROTOTYPE
+    } else {
+        Errno::ECONNREFUSED
+    }
+}
+
+/// 소켓 파일을 만든다.
+pub(super) fn make_file(path: &str) -> Result<(), Errno> {
+    use crate::domain::port::Kind;
+    super::fifo::make(&vpath::mounts().to_windows(path), Kind::Socket).map_err(
+        |errno| match errno {
+            Errno::EEXIST => Errno::EADDRINUSE,
+            errno => errno,
+        },
+    )
+}
+
+/// 이름을 글로 적은 것. 파일이 아닌 이름은 0으로 시작하고 바이트마다 한 글자다.
+pub(super) fn text_of(address: &Address) -> String {
+    match address {
+        Address::Path(path) => path.clone(),
+        Address::Abstract(name) => std::iter::once('\0')
+            .chain(name.iter().map(|byte| char::from(*byte)))
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+/// [`text_of`]로 적은 것을 읽는다.
+pub(super) fn named(text: &str) -> Address {
+    match text.strip_prefix('\0') {
+        Some(name) => Address::Abstract(name.chars().map(|letter| letter as u8).collect()),
+        None if text.is_empty() => Address::None,
+        None => Address::Path(text.to_string()),
+    }
+}
+
+/// 파일이 아닌 이름의 흐름 소켓을 Windows에서 묶을 파일. Windows의 유닉스 소켓에는 파일이 있어야 한다.
+fn hidden_file(name: &[u8]) -> String {
+    let folder = std::env::temp_dir().join("zacosh-abstract");
+    let hash = zacosh_kernel::domain::links::hashed(&spelled(name));
+    let _ = std::fs::create_dir_all(&folder);
+    folder
+        .join(format!("{hash:x}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `struct timeval`. 한계가 없으면 0이다.
+pub(super) fn time_bytes(limit: Option<Duration>) -> Vec<u8> {
+    let limit = limit.unwrap_or_default();
+    let mut bytes = (limit.as_secs() as i64).to_le_bytes().to_vec();
+    bytes.extend(i64::from(limit.subsec_micros()).to_le_bytes());
+    bytes
+}
+
+pub(super) fn time_of(value: &[u8]) -> Result<Option<Duration>, Errno> {
+    let part = |at: usize| -> Option<i64> {
+        Some(i64::from_le_bytes(value.get(at..at + 8)?.try_into().ok()?))
+    };
+    let (Some(seconds), Some(micros)) = (part(0), part(8)) else {
+        return Err(Errno::EINVAL);
+    };
+    if seconds < 0 || !(0..1_000_000).contains(&micros) {
+        return Err(Errno::EINVAL);
+    }
+    let limit = Duration::new(seconds as u64, micros as u32 * 1000);
+    Ok((!limit.is_zero()).then_some(limit))
+}
+
+/// (프로세스, 뒤따르는 글)을 적은 것.
+pub(super) fn introduce(who: Credentials, text: &str) -> Vec<u8> {
+    let mut bytes: Vec<u8> = who.iter().flat_map(|part| part.to_le_bytes()).collect();
+    bytes.extend(text.as_bytes());
+    bytes
+}
+
+pub(super) fn introduced(bytes: &[u8]) -> Option<(Credentials, String)> {
+    let part = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let who = [part(0)?, part(4)?, part(8)?];
+    Some((who, String::from_utf8(bytes.get(12..)?.to_vec()).ok()?))
+}
+
+/// 저를 알리지 않은 상대. Linux 프로그램이면 명부에서 찾고, Windows 프로그램이면 그 프로세스의 주인을 본다.
+fn stranger(process: u32) -> Credentials {
+    if let Some(member) = super::roster::living(process) {
+        let group = account::Identity::of(member.user).group;
+        return [member.known_as, member.user, group];
+    }
+    let sid = zacosh_win32::privilege::process_user_sid(process);
+    let user = if sid.is_some() && sid == zacosh_win32::privilege::user_sid() {
+        account::USER
+    } else {
+        account::ROOT
+    };
+    [process, user, account::Identity::of(user).group]
+}
+
+/// 두 끝만 알 난수. 넘겨받은 것은 이름에 들어가므로 우리가 만든 꼴(16진수)일 때만 쓴다.
+pub(super) fn fresh_secret() -> Option<String> {
+    let mut random = [0u8; 16];
+    zacosh_win32::random::fill(&mut random)
+        .then(|| random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+pub(super) fn is_secret(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub(crate) struct WinSocket {
@@ -101,11 +292,13 @@ pub(crate) struct WinSocket {
     /// `socketpair`로 만든 것: 안은 이 컴퓨터 안의 TCP/UDP 연결이고, 손님에게는 이름 없는 유닉스 소켓이다.
     paired: bool,
     state: Mutex<State>,
-    /// 이 끝으로 보내고 받은 양 (`socketpair`로 만든 것만 센다): 흐름 소켓은 바이트, 데이터그램은 개수.
+    /// 이 끝으로 보내고 받은 양 (`bond`가 있는 것만 센다): 흐름 소켓은 바이트, 데이터그램은 개수.
     sent: AtomicU64,
     received: AtomicU64,
-    /// 쌍의 두 끝만 아는 난수. 대기열의 이름에 넣는다. 없으면 파일을 딸려 보내지 못한다.
-    secret: String,
+    /// 상대와 아는 사이인가. 상대가 Windows 프로그램이면 없고, 그러면 파일을 딸려 보내지 못한다.
+    bond: OnceLock<Bond>,
+    /// 연결을 받는 소켓이면 그 문 앞.
+    gate: OnceLock<(String, SharedQueue)>,
     rights: Mutex<Rights>,
 }
 
@@ -132,6 +325,14 @@ impl Drop for WinSocket {
             && let Ok(mut lingering) = LINGERING.lock()
         {
             lingering.push(outbox);
+        }
+        // 파일이 아닌 이름의 마지막 임자였으면 Windows에 만들어 둔 파일을 치운다.
+        let place = self.state().place.take();
+        if let (Some(Address::Abstract(name)), Some((gate, queue))) = (place, self.gate.take()) {
+            drop(queue);
+            if SharedQueue::open(&gate, GATE_ROOM).is_none() {
+                let _ = std::fs::remove_file(hidden_file(&name));
+            }
         }
     }
 }
@@ -161,7 +362,7 @@ pub(crate) fn create(domain: u32, kind: u32, protocol: u32) -> Result<Arc<dyn So
         return Ok(Arc::new(super::netlink::Netlink::create(kind, protocol)?));
     }
     if domain == UNIX && kind == DATAGRAM && protocol == 0 {
-        return Ok(Arc::new(super::netlink::Hollow::new()));
+        return Ok(Arc::new(super::datagram::Datagram::create()?));
     }
     let family = match domain {
         UNIX => 1,
@@ -171,13 +372,14 @@ pub(crate) fn create(domain: u32, kind: u32, protocol: u32) -> Result<Arc<dyn So
     };
     match kind {
         STREAM | DATAGRAM => {}
+        SEQUENCED if domain == UNIX => {}
         // 날것의 소켓은 Linux에서도 관리자만 만든다.
         3 => return Err(Errno::EPERM),
         _ => return Err(Errno::ESOCKTNOSUPPORT),
     }
     let protocol = match (domain, kind, protocol) {
-        // Windows의 유닉스 소켓은 흐름 방식뿐이다.
-        (UNIX, STREAM, 0 | 1) => 0,
+        // Windows의 유닉스 소켓은 흐름 방식뿐이다. 차례를 지키는 덩어리는 그 위에 길이를 붙여 보낸다.
+        (UNIX, STREAM | SEQUENCED, 0 | 1) => 0,
         (UNIX, _, _) => return Err(Errno::EPROTONOSUPPORT),
         (_, STREAM, 0 | 6) => 6,
         (_, DATAGRAM, 0 | 17) => 17,
@@ -185,7 +387,8 @@ pub(crate) fn create(domain: u32, kind: u32, protocol: u32) -> Result<Arc<dyn So
         (_, DATAGRAM, 1 | 58) => return Err(Errno::EACCES),
         _ => return Err(Errno::EPROTONOSUPPORT),
     };
-    let socket = win::Socket::new(family, kind as i32, protocol as i32).map_err(errno)?;
+    let carried = if kind == SEQUENCED { STREAM } else { kind };
+    let socket = win::Socket::new(family, carried as i32, protocol as i32).map_err(errno)?;
     if kind == DATAGRAM {
         socket.ignore_unreachable();
     }
@@ -201,7 +404,7 @@ pub(crate) fn create(domain: u32, kind: u32, protocol: u32) -> Result<Arc<dyn So
 /// 서로 이어진 한 쌍. 손님에게는 이름 없는 유닉스 소켓으로 보인다.
 pub(crate) fn pair(kind: u32) -> Result<crate::domain::port::SocketPair, Errno> {
     let (first, second) = match kind {
-        STREAM => {
+        STREAM | SEQUENCED => {
             let (first, second) = win::pair().map_err(errno)?;
             // 유닉스 소켓처럼 모아 보내지 않는다 (TCP_NODELAY).
             for socket in [&first, &second] {
@@ -231,15 +434,12 @@ pub(crate) fn pair(kind: u32) -> Result<crate::domain::port::SocketPair, Errno> 
         }
         _ => return Err(Errno::ESOCKTNOSUPPORT),
     };
-    let mut random = [0u8; 16];
-    let secret = if zacosh_win32::random::fill(&mut random) {
-        random.iter().map(|byte| format!("{byte:02x}")).collect()
-    } else {
-        String::new()
-    };
+    let secret = fresh_secret();
     let wrap = |socket| -> Arc<dyn Socket> {
-        let mut socket = WinSocket::new(socket, UNIX, kind, 0, true);
-        socket.secret = secret.clone();
+        let socket = WinSocket::new(socket, UNIX, kind, 0, true);
+        if let Some(secret) = secret.clone() {
+            let _ = socket.bond.set(Bond { secret, end: 0 });
+        }
         Arc::new(socket)
     };
     Ok((wrap(first), wrap(second)))
@@ -258,20 +458,44 @@ pub(crate) fn adopt(passed: &Passed) -> Result<Arc<dyn Socket>, Errno> {
         sent,
         received,
         secret,
+        end,
+        gate,
+        other,
+        credentials,
+        link: _,
     } = passed
     else {
         return Err(Errno::EBADF);
     };
+    if (*domain, *kind, *paired) == (UNIX, DATAGRAM, false) {
+        return Ok(Arc::new(super::datagram::Datagram::adopt(passed)?));
+    }
     let socket = win::Socket::inherited(*handle).ok_or(Errno::EBADF)?;
     let mut adopted = WinSocket::new(socket, *domain, *kind, *protocol, *paired);
-    // 넘겨받은 값은 이름에 들어간다: 우리가 만든 꼴(16진수)일 때만 쓴다.
-    if secret.len() == 32 && secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        adopted.secret = secret.clone();
+    if is_secret(secret) {
+        let _ = adopted.bond.set(Bond {
+            secret: secret.clone(),
+            end: *end,
+        });
+    }
+    if !gate.is_empty()
+        && let Some(queue) = SharedQueue::open(gate, GATE_ROOM)
+    {
+        let _ = adopted.gate.set((gate.clone(), queue));
+        // 파일이 아닌 이름은 임자인 동안 기억한다.
+        if let place @ Address::Abstract(_) = named(name) {
+            adopted.state().place = Some(place);
+        }
     }
     adopted.inode = *inode;
     adopted.sent.store(*sent, Ordering::SeqCst);
     adopted.received.store(*received, Ordering::SeqCst);
-    adopted.state().name = (!name.is_empty()).then(|| name.clone());
+    {
+        let mut state = adopted.state();
+        state.name = (!name.is_empty()).then(|| name.clone());
+        state.other = (other[0] != 0).then_some(*other);
+        state.credentials = *credentials;
+    }
     Ok(Arc::new(adopted))
 }
 
@@ -281,7 +505,7 @@ pub(crate) fn release(handle: u64) {
 }
 
 /// 주소를 Windows의 `sockaddr`로 적는다.
-fn windows(address: &Address) -> Result<Vec<u8>, Errno> {
+pub(super) fn windows(address: &Address) -> Result<Vec<u8>, Errno> {
     Ok(match address {
         Address::Netlink { .. } => return Err(Errno::EAFNOSUPPORT),
         Address::None => vec![0; 16],
@@ -306,8 +530,12 @@ fn windows(address: &Address) -> Result<Vec<u8>, Errno> {
             bytes[24..28].copy_from_slice(&scope.to_le_bytes());
             bytes
         }
-        Address::Path(path) => {
-            let native = vpath::mounts().to_windows(path).replace('/', "\\");
+        Address::Path(_) | Address::Abstract(_) => {
+            let native = match address {
+                Address::Abstract(name) => hidden_file(name),
+                address => vpath::mounts().to_windows(&text_of(address)),
+            }
+            .replace('/', "\\");
             if native.len() >= PATH_ROOM {
                 return Err(Errno::ENAMETOOLONG);
             }
@@ -320,7 +548,7 @@ fn windows(address: &Address) -> Result<Vec<u8>, Errno> {
 }
 
 /// Windows의 `sockaddr`를 읽는다. 유닉스 소켓의 경로는 따로 적어 둔 것을 쓰므로 여기서는 없는 것으로 친다.
-fn linux(bytes: &[u8]) -> Address {
+pub(super) fn linux(bytes: &[u8]) -> Address {
     let family = bytes
         .get(..2)
         .map_or(0, |family| u16::from_le_bytes([family[0], family[1]]));
@@ -411,6 +639,13 @@ pub(super) fn fresh_inode() -> u64 {
 
 impl WinSocket {
     fn new(socket: win::Socket, domain: u32, kind: u32, protocol: u32, paired: bool) -> Self {
+        if kind == SEQUENCED {
+            // 가장 큰 덩어리도 통째로 와 있을 수 있어야 한다: 다 올 때까지 꺼내지 않는다.
+            for name in [0x1001, 0x1002] {
+                let room = 4 * MOST_SEQUENCED as u32;
+                let _ = socket.set_option(WIN_SOCKET, name, &room.to_le_bytes());
+            }
+        }
         Self {
             socket,
             inode: fresh_inode(),
@@ -421,7 +656,8 @@ impl WinSocket {
             state: Mutex::new(State::default()),
             sent: AtomicU64::new(0),
             received: AtomicU64::new(0),
-            secret: String::new(),
+            bond: OnceLock::new(),
+            gate: OnceLock::new(),
             rights: Mutex::new(Rights::default()),
         }
     }
@@ -432,11 +668,17 @@ impl WinSocket {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 한쪽 방향의 대기열 이름. 쌍의 두 끝은 이 컴퓨터 안의 포트 둘로 이어져 있어서, 살아 있는 동안
-    /// 그 두 번호가 그 쌍을 가리킨다. `outgoing`이면 이 끝에서 저 끝으로 가는 방향이다.
+    /// 한쪽 방향의 대기열 이름. `outgoing`이면 이 끝에서 저 끝으로 가는 방향이다. `socketpair`의 두 끝은 이 컴퓨터 안의 포트
+    /// 둘로 이어져 있어서, 살아 있는 동안 그 두 번호가 그 쌍을 가리킨다.
     fn rights_name(&self, outgoing: bool) -> Option<String> {
-        if self.secret.is_empty() {
-            return None;
+        let Bond { secret, end } = self.bond.get()?;
+        if *end != 0 {
+            let from = if outgoing {
+                *end
+            } else {
+                CALLER + ANSWERER - *end
+            };
+            return Some(format!("Local\\zacosh-rights-{secret}-named-{from}"));
         }
         let port = |address: io::Result<Vec<u8>>| {
             let address = address.ok()?;
@@ -449,8 +691,8 @@ impl WinSocket {
         );
         let (from, to) = if outgoing { (own, other) } else { (other, own) };
         Some(format!(
-            "Local\\zacosh-rights-{}-{}-{from}-{to}",
-            self.secret, self.kind
+            "Local\\zacosh-rights-{secret}-{}-{from}-{to}",
+            self.kind
         ))
     }
 
@@ -464,7 +706,7 @@ impl WinSocket {
 
     /// 보내거나 받은 양을 적는다.
     fn count(&self, counter: &AtomicU64, bytes: usize) {
-        if self.paired {
+        if self.bond.get().is_some() {
             let amount = if self.kind == STREAM { bytes as u64 } else { 1 };
             counter.fetch_add(amount, Ordering::SeqCst);
         }
@@ -480,7 +722,9 @@ impl WinSocket {
     fn fits(&self, address: &Address) -> bool {
         matches!(
             (self.domain, address),
-            (INET, Address::V4 { .. }) | (INET6, Address::V6 { .. }) | (UNIX, Address::Path(_))
+            (INET, Address::V4 { .. })
+                | (INET6, Address::V6 { .. })
+                | (UNIX, Address::Path(_) | Address::Abstract(_))
         )
     }
 
@@ -510,12 +754,131 @@ impl WinSocket {
         }
     }
 
+    /// 덩어리 하나를 길이를 붙여 보낸다. 다 보내거나 하나도 보내지 않는다.
+    fn send_whole(&self, bytes: &[u8]) -> Result<usize, Errno> {
+        if bytes.len() > MOST_SEQUENCED {
+            return Err(Errno::EMSGSIZE);
+        }
+        let mut packet = (bytes.len() as u32).to_le_bytes().to_vec();
+        packet.extend(bytes);
+        let mut at = 0;
+        while at < packet.len() {
+            match self.socket.send(&packet[at..], 0, None) {
+                Ok(sent) => at += sent,
+                // 보내다 말 수는 없다. Windows는 자리가 조금이라도 있으면 통째로 받으므로 거의 없는 일이다.
+                Err(error) if error.raw_os_error() == Some(10035) && at > 0 => {
+                    self.socket.poll(WIN_WRITE, 100);
+                }
+                Err(error) => {
+                    return Err(match error.raw_os_error() {
+                        Some(10053 | 10054 | 10058) => Errno::EPIPE,
+                        _ => errno(error),
+                    });
+                }
+            }
+        }
+        self.count(&self.sent, bytes.len());
+        Ok(bytes.len())
+    }
+
+    /// 와 있는 덩어리의 길이. 다 오지 않았으면 `EAGAIN`, 상대가 닫았으면 `None`이다.
+    fn next_whole(&self) -> Result<Option<usize>, Errno> {
+        let mut head = [0; 4];
+        let count = match self.socket.receive(&mut head, 2, false) {
+            Ok((count, _)) => count,
+            Err(error) if error.raw_os_error() == Some(10058) => 0,
+            Err(error) => return Err(errno(error)),
+        };
+        if count == 0 {
+            return Ok(None);
+        }
+        let length = u32::from_le_bytes(head) as usize;
+        if count < 4 || self.socket.available().unwrap_or(0) < 4 + length.min(MOST_SEQUENCED) {
+            return Err(Errno::EAGAIN);
+        }
+        Ok(Some(length.min(MOST_SEQUENCED)))
+    }
+
+    /// 덩어리 하나를 받는다. `buffer`에 다 들어가지 않는 것은 버린다. (받은 길이, 온전한 길이).
+    fn receive_whole(&self, buffer: &mut [u8], peek: bool) -> Result<(usize, usize), Errno> {
+        let Some(length) = self.next_whole()? else {
+            return Ok((0, 0));
+        };
+        let mut packet = vec![0; 4 + length];
+        let flags = if peek { 2 } else { 0 };
+        let (count, _) = self
+            .socket
+            .receive(&mut packet, flags, false)
+            .map_err(errno)?;
+        let whole = count.saturating_sub(4);
+        let count = whole.min(buffer.len());
+        buffer[..count].copy_from_slice(&packet[4..4 + count]);
+        if !peek {
+            self.count(&self.received, whole);
+        }
+        Ok((count, whole))
+    }
+
+    /// 이으려는 곳의 문 앞에 저를 알린다. 상대가 Linux 프로그램이 아니면 문 앞이 없다. 알린 것을 무를 때 쓸 열쇠를 돌려준다.
+    fn knock(
+        &self,
+        address: &Address,
+        state: &mut State,
+    ) -> Result<Option<(SharedQueue, u64)>, Errno> {
+        let Some(gate) = gate_name(address).and_then(|name| SharedQueue::open(&name, GATE_ROOM))
+        else {
+            // 파일이 아닌 이름은 Linux 프로그램만 쓴다.
+            return match address {
+                Address::Abstract(_) => Err(Errno::ECONNREFUSED),
+                _ => Ok(None),
+            };
+        };
+        let Some(host) = gate.look(u64::from(self.kind)) else {
+            return Err(other_kind(&gate, self.kind));
+        };
+        Ok(self.announce(gate, &host, state))
+    }
+
+    fn announce(
+        &self,
+        gate: SharedQueue,
+        host: &[u8],
+        state: &mut State,
+    ) -> Option<(SharedQueue, u64)> {
+        let (host, name) = introduced(host)?;
+        let secret = match self.bond.get() {
+            Some(bond) => bond.secret.clone(),
+            None => fresh_secret()?,
+        };
+        let key = u64::from(std::process::id()) << 32 | fresh_inode() & 0xffff_ffff;
+        gate.push(key, &introduce(state.own?, &secret))?;
+        let _ = self.bond.set(Bond {
+            secret,
+            end: CALLER,
+        });
+        state.other = Some(host);
+        state.peer = Some(name);
+        Some((gate, key))
+    }
+
     fn events(&self) -> i16 {
         self.socket.poll(WIN_READ | WIN_WRITE, 0)
     }
 }
 
 impl Socket for WinSocket {
+    fn present(&self, me: Credentials, name: Option<&str>) {
+        let mut state = self.state();
+        if self.paired {
+            state.other = Some(me);
+        } else {
+            state.own = Some(me);
+        }
+        if let Some(name) = name {
+            state.name = Some(name.to_string());
+        }
+    }
+
     fn bind(&self, address: &Address) -> Result<(), Errno> {
         if self.paired {
             return Err(Errno::EINVAL);
@@ -523,9 +886,23 @@ impl Socket for WinSocket {
         if !self.fits(address) {
             return Err(Errno::EAFNOSUPPORT);
         }
+        let claimed = match address {
+            Address::Abstract(name) => {
+                let claimed = claim(address)?;
+                // 임자가 없으므로 남아 있는 파일은 앞서 끝난 프로그램의 것이다.
+                let _ = std::fs::remove_file(hidden_file(name));
+                Some(claimed)
+            }
+            _ => None,
+        };
         self.socket.bind(&windows(address)?).map_err(errno)?;
-        if let Address::Path(path) = address {
-            self.state().name = Some(path.clone());
+        if let Some(claimed) = claimed {
+            let _ = self.gate.set(claimed);
+        }
+        if self.domain == UNIX {
+            let mut state = self.state();
+            state.name = Some(text_of(address));
+            state.place = Some(address.clone());
         }
         Ok(())
     }
@@ -546,12 +923,17 @@ impl Socket for WinSocket {
             let found = self.events();
             if found & (WIN_ERROR | WIN_HANG_UP) != 0 {
                 state.connecting = false;
+                state.leave_the_gate();
                 return Err(self.take_error().unwrap_or(Errno::ECONNREFUSED));
             }
             if found & WIN_WRITE == 0 {
                 return Err(Errno::EALREADY);
             }
             state.connecting = false;
+            state.knocked = None;
+            if self.domain == UNIX && state.other.is_none() {
+                state.other = self.socket.peer_process().map(stranger);
+            }
             return Ok(());
         }
         if let Address::Path(path) = address
@@ -559,27 +941,85 @@ impl Socket for WinSocket {
         {
             return Err(Errno::ENOENT);
         }
-        if let Address::Path(path) = address {
-            state.peer = Some(path.clone());
+        if self.domain == UNIX {
+            state.peer = Some(text_of(address));
         }
-        match self.socket.connect(&windows(address)?) {
-            Ok(()) => Ok(()),
+        let known = match address {
+            Address::Path(_) | Address::Abstract(_) => self.knock(address, &mut state)?,
+            _ => None,
+        };
+        let connected = self.socket.connect(&windows(address)?);
+        match connected {
+            Ok(()) => {
+                if self.domain == UNIX && known.is_none() {
+                    // 상대가 Windows 프로그램이다.
+                    state.other = self.socket.peer_process().map(stranger);
+                }
+                Ok(())
+            }
             Err(error) if error.raw_os_error() == Some(10035) => {
                 state.connecting = true;
+                state.knocked = known;
                 Err(Errno::EINPROGRESS)
             }
-            Err(error) => Err(errno(error)),
+            Err(error) => {
+                state.knocked = known;
+                state.leave_the_gate();
+                Err(errno(error))
+            }
         }
     }
 
     fn listen(&self, backlog: i32) -> Result<(), Errno> {
+        // 문 앞은 연결을 받기 시작하기 전에 있어야 한다.
+        let place = self.state().place.clone();
+        if let Some(place) = place
+            && self.gate.get().is_none()
+            && let Some(name) = gate_name(&place)
+            && let Ok(queue) = SharedQueue::create(&name, GATE_ROOM)
+        {
+            let _ = self.gate.set((name, queue));
+        }
+        let mut state = self.state();
+        if let (Some((_, gate)), Some(own)) = (self.gate.get(), state.own) {
+            let kind = u64::from(self.kind);
+            gate.take(|key| key == kind);
+            gate.push(
+                kind,
+                &introduce(own, state.name.as_deref().unwrap_or_default()),
+            );
+            state.other = Some(own);
+        }
+        drop(state);
         self.socket.listen(backlog.max(1)).map_err(errno)
     }
 
     fn accept(&self) -> Result<(Arc<dyn Socket>, Address), Errno> {
         let (socket, address) = self.socket.accept().map_err(errno)?;
         let accepted = Self::new(socket, self.domain, self.kind, self.protocol, false);
-        accepted.state().name = self.state().name.clone();
+        if self.domain == UNIX {
+            let process = accepted.socket.peer_process();
+            let known = self.gate.get().and_then(|(_, gate)| {
+                let process = u64::from(process?);
+                introduced(&gate.take(|key| key >> 32 == process)?)
+            });
+            let own = self.state();
+            let mut state = accepted.state();
+            state.name = own.name.clone();
+            state.credentials = own.credentials;
+            state.other = match known {
+                Some((who, secret)) => {
+                    if is_secret(&secret) {
+                        let _ = accepted.bond.set(Bond {
+                            secret,
+                            end: ANSWERER,
+                        });
+                    }
+                    Some(who)
+                }
+                None => process.map(stranger),
+            };
+        }
         Ok((Arc::new(accepted), linux(&address)))
     }
 
@@ -594,18 +1034,22 @@ impl Socket for WinSocket {
             }
             _ => None,
         };
+        if self.kind == SEQUENCED {
+            return self.send_whole(bytes);
+        }
         self.socket
             .send(bytes, 0, to.as_deref())
             .inspect(|sent| self.count(&self.sent, *sent))
             .map_err(|error| match error.raw_os_error() {
                 // 끊긴 연결에 쓰는 것은 Linux에서는 `EPIPE`다.
                 Some(10053 | 10058) if self.kind == STREAM => Errno::EPIPE,
+                Some(10054) if self.kind == STREAM && self.domain == UNIX => Errno::EPIPE,
                 _ => errno(error),
             })
     }
 
     fn attach(&self, letter: &[u8], length: usize) -> Result<(), Errno> {
-        if !self.paired {
+        if self.bond.get().is_none() {
             return Err(Errno::EINVAL);
         }
         let mut rights = self.rights();
@@ -628,6 +1072,10 @@ impl Socket for WinSocket {
         Ok(())
     }
 
+    fn is_bound_to_ours(&self) -> bool {
+        self.bond.get().is_some()
+    }
+
     fn detach(&self) -> bool {
         let mut rights = self.rights();
         match (rights.last.take(), &rights.outbox) {
@@ -636,15 +1084,22 @@ impl Socket for WinSocket {
         }
     }
 
-    fn receive_with_letter(
-        &self,
-        buffer: &mut [u8],
-        peek: bool,
-    ) -> Result<(usize, Address, Option<Vec<u8>>), Errno> {
-        if !self.paired || peek {
-            return self
-                .receive(buffer, peek)
-                .map(|(count, from)| (count, from, None));
+    fn receive_with_letter(&self, buffer: &mut [u8], peek: bool) -> Result<Received, Errno> {
+        if self.kind == SEQUENCED && (self.bond.get().is_none() || peek) {
+            let (count, whole) = self.receive_whole(buffer, peek)?;
+            return Ok(Received {
+                count,
+                whole,
+                ..Received::default()
+            });
+        }
+        if self.bond.get().is_none() || peek {
+            let (count, from) = self.receive(buffer, peek)?;
+            return Ok(Received {
+                count,
+                from,
+                ..Received::default()
+            });
         }
         let mut rights = self.rights();
         let start = self.received.load(Ordering::SeqCst);
@@ -681,7 +1136,13 @@ impl Socket for WinSocket {
                 _ => seen,
             };
         }
-        let (count, from) = self.receive(&mut buffer[..limit], false)?;
+        let (count, whole, from) = if self.kind == SEQUENCED {
+            let (count, whole) = self.receive_whole(buffer, false)?;
+            (count, whole, Address::None)
+        } else {
+            let (count, from) = self.receive(&mut buffer[..limit], false)?;
+            (count, count, from)
+        };
         if self.kind != STREAM {
             find(&mut rights);
         }
@@ -695,10 +1156,21 @@ impl Socket for WinSocket {
         } else {
             None
         };
-        Ok((count, from, letter))
+        Ok(Received {
+            count,
+            from,
+            letter,
+            sender: None,
+            whole,
+        })
     }
 
     fn receive(&self, buffer: &mut [u8], peek: bool) -> Result<(usize, Address), Errno> {
+        if self.kind == SEQUENCED {
+            return self
+                .receive_whole(buffer, peek)
+                .map(|(count, _)| (count, Address::None));
+        }
         let flags = if peek { 2 } else { 0 };
         let with_address = self.kind == DATAGRAM && !self.paired;
         match self.socket.receive(buffer, flags, with_address) {
@@ -732,11 +1204,7 @@ impl Socket for WinSocket {
 
     fn local(&self) -> Result<Address, Errno> {
         if self.domain == UNIX {
-            return Ok(self
-                .state()
-                .name
-                .clone()
-                .map_or(Address::None, Address::Path));
+            return Ok(self.state().name.as_deref().map_or(Address::None, named));
         }
         match self.socket.local_address() {
             Ok(address) => Ok(linux(&address)),
@@ -752,31 +1220,29 @@ impl Socket for WinSocket {
         }
         let address = self.socket.peer_address().map_err(errno)?;
         if self.domain == UNIX {
-            return Ok(self
-                .state()
-                .peer
-                .clone()
-                .map_or(Address::None, Address::Path));
+            return Ok(self.state().peer.as_deref().map_or(Address::None, named));
         }
         Ok(linux(&address))
     }
 
     fn option(&self, level: u32, name: u32) -> Result<Vec<u8>, Errno> {
         let whole = |value: u32| Ok(value.to_le_bytes().to_vec());
-        let time = |limit: Option<Duration>| {
-            let limit = limit.unwrap_or_default();
-            let mut bytes = (limit.as_secs() as i64).to_le_bytes().to_vec();
-            bytes.extend(i64::from(limit.subsec_micros()).to_le_bytes());
-            Ok(bytes)
-        };
         match (level, name) {
+            // 이은 적이 없으면 아무도 아니다: 번호는 0, 사용자와 그룹은 -1.
+            (SOL_SOCKET, SO_PEERCRED) if self.domain == UNIX => {
+                let other = self.state().other.unwrap_or([0, u32::MAX, u32::MAX]);
+                return Ok(introduce(other, ""));
+            }
+            (SOL_SOCKET, SO_PASSCRED) if self.domain == UNIX => {
+                return whole(u32::from(self.state().credentials));
+            }
             (SOL_SOCKET, 3) => return whole(self.kind),
             (SOL_SOCKET, 38) => return whole(self.protocol),
             (SOL_SOCKET, 39) => return whole(self.domain),
             (SOL_SOCKET, 4) => return whole(self.take_error().map_or(0, |errno| errno.0 as u32)),
             (SOL_SOCKET, 2 | 15) => return whole(u32::from(self.state().reuse)),
-            (SOL_SOCKET, 20 | 66) => return time(self.state().receive_limit),
-            (SOL_SOCKET, 21 | 67) => return time(self.state().send_limit),
+            (SOL_SOCKET, 20 | 66) => return Ok(time_bytes(self.state().receive_limit)),
+            (SOL_SOCKET, 21 | 67) => return Ok(time_bytes(self.state().send_limit)),
             (SOL_SOCKET, 13) => {
                 let value = self.socket.option(WIN_SOCKET, 0x80, 4).map_err(errno)?;
                 let part = |at: usize| {
@@ -806,22 +1272,6 @@ impl Socket for WinSocket {
     }
 
     fn set_option(&self, level: u32, name: u32, value: &[u8]) -> Result<(), Errno> {
-        let time = |value: &[u8]| -> Result<Option<Duration>, Errno> {
-            if value.len() < 16 {
-                return Err(Errno::EINVAL);
-            }
-            let part = |at: usize| {
-                let mut bytes = [0; 8];
-                bytes.copy_from_slice(&value[at..at + 8]);
-                i64::from_le_bytes(bytes)
-            };
-            let (seconds, micros) = (part(0), part(8));
-            if seconds < 0 || !(0..1_000_000).contains(&micros) {
-                return Err(Errno::EINVAL);
-            }
-            let limit = Duration::new(seconds as u64, micros as u32 * 1000);
-            Ok((!limit.is_zero()).then_some(limit))
-        };
         match (level, name) {
             // 주소 다시 쓰기. Windows에서 이것을 켜면 남이 쓰는 포트도 가로챌 수 있고, 켜지 않아도 방금 닫힌
             // 포트에는 묶을 수 있다. 그래서 흐름 소켓에는 켜지 않고, 여럿이 함께 받는 데이터그램 소켓에만 켠다.
@@ -833,11 +1283,11 @@ impl Socket for WinSocket {
                 return Ok(());
             }
             (SOL_SOCKET, 20 | 66) => {
-                self.state().receive_limit = time(value)?;
+                self.state().receive_limit = time_of(value)?;
                 return Ok(());
             }
             (SOL_SOCKET, 21 | 67) => {
-                self.state().send_limit = time(value)?;
+                self.state().send_limit = time_of(value)?;
                 return Ok(());
             }
             (SOL_SOCKET, 13) => {
@@ -850,6 +1300,10 @@ impl Socket for WinSocket {
                     .socket
                     .set_option(WIN_SOCKET, 0x80, &bytes)
                     .map_err(errno);
+            }
+            (SOL_SOCKET, SO_PASSCRED) if self.domain == UNIX => {
+                self.state().credentials = number(value) != 0;
+                return Ok(());
             }
             (SOL_SOCKET, 32 | 33) => return Err(Errno::EPERM),
             _ => {}
@@ -884,6 +1338,9 @@ impl Socket for WinSocket {
     }
 
     fn pending(&self) -> usize {
+        if self.kind == SEQUENCED {
+            return self.next_whole().ok().flatten().unwrap_or(0);
+        }
         self.socket.available().unwrap_or(0)
     }
 
@@ -909,17 +1366,31 @@ impl Socket for WinSocket {
     }
 
     fn pass(&self) -> Result<Passed, Errno> {
+        let state = self.state();
         Ok(Passed::Socket {
             handle: self.socket.inheritable().map_err(errno)?,
             domain: self.domain,
             kind: self.kind,
             protocol: self.protocol,
             paired: self.paired,
-            name: self.state().name.clone().unwrap_or_default(),
+            name: state.name.clone().unwrap_or_default(),
             inode: self.inode,
             sent: self.sent.load(Ordering::SeqCst),
             received: self.received.load(Ordering::SeqCst),
-            secret: self.secret.clone(),
+            secret: self
+                .bond
+                .get()
+                .map(|bond| bond.secret.clone())
+                .unwrap_or_default(),
+            end: self.bond.get().map_or(0, |bond| bond.end),
+            gate: self
+                .gate
+                .get()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default(),
+            other: state.other.unwrap_or_default(),
+            credentials: state.credentials,
+            link: String::new(),
         })
     }
 }
@@ -1073,7 +1544,7 @@ mod tests {
 
     #[test]
     fn pairs_look_like_unnamed_unix_sockets() {
-        for kind in [STREAM, DATAGRAM] {
+        for kind in [STREAM, DATAGRAM, SEQUENCED] {
             let (first, second) = pair(kind).unwrap();
             assert_eq!(first.shape(), (UNIX, kind, 0));
             assert_eq!(first.local().unwrap(), Address::None);

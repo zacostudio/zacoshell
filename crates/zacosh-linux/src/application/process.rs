@@ -856,9 +856,7 @@ impl Kernel {
             .read_texts(environment)?
             .iter()
             .filter_map(|entry| entry.split_once('='))
-            .filter(|(name, _)| {
-                ![STATE_VARIABLE, crate::domain::port::TERMINAL_VARIABLE].contains(name)
-            })
+            .filter(|(name, _)| *name != STATE_VARIABLE)
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
         // 누구로 도는가는 프로그램이 환경을 어떻게 꾸미든 그대로 이어진다.

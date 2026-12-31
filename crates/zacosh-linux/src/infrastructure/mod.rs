@@ -1,5 +1,7 @@
 //! 번역 계층을 이 컴퓨터에 잇는 부분: 진짜 메모리, Windows의 파일, 손님 코드로 들어가기.
 
+mod conpty;
+mod datagram;
 mod disk;
 mod fifo;
 mod guarded;

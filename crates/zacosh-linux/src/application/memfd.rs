@@ -81,7 +81,7 @@ impl Kernel {
         let mut opened = opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if opened.file.status()?.kind != Kind::Regular {
+        if opened.file.kind()? != Kind::Regular {
             return Err(Errno::EINVAL);
         }
         if opened.flags & 3 == 0 {

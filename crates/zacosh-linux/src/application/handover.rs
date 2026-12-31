@@ -205,6 +205,11 @@ fn put_file(out: &mut Writer, file: &PassedFile) {
             sent,
             received,
             secret,
+            end,
+            gate,
+            other,
+            credentials,
+            link,
         } => {
             out.number(5);
             out.number(*handle);
@@ -217,6 +222,13 @@ fn put_file(out: &mut Writer, file: &PassedFile) {
             out.number(*sent);
             out.number(*received);
             out.text(secret);
+            out.number(u64::from(*end));
+            out.text(gate);
+            for part in other {
+                out.number(u64::from(*part));
+            }
+            out.number(u64::from(*credentials));
+            out.text(link);
         }
     }
     out.text(&file.path);
@@ -277,6 +289,15 @@ fn take_file(input: &mut Reader<'_>) -> Option<PassedFile> {
             sent: input.number()?,
             received: input.number()?,
             secret: input.text()?,
+            end: input.number()? as u32,
+            gate: input.text()?,
+            other: [
+                input.number()? as u32,
+                input.number()? as u32,
+                input.number()? as u32,
+            ],
+            credentials: input.number()? != 0,
+            link: input.text()?,
         },
         _ => return None,
     };
@@ -594,6 +615,11 @@ mod tests {
                     sent: 320,
                     received: 16,
                     secret: "0f".repeat(16),
+                    end: 2,
+                    gate: "gate".to_string(),
+                    other: [7, 0, 1000],
+                    credentials: true,
+                    link: String::new(),
                 },
                 path: String::new(),
                 flags: 2,

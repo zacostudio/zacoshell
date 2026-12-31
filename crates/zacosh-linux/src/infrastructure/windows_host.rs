@@ -21,7 +21,6 @@ use super::{fifo, guarded, roster, tty};
 use super::lock_table::{self, Keeper};
 use crate::domain::errno::Errno;
 use crate::domain::locks::Lock;
-use crate::domain::port::TERMINAL_VARIABLE;
 use crate::domain::port::{
     Allocate, Children, Courier, Ends, Entry, File, Host, Kind, Machine, Member, Mount, Open,
     Outside, Passed, Program, Ready, Socket, Spawn, Status, Stream, Terminal, Waiter, Whence,
@@ -38,6 +37,8 @@ pub struct WindowsHost {
     last_owner: Option<(String, Option<(u32, u32)>)>,
     /// 이 프로세스가 쥔 파일 잠금의 임자.
     keeper: Option<Keeper>,
+    /// 안에 만드는 디렉터리가 저절로 이름의 대소문자를 가리는 디렉터리와, 그것을 알아본 때.
+    distinct: Option<(String, std::time::Instant)>,
 }
 
 /// 이 프로세스가 만든 자식들.
@@ -76,6 +77,7 @@ impl Children for WindowsChildren {
                         // 가상 콘솔에서 돌았으면 남은 출력을 다 옮기고 터미널을 거둔다.
                         zacosh_win32::pty::finish(child.id());
                         fifo::finish(child.id());
+                        super::conpty::finish(child.id());
                         return Ok(Some((child.id(), code as i32)));
                     }
                 }
@@ -213,6 +215,14 @@ impl Courier for Mailman {
                     &letter[..8],
                 )
                 .is_ok())
+    }
+
+    fn rename(&self, process: u32, name: [u8; 16]) {
+        roster::rename(process, name);
+    }
+
+    fn names(&self) -> Vec<(u32, String)> {
+        roster::names()
     }
 
     fn join(&self, member: Member) -> Member {
@@ -449,14 +459,18 @@ fn lend(handles: Vec<OwnedHandle>) {
     }
 }
 
-/// 이 프로세스의 제어 터미널이 가상 터미널이면 [`TERMINAL_VARIABLE`]에 적을 것.
-fn terminal_note() -> Option<String> {
-    let me = roster::member(std::process::id()).filter(Member::has_pseudo)?;
-    let born = tty::find(me.terminal)?.state()?.born;
-    Some(format!(
-        "{}:{}:{}:{born}",
-        me.terminal, me.session, me.group
-    ))
+/// `fork`로 만든 자식이라는 표시.
+const FORK: &str = "--linux-fork";
+
+/// 이 프로세스를 띄운 Windows 프로그램들 위의 Linux 프로그램. 가상 터미널 안에서 도는 Windows 쉘이 띄운 것이면 그 세션에 든다.
+fn launcher() -> Option<Member> {
+    static FOUND: OnceLock<Option<Member>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let found = process::ancestors().into_iter().find_map(roster::living)?;
+        // 그 터미널이 지금도 그 세션의 것일 때만 믿는다.
+        let state = tty::find(found.terminal)?.state()?;
+        (found.has_pseudo() && state.session == found.session).then_some(found)
+    })
 }
 
 /// Windows 프로그램에게 가상 터미널 대신 준 파이프([`zacosh_win32::io::terminal_pipe`])를 물려받았으면, 그 터미널을 바로 연다.
@@ -470,8 +484,7 @@ fn terminal_behind(handle: BorrowedHandle<'_>) -> Option<Stream> {
     let (number, _) = rest.strip_suffix("-master")?.split_once('-')?;
     let number: u32 = number.parse().ok()?;
     // 진짜 MSYS의 터미널에도 번호가 있다. 이 계층의 것은 지금의 세션에 적혀 있는 것뿐이다.
-    let own = std::env::var(TERMINAL_VARIABLE).ok()?;
-    if own.split(':').next()?.parse::<u32>().ok()? != number {
+    if launcher()?.terminal != number {
         return None;
     }
     Some(Stream {
@@ -743,9 +756,12 @@ fn listed_facts(native: &str) -> Option<FileFacts> {
     let folder = open_directory(&format!("{above}/")).ok()?;
     let facts = zacosh_win32::io::file_facts(folder.as_handle()).ok()?;
     let listed = zacosh_win32::io::list_with_ids(folder.as_handle()).ok()?;
-    let entry = listed
-        .into_iter()
-        .find(|entry| entry.name.eq_ignore_ascii_case(name))?;
+    // 대소문자만 다른 이름이 나란히 있을 수 있으므로 똑같은 이름을 먼저 찾는다.
+    let entry = listed.iter().find(|entry| entry.name == name).or_else(|| {
+        listed
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(name))
+    })?;
     Some(FileFacts {
         volume: facts.volume,
         index: entry.index,
@@ -754,20 +770,26 @@ fn listed_facts(native: &str) -> Option<FileFacts> {
 }
 
 /// 새로 만든 디렉터리 `path`가 이름의 대소문자를 가리게 한다. 위의 디렉터리가 이미 그러면 저절로 그렇게 되지만, Windows
-/// 프로그램이 만든 것 안에서는 그렇지 않다. Windows 드라이브(`/mnt`)는 그대로 둔다: Windows 프로그램이 함께 쓴다.
-fn distinguish_case(path: &str, native: &str) {
+/// 프로그램이 만든 것 안에서는 그렇지 않다. Windows 드라이브(`/mnt`)는 그대로 둔다: Windows 프로그램이 함께 쓴다. 저절로
+/// 그렇게 되어 있었으면 `true`다.
+fn distinguish_case(path: &str, native: &str) -> bool {
     if path.starts_with("/mnt/") {
-        return;
+        return false;
     }
-    // 0x100: 속성을 쓴다. 0x0200_0000: 디렉터리를 연다.
+    // 0x180: 속성을 읽고 쓴다. 0x0200_0000: 디렉터리를 연다.
     let folder = fs::OpenOptions::new()
-        .access_mode(0x100)
+        .access_mode(0x180)
         .custom_flags(0x0200_0000)
         .open(native);
     // 그 기능이 없는 파일 시스템이면 그냥 둔다.
-    if let Ok(folder) = folder {
-        let _ = zacosh_win32::io::set_case_sensitive(folder.as_handle());
+    let Ok(folder) = folder else {
+        return false;
+    };
+    if zacosh_win32::io::is_case_sensitive(folder.as_handle()) {
+        return true;
     }
+    let _ = zacosh_win32::io::set_case_sensitive(folder.as_handle());
+    false
 }
 
 /// Linux 프로그램이 도는 프로세스의 Windows 현재 폴더. 프로그램의 현재 디렉터리를 쓰지 않는다: Windows는 어느 프로세스의
@@ -927,6 +949,8 @@ struct Regular {
     /// 봉인할 수 있는 파일이다 (`memfd_create`).
     sealable: bool,
     keeper: Kept,
+    /// 한 번 알아본 종류.
+    kind: Option<Kind>,
 }
 
 /// 이 열린 파일이 쥔 잠금의 임자. 잠그거나 다른 프로세스에게 넘길 때 만든다.
@@ -956,6 +980,7 @@ impl Regular {
             synchronous: false,
             sealable: false,
             keeper: Kept::default(),
+            kind: None,
         }
     }
 
@@ -1010,6 +1035,65 @@ impl Regular {
                 Some(87) => Errno::EFBIG,
                 _ => errno(error),
             })
+    }
+
+    /// `from`부터 `end` 앞까지를 빼내고 뒤를 당기거나(`FALLOC_FL_COLLAPSE_RANGE`), 그만큼 비우고 뒤를 민다
+    /// (`FALLOC_FL_INSERT_RANGE`). NTFS에는 그런 일이 없으므로 뒤를 옮겨 적는다.
+    fn shift(&mut self, insert: bool, from: u64, end: u64, size: u64) -> Result<(), Errno> {
+        const BLOCK: u64 = 4096;
+        const PART: u64 = 1 << 20;
+        // 메모리에 있는 파일(tmpfs)은 커널도 하지 못한다.
+        if self.sealable {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        if !from.is_multiple_of(BLOCK) || !end.is_multiple_of(BLOCK) {
+            return Err(Errno::EINVAL);
+        }
+        if if insert { from >= size } else { end >= size } {
+            return Err(Errno::EINVAL);
+        }
+        let gap = end - from;
+        // 쓰기만 하려고 연 파일일 수 있다.
+        let mut source = self.again(Open {
+            read: true,
+            ..Open::default()
+        })?;
+        let mut buffer = vec![0; PART as usize];
+        let (first, last) = if insert {
+            let longer = size.checked_add(gap).ok_or(Errno::EFBIG)?;
+            self.truncate_to(size, longer)?;
+            (from, size)
+        } else {
+            (end, size)
+        };
+        let parts = (last - first).div_ceil(PART);
+        for index in 0..parts {
+            // 아직 옮기지 않은 것을 덮지 않게, 밀 때는 뒤에서부터 옮긴다.
+            let index = if insert { parts - 1 - index } else { index };
+            let at = first + index * PART;
+            let count = PART.min(last - at) as usize;
+            let mut done = 0;
+            while done < count {
+                match source.read_at(at + done as u64, &mut buffer[done..count])? {
+                    0 => return Err(Errno::EIO),
+                    read => done += read,
+                }
+            }
+            let to = if insert { at + gap } else { at - gap };
+            if buffer[..count].iter().all(|byte| *byte == 0) {
+                self.clear(to, to + count as u64)?;
+            } else {
+                let mut done = 0;
+                while done < count {
+                    done += self.write_at(to + done as u64, &buffer[done..count])?;
+                }
+            }
+        }
+        if insert {
+            self.clear(from, end)
+        } else {
+            self.truncate_to(size - gap, size - gap)
+        }
     }
 
     /// `from`부터 `end` 앞까지를 0으로 만든다.
@@ -1119,6 +1203,15 @@ impl File for Regular {
         Ok(status(&self.path, &Look::of(&self.file).map_err(errno)?))
     }
 
+    fn kind(&mut self) -> Result<Kind, Errno> {
+        if let Some(kind) = self.kind {
+            return Ok(kind);
+        }
+        let kind = self.status()?.kind;
+        self.kind = Some(kind);
+        Ok(kind)
+    }
+
     fn seek_extent(&mut self, offset: i64, hole: bool) -> Result<u64, Errno> {
         let size = self.file.metadata().map_err(errno)?.len();
         let offset = u64::try_from(offset)
@@ -1150,6 +1243,9 @@ impl File for Regular {
             {
                 return Err(Errno::EPERM);
             }
+        }
+        if matches!(how, Allocate::Collapse | Allocate::Insert) {
+            return self.shift(how == Allocate::Insert, from, end, size);
         }
         // 파일의 길이 안쪽에 드는 만큼.
         let within = end.min(size);
@@ -2148,18 +2244,15 @@ impl Host for WindowsHost {
     }
 
     fn launched_in(&mut self) -> Option<Member> {
-        let note = std::env::var(TERMINAL_VARIABLE).ok()?;
-        let mut fields = note.split(':').map(|field| field.parse::<u32>().ok());
-        let mut next = || fields.next().flatten();
-        let (terminal, session, group, born) = (next()?, next()?, next()?, next()?);
-        // 번호는 다시 쓰인다. 그때의 터미널이고 그 세션의 것일 때만 믿는다.
-        tty::find(terminal)?
-            .state()
-            .filter(|state| state.born == born && state.session == session)?;
-        Some(Member {
-            terminal,
-            session,
-            group,
+        // 콘솔이 있으면 그 Windows 쉘은 제 콘솔에서 돈다([`super::conpty`]). 이 프로그램의 터미널도 그 콘솔이다.
+        let console = (0..3).filter_map(standard_handle).any(|handle| {
+            handle.is_terminal()
+                && zacosh_win32::io::handle_kind(handle) == zacosh_win32::io::HandleKind::Character
+        });
+        launcher().filter(|_| !console).map(|place| Member {
+            terminal: place.terminal,
+            session: place.session,
+            group: place.group,
             ..Member::default()
         })
     }
@@ -2338,7 +2431,14 @@ impl Host for WindowsHost {
     fn make_directory(&mut self, path: &str, _permissions: u32) -> Result<(), Errno> {
         let native = windows(path);
         fs::create_dir(&native).map_err(errno)?;
-        distinguish_case(path, &native);
+        // 같은 자리에 잇달아 만들 때는 한 번만 살핀다.
+        let above = native.rsplit_once('/').map_or("", |(above, _)| above);
+        let known = self.distinct.as_ref().is_some_and(|(folder, seen)| {
+            folder == above && seen.elapsed() < std::time::Duration::from_secs(1)
+        });
+        if !known && distinguish_case(path, &native) {
+            self.distinct = Some((above.to_string(), std::time::Instant::now()));
+        }
         if !links::is_empty() {
             links::settle_links(links::Which::To(path));
         }
@@ -2806,6 +2906,9 @@ impl Host for WindowsHost {
             }
         };
         line.extend(request.arguments.iter().cloned());
+        if request.arguments.first().is_some_and(|first| first == FORK) {
+            line.push(super::machine::lineage());
+        }
         // 이 쉘의 것이 아닌 Windows 프로그램은 가상 경로를 모른다. 쉘이 하듯 인자와 환경 변수에 든 가상 경로를
         // Windows 경로로 바꿔 넘긴다 (`zvim ~/.zshrc`가 `C:\…\.zshrc`를 받는다).
         let mounts = vpath::mounts();
@@ -2853,10 +2956,7 @@ impl Host for WindowsHost {
             environment = mounts.environment_to_windows(&environment, convert);
         }
         if matches!(request.program, Program::Windows(_)) {
-            environment.retain(|(name, _)| name != "ZACOSH_CALLER" && name != TERMINAL_VARIABLE);
-            if let Some(place) = terminal_note() {
-                environment.push((TERMINAL_VARIABLE.to_string(), place));
-            }
+            environment.retain(|(name, _)| name != "ZACOSH_CALLER");
             environment.push(("ZACOSH_CALLER".to_string(), "linux".to_string()));
         }
         let directory = match request.program {
@@ -2864,6 +2964,16 @@ impl Host for WindowsHost {
             Program::Translator => aside(),
             Program::Windows(_) => PathBuf::from(windows(request.directory)),
         };
+        // 글쇠를 스스로 다루겠다고 적어 둔 프로그램은 가상 콘솔에 띄우지 않는다.
+        let keeps = environment
+            .iter()
+            .find(|(name, _)| name == "ZACOSH_NO_PTY")
+            .is_some_and(|(_, listed)| {
+                zacosh_kernel::domain::terminal::keeps_keys(listed, &application.to_string_lossy())
+            });
+        // 가상 터미널을 통째로 쓰는 콘솔 프로그램에게는 진짜 콘솔을 준다.
+        let bridged = super::conpty::whole(request, &environment)
+            .filter(|_| foreign && !keeps && zacosh_win32::pty::wraps(&application));
         // 넘길 핸들을 잠깐 쥔다. 닫는 것은 `release`가 한다.
         let mut extra: Vec<OwnedHandle> = Vec::new();
         for passed in request.inherit {
@@ -2893,6 +3003,7 @@ impl Host for WindowsHost {
                         .ok()
                         .map(OwnedHandle::from);
                 }
+                Some(Passed::Terminal { .. }) if bridged.is_some() => {}
                 Some(passed @ (Passed::Fifo { .. } | Passed::Terminal { .. })) => {
                     relayed[index] = fifo::relay(passed, index == 0, foreign);
                 }
@@ -2949,12 +3060,6 @@ impl Host for WindowsHost {
             breakaway: false,
         };
         // 터미널을 통째로 쓰는 Windows 프로그램은 가상 콘솔에 띄운다. 글쇠를 이 프로세스가 먼저 받는다.
-        let keeps = environment
-            .iter()
-            .find(|(name, _)| name == "ZACOSH_NO_PTY")
-            .is_some_and(|(_, listed)| {
-                zacosh_kernel::domain::terminal::keeps_keys(listed, &application.to_string_lossy())
-            });
         let terminal = request.terminal.filter(|_| {
             foreign
                 && !keeps
@@ -2980,7 +3085,9 @@ impl Host for WindowsHost {
                 }
                 result
             }
-            None => process::spawn(&spawn),
+            None => bridged
+                .and_then(|passed| super::conpty::spawn(passed, &spawn))
+                .unwrap_or_else(|| process::spawn(&spawn)),
         };
         self.ties.extend(tie);
         drop(inherit);
@@ -3196,6 +3303,40 @@ mod hole_tests {
         }
         drop(file);
         let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod case_tests {
+    use super::*;
+
+    #[test]
+    fn names_that_differ_only_in_case_are_different_files() {
+        let folder = std::env::temp_dir().join(format!("zacosh-case-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let native = folder.to_string_lossy().replace('\\', "/");
+        distinguish_case("/tmp/case", &native);
+        fs::write(folder.join("Name"), b"upper").unwrap();
+        fs::write(folder.join("name"), b"lower").unwrap();
+        let count = fs::read_dir(&folder).unwrap().count();
+        // 그 기능이 없는 파일 시스템이면 볼 것이 없다.
+        if count == 2 {
+            assert_eq!(fs::read(folder.join("Name")).unwrap(), b"upper");
+            assert_eq!(fs::read(folder.join("name")).unwrap(), b"lower");
+            for name in ["Name", "name"] {
+                let file = fs::File::open(folder.join(name)).unwrap();
+                let (_, number) = zacosh_win32::io::file_identity(file.as_handle()).unwrap();
+                let found = listed_facts(&format!("{native}/{name}")).unwrap();
+                assert_eq!(found.index, number);
+            }
+            // 안에 만드는 디렉터리도 저절로 그렇다.
+            let inner = folder.join("inner");
+            fs::create_dir(&inner).unwrap();
+            fs::write(inner.join("A"), b"1").unwrap();
+            fs::write(inner.join("a"), b"2").unwrap();
+            assert_eq!(fs::read_dir(&inner).unwrap().count(), 2);
+        }
+        fs::remove_dir_all(&folder).unwrap();
     }
 }
 

@@ -157,6 +157,17 @@ fn shown(
     path: Option<String>,
     arguments: Vec<String>,
 ) -> (String, String, Vec<String>) {
+    // `fork`로 태어난 것은 부모가 적어 준 것([`lineage`])으로 보인다.
+    if arguments
+        .get(1)
+        .is_some_and(|first| first == "--linux-fork")
+        && let Some(words) = arguments.last().and_then(|last| last.strip_prefix(LINEAGE))
+    {
+        let mut words = words.split(BETWEEN).map(str::to_string);
+        let program = words.next().unwrap_or_default();
+        let name = program.rsplit('/').next().unwrap_or(&program).to_string();
+        return (name, program, words.collect());
+    }
     let skip = match arguments.get(1).map(String::as_str) {
         Some("--linux-exec") => 2,
         Some("--linux-exec-as") => 3,
@@ -180,6 +191,28 @@ fn shown(
         *first = path.clone();
     }
     (name.clone(), path.unwrap_or(name), arguments)
+}
+
+/// [`lineage`]가 적는 인자의 첫 글자. 수로 읽히지 않는 것이어야 한다.
+const LINEAGE: char = '=';
+/// 그 안의 낱말들 사이.
+const BETWEEN: char = '\u{1f}';
+
+/// `fork`로 만드는 자식의 명령줄에 덧붙일 것: 이 프로세스의 실행 파일과 인자들. 자식은 `execve`를 하기 전까지 같은 이름으로
+/// 보여야 한다.
+pub(super) fn lineage() -> String {
+    /// Windows의 명령줄은 32,767글자까지다.
+    const MOST: usize = 16_000;
+    let (_, program, words) = shown(String::new(), None, std::env::args().collect());
+    let mut text = format!("{LINEAGE}{program}");
+    for word in words {
+        if text.len() + word.len() > MOST {
+            break;
+        }
+        text.push(BETWEEN);
+        text.push_str(&word);
+    }
+    text
 }
 
 /// 네트워크 장치들. 이름은 Linux식으로 짓는다: `lo`, `eth0`…, `wlan0`….

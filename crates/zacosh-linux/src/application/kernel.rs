@@ -162,6 +162,8 @@ pub struct Kernel {
     pub(crate) launched: bool,
     /// 멈췄다고 `wait4`로 이미 알린 자식들.
     pub(crate) stops: Vec<u32>,
+    /// 스레드들이 스스로 지은 이름 (`PR_SET_NAME`).
+    pub(crate) names: std::collections::HashMap<u32, [u8; 16]>,
     /// 끝났고, 거두기를 기다리는 자식들. `SIGCHLD`를 무시하는 동안 끝난 자식은 여기 들지 않고 사라진다.
     pub(crate) zombies: Vec<u32>,
     /// 스레드들이 함께 쓰는, 이 커널을 싼 것 ([`Kernel::shared`]가 채운다).
@@ -292,6 +294,7 @@ impl Kernel {
             launched: true,
             stops: Vec::new(),
             zombies: Vec::new(),
+            names: std::collections::HashMap::new(),
             this: Weak::new(),
             ready: None,
             polling: false,
@@ -700,6 +703,9 @@ impl Kernel {
                 };
                 if effective != u32::MAX && number != 122 {
                     self.user = effective;
+                    // 남에게도 그 사용자로 보여야 한다: `/proc`, 신호를 보낼 수 있는가.
+                    self.courier
+                        .change(self.process, &mut |me| me.user = effective);
                     self.forget_directories();
                 }
                 Ok(0)
@@ -906,6 +912,7 @@ impl Kernel {
             266 => self.symbolic_link(a[0], a[1], a[2]),
             267 => self.read_link(a[0], a[1], a[2], a[3]),
             269 => self.access(a[0], a[1], a[2], 0),
+            436 => self.close_range(a[0], a[1], a[2]),
             439 => self.access(a[0], a[1], a[2], a[3]),
             270 => {
                 let limit = self.select_limit(a[4], false)?;
@@ -1106,16 +1113,40 @@ impl Kernel {
             3 => Ok(1),
             4 if argument <= 1 => Ok(0),
             // PR_SET_NAME
-            15 => Ok(0),
-            // PR_GET_NAME: 프로그램의 짧은 이름 (15바이트까지).
-            16 => {
-                let name = self.executable.rsplit('/').next().unwrap_or("");
-                let mut bytes: Vec<u8> = name.bytes().take(15).collect();
-                if bytes.is_empty() {
-                    bytes = b"zacosh".to_vec();
+            15 => {
+                // 열다섯 바이트까지다. 0이 나올 때까지만 읽는다: 바로 뒤가 없는 자리일 수 있다.
+                let mut name = [0; 16];
+                for (at, byte) in (argument..).zip(name.iter_mut().take(15)) {
+                    *byte = self.read_bytes(at, 1)?[0];
+                    if *byte == 0 {
+                        break;
+                    }
                 }
-                bytes.push(0);
-                self.write_bytes(argument, &bytes)?;
+                self.names.insert(self.current_thread, name);
+                if self.current_thread == self.process {
+                    self.courier.rename(self.process, name);
+                    self.machine = None;
+                }
+                Ok(0)
+            }
+            // PR_GET_NAME: 스레드의 짧은 이름. 지은 적이 없으면 프로그램의 이름이다. 언제나 16바이트를 적는다.
+            16 => {
+                let name = self.names.get(&self.current_thread).copied();
+                let name = name.unwrap_or_else(|| {
+                    // `fork`로 태어났으면 부모가 지은 이름을 물려받았다.
+                    let names = self.courier.names();
+                    let inherited = names.iter().find(|(id, _)| *id == self.process);
+                    let name = inherited.map_or_else(
+                        || self.executable.rsplit('/').next().unwrap_or(""),
+                        |(_, name)| name,
+                    );
+                    let mut bytes = [0; 16];
+                    for (to, from) in bytes.iter_mut().zip(name.bytes().take(15)) {
+                        *to = from;
+                    }
+                    bytes
+                });
+                self.write_bytes(argument, &name)?;
                 Ok(0)
             }
             // PR_CAPBSET_READ: 그 권한이 있는 것인가. 마흔한 가지가 있다.

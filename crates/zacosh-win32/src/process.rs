@@ -244,6 +244,42 @@ pub fn parent_id() -> Option<u32> {
     (status >= 0).then_some(basic[5] as u32)
 }
 
+/// 이 프로세스를 만든 프로세스, 그것을 만든 프로세스, …. 이미 끝난 것에서 멈춘다.
+pub fn ancestors() -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut id = own_id();
+    // 번호가 어긋나 돌고 돌지 않게 한다.
+    while found.len() < 64 {
+        let Some(above) = maker_of(id) else {
+            break;
+        };
+        // 번호는 다시 쓰인다. 자식보다 늦게 만들어졌으면 다른 프로세스다.
+        let older = matches!((created(above), created(id)), (Some(above), Some(id)) if above <= id);
+        if above == 0 || !older {
+            break;
+        }
+        found.push(above);
+        id = above;
+    }
+    found
+}
+
+fn maker_of(process_id: u32) -> Option<u32> {
+    let process = open(process_id, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+    let mut basic = [0usize; 6];
+    // SAFETY: `process`는 살아 있는 핸들이고, `basic`은 PROCESS_BASIC_INFORMATION(포인터 여섯)만 한 지역 변수다.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process.as_raw_handle(),
+            0,
+            basic.as_mut_ptr().cast(),
+            size_of_val(&basic) as u32,
+            ptr::null_mut(),
+        )
+    };
+    (status >= 0).then_some(basic[5] as u32)
+}
+
 // SAFETY: ntdll이 내보내는 함수의 선언이다. 인자의 뜻은 Windows의 문서와 같다.
 #[link(name = "ntdll")]
 unsafe extern "system" {

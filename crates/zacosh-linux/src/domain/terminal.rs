@@ -138,6 +138,26 @@ impl Settings {
         byte != 0 && self.key(index) == byte
     }
 
+    /// 글자를 하나도 바꾸지 않고, 메아리도 신호도 없이 주고받는 설정 (`cfmakeraw`).
+    pub fn raw(&self) -> Self {
+        /// `BRKINT`, `PARMRK`, `ISTRIP`, `INLCR`, `IGNCR`, `ICRNL`, `IXON`.
+        const INPUT: u32 = 0x5ea;
+        /// `ISIG`, `ICANON`, `ECHO`, `ECHONL`, `IEXTEN`.
+        const LOCAL: u32 = 0x804b;
+        let mut raw = *self;
+        for (at, off) in [(0, INPUT), (4, OPOST), (12, LOCAL)] {
+            raw.0[at..at + 4].copy_from_slice(&(self.word(at) & !off).to_le_bytes());
+        }
+        raw.0[17 + MIN] = 1;
+        raw.0[17 + TIME] = 0;
+        raw
+    }
+
+    /// `byte`를 치면 앞쪽 작업이 멈추는가.
+    pub fn suspends(&self, byte: u8) -> bool {
+        self.local(ISIG) && self.is(byte, SUSP)
+    }
+
     /// 줄 단위로 읽는가.
     pub fn is_canonical(&self) -> bool {
         self.local(ICANON)

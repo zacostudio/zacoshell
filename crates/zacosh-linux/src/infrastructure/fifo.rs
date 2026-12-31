@@ -355,7 +355,7 @@ const LIMIT: Duration = Duration::from_millis(20);
 const PEEKERS: Duration = Duration::from_millis(300);
 
 /// 이 프로세스의 작업이 그 터미널의 앞쪽에 있는가. 뒤에서 도는 작업은 글자를 받지 않는다.
-fn is_front(terminal: &tty::Shared) -> bool {
+pub(super) fn is_front(terminal: &tty::Shared) -> bool {
     let own = roster::member(std::process::id()).map(|member| member.group);
     terminal
         .state()
@@ -495,7 +495,7 @@ pub(super) fn relay(passed: &Passed, input: bool, foreign: bool) -> Option<Owned
 }
 
 /// 넘기려고 쥔 핸들들을 한 벌 더 만든다. 받은 것은 부르는 쪽이 놓는다.
-fn duplicate(passed: &Passed) -> Option<Passed> {
+pub(super) fn duplicate(passed: &Passed) -> Option<Passed> {
     let copy = |handle: u64| -> Option<u64> {
         let own = process::adopt_handle(handle)?;
         let copy = own.try_clone().ok();

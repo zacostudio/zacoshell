@@ -18,7 +18,7 @@ use crate::domain::port::{
     filesystem,
 };
 use crate::domain::signals::Info;
-use crate::domain::terminal::{CAPACITY, Line, State, Store};
+use crate::domain::terminal::{CAPACITY, Line, Settings, State, Store};
 
 /// 상태 뒤에 입력 칸들, 그 뒤에 출력 바이트들이 있다.
 const CELLS: usize = 256;
@@ -135,6 +135,10 @@ impl Shared {
 
     pub(super) fn state(&self) -> Option<State> {
         self.work(|line| *line.state).ok()
+    }
+
+    pub(super) fn set(&self, settings: Settings) {
+        let _ = self.work(|line| line.set(settings));
     }
 
     /// 읽지 않은 것을 돌려놓는다.

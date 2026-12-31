@@ -467,7 +467,6 @@ impl Kernel {
             .collect();
         let variable_at: Vec<u64> = environment
             .iter()
-            .filter(|(name, _)| name != crate::domain::port::TERMINAL_VARIABLE)
             .map(|(name, value)| place(format!("{name}={value}").as_bytes(), true))
             .collect();
         let platform_at = place(b"x86_64", true);

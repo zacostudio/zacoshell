@@ -294,6 +294,10 @@ pub enum Allocate {
     Zero,
     /// 자리를 비운다. 0으로 읽힌다.
     Hole,
+    /// 빼내고 뒤를 당긴다.
+    Collapse,
+    /// 끼워 넣고 뒤를 민다.
+    Insert,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,6 +378,16 @@ pub enum Passed {
         /// 쌍의 두 끝만 아는 난수 (`socketpair`로 만든 것). 딸려 보내는 파일을 적는 대기열의 이름에 들어가,
         /// 다른 프로세스가 그 대기열을 미리 만들거나 열지 못한다.
         secret: String,
+        /// 이름으로 이은 유닉스 소켓이면 이은 쪽(1)인가 받은 쪽(2)인가. 아니면 0이다.
+        end: u32,
+        /// 연결을 받는 소켓이면, 잇는 쪽이 저를 알리는 곳의 이름. 아니면 빈 글.
+        gate: String,
+        /// 상대 (`SO_PEERCRED`).
+        other: Credentials,
+        /// 받을 때마다 보낸 이를 함께 알려 달라고 했다 (`SO_PASSCRED`).
+        credentials: bool,
+        /// 이어 둔 데이터그램 소켓의 문 앞. 없으면 빈 글.
+        link: String,
     },
 }
 
@@ -441,9 +455,10 @@ impl Passed {
 }
 
 /// 소켓의 주소.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Address {
     /// 주소가 없다 (이름 없는 유닉스 소켓, `AF_UNSPEC`).
+    #[default]
     None,
     V4 {
         ip: [u8; 4],
@@ -457,6 +472,8 @@ pub enum Address {
     },
     /// 유닉스 소켓의 경로 (Linux식 절대 경로).
     Path(String),
+    /// 파일이 아닌 유닉스 소켓의 이름. 앞의 0은 뺐다.
+    Abstract(Vec<u8>),
     /// netlink 소켓의 번호와 듣는 묶음. 커널은 0번이다.
     Netlink {
         port: u32,
@@ -469,9 +486,25 @@ pub const READABLE: u16 = 0x1;
 pub const WRITABLE: u16 = 0x4;
 pub const FAILED: u16 = 0x8;
 
+/// 소켓에서 받은 것.
+#[derive(Debug, Default)]
+pub struct Received {
+    pub count: usize,
+    pub from: Address,
+    /// 딸려 온 글 ([`Socket::attach`]).
+    pub letter: Option<Vec<u8>>,
+    /// 보낸 이를 덩어리마다 아는 소켓이면 그 사람.
+    pub sender: Option<Credentials>,
+    /// 버퍼가 작아 잘렸으면 덩어리의 온전한 길이, 아니면 `count` 이하다.
+    pub whole: usize,
+}
+
 /// 소켓 하나. 어느 것도 기다리지 않는다: 당장 할 수 없으면 `EAGAIN`이다(연결은 `EINPROGRESS`).
 /// 선택 사항의 번호는 Linux의 것이다.
 pub trait Socket: Send + Sync {
+    /// 이 소켓을 쓰는 프로세스를 알린다. 잇거나(`connect`) 연결을 받기 시작하기(`listen`) 전에 부르고, 그때의 것이 상대에게
+    /// 보인다 (`SO_PEERCRED`). `name`은 프로그램이 묶으면서 준 경로 그대로다.
+    fn present(&self, _me: Credentials, _name: Option<&str>) {}
     fn bind(&self, address: &Address) -> Result<(), Errno>;
     /// 연결을 시작한다. 아직 끝나지 않았으면 `EINPROGRESS`(다시 부르면 `EALREADY`)이고, 쓸 수 있게 되면
     /// 다시 불러 결과를 받는다.
@@ -488,18 +521,26 @@ pub trait Socket: Send + Sync {
     fn attach(&self, _letter: &[u8], _length: usize) -> Result<(), Errno> {
         Err(Errno::EINVAL)
     }
+    /// 보내는 덩어리마다 보낸 이를 적는가. 그러면 보내기 전마다 [`Socket::present`]를 부른다.
+    fn signs(&self) -> bool {
+        false
+    }
+    /// 상대도 Linux 프로그램이어서 글을 딸려 보낼 수 있는가.
+    fn is_bound_to_ours(&self) -> bool {
+        false
+    }
     /// 방금 [`Socket::attach`]로 적어 둔 것을 무른다 (보내지 못했다). 이미 받아 갔으면 `false`다.
     fn detach(&self) -> bool {
         false
     }
     /// 받는다. 받은 것에 딸린 글이 있으면 함께 준다. 글이 딸린 것은 앞뒤의 다른 것과 섞어 받지 않는다.
-    fn receive_with_letter(
-        &self,
-        buffer: &mut [u8],
-        peek: bool,
-    ) -> Result<(usize, Address, Option<Vec<u8>>), Errno> {
-        self.receive(buffer, peek)
-            .map(|(count, from)| (count, from, None))
+    fn receive_with_letter(&self, buffer: &mut [u8], peek: bool) -> Result<Received, Errno> {
+        let (count, from) = self.receive(buffer, peek)?;
+        Ok(Received {
+            count,
+            from,
+            ..Received::default()
+        })
     }
     /// 한쪽 방향을 닫는다: 0은 받기, 1은 보내기, 2는 둘 다.
     fn shutdown(&self, how: u32) -> Result<(), Errno>;
@@ -520,6 +561,9 @@ pub trait Socket: Send + Sync {
     /// 자식 프로세스에게 넘길 때의 모습.
     fn pass(&self) -> Result<Passed, Errno>;
 }
+
+/// 프로세스 번호, 사용자, 그룹 (`struct ucred`).
+pub type Credentials = [u32; 3];
 
 /// 서로 이어진 소켓 한 쌍.
 pub type SocketPair = (std::sync::Arc<dyn Socket>, std::sync::Arc<dyn Socket>);
@@ -583,10 +627,6 @@ pub trait Children: Send + Sync {
     /// 다른 프로세스가 건넨 자식을 받는다. 핸들이 0이면 번호로 찾는다. 받지 못했으면 `false`다.
     fn adopt(&self, id: u32, handle: u64) -> bool;
 }
-
-/// 가상 터미널 안에서 도는 Windows 프로그램에게 그 터미널과 세션을 알리는 환경 변수. 그 프로그램이 Linux 프로그램을 띄우면
-/// 그 세션에 든다. Linux 프로그램에게는 보이지 않는다.
-pub const TERMINAL_VARIABLE: &str = "ZACOSH_TERMINAL";
 
 /// 우편함의 신호 자리에 얹는 비트: 열어 둔 파일들을 알려 달라는 물음이다. 아래 비트들은 물음의 번호다.
 pub const ASKED: u32 = 0x2000_0000;
@@ -717,6 +757,14 @@ pub trait Courier: Send + Sync {
         false
     }
 
+    /// 짧은 이름을 짓는다 (`PR_SET_NAME`). 뒤는 0으로 채운다.
+    fn rename(&self, _process: u32, _name: [u8; 16]) {}
+
+    /// 스스로 이름을 지은 프로세스들.
+    fn names(&self) -> Vec<(u32, String)> {
+        Vec::new()
+    }
+
     /// `execve`로 바뀌는 중인 프로세스에게 온 신호를 명부에 남긴다. 새 프로그램이 [`Courier::take_pending`]으로 꺼낸다.
     fn leave(&self, _process: u32, _signal: u32, _info: &Info) {}
 
@@ -842,6 +890,10 @@ pub trait File {
     fn renew(&mut self, _bytes: Vec<u8>) {}
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<usize, Errno>;
     fn status(&mut self) -> Result<Status, Errno>;
+    /// 파일의 종류만. 연 뒤로 바뀌지 않으므로 [`File::status`]보다 빨리 답할 수 있다.
+    fn kind(&mut self) -> Result<Kind, Errno> {
+        Ok(self.status()?.kind)
+    }
     fn is_terminal(&self) -> bool;
     /// 지금 읽거나 쓰면 멈추지 않는가 (`poll`). 보통 파일은 언제나 그렇다.
     fn ready(&mut self) -> Ready {

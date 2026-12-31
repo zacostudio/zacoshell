@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use zacosh_kernel::domain::account::{self, Identity};
+use zacosh_kernel::domain::links::normalize;
 use zacosh_kernel::domain::permission;
 
 use super::devices::Device;
@@ -13,7 +14,6 @@ use super::process::Watch;
 use super::procfs::{self, Node};
 use super::signals::{Info, SIGPIPE, Woke};
 use crate::domain::errno::Errno;
-use crate::domain::path::normalize;
 use crate::domain::port::{Entry, File, Kind, Open, Passed, Status, Whence};
 
 /// `AT_FDCWD`.

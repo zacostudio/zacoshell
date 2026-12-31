@@ -7,15 +7,15 @@ use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, IntoRawHandle, OwnedHandle};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use zacosh_kernel::domain::links::{self, hashed, since_1970};
 use zacosh_kernel::domain::{exit_status, vpath};
 use zacosh_win32::io::FileFacts;
 use zacosh_win32::process::{self, Child, SpawnRequest};
 
-use super::{fifo, guarded, links};
+use super::{fifo, guarded};
 
 use crate::domain::errno::Errno;
 use crate::domain::port::{
@@ -300,16 +300,7 @@ pub(super) fn errno(error: io::Error) -> Errno {
 
 /// 1970년부터의 초와 나노초. 그 전이면 초가 음수다 (나노초는 언제나 앞으로 센다).
 pub(super) fn time(time: io::Result<SystemTime>) -> (i64, u32) {
-    time.map_or((0, 0), |time| match time.duration_since(UNIX_EPOCH) {
-        Ok(since) => (since.as_secs() as i64, since.subsec_nanos()),
-        Err(before) => {
-            let before = before.duration();
-            match before.subsec_nanos() {
-                0 => (-(before.as_secs() as i64), 0),
-                nanos => (-(before.as_secs() as i64) - 1, 1_000_000_000 - nanos),
-            }
-        }
-    })
+    time.map_or((0, 0), since_1970)
 }
 
 /// [`time`]의 반대. NTFS가 적을 수 있는 때(1601년부터 30828년까지)를 벗어나면, Linux의 파일 시스템이 하듯 그 끝으로
@@ -329,20 +320,6 @@ fn moment((seconds, nanos): (i64, u32)) -> SystemTime {
     } else {
         UNIX_EPOCH + apart
     }
-}
-
-/// 글에서 만든 번호(대소문자를 가리지 않는다). 파일 시스템이 번호를 주지 않는 것의 inode로 쓴다.
-pub(super) fn hashed(path: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in path.bytes() {
-        let byte = if byte == b'\\' {
-            b'/'
-        } else {
-            byte.to_ascii_lowercase()
-        };
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-    }
-    hash | 1
 }
 
 /// 볼륨의 장치 번호. 주 번호는 12비트, 부 번호는 8비트에 담는다: `stat`과 `statx`가 같은 값을 보여 주는 크기다.
@@ -1374,155 +1351,6 @@ impl File for Made {
     }
 }
 
-/// ERROR_PRIVILEGE_NOT_HELD: 개발자 모드도 관리자 권한도 없다.
-const NOT_PERMITTED: i32 = 1314;
-
-/// 링크 `link`를 대신할 것을 놓는다: 디렉터리를 가리키면 정션, 파일이면 하드 링크(안 되면 복사본).
-///
-/// 링크를 대신할 것은 모두 여기서 놓인다. 지킬 폴더로 가는 것은 어떤 길로 왔든 놓지 않는다.
-fn stand_in(pointed: &std::path::Path, link: &str) -> io::Result<()> {
-    if guarded::refuses(&pointed.to_string_lossy()) {
-        return Err(io::Error::from_raw_os_error(NOT_PERMITTED));
-    }
-    if !pointed.is_dir() {
-        return fs::hard_link(pointed, link).or_else(|_| fs::copy(pointed, link).map(drop));
-    }
-    // 정션에는 절대 경로를 적는다.
-    let absolute = fs::canonicalize(pointed)?;
-    let absolute = absolute.to_string_lossy();
-    let absolute = absolute.strip_prefix(r"\\?\").unwrap_or(&absolute);
-    fs::create_dir(link)?;
-    // 0x0200_0000: 디렉터리를 연다. 0x0020_0000: 링크 자체를 연다.
-    let made = fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(0x0200_0000 | 0x0020_0000)
-        .open(link)
-        .and_then(|directory| {
-            zacosh_win32::io::make_junction(directory.as_handle(), absolute)
-                .map_err(io::Error::from)
-        });
-    if made.is_err() {
-        let _ = fs::remove_dir(link);
-    }
-    made
-}
-
-/// 링크 `link`가 가리키는 곳의 Windows 경로. 상대 경로도 가상 경로로 푼다: Windows에게 풀게 하면 `..`으로 쉘의
-/// 루트 밖까지 나간다.
-fn pointed(link: &str, target: &str) -> PathBuf {
-    PathBuf::from(windows(&links::pointed(link, target)))
-}
-
-/// 장부에만 있던 링크들 가운데 가리키는 것이 생긴 것에 대신할 것을 놓는다. 링크가 링크를 가리킬 수 있어서
-/// 놓은 것마다 다시 본다. 이 프로세스가 처음 부를 때는 모두 살핀다: 쉘의 도구가 만든 것을 가리키는 링크가 있다.
-fn settle_links(which: links::Which<'_>) {
-    static LOOKED: AtomicBool = AtomicBool::new(false);
-    let place = |link: &str, target: &str| {
-        let pointed = pointed(link, target);
-        fs::metadata(&pointed).is_ok() && stand_in(&pointed, &windows(link)).is_ok()
-    };
-    let mut placed = links::settle(which, place);
-    if !LOOKED.swap(true, Ordering::Relaxed) {
-        placed.extend(links::settle(links::Which::All, place));
-    }
-    while let Some(link) = placed.pop() {
-        placed.extend(links::settle(links::Which::Into(&link), place));
-    }
-}
-
-/// 옮겨 간 링크들 가운데 상대 경로를 적은 정션은 옛 자리에서 푼 곳을 가리키고 있다. 새 자리에서 다시 놓는다.
-pub(super) fn replace_junctions(arrived: &[String]) {
-    for link in arrived {
-        let native = windows(link);
-        if fs::symlink_metadata(&native).is_ok_and(|found| found.file_type().is_symlink_dir())
-            && let Some((target, links::State::Placed)) = links::found(link)
-            && !target.starts_with('/')
-            && let Some(kept) = links::kept(link)
-            && fs::remove_dir(&native).is_ok()
-        {
-            let pointed = pointed(link, &target);
-            if fs::metadata(&pointed).is_ok() {
-                let _ = stand_in(&pointed, &native);
-            }
-            links::record(link, &target, Some(&kept), None);
-        }
-    }
-}
-
-/// 링크를 만든다. `like`는 이미 있는 링크에 이름을 더 붙일 때 그 링크다. 아니면 주인이 `owner`인 새 링크다.
-fn make_link(
-    target: &str,
-    link: &str,
-    like: Option<&links::Kept>,
-    owner: (u32, u32),
-) -> Result<(), Errno> {
-    let native = windows(link);
-    if fs::symlink_metadata(&native).is_ok() {
-        return Err(Errno::EEXIST);
-    }
-    let pointed = pointed(link, target);
-    let written = if target.starts_with('/') {
-        windows(target).replace('/', "\\")
-    } else {
-        target.replace('/', "\\")
-    };
-    // 권한이 없음을 한 번 알았으면 다시 해 보지 않는다. 해 볼 때마다 Windows는 파일을 만들었다 지우고, 그
-    // 이름은 바이러스 검사가 놓을 때까지 쓸 수 없다.
-    static REFUSED: AtomicBool = AtomicBool::new(false);
-    let found = fs::metadata(&pointed);
-    let exists = found.is_ok();
-    let directory = found.is_ok_and(|metadata| metadata.is_dir());
-    if guarded::names_refused(target, &native) {
-        return Err(Errno::EPERM);
-    }
-    // 적힌 글을 Windows가 지킬 폴더로 읽을 수 있으면 진짜 링크로 적지 않고 장부에만 적는다.
-    let refused = REFUSED.load(Ordering::Relaxed) || !guarded::is_safe_text(&written, &native);
-    let made = if refused {
-        Err(io::Error::from_raw_os_error(NOT_PERMITTED))
-    } else if directory {
-        std::os::windows::fs::symlink_dir(&written, &native)
-    } else {
-        std::os::windows::fs::symlink_file(&written, &native)
-    };
-    match made {
-        // 링크를 만들 권한이 없다. 가리키는 파일이 있으면 같은 파일을 가리키는 하드 링크나
-        // 복사본을 대신 둔다 (`rpm`이 패키지의 링크를 놓을 때와 같은 방식이다).
-        Err(error) if error.raw_os_error() == Some(NOT_PERMITTED) => {
-            // 장부에 적어 둔다: `readlink`와 `lstat`가 링크라고 답하고, 가리키는 것이 아직 없으면
-            // 생겼을 때 대신할 것을 놓는다. 장부를 쓸 수 없으면(쉘의 루트가 없다) 전처럼 한다.
-            if !refused {
-                REFUSED.store(true, Ordering::Relaxed);
-            }
-            if exists {
-                let mut round = 0;
-                while let Err(error) = stand_in(&pointed, &native) {
-                    round += 1;
-                    if refused || round > 40 || error.kind() != io::ErrorKind::PermissionDenied {
-                        return Err(errno(error));
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-            if !links::record(link, target, like, Some(owner)) && !exists {
-                return Err(Errno::EPERM);
-            }
-            settle_links(links::Which::Into(link));
-            Ok(())
-        }
-        Ok(()) => {
-            // 진짜 링크에는 주인을 링크 파일에 적는다.
-            let _ = zacosh_kernel::domain::permission::world().set_owner(
-                link,
-                Some(owner.0),
-                Some(owner.1),
-                false,
-            );
-            Ok(())
-        }
-        Err(error) => Err(errno(error)),
-    }
-}
-
 struct SharedSignal(zacosh_win32::guest::NamedSignal);
 
 impl crate::domain::port::Signal for SharedSignal {
@@ -1608,7 +1436,7 @@ impl Host for WindowsHost {
                 _ => errno(error),
             })?;
         if options.create && !links::is_empty() {
-            settle_links(links::Which::To(path));
+            links::settle_links(links::Which::To(path));
         }
         Ok(Box::new(Regular {
             file,
@@ -1786,7 +1614,7 @@ impl Host for WindowsHost {
     fn make_directory(&mut self, path: &str, _permissions: u32) -> Result<(), Errno> {
         fs::create_dir(windows(path)).map_err(errno)?;
         if !links::is_empty() {
-            settle_links(links::Which::To(path));
+            links::settle_links(links::Which::To(path));
         }
         Ok(())
     }
@@ -1893,12 +1721,17 @@ impl Host for WindowsHost {
                 fs::remove_dir(&target)?;
             }
             let moved = fs::rename(&source, &target);
+            // 옮기지 못했으면 치운 링크를 되돌린다.
             if moved.is_err()
-                && let Some((Ok(pointed), ..)) = &covered
-                && stand_in(pointed, &target).is_ok()
-                && let Some((_, Some(text), kept)) = &covered
+                && let Some((pointed, text, kept)) = &covered
             {
-                links::record(to, text, kept.as_ref(), None);
+                let text = text.clone().or_else(|| {
+                    let pointed = pointed.as_ref().ok()?;
+                    Some(vpath::mounts().to_virtual(&pointed.to_string_lossy()))
+                });
+                if let Some(text) = text {
+                    let _ = links::make_link(&text, to, kept.as_ref(), (0, 0));
+                }
             }
             moved
         };
@@ -1916,19 +1749,12 @@ impl Host for WindowsHost {
         } else {
             carry().map_err(errno)?;
         }
-        let arrived = links::moved(from, to);
-        replace_junctions(&arrived);
-        settle_links(links::Which::Into(to));
-        for link in &arrived {
-            if let Some((target, links::State::Missing)) = links::found(link) {
-                settle_links(links::Which::To(&links::pointed(link, &target)));
-            }
-        }
+        links::renamed(from, to);
         Ok(())
     }
 
     fn symbolic_link(&mut self, target: &str, link: &str, owner: (u32, u32)) -> Result<(), Errno> {
-        make_link(target, link, None, owner)
+        links::make_link(target, link, None, owner).map_err(errno)
     }
 
     fn kind(&mut self, path: &str) -> Result<Kind, Errno> {
@@ -1981,7 +1807,7 @@ impl Host for WindowsHost {
     fn make_node(&mut self, path: &str, kind: Kind) -> Result<(), Errno> {
         fifo::make(&windows(path), kind)?;
         if !links::is_empty() {
-            settle_links(links::Which::To(path));
+            links::settle_links(links::Which::To(path));
         }
         Ok(())
     }
@@ -2003,9 +1829,9 @@ impl Host for WindowsHost {
             return false;
         }
         if !links::is_empty() {
-            replace_junctions(&links::swapped(one, two));
-            settle_links(links::Which::Into(one));
-            settle_links(links::Which::Into(two));
+            links::replace_junctions(&links::swapped(one, two));
+            links::settle_links(links::Which::Into(one));
+            links::settle_links(links::Which::Into(two));
         }
         true
     }
@@ -2020,13 +1846,13 @@ impl Host for WindowsHost {
             return fs::hard_link(windows(from), windows(to)).map_err(errno);
         }
         let target = self.read_link(from)?;
-        make_link(&target, to, like.as_ref(), (0, 0))
+        links::make_link(&target, to, like.as_ref(), (0, 0)).map_err(errno)
     }
 
     fn hard_link(&mut self, from: &str, to: &str) -> Result<(), Errno> {
         fs::hard_link(windows(from), windows(to)).map_err(errno)?;
         if !links::is_empty() {
-            settle_links(links::Which::To(to));
+            links::settle_links(links::Which::To(to));
         }
         Ok(())
     }

@@ -4,9 +4,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
+use zacosh_kernel::domain::protected::Protected;
 use zacosh_kernel::domain::vpath;
-
-use crate::domain::guard::Protected;
 
 fn protected() -> &'static Protected {
     static LIST: OnceLock<Protected> = OnceLock::new();
@@ -26,9 +25,18 @@ fn protected() -> &'static Protected {
                 })
                 .collect()
         };
+        // 쉘을 설치한 폴더. 도구 폴더(`bin`)의 프로그램으로 떴으면 그 위다: 어느 프로그램이 묻든 답이 같아야 한다. 도구
+        // 폴더 자신은 보통 폴더다: `/bin`은 `usr/bin`으로 가는 링크다.
         let installed = std::env::current_exe()
             .ok()
-            .and_then(|program| Some(program.parent()?.to_string_lossy().into_owned()))
+            .and_then(|program| {
+                let folder = program.parent()?;
+                let tools = folder
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("bin"));
+                let folder = if tools { folder.parent()? } else { folder };
+                Some(folder.to_string_lossy().into_owned())
+            })
             .unwrap_or_default();
         Protected {
             whole: both(
@@ -96,6 +104,10 @@ fn resolved(path: &Path) -> Option<PathBuf> {
 
 /// Windows의 절대 경로 `native`가 지킬 폴더에 닿는가. 알 수 없으면 닿는 것으로 친다.
 pub(super) fn refuses(native: &str) -> bool {
+    // `/dev/null`. 폴더가 아니고, 어느 경로로도 풀리지 않는다.
+    if native.eq_ignore_ascii_case("NUL") {
+        return false;
+    }
     resolved(Path::new(native)).is_none_or(|real| protected().refuses(&real.to_string_lossy()))
 }
 

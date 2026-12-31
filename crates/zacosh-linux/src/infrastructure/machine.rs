@@ -313,13 +313,14 @@ fn own() -> Own {
     }
 }
 
-/// 쉘과 그 도구도 `/proc`과 `/sys`를 보게, 상태를 알아 오는 길을 알려 둔다. 프로그램이 뜰 때 한 번 부른다.
+/// 쉘과 그 도구도 `/proc`과 `/sys`를 보고 링크의 장부를 쓰게, 상태를 알아 오는 길을 알려 둔다. 프로그램이 뜰 때 한 번 부른다.
 pub fn install() {
     procfs::install(procfs::Source {
         machine,
         mounts,
         own,
     });
+    zacosh_kernel::domain::links::install(Box::new(super::disk::WindowsDisk));
 }
 
 /// 붙어 있는 파일 시스템들: 루트와 드라이브들.

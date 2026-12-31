@@ -783,7 +783,7 @@ impl Kernel {
         }) {
             return Err(Errno::EACCES);
         }
-        let named = crate::domain::path::normalize(&format!(
+        let named = zacosh_kernel::domain::links::normalize(&format!(
             "{}/{path}",
             if path.starts_with('/') {
                 ""

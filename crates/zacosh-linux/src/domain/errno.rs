@@ -75,6 +75,10 @@ impl Errno {
 
     /// Windows에서 난 입출력 오류를 가장 가까운 번호로 옮긴다.
     pub fn from_io(error: &io::Error) -> Self {
+        // ERROR_PRIVILEGE_NOT_HELD: 주인이나 `root`만 하는 일이다.
+        if error.raw_os_error() == Some(1314) {
+            return Self::EPERM;
+        }
         match error.kind() {
             io::ErrorKind::NotFound => Self::ENOENT,
             io::ErrorKind::PermissionDenied => Self::EACCES,

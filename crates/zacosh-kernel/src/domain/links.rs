@@ -17,20 +17,139 @@
 //! 쉘의 `mv`가 디렉터리를 옮기면 그 안의 링크들의 줄이 옛 경로에 남는다. 줄마다 링크가 든 디렉터리의 번호를 적어 두므로, 새
 //! 자리에서 처음 볼 때 그것으로 찾아 고쳐 적는다 ([`healed`]).
 //!
+//! Linux 프로그램, 쉘의 도구, 쉘이 모두 이 모듈로 장부를 읽고 고친다. 디스크에는 [`Disk`]로만 닿는다. 여러 프로세스가 함께 쓰므로
+//! 고칠 때 장부를 잠그는데, 잠근 채로는 장부 말고 아무것도 열어 보지 않는다: 먼저 알아보고, 잠근 뒤에 줄이 그대로인지만 견준다.
+//!
 //! 예전 버전(0.1.27까지)의 장부는 `/var/lib/zacosh/links`이고 한 줄이 `링크<TAB>가리키는 곳`뿐이다. 처음 볼 때 새 장부로
 //! 옮기고 `links.old`로 이름을 바꿔 둔다 ([`convert`]). 이름이 달라서, 예전 버전으로 되돌려도 새 줄을 잘못 읽지 않는다.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::{self, Write};
-use std::os::windows::fs::OpenOptionsExt;
-use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use zacosh_kernel::domain::vpath;
+use crate::domain::permission::{self, Refusal};
+use crate::domain::vpath;
 
-use super::windows_host::{hashed, replace_junctions, time};
-use crate::domain::path::normalize;
+/// 장부와 링크가 놓이는 진짜 디스크. 경로는 모두 Windows의 것이다.
+pub trait Disk: Send + Sync {
+    /// 파일의 내용. 없으면 `None`이다.
+    fn load(&self, path: &str) -> Option<Vec<u8>>;
+    /// 파일의 크기와 고친 시각.
+    fn stamp(&self, path: &str) -> Option<(u64, SystemTime)>;
+    /// 파일 끝에 덧붙인다. 파일이나 그것이 든 폴더가 없으면 만든다.
+    fn append(&self, path: &str, text: &str) -> io::Result<()>;
+    /// 파일을 통째로 바꾼다. 다른 프로세스는 옛것이나 새것만 본다.
+    fn replace(&self, path: &str, text: &str) -> io::Result<()>;
+    /// 옮겨 적은 예전 장부의 이름을 바꾼다. 그 전에 새 장부(`kept`)가 디스크에 닿게 한다.
+    fn retire(&self, old: &str, new: &str, kept: &str) -> io::Result<()>;
+    /// 그 이름을 이 프로세스만 잡는다. 버리면 풀린다. 오래 기다려도 잡지 못하면 `None`이다.
+    fn lock(&self, path: &str) -> Option<Box<dyn std::any::Any>>;
+    /// 그 자리에 놓인 것. 링크면 링크 자신이다.
+    fn look(&self, path: &str) -> Option<Found>;
+    /// 링크를 끝까지 따라가 닿는 것이 있으면, 디렉터리인가.
+    fn reaches(&self, path: &str) -> Option<bool>;
+    /// 링크를 끝까지 푼 경로.
+    fn real(&self, path: &str) -> Option<String>;
+    /// `link`에 `pointed`를 대신할 것(정션, 하드 링크, 복사본)을 놓는다. 이미 무엇이 있으면 건드리지 않고
+    /// [`io::ErrorKind::AlreadyExists`], 지킬 폴더로 가는 것이면 [`Refusal::NotPermitted`]다.
+    fn stand_in(&self, pointed: &str, link: &str) -> io::Result<()>;
+    /// 진짜 심볼릭 링크를 만들었는가. `written`은 Windows가 읽을 글이고, 만들 권한이 없거나 그 글이
+    /// 지킬 폴더에 닿으면 그 자리를 건드리지 않고 `false`다.
+    fn symbolic(&self, written: &str, link: &str, directory: bool) -> io::Result<bool>;
+    /// `link`에 적을 글을 Windows가 읽으면 지킬 폴더인가 (`C:\\Windows`).
+    fn names_refused(&self, target: &str, link: &str) -> bool;
+    /// 대신 놓은 것이나 링크를 지운다. 가리키는 것은 그대로다. 진짜 디렉터리는 지우지 않는다.
+    fn remove(&self, path: &str) -> io::Result<()>;
+    fn random(&self) -> Option<u64>;
+}
+
+/// 디스크의 한 자리에 놓인 것.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub shape: Shape,
+    /// (볼륨, 번호). 열 수 없었으면 없다.
+    pub identity: Option<(u64, u64)>,
+    pub size: u64,
+    pub created: SystemTime,
+    pub modified: SystemTime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    File,
+    Directory,
+    /// 심볼릭 링크.
+    Link,
+    /// 정션이나 디렉터리로 가는 심볼릭 링크. 디렉터리를 지우듯 지운다.
+    DirectoryLink,
+}
+
+impl Shape {
+    fn is_link(self) -> bool {
+        matches!(self, Self::Link | Self::DirectoryLink)
+    }
+}
+
+static DISK: OnceLock<Box<dyn Disk>> = OnceLock::new();
+
+/// 진짜 디스크를 잇는다. 잇지 않으면 장부는 늘 비어 있다.
+pub fn install(disk: Box<dyn Disk>) {
+    let _ = DISK.set(disk);
+}
+
+/// 장부가 있을 때만 부른다: [`file`]이 디스크를 먼저 본다.
+fn disk() -> Option<&'static dyn Disk> {
+    DISK.get().map(Box::as_ref)
+}
+
+fn look(link: &str) -> Option<Found> {
+    disk()?.look(&windows(link))
+}
+
+/// `.`과 `..`, 겹친 `/`를 정리한 절대 경로. `..`은 최상위에서 멈춘다.
+pub fn normalize(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// 1970년부터의 초와 나노초. 그 전이면 초가 음수다 (나노초는 언제나 앞으로 센다).
+pub fn since_1970(time: SystemTime) -> (i64, u32) {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(since) => (since.as_secs() as i64, since.subsec_nanos()),
+        Err(before) => {
+            let before = before.duration();
+            match before.subsec_nanos() {
+                0 => (-(before.as_secs() as i64), 0),
+                nanos => (-(before.as_secs() as i64) - 1, 1_000_000_000 - nanos),
+            }
+        }
+    }
+}
+
+/// 글에서 만든 번호(대소문자를 가리지 않는다). 파일 시스템이 번호를 주지 않는 것의 inode로 쓴다.
+pub fn hashed(path: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.bytes() {
+        let byte = if byte == b'\\' {
+            b'/'
+        } else {
+            byte.to_ascii_lowercase()
+        };
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash | 1
+}
 
 /// 다른 프로세스가 장부를 고쳤는지 다시 보는 사이.
 const RECHECK: Duration = Duration::from_millis(200);
@@ -52,19 +171,22 @@ struct Row {
 
 /// 링크 자신의 시각들 (초와 나노초).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Times {
-    pub(super) modified: (i64, u32),
-    pub(super) accessed: (i64, u32),
-    pub(super) changed: (i64, u32),
+pub struct Times {
+    pub modified: (i64, u32),
+    pub accessed: (i64, u32),
+    pub changed: (i64, u32),
+    /// 만든 때.
+    pub born: (i64, u32),
 }
 
 impl Times {
     fn now() -> Self {
-        let now = time(Ok(SystemTime::now()));
+        let now = since_1970(SystemTime::now());
         Self {
             modified: now,
             accessed: now,
             changed: now,
+            born: now,
         }
     }
 }
@@ -87,7 +209,7 @@ enum Mark {
 
 /// 장부에 적힌 링크가 지금 어떤가.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum State {
+pub enum State {
     /// 대신할 것이 놓여 있다.
     Placed,
     /// 장부에만 있다.
@@ -121,8 +243,12 @@ static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
 
 /// 장부 파일의 Windows 경로. 쉘의 루트가 없으면 장부도 없다.
 fn file() -> Option<String> {
-    let mounts = vpath::mounts();
-    (!mounts.root.is_empty()).then(|| format!("{}/var/lib/zacosh/links.v2", mounts.root))
+    disk()?;
+    #[cfg(test)]
+    let root = "C:/root";
+    #[cfg(not(test))]
+    let root = &vpath::mounts().root;
+    (!root.is_empty()).then(|| format!("{root}/var/lib/zacosh/links.v2"))
 }
 
 /// 예전 버전의 장부.
@@ -131,8 +257,7 @@ fn old_file(path: &str) -> &str {
 }
 
 fn stamp(path: &str) -> Option<(u64, SystemTime)> {
-    let metadata = fs::metadata(path).ok()?;
-    Some((metadata.len(), metadata.modified().ok()?))
+    disk()?.stamp(path)
 }
 
 fn parse(line: &str) -> Option<(String, Row)> {
@@ -173,6 +298,8 @@ fn parse(line: &str) -> Option<(String, Row)> {
             modified: times.next()??,
             accessed: times.next()??,
             changed: times.next()??,
+            // 만든 때를 적지 않던 줄도 있다.
+            born: times.next().flatten().unwrap_or((0, 0)),
         })
     });
     let row = Row {
@@ -203,7 +330,7 @@ fn line(link: &str, row: &Row) -> String {
         .owner
         .map_or_else(String::new, |(user, group)| format!("{user}:{group}"));
     let times = row.times.map_or_else(String::new, |times| {
-        [times.modified, times.accessed, times.changed]
+        [times.modified, times.accessed, times.changed, times.born]
             .map(|(seconds, nanos)| format!("{seconds}.{nanos}"))
             .join(":")
     });
@@ -275,12 +402,7 @@ impl Ledger {
         }
         self.index();
         let appended = self.lines <= self.entries.len() * 2 + 256
-            && fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(path)
-                .and_then(|mut file| file.write_all(text.as_bytes()))
-                .is_ok();
+            && disk().is_some_and(|disk| disk.append(path, &text).is_ok());
         if !appended {
             self.rewrite(path);
         }
@@ -296,14 +418,8 @@ impl Ledger {
             .collect();
         lines.sort();
         self.lines = lines.len();
-        // 쓰다 만 장부를 다른 프로세스가 읽지 않게, 옆에 다 쓰고 바꿔 놓는다.
-        let fresh = format!("{path}.new");
-        if fs::write(&fresh, lines.concat())
-            .and_then(|()| fs::rename(&fresh, path))
-            .is_err()
-        {
-            let _ = fs::write(path, lines.concat());
-            let _ = fs::remove_file(&fresh);
+        if let Some(disk) = disk() {
+            let _ = disk.replace(path, &lines.concat());
         }
     }
 }
@@ -312,7 +428,7 @@ impl Ledger {
 fn rows_of(path: &str) -> (HashMap<String, Row>, usize) {
     let mut entries = HashMap::new();
     let mut lines = 0;
-    let bytes = fs::read(path).unwrap_or_default();
+    let bytes = disk().and_then(|disk| disk.load(path)).unwrap_or_default();
     // 다른 프로세스가 쓰고 있는 마지막 줄은 아직 읽지 않는다.
     for (link, row) in String::from_utf8_lossy(&bytes)
         .split_inclusive('\n')
@@ -332,15 +448,35 @@ fn rows_of(path: &str) -> (HashMap<String, Row>, usize) {
 /// 없고 다음에 다시 하면 된다. 예전 버전으로 되돌려 쓰다가 다시 올리면 그사이에 적힌 것도 같은 길로 들어온다.
 fn convert(path: &str) {
     let old = old_file(path);
-    if fs::symlink_metadata(old).is_err() {
-        return;
-    }
-    let Some(_lock) = exclusive(path) else {
+    let Some(disk) = disk() else {
         return;
     };
+    // 잠그지 않고 옮길 줄을 정하고, 잠근 뒤에 두 장부가 그대로인지 본다. 그사이 바뀌었으면 다시 한다. 마지막에는
+    // 잠근 채로 한다.
+    for round in 0..4 {
+        let early = if round == 3 { disk.lock(path) } else { None };
+        let seen = (stamp(old), stamp(path));
+        if seen.0.is_none() {
+            return;
+        }
+        let text = carried_over(path);
+        let Some(_lock) = early.or_else(|| disk.lock(path)) else {
+            return;
+        };
+        if seen != (stamp(old), stamp(path)) {
+            continue;
+        }
+        if text.is_empty() || disk.append(path, &text).is_ok() {
+            let _ = disk.retire(old, &format!("{old}.old"), path);
+        }
+        return;
+    }
+}
+
+/// 예전 장부에서 새 장부로 옮길 줄들.
+fn carried_over(path: &str) -> String {
     let (before, _) = rows_of(path);
-    let mut text = String::new();
-    let mut rows: Vec<(String, Row)> = rows_of(old)
+    let mut rows: Vec<(String, Row)> = rows_of(old_file(path))
         .0
         .into_iter()
         // 새 장부의 줄이 지금도 맞으면 그쪽이 더 많이 안다.
@@ -349,27 +485,12 @@ fn convert(path: &str) {
                 .get(link)
                 .is_none_or(|row| state(link, row).is_none())
         })
+        .filter(|(link, row)| row.mark.is_some() || !is_rewritten(link, &row.target))
         .collect();
     rows.sort_by(|(one, _), (two, _)| one.cmp(two));
-    for (link, row) in rows {
-        if row.mark.is_none() && is_rewritten(&link, &row.target) {
-            continue;
-        }
-        text.push_str(&line(&link, &marked(&link, row)));
-    }
-    let added = text.is_empty()
-        || fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(path)
-            .and_then(|mut file| {
-                file.write_all(text.as_bytes())?;
-                file.sync_all()
-            })
-            .is_ok();
-    if added {
-        let _ = fs::rename(old, format!("{old}.old"));
-    }
+    rows.into_iter()
+        .map(|(link, row)| line(&link, &marked(&link, row)))
+        .collect()
 }
 
 /// 예전 줄의 링크 자리에 이제 사람이 쓴 진짜 파일이 있는가. 그런 줄을 믿으면 그 파일이 가려지고, 거기 쓴 것이 가리키는
@@ -378,17 +499,19 @@ fn convert(path: &str) {
 /// 링크를 대신해 놓은 것은 가리키는 파일 자신이다. 그 파일이 새것으로 바뀌었으면 놓인 것은 옛것이므로 지금 것보다 먼저
 /// 생겼다. 내용이 다르고 나중에 생긴 것은 대신 놓은 것일 수 없다.
 fn is_rewritten(link: &str, target: &str) -> bool {
-    use std::os::windows::fs::MetadataExt;
     let (placed, target) = (windows(link), windows(&pointed(link, target)));
-    let (Ok(one), Ok(two)) = (fs::symlink_metadata(&placed), fs::metadata(&target)) else {
+    let Some(disk) = disk() else {
         return false;
     };
-    if !one.is_file() || !two.is_file() || identity(&placed).ok() == identity(&target).ok() {
+    let real = disk.real(&target).unwrap_or_else(|| target.clone());
+    let (Some(one), Some(two)) = (disk.look(&placed), disk.look(&real)) else {
+        return false;
+    };
+    if one.shape != Shape::File || two.shape != Shape::File || one.identity == two.identity {
         return false;
     }
-    let age = |found: &fs::Metadata| (found.creation_time(), found.last_write_time());
-    age(&one) > age(&two)
-        && (one.len() != two.len() || fs::read(&placed).ok() != fs::read(&target).ok())
+    let age = |found: &Found| (found.created, found.modified);
+    age(&one) > age(&two) && (one.size != two.size || disk.load(&placed) != disk.load(&target))
 }
 
 /// 예전 줄에 표시를 붙인다. 놓인 것이 정말 그 링크를 대신한 것임이 확실할 때만 붙인다: 가리키는 파일과 같은 파일이거나,
@@ -397,12 +520,16 @@ fn marked(link: &str, row: Row) -> Row {
     if row.mark.is_some() {
         return row;
     }
-    let (native, target) = (windows(link), windows(&pointed(link, &row.target)));
-    let sure = match fs::symlink_metadata(&native) {
-        Ok(found) if found.file_type().is_symlink() => fs::canonicalize(&native)
-            .is_ok_and(|one| fs::canonicalize(&target).is_ok_and(|two| one == two)),
-        Ok(found) if !found.is_dir() => {
-            identity(&native).is_ok_and(|one| identity(&target).is_ok_and(|two| one == two))
+    let target = windows(&pointed(link, &row.target));
+    let real = |path: &str| disk()?.real(path);
+    let sure = match look(link) {
+        Some(found) if found.shape.is_link() => {
+            real(&windows(link)).is_some_and(|one| real(&target) == Some(one))
+        }
+        Some(found) if found.shape == Shape::File => {
+            found.identity.is_some()
+                && real(&target).and_then(|target| disk()?.look(&target)?.identity)
+                    == found.identity
         }
         _ => false,
     };
@@ -410,8 +537,8 @@ fn marked(link: &str, row: Row) -> Row {
         return row;
     }
     Row {
-        mark: mark(link),
-        parent: identity(&windows(above(link))).ok(),
+        mark: mark(link, None),
+        parent: identity(above(link)),
         ..row
     }
 }
@@ -437,40 +564,14 @@ fn with<T>(action: impl FnOnce(&mut Ledger, &str) -> T) -> Option<T> {
     Some(action(ledger, &path))
 }
 
-/// 여러 프로세스가 장부를 한꺼번에 고치지 않게 잡는 파일. 놓으면(닫히면) 풀린다. 오래 기다려도 잡지 못하면
-/// 그냥 고친다: 멈춘 프로세스 하나 때문에 모두가 멈추지는 않아야 한다.
-fn exclusive(path: &str) -> Option<fs::File> {
-    let lock = format!("{path}.lock");
-    let until = Instant::now() + Duration::from_secs(2);
-    loop {
-        let opened = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(&lock);
-        match opened {
-            Ok(file) => return Some(file),
-            // ERROR_SHARING_VIOLATION: 다른 프로세스가 잡고 있다.
-            Err(error) if error.raw_os_error() == Some(32) && Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
-/// 장부를 잡고, 다른 프로세스가 그사이에 적은 것이 있으면 다시 읽은 뒤 고친다. `action`은 고칠 줄들을 준다.
+/// 장부를 잠그고, 다른 프로세스가 그사이에 적은 것이 있으면 다시 읽은 뒤 고친다. `action`은 고칠 줄들을 준다. 모두가
+/// 기다리므로 `action` 안에서는 디스크를 보지 않는다. 오래 기다려도 잠그지 못하면 그냥 고친다: 멈춘 프로세스 하나
+/// 때문에 모두가 멈추지는 않아야 한다.
 fn change<T>(
     action: impl FnOnce(&HashMap<String, Row>) -> (T, Vec<(String, Option<Row>)>),
 ) -> Option<T> {
     with(|ledger, path| {
-        if ledger.seen.is_none()
-            && let Some((folder, _)) = path.rsplit_once('/')
-        {
-            let _ = fs::create_dir_all(folder);
-        }
-        let _lock = exclusive(path);
+        let _lock = disk()?.lock(path);
         if ledger.seen != stamp(path) {
             *ledger = Ledger::read(path);
         }
@@ -478,8 +579,9 @@ fn change<T>(
         if !rows.is_empty() {
             ledger.write(path, rows);
         }
-        result
+        Some(result)
     })
+    .flatten()
 }
 
 /// 탭과 줄 바꿈이 든 경로는 장부에 적을 수 없다.
@@ -500,7 +602,7 @@ fn above(link: &str) -> &str {
 }
 
 /// 링크 `link`가 가리키는 가상 경로. `..`은 최상위에서 멈춘다.
-pub(super) fn pointed(link: &str, target: &str) -> String {
+pub fn pointed(link: &str, target: &str) -> String {
     if target.starts_with('/') {
         return normalize(target);
     }
@@ -508,51 +610,43 @@ pub(super) fn pointed(link: &str, target: &str) -> String {
 }
 
 /// 그 자리에 있는 것의 번호. 링크면 링크 자신의 것이다.
-fn identity(native: &str) -> io::Result<(u64, u64)> {
-    use std::os::windows::io::AsHandle;
-    // 0x0200_0000: 디렉터리도 연다. 0x0020_0000: 링크 자체를 연다.
-    let file = fs::OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(0x0200_0000 | 0x0020_0000)
-        .open(native)?;
-    zacosh_win32::io::file_identity(file.as_handle()).map_err(io::Error::from)
+fn identity(path: &str) -> Option<(u64, u64)> {
+    look(path)?.identity
 }
 
 /// 적힌 것이 지금도 맞는가. 맞지 않으면 `None`이다: 누가 그 링크를 지웠거나 다른 것을 놓았다.
 fn state(link: &str, row: &Row) -> Option<State> {
-    let native = windows(link);
+    let found = look(link);
     match row.mark {
         Some(Mark::Placed(volume, index) | Mark::Junction(volume, index)) => {
-            (identity(&native).ok()? == (volume, index)).then_some(State::Placed)
+            (found?.identity == Some((volume, index))).then_some(State::Placed)
         }
-        Some(Mark::Missing(volume, index)) => (fs::symlink_metadata(&native).is_err()
-            && identity(&windows(above(link))).ok()? == (volume, index))
-            .then_some(State::Missing),
+        Some(Mark::Missing(volume, index)) => (found.is_none()
+            && identity(above(link)) == Some((volume, index)))
+        .then_some(State::Missing),
         // 예전에 적은 줄. 디렉터리를 대신하는 것은 언제나 정션이므로, 진짜 디렉터리가 있으면 낡은 것이다.
-        None => match fs::symlink_metadata(&native) {
-            Ok(found) => {
-                (found.file_type().is_symlink() || !found.is_dir()).then_some(State::Placed)
+        None => match found {
+            Some(found) => (found.shape != Shape::Directory).then_some(State::Placed),
+            None => {
+                (disk()?.reaches(&windows(above(link))) == Some(true)).then_some(State::Missing)
             }
-            Err(_) => fs::metadata(windows(above(link)))
-                .is_ok_and(|above| above.is_dir())
-                .then_some(State::Missing),
         },
     }
 }
 
-/// 지금 있는 것에 맞는 표시.
-fn mark(link: &str) -> Option<Mark> {
-    let native = windows(link);
-    if let Ok(found) = fs::symlink_metadata(&native) {
-        let (volume, index) = identity(&native).ok()?;
-        return Some(if found.file_type().is_symlink() {
-            Mark::Junction(volume, index)
-        } else {
-            Mark::Placed(volume, index)
-        });
+/// 지금 있는 것에 맞는 표시. `parent`는 링크가 든 디렉터리의 번호다.
+fn mark(link: &str, parent: Option<(u64, u64)>) -> Option<Mark> {
+    match look(link) {
+        Some(found) => {
+            let (volume, index) = found.identity?;
+            Some(if found.shape.is_link() {
+                Mark::Junction(volume, index)
+            } else {
+                Mark::Placed(volume, index)
+            })
+        }
+        None => parent.map(|(volume, index)| Mark::Missing(volume, index)),
     }
-    let (volume, index) = identity(&windows(above(link))).ok()?;
-    Some(Mark::Missing(volume, index))
 }
 
 /// 장부의 줄. 없으면 디렉터리째 옮겨 온 것인지 본다.
@@ -594,7 +688,7 @@ impl Ledger {
 /// 안의 줄들을 새 경로로 고쳐 적는다. 같은 디렉터리를 다른 이름으로 본 것이면(`/tmp`와 `/c/…/Temp`) 고치지 않는다.
 fn healed(link: &str) -> Option<Row> {
     let here = above(link);
-    let parent = identity(&windows(here)).ok()?;
+    let parent = identity(here)?;
     let old = with(|ledger, _| {
         let strays: Vec<String> = ledger.strays(link).cloned().collect();
         strays.into_iter().find_map(|old| {
@@ -614,41 +708,52 @@ fn healed(link: &str) -> Option<Row> {
 
 /// 디렉터리 `from`이 `to`로 옮겨진 것을 알았다. 새 자리에서 맞고 옛 자리에서는 맞지 않는 줄들만 옮긴다.
 fn carried(from: &str, to: &str) -> Vec<String> {
+    let rows: Vec<(String, String, Row)> = with(|ledger, _| {
+        let entries = &ledger.entries;
+        entries
+            .iter()
+            .filter_map(|(name, row)| {
+                let rest = name.strip_prefix(from)?;
+                let fresh = format!("{}{rest}", to.trim_end_matches('/'));
+                (rest.starts_with('/') && writable(&fresh) && !entries.contains_key(&fresh))
+                    .then(|| (name.clone(), fresh, row.clone()))
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|(name, fresh, row)| state(fresh, row).is_some() && state(name, row).is_none())
+        .collect();
+    if rows.is_empty() {
+        return Vec::new();
+    }
     change(|entries| {
-        let mut rows = Vec::new();
+        let mut changed = Vec::new();
         let mut arrived = Vec::new();
-        for (name, row) in entries {
-            let Some(rest) = name.strip_prefix(from).filter(|rest| rest.starts_with('/')) else {
-                continue;
-            };
-            let fresh = format!("{}{rest}", to.trim_end_matches('/'));
-            if !writable(&fresh)
-                || entries.contains_key(&fresh)
-                || state(&fresh, row).is_none()
-                || state(name, row).is_some()
-            {
+        for (name, fresh, mut row) in rows {
+            if entries.get(&name) != Some(&row) || entries.contains_key(&fresh) {
                 continue;
             }
-            let mut row = row.clone();
-            row.number = Some(row.number(name));
-            rows.push((name.clone(), None));
-            rows.push((fresh.clone(), Some(row)));
+            row.number = Some(row.number(&name));
+            changed.push((name, None));
+            changed.push((fresh.clone(), Some(row)));
             arrived.push(fresh);
         }
-        (arrived, rows)
+        (arrived, changed)
     })
     .unwrap_or_default()
 }
 
 /// `link`가 장부에 있으면 그것이 가리키는 곳 (적힌 그대로)과 지금의 상태.
-pub(super) fn found(link: &str) -> Option<(String, State)> {
+pub fn found(link: &str) -> Option<(String, State)> {
     let row = row_of(link)?;
     let state = state(link, &row)?;
     Some((row.target, state))
 }
 
 /// `link`가 가리키는 곳. 정션을 놓은 링크를 예전 방식으로 적은 줄은 믿지 않는다: 가리키는 곳이 바뀌었을 수 있다.
-pub(super) fn trusted(link: &str) -> Option<String> {
+pub fn trusted(link: &str) -> Option<String> {
     let row = row_of(link)?;
     row.mark?;
     state(link, &row)?;
@@ -656,27 +761,27 @@ pub(super) fn trusted(link: &str) -> Option<String> {
 }
 
 /// 예전에 적은, 놓인 것이 없는 줄인가. 쉘의 `rm`이 디렉터리째 지우고 다시 만든 자리의 것일 수 있다.
-pub(super) fn is_doubtful(link: &str) -> bool {
+pub fn is_doubtful(link: &str) -> bool {
     with(|ledger, _| ledger.entries.get(link).cloned())
         .flatten()
         .is_some_and(|row| row.mark.is_none() && state(link, &row) == Some(State::Missing))
 }
 
 /// 링크를 보여 줄 때 쓰는 것.
-pub(super) struct Shown {
+pub struct Shown {
     /// 가리키는 글의 길이.
-    pub(super) length: u64,
-    pub(super) number: u64,
+    pub length: u64,
+    pub number: u64,
     /// 이 링크의 이름의 수.
-    pub(super) names: u64,
-    pub(super) volume: Option<u64>,
-    pub(super) times: Option<Times>,
-    pub(super) owner: Option<(u32, u32)>,
+    pub names: u64,
+    pub volume: Option<u64>,
+    pub times: Option<Times>,
+    pub owner: Option<(u32, u32)>,
 }
 
 /// `link`가 장부에 있고 지금도 맞으면 그것. `seen`은 그 자리에 놓여 있는 것의 (볼륨, 번호)이고, 아무것도 없으면
 /// `None`이다: 부르는 쪽이 이미 열어 본 것을 다시 열지 않는다.
-pub(super) fn shown(link: &str, seen: Option<(u64, u64)>) -> Option<Shown> {
+pub fn shown(link: &str, seen: Option<(u64, u64)>) -> Option<Shown> {
     let row = row_of(link)?;
     let volume = match (row.mark, seen) {
         (Some(Mark::Placed(volume, index) | Mark::Junction(volume, index)), Some(seen)) => {
@@ -730,14 +835,14 @@ pub(super) fn shown(link: &str, seen: Option<(u64, u64)>) -> Option<Shown> {
 }
 
 /// 지금도 맞는 링크의 주인과 그룹. 적히지 않은 것(예전에 적은 줄)이면 안쪽이 `None`이다.
-pub(super) fn owner_of(link: &str) -> Option<Option<(u32, u32)>> {
+pub fn owner_of(link: &str) -> Option<Option<(u32, u32)>> {
     let row = row_of(link)?;
     state(link, &row)?;
     Some(row.owner)
 }
 
 /// 링크 자신의 주인이나 시각을 고친다. 한 링크의 다른 이름들도 함께 고친다. 장부에 없는 링크면 `false`다.
-pub(super) fn amend(
+pub fn amend(
     link: &str,
     owner: Option<(u32, u32)>,
     accessed: Option<(i64, u32)>,
@@ -771,7 +876,7 @@ pub(super) fn amend(
 }
 
 /// 디렉터리 `path` 안(아래까지)의 링크들과 그것이 가리키는 곳.
-pub(super) fn below(path: &str) -> Vec<(String, String)> {
+pub fn below(path: &str) -> Vec<(String, String)> {
     with(|ledger, _| {
         ledger
             .entries
@@ -784,7 +889,7 @@ pub(super) fn below(path: &str) -> Vec<(String, String)> {
 }
 
 /// 그 파일의 이름 가운데 링크를 대신해 놓은 것의 수. Linux에는 없는 이름이다.
-pub(super) fn stand_ins(volume: u64, index: u64) -> u64 {
+pub fn stand_ins(volume: u64, index: u64) -> u64 {
     let counted = with(|ledger, _| ledger.counted.get(&(volume, index)).copied()).flatten();
     if let Some((at, count)) = counted
         && at.elapsed() < RECHECK
@@ -827,52 +932,69 @@ pub(super) fn stand_ins(volume: u64, index: u64) -> u64 {
     count
 }
 
-/// 새 링크의 번호.
-fn fresh_number() -> Option<u64> {
-    let mut bytes = [0; 8];
-    zacosh_win32::random::fill(&mut bytes).then(|| u64::from_ne_bytes(bytes) | 1)
+/// 장부에 적은 결과.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Entered {
+    Yes,
+    /// 다른 프로세스가 먼저 그 이름의 링크를 만들었다.
+    Exists,
+    No,
 }
 
 /// 장부에 적는다. 대신할 것은 이미 놓여 있어야 한다. `like`는 이미 있던 링크의 줄이다(이름을 더 붙이거나 다시 놓을 때):
 /// 번호, 주인, 시각을 물려받는다. 없으면 새 링크이고 주인은 `owner`다. 적었으면 `true`다.
-pub(super) fn record(
+pub fn record(link: &str, target: &str, like: Option<&Kept>, owner: Option<(u32, u32)>) -> bool {
+    enter(link, target, like, owner, false) == Entered::Yes
+}
+
+/// `new`면 그 이름의 링크가 없어야 한다. 가리키는 곳이 없는 링크는 디스크에 자리를 차지하지 않으므로, 둘이 한꺼번에 만들
+/// 때 하나만 되게 하는 것은 장부뿐이다 (링크로 잠그는 프로그램이 있다).
+fn enter(
     link: &str,
     target: &str,
     like: Option<&Kept>,
     owner: Option<(u32, u32)>,
-) -> bool {
-    if !writable(link) || !writable(target) {
-        return false;
+    new: bool,
+) -> Entered {
+    if !writable(link) || !writable(target) || target.is_empty() {
+        return Entered::No;
     }
     let kept = like.map(|kept| kept.0.clone());
-    change(|_| {
-        let row = Row {
-            target: target.to_string(),
-            mark: mark(link),
-            number: kept
-                .as_ref()
-                .and_then(|row| row.number)
-                .or_else(fresh_number),
-            parent: identity(&windows(above(link))).ok(),
-            owner: kept.as_ref().map_or(owner, |row| row.owner),
-            times: kept.map_or_else(|| Some(Times::now()), |row| row.times),
-        };
-        ((), vec![(link.to_string(), Some(row))])
+    let parent = identity(above(link));
+    let row = Row {
+        target: target.to_string(),
+        mark: mark(link, parent),
+        number: kept
+            .as_ref()
+            .and_then(|row| row.number)
+            .or_else(|| disk()?.random().map(|number| number | 1)),
+        parent,
+        owner: kept.as_ref().map_or(owner, |row| row.owner),
+        times: kept.map_or_else(|| Some(Times::now()), |row| row.times),
+    };
+    change(|entries| {
+        let taken = new
+            && matches!(row.mark, Some(Mark::Missing(..)))
+            && entries.get(link).is_some_and(|old| old.mark == row.mark);
+        if taken {
+            return (Entered::Exists, Vec::new());
+        }
+        (Entered::Yes, vec![(link.to_string(), Some(row))])
     })
-    .is_some()
+    .unwrap_or(Entered::No)
 }
 
 /// 있던 링크의 줄. 다시 적을 때 쓴다.
-pub(super) struct Kept(Row);
+pub struct Kept(Row);
 
-pub(super) fn kept(link: &str) -> Option<Kept> {
+pub fn kept(link: &str) -> Option<Kept> {
     let mut row = row_of(link)?;
     row.number = Some(row.number(link));
     Some(Kept(row))
 }
 
 /// 장부에서 지운다. 있었으면 `true`다.
-pub(super) fn forget(link: &str) -> bool {
+pub fn forget(link: &str) -> bool {
     if !with(|ledger, _| ledger.entries.contains_key(link)).unwrap_or(false) {
         return false;
     }
@@ -893,7 +1015,7 @@ fn within(link: &str, path: &str) -> bool {
 }
 
 /// 디렉터리를 지웠다. 그 안의 링크들도 없어졌다.
-pub(super) fn forget_inside(path: &str) {
+pub fn forget_inside(path: &str) {
     if !with(|ledger, _| ledger.entries.keys().any(|link| within(link, path))).unwrap_or(false) {
         return;
     }
@@ -909,7 +1031,7 @@ pub(super) fn forget_inside(path: &str) {
 
 /// 이름을 바꾼 것을 따라 적는다. 디렉터리면 그 안의 링크들도 따라간다. `to`에 있던 기록은 덮인다.
 /// 옮겨 간 링크들의 새 이름을 준다.
-pub(super) fn moved(from: &str, to: &str) -> Vec<String> {
+pub fn moved(from: &str, to: &str) -> Vec<String> {
     let touched = with(|ledger, _| {
         ledger
             .entries
@@ -919,6 +1041,8 @@ pub(super) fn moved(from: &str, to: &str) -> Vec<String> {
     if touched != Some(true) {
         return Vec::new();
     }
+    let parent = identity(above(to));
+    let placed = mark(to, parent);
     change(|entries| {
         let mut rows: Vec<(String, Option<Row>)> = Vec::new();
         let mut arrived = Vec::new();
@@ -935,9 +1059,9 @@ pub(super) fn moved(from: &str, to: &str) -> Vec<String> {
             row.number = Some(row.number(name));
             // 링크 하나를 옮겼으면 든 디렉터리가 달라졌다. 디렉터리째 옮겼으면 그대로다.
             if name == from {
-                row.parent = identity(&windows(above(&fresh))).ok();
+                row.parent = parent;
                 if matches!(row.mark, Some(Mark::Missing(..))) {
-                    row.mark = mark(&fresh);
+                    row.mark = placed;
                 }
                 if let Some(times) = &mut row.times {
                     times.changed = Times::now().changed;
@@ -952,7 +1076,8 @@ pub(super) fn moved(from: &str, to: &str) -> Vec<String> {
 }
 
 /// 두 이름을 맞바꾼 것을 따라 적는다. 디렉터리면 그 안의 링크들도 따라간다. 옮겨 간 링크들의 새 이름을 준다.
-pub(super) fn swapped(one: &str, two: &str) -> Vec<String> {
+pub fn swapped(one: &str, two: &str) -> Vec<String> {
+    let parents = [(one, identity(above(one))), (two, identity(above(two)))];
     change(|entries| {
         let mut rows: Vec<(String, Option<Row>)> = Vec::new();
         let mut fresh = Vec::new();
@@ -963,7 +1088,15 @@ pub(super) fn swapped(one: &str, two: &str) -> Vec<String> {
                     let mut row = row.clone();
                     row.number = Some(row.number(name));
                     if name == from {
-                        row.parent = identity(&windows(above(to))).ok();
+                        row.parent = parents
+                            .iter()
+                            .find(|(name, _)| *name == to)
+                            .and_then(|(_, id)| *id);
+                        if matches!(row.mark, Some(Mark::Missing(..))) {
+                            row.mark = row
+                                .parent
+                                .map(|(volume, index)| Mark::Missing(volume, index));
+                        }
                     }
                     fresh.push((format!("{to}{}", &name[from.len()..]), row));
                 }
@@ -978,7 +1111,7 @@ pub(super) fn swapped(one: &str, two: &str) -> Vec<String> {
 
 /// 어떤 링크들에 대신할 것을 놓아 볼 것인가.
 #[derive(Clone, Copy)]
-pub(super) enum Which<'a> {
+pub enum Which<'a> {
     /// 놓지 못한 것 모두. 쉘의 도구가 만든 것을 가리키는 링크도 찾는다.
     All,
     /// 방금 생긴 파일을 가리키는 것.
@@ -987,11 +1120,16 @@ pub(super) enum Which<'a> {
     Into(&'a str),
 }
 
-/// 놓지 못한 링크마다 `place`로 대신할 것을 놓아 본다. 놓았으면(`true`) 표시를 고친다. 놓은 링크들을 준다.
-pub(super) fn settle(which: Which<'_>, place: impl Fn(&str, &str) -> bool) -> Vec<String> {
+/// 놓지 못한 링크마다 대신할 것을 놓아 본다. 놓은 링크들을 준다.
+fn settle(which: Which<'_>) -> Vec<String> {
     // 거의 언제나 놓을 것이 없다. 글자만 견주어 먼저 고른다.
-    let waiting = with(|ledger, _| match which {
-        Which::To(path) => ledger.waiting.get(path).cloned().unwrap_or_default(),
+    let waiting: Vec<(String, Vec<String>)> = with(|ledger, _| match which {
+        Which::To(path) => ledger
+            .waiting
+            .get(path)
+            .map(|links| (path.to_string(), links.clone()))
+            .into_iter()
+            .collect(),
         _ => ledger
             .waiting
             .iter()
@@ -999,39 +1137,168 @@ pub(super) fn settle(which: Which<'_>, place: impl Fn(&str, &str) -> bool) -> Ve
                 Which::Into(path) => within(target, path),
                 _ => true,
             })
-            .filter(|(target, _)| fs::metadata(windows(target)).is_ok())
-            .flat_map(|(_, links)| links.clone())
+            .map(|(target, links)| (target.clone(), links.clone()))
             .collect(),
     })
     .unwrap_or_default();
-    if waiting.is_empty() {
+    let Some(disk) = disk().filter(|_| !waiting.is_empty()) else {
         return Vec::new();
-    }
-    change(|entries| {
-        let mut rows = Vec::new();
-        let mut placed = Vec::new();
-        for link in waiting {
-            if let Some(row) = entries.get(&link)
-                && state(&link, row) == Some(State::Missing)
-                && place(&link, &row.target)
+    };
+    let mut placed = Vec::new();
+    for (target, links) in waiting {
+        let target = windows(&target);
+        if disk.reaches(&target).is_none() {
+            continue;
+        }
+        for link in links {
+            let row = with(|ledger, _| ledger.entries.get(&link).cloned()).flatten();
+            if let Some(row) = row
+                && state(&link, &row) == Some(State::Missing)
+                && disk.stand_in(&target, &windows(&link)).is_ok()
             {
-                let row = Row {
-                    mark: mark(&link),
-                    number: Some(row.number(&link)),
-                    ..row.clone()
-                };
-                rows.push((link.clone(), Some(row)));
-                placed.push(link);
+                let mark = mark(&link, None);
+                placed.push((link, row, mark));
             }
         }
-        (placed, rows)
+    }
+    if placed.is_empty() {
+        return Vec::new();
+    }
+    let (settled, stray) = change(|entries| {
+        let mut rows = Vec::new();
+        let (mut settled, mut stray) = (Vec::new(), Vec::new());
+        for (link, row, mark) in placed {
+            // 놓는 사이에 누가 그 링크를 지웠거나 다시 만들었으면 놓은 것은 남의 자리에 있다.
+            if entries.get(&link) != Some(&row) {
+                stray.push((link, mark));
+                continue;
+            }
+            let number = Some(row.number(&link));
+            rows.push((
+                link.clone(),
+                Some(Row {
+                    mark,
+                    number,
+                    ..row
+                }),
+            ));
+            settled.push(link);
+        }
+        ((settled, stray), rows)
     })
-    .unwrap_or_default()
+    .unwrap_or_default();
+    for (link, placed) in stray {
+        let now = with(|ledger, _| ledger.entries.get(&link).and_then(|row| row.mark)).flatten();
+        if now != placed && mark(&link, None) == placed {
+            let _ = disk.remove(&windows(&link));
+        }
+    }
+    settled
+}
+
+/// 장부에만 있던 링크들 가운데 가리키는 것이 생긴 것에 대신할 것을 놓는다. 링크가 링크를 가리킬 수 있어서
+/// 놓은 것마다 다시 본다. 이 프로세스가 처음 부를 때는 모두 살핀다: 장부를 모르는 프로그램이 만든 것을 가리키는 링크가
+/// 있다.
+pub fn settle_links(which: Which<'_>) {
+    static LOOKED: AtomicBool = AtomicBool::new(false);
+    if is_empty() {
+        return;
+    }
+    let mut placed = settle(which);
+    if !LOOKED.swap(true, Ordering::Relaxed) {
+        placed.extend(settle(Which::All));
+    }
+    while let Some(link) = placed.pop() {
+        placed.extend(settle(Which::Into(&link)));
+    }
+}
+
+/// 옮겨 간 링크들 가운데 상대 경로를 적은 정션은 옛 자리에서 푼 곳을 가리키고 있다. 새 자리에서 다시 놓는다.
+pub fn replace_junctions(arrived: &[String]) {
+    let Some(disk) = disk() else {
+        return;
+    };
+    for link in arrived {
+        let native = windows(link);
+        if look(link).is_some_and(|found| found.shape == Shape::DirectoryLink)
+            && let Some((target, State::Placed)) = found(link)
+            && !target.starts_with('/')
+            && let Some(kept) = kept(link)
+            && disk.remove(&native).is_ok()
+        {
+            let pointed = windows(&pointed(link, &target));
+            if disk.reaches(&pointed).is_some() {
+                let _ = disk.stand_in(&pointed, &native);
+            }
+            record(link, &target, Some(&kept), None);
+        }
+    }
+}
+
+/// `from`을 `to`로 옮긴 다음에 할 일 모두: 줄을 옮기고, 상대 경로의 정션을 다시 놓고, 이제 닿는 링크에 대신할 것을 놓는다.
+/// 장부에만 있는 링크(`look`에 없는 것)를 옮기는 것도 이것뿐이다.
+pub fn renamed(from: &str, to: &str) {
+    if is_empty() {
+        return;
+    }
+    let arrived = moved(from, to);
+    replace_junctions(&arrived);
+    settle_links(Which::Into(to));
+    for link in &arrived {
+        if let Some((target, State::Missing)) = found(link) {
+            settle_links(Which::To(&pointed(link, &target)));
+        }
+    }
+}
+
+/// 링크를 만든다. `target`은 적을 글 그대로다. `like`는 이미 있는 링크에 이름을 더 붙일 때 그 링크다. 아니면 주인이 `owner`인
+/// 새 링크다. 지킬 폴더로 가는 링크는 [`Refusal::NotPermitted`]로 거절한다.
+pub fn make_link(
+    target: &str,
+    link: &str,
+    like: Option<&Kept>,
+    owner: (u32, u32),
+) -> io::Result<()> {
+    let refused = || io::Error::from(Refusal::NotPermitted);
+    let disk = disk().ok_or(io::ErrorKind::Unsupported)?;
+    let native = windows(link);
+    if disk.look(&native).is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    if disk.names_refused(target, &native) {
+        return Err(refused());
+    }
+    let written = if target.starts_with('/') {
+        windows(target).replace('/', "\\")
+    } else {
+        target.replace('/', "\\")
+    };
+    let pointed = windows(&pointed(link, target));
+    let reached = disk.reaches(&pointed);
+    if disk.symbolic(&written, &native, reached == Some(true))? {
+        // 진짜 링크에는 주인을 링크 파일에 적는다.
+        let _ = permission::world().set_owner(link, Some(owner.0), Some(owner.1), false);
+        return Ok(());
+    }
+    // 가리키는 것이 있으면 대신할 것을 놓고(`rpm`이 패키지의 링크를 놓을 때와 같은 방식이다) 장부에 적어 둔다:
+    // `readlink`와 `lstat`가 링크라고 답하고, 가리키는 것이 아직 없으면 생겼을 때 놓는다.
+    if reached.is_some() {
+        disk.stand_in(&pointed, &native)?;
+    }
+    match enter(link, target, like, Some(owner), true) {
+        Entered::Yes => {}
+        Entered::Exists => return Err(io::ErrorKind::AlreadyExists.into()),
+        // 장부를 쓸 수 없으면(쉘의 루트가 없다) 놓은 것만으로 둔다.
+        Entered::No if reached.is_some() => {}
+        Entered::No => return Err(refused()),
+    }
+    settle_links(Which::Into(link));
+    Ok(())
 }
 
 /// 디렉터리 `path` 안의 링크들의 이름과 번호. `listed`는 Windows의 목록에 있는 이름이면 그 파일 번호를 준다:
 /// 파일을 하나씩 열지 않고 그것으로 맞는 줄인지 안다. `here`는 그 디렉터리의 번호다.
-pub(super) fn inside(
+pub fn inside(
     path: &str,
     here: Option<u64>,
     listed: impl Fn(&str) -> Option<u64>,
@@ -1099,9 +1366,7 @@ pub(super) fn inside(
             let holds = match row.mark {
                 Some(Mark::Placed(_, index) | Mark::Junction(_, index)) => found == Some(index),
                 Some(Mark::Missing(volume, index)) => {
-                    found.is_none()
-                        && *own.get_or_init(|| identity(&windows(path)).ok())
-                            == Some((volume, index))
+                    found.is_none() && *own.get_or_init(|| identity(path)) == Some((volume, index))
                 }
                 None => state(&link, &row).is_some(),
             };
@@ -1111,7 +1376,7 @@ pub(super) fn inside(
 }
 
 /// 장부가 비어 있는가. 비어 있으면 아무것도 찾아볼 필요가 없다.
-pub(super) fn is_empty() -> bool {
+pub fn is_empty() -> bool {
     with(|ledger, _| ledger.entries.is_empty()).unwrap_or(true)
 }
 
@@ -1137,6 +1402,7 @@ mod tests {
                     modified: (-86_400, 5),
                     accessed: (0, 999_999_999),
                     changed: (1_800_000_000, 0),
+                    born: (7, 8),
                 }),
             };
             let text = line("/a/l", &row);
@@ -1162,37 +1428,259 @@ mod tests {
         assert!(row.mark == Some(Mark::Placed(1, 2)) && row.number == Some(0xff));
     }
 
-    /// 0.1.27이 남긴 장부를 옮긴다. 임시 폴더에 그때의 모습 그대로 만들어 본다.
+    /// 놓인 것: 무엇인가, 번호, 내용(링크면 가리키는 곳), 만든 때.
+    type Item = (Shape, u64, Vec<u8>, u64);
+
+    /// 메모리에 둔 디스크. 시험마다 다른 폴더를 쓴다.
+    #[derive(Default)]
+    struct Fake {
+        items: Mutex<HashMap<String, Item>>,
+        next: std::sync::atomic::AtomicU64,
+        /// 잠긴 동안에는 장부 파일 말고 아무것도 보지 않아야 한다.
+        locked: std::sync::Arc<AtomicBool>,
+    }
+
+    struct Held(std::sync::Arc<AtomicBool>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
+    impl Fake {
+        fn put(&self, path: &str, shape: Shape, content: &str) {
+            let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+            self.items
+                .lock()
+                .unwrap()
+                .insert(path.to_string(), (shape, id, content.into(), id));
+        }
+
+        fn take(&self, path: &str) -> Option<Item> {
+            self.items.lock().unwrap().remove(path)
+        }
+
+        fn free(&self, path: &str) {
+            assert!(
+                path.contains("links") || !self.locked.load(Ordering::SeqCst),
+                "잠근 채로 {path}를 보았다"
+            );
+        }
+    }
+
+    impl Disk for &'static Fake {
+        fn load(&self, path: &str) -> Option<Vec<u8>> {
+            self.free(path);
+            self.items
+                .lock()
+                .unwrap()
+                .get(path)
+                .map(|item| item.2.clone())
+        }
+        fn stamp(&self, path: &str) -> Option<(u64, SystemTime)> {
+            let items = self.items.lock().unwrap();
+            let (_, id, content, _) = items.get(path)?;
+            Some((content.len() as u64, UNIX_EPOCH + Duration::from_secs(*id)))
+        }
+        fn append(&self, path: &str, text: &str) -> io::Result<()> {
+            let before = self.load(path).unwrap_or_default();
+            let all = String::from_utf8(before).unwrap() + text;
+            self.put(path, Shape::File, &all);
+            Ok(())
+        }
+        fn replace(&self, path: &str, text: &str) -> io::Result<()> {
+            self.put(path, Shape::File, text);
+            Ok(())
+        }
+        fn retire(&self, old: &str, new: &str, _: &str) -> io::Result<()> {
+            let item = self.take(old).unwrap();
+            self.items.lock().unwrap().insert(new.to_string(), item);
+            Ok(())
+        }
+        fn lock(&self, _: &str) -> Option<Box<dyn std::any::Any>> {
+            self.locked.store(true, Ordering::SeqCst);
+            Some(Box::new(Held(self.locked.clone())))
+        }
+        fn look(&self, path: &str) -> Option<Found> {
+            self.free(path);
+            let items = self.items.lock().unwrap();
+            let (shape, id, content, born) = items.get(path)?;
+            let time = UNIX_EPOCH + Duration::from_secs(*born);
+            Some(Found {
+                shape: *shape,
+                identity: Some((1, *id)),
+                size: content.len() as u64,
+                created: time,
+                modified: time,
+            })
+        }
+        fn reaches(&self, path: &str) -> Option<bool> {
+            Some(self.look(&self.real(path)?)?.shape == Shape::Directory)
+        }
+        fn real(&self, path: &str) -> Option<String> {
+            match self.look(path)?.shape {
+                Shape::DirectoryLink => String::from_utf8(self.load(path)?).ok(),
+                _ => Some(path.to_string()),
+            }
+        }
+        fn stand_in(&self, pointed: &str, link: &str) -> io::Result<()> {
+            if self.look(link).is_some() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            if self.reaches(pointed) == Some(true) {
+                self.put(link, Shape::DirectoryLink, pointed);
+            } else {
+                let item = self.items.lock().unwrap()[pointed].clone();
+                self.items.lock().unwrap().insert(link.to_string(), item);
+            }
+            Ok(())
+        }
+        fn symbolic(&self, _: &str, _: &str, _: bool) -> io::Result<bool> {
+            Ok(false)
+        }
+        fn names_refused(&self, target: &str, _: &str) -> bool {
+            target.starts_with("C:")
+        }
+        fn remove(&self, path: &str) -> io::Result<()> {
+            self.take(path)
+                .map(drop)
+                .ok_or(io::ErrorKind::NotFound.into())
+        }
+        fn random(&self) -> Option<u64> {
+            Some(self.next.fetch_add(1, Ordering::SeqCst) + 1)
+        }
+    }
+
+    /// 시험들은 장부 하나를 나눠 쓴다. 한 번에 하나씩 돈다.
+    fn fake(folder: &str) -> (&'static Fake, std::sync::MutexGuard<'static, ()>) {
+        static FAKE: OnceLock<&'static Fake> = OnceLock::new();
+        static TURN: Mutex<()> = Mutex::new(());
+        let turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fake = *FAKE.get_or_init(|| {
+            let fake: &'static Fake = Box::leak(Box::default());
+            install(Box::new(fake));
+            fake
+        });
+        fake.locked.store(false, Ordering::SeqCst);
+        fake.put(&format!("C:/{folder}"), Shape::Directory, "");
+        (fake, turn)
+    }
+
+    /// 0.1.27이 남긴 장부를 옮긴다.
     #[test]
     fn a_ledger_of_an_older_version_is_carried_over_once() {
-        let folder = std::env::temp_dir().join(format!("zacosh-links-{}", std::process::id()));
-        fs::create_dir_all(folder.join("dir")).unwrap();
-        let native = folder.to_string_lossy().replace('\\', "/");
-        let here = format!("/{}{}", native[..1].to_lowercase(), &native[2..]);
-        fs::write(folder.join("file"), "target").unwrap();
-        fs::hard_link(folder.join("file"), folder.join("hard")).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        fs::write(folder.join("mine"), "written by hand").unwrap();
-        let old = format!(
-            "{here}/hard\tfile\n{here}/none\tnowhere\n{here}/mine\tfile\n\nx\n{here}/half\tfi"
-        );
-        let (new, before) = (format!("{native}/links.v2"), format!("{native}/links"));
+        let (disk, _turn) = fake("old");
+        disk.put("C:/old/file", Shape::File, "target");
+        let file = disk.items.lock().unwrap()["C:/old/file"].clone();
+        disk.items
+            .lock()
+            .unwrap()
+            .insert("C:/old/hard".into(), file);
+        disk.put("C:/old/dir", Shape::Directory, "");
+        disk.put("C:/old/junction", Shape::DirectoryLink, "C:/old/dir");
+        disk.put("C:/old/other", Shape::DirectoryLink, "C:/old");
+        disk.put("C:/old/mine", Shape::File, "written by hand");
+        let old = "/c/old/hard\tfile\n/c/old/none\tnowhere\n/c/old/mine\tfile\n\nx\n\
+                   /c/old/junction\tdir\n/c/old/other\tdir\n/c/old/half\tfi";
+        let (new, before) = ("C:/old/links.v2", "C:/old/links");
         for _ in 0..2 {
             // 두 번째는 도중에 꺼져 예전 것이 그대로 남은 때와 같다.
-            fs::write(&before, &old).unwrap();
-            convert(&new);
-            assert!(fs::metadata(&before).is_err());
-            assert_eq!(fs::read_to_string(format!("{before}.old")).unwrap(), old);
-            let (rows, _) = rows_of(&new);
-            assert_eq!(rows.len(), 2);
-            let hard = &rows[&format!("{here}/hard")];
-            assert!(hard.target == "file" && matches!(hard.mark, Some(Mark::Placed(..))));
-            let none = &rows[&format!("{here}/none")];
-            assert!(none.target == "nowhere" && none.mark.is_none());
+            disk.put(before, Shape::File, old);
+            convert(new);
+            assert!(disk.look(before).is_none());
+            assert_eq!(disk.load("C:/old/links.old").unwrap(), old.as_bytes());
+            let (rows, _) = rows_of(new);
+            assert_eq!(rows.len(), 4);
+            let marked = |name: &str| rows[&format!("/c/old/{name}")].mark;
+            assert!(matches!(marked("hard"), Some(Mark::Placed(..))));
+            assert!(matches!(marked("junction"), Some(Mark::Junction(..))));
+            // 다른 곳을 가리키는 정션과 아무것도 놓이지 않은 줄은 표시 없이 둔다.
+            assert!(marked("other").is_none() && marked("none").is_none());
         }
         // 예전 버전은 새 이름의 장부를 모른다. 새 줄을 잘못 읽을 일이 없다.
-        assert_ne!(old_file(&new), new);
-        fs::remove_dir_all(&folder).unwrap();
+        assert_ne!(old_file(new), new);
+    }
+
+    #[test]
+    fn links_are_made_followed_and_removed() {
+        let (disk, _turn) = fake("t");
+        disk.put("C:/t/f", Shape::File, "x");
+        disk.put("C:/t/d", Shape::Directory, "");
+        let owner = (1000, 1000);
+        make_link("f", "/c/t/l", None, owner).unwrap();
+        make_link("d", "/c/t/j", None, owner).unwrap();
+        make_link("later", "/c/t/m", None, owner).unwrap();
+        assert_eq!(found("/c/t/l"), Some(("f".into(), State::Placed)));
+        assert_eq!(found("/c/t/j"), Some(("d".into(), State::Placed)));
+        assert_eq!(found("/c/t/m"), Some(("later".into(), State::Missing)));
+        assert_eq!(owner_of("/c/t/m"), Some(Some(owner)));
+        // 이미 있는 이름. 장부에만 있는 것도 있는 것이다.
+        for link in ["/c/t/l", "/c/t/m", "/c/t/f"] {
+            let error = make_link("x", link, None, owner).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{link}");
+        }
+        let error = make_link("C:/Windows", "/c/t/w", None, owner).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(1314));
+        assert!(found("/c/t/w").is_none());
+        // 가리키는 것이 생기면 놓인다.
+        disk.put("C:/t/later", Shape::File, "y");
+        settle_links(Which::To("/c/t/later"));
+        assert_eq!(found("/c/t/m"), Some(("later".into(), State::Placed)));
+        // 누가 지우고 다른 파일을 놓았다: 낡은 줄이다.
+        disk.take("C:/t/l");
+        assert_eq!(found("/c/t/l"), None);
+        disk.put("C:/t/l", Shape::File, "mine");
+        assert_eq!(found("/c/t/l"), None);
+        assert!(forget("/c/t/l") && !forget("/c/t/l"));
+    }
+
+    #[test]
+    fn rows_follow_a_directory_moved_by_someone_else() {
+        let (disk, _turn) = fake("h");
+        disk.put("C:/h/one", Shape::Directory, "");
+        disk.put("C:/h/one/d", Shape::Directory, "");
+        make_link("d", "/c/h/one/j", None, (0, 0)).unwrap();
+        make_link("none", "/c/h/one/m", None, (0, 0)).unwrap();
+        for name in ["", "/d", "/j"] {
+            let item = disk.take(&format!("C:/h/one{name}")).unwrap();
+            disk.items
+                .lock()
+                .unwrap()
+                .insert(format!("C:/h/two{name}"), item);
+        }
+        assert_eq!(found("/c/h/two/m"), Some(("none".into(), State::Missing)));
+        assert_eq!(found("/c/h/two/j"), Some(("d".into(), State::Placed)));
+        // 상대 경로의 정션은 새 자리에서 다시 놓인다.
+        assert_eq!(disk.load("C:/h/two/j").unwrap(), b"C:/h/two/d");
+        assert!(found("/c/h/one/m").is_none());
+    }
+
+    #[test]
+    fn rows_follow_a_rename_and_an_exchange() {
+        let (disk, _turn) = fake("r");
+        disk.put("C:/r/a", Shape::Directory, "");
+        disk.put("C:/r/b", Shape::Directory, "");
+        make_link("x", "/c/r/a/l", None, (0, 0)).unwrap();
+        renamed("/c/r/a/l", "/c/r/b/m");
+        assert!(found("/c/r/a/l").is_none());
+        assert_eq!(found("/c/r/b/m"), Some(("x".into(), State::Missing)));
+        make_link("y", "/c/r/a/n", None, (0, 0)).unwrap();
+        swapped("/c/r/a/n", "/c/r/b/m");
+        assert_eq!(found("/c/r/a/n"), Some(("x".into(), State::Missing)));
+        assert_eq!(found("/c/r/b/m"), Some(("y".into(), State::Missing)));
+        assert!(amend("/c/r/b/m", Some((3, 4)), Some((5, 6)), None));
+        let shown = shown("/c/r/b/m", None).unwrap();
+        assert_eq!(shown.owner, Some((3, 4)));
+        assert_eq!(shown.times.unwrap().accessed, (5, 6));
+    }
+
+    #[test]
+    fn paths_are_normalized() {
+        assert_eq!(normalize("/a/b/../c/./d//e"), "/a/c/d/e");
+        assert_eq!(normalize("/../.."), "/");
+        assert_eq!(normalize("/"), "/");
+        assert_eq!(normalize("/a/"), "/a");
     }
 
     #[test]

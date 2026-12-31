@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zacosh_kernel::domain::account;
 
@@ -105,6 +105,10 @@ pub struct Kernel {
     /// `ls -l`이 파일마다 상태를 읽은 뒤 잇달아 부르는 확장 속성 호출이 파일을 또 읽지 않게 한다.
     /// 확장 속성이 아닌 시스템 콜이 오면 지운다.
     pub(crate) seen: Option<(String, bool)>,
+    /// 지금 시스템 콜이 푼 경로들. 실패했을 때 어디서 막혔는지 짚어 본다.
+    pub(crate) walked: Vec<String>,
+    /// 실패한 경로의 바로 위가 디렉터리임을 확인한 때. 지우거나 이름을 바꾸면 비운다.
+    pub(crate) passable: HashMap<String, Instant>,
     /// 실행 파일의 경로 (`/proc/self/exe`).
     pub(crate) executable: String,
     /// 방금 알아본 컴퓨터의 상태와 그때 (`/proc`).
@@ -227,6 +231,8 @@ impl Kernel {
             files,
             directory,
             seen: None,
+            walked: Vec::new(),
+            passable: HashMap::new(),
             executable: String::new(),
             machine: None,
             heap: (0, 0),
@@ -362,6 +368,7 @@ impl Kernel {
     }
 
     /// 0으로 끝나는 글(경로)을 읽는다. 쪽 경계를 넘지 않게 끊어 읽는다.
+    /// 끝의 0까지 4096바이트(`PATH_MAX`)를 넘으면 `ENAMETOOLONG`이다.
     pub(crate) fn read_text(&self, address: u64) -> Result<String, Errno> {
         if address == 0 {
             return Err(Errno::EFAULT);
@@ -374,6 +381,9 @@ impl Kernel {
             self.memory.read(at, &mut chunk)?;
             if let Some(end) = chunk.iter().position(|byte| *byte == 0) {
                 bytes.extend_from_slice(&chunk[..end]);
+                if bytes.len() >= 4096 {
+                    break;
+                }
                 return Ok(String::from_utf8_lossy(&bytes).into_owned());
             }
             bytes.extend_from_slice(&chunk);
@@ -486,6 +496,12 @@ impl SystemCalls for Shared {
 
 impl Kernel {
     fn dispatch(&mut self, number: u64, a: [u64; 6], thread: &mut dyn Thread) -> Outcome {
+        self.walked.clear();
+        self.answer(number, a, thread)
+            .map_err(|error| self.blamed(error))
+    }
+
+    fn answer(&mut self, number: u64, a: [u64; 6], thread: &mut dyn Thread) -> Outcome {
         /// `AT_FDCWD`: 경로를 현재 디렉터리에서 푼다.
         const HERE: u64 = -100i64 as u64;
         if !(188..=199).contains(&number) {
@@ -577,14 +593,14 @@ impl Kernel {
             24 | 28 | 74 | 75 | 162 | 273 => Ok(0),
             // 권한과 소유자는 파일에 적어 둔다.
             // chmod, fchmod, fchmodat.
-            90 => self.change_mode(HERE, a[0], a[1]),
-            91 => self.change_mode(a[0], 0, a[1]),
-            268 => self.change_mode(a[0], a[1], a[2]),
+            90 => self.change_mode(HERE, Some(a[0]), a[1]),
+            91 => self.change_mode(a[0], None, a[1]),
+            268 => self.change_mode(a[0], Some(a[1]), a[2]),
             // chown, fchown, lchown, fchownat.
-            92 => self.change_owner(HERE, a[0], a[1], a[2], true),
-            93 => self.change_owner(a[0], 0, a[1], a[2], true),
-            94 => self.change_owner(HERE, a[0], a[1], a[2], false),
-            260 => self.change_owner(a[0], a[1], a[2], a[3], a[4] & 0x100 == 0),
+            92 => self.change_owner(HERE, Some(a[0]), a[1], a[2], true),
+            93 => self.change_owner(a[0], None, a[1], a[2], true),
+            94 => self.change_owner(HERE, Some(a[0]), a[1], a[2], false),
+            260 => self.change_owner(a[0], Some(a[1]), a[2], a[3], a[4] & 0x100 == 0),
             95 => Ok(std::mem::replace(&mut self.mask, a[0] & 0o777)),
             // setuid, setreuid, setresuid, setfsuid: `root`는 다른 사용자가 될 수 있고, 다른 사용자는
             // 지금의 자기 번호로만 "바꿀" 수 있다.

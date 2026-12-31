@@ -212,7 +212,7 @@ impl Kernel {
     // ---- 주소 ----
 
     /// 손님이 준 `sockaddr`를 읽는다. 이름만 있는(파일이 없는) 유닉스 주소는 쓸 수 없다: `absent`를 돌려준다.
-    fn read_address(&self, address: u64, length: u64, absent: Errno) -> Result<Address, Errno> {
+    fn read_address(&mut self, address: u64, length: u64, absent: Errno) -> Result<Address, Errno> {
         if !(2..=128).contains(&length) {
             return Err(Errno::EINVAL);
         }
@@ -771,7 +771,7 @@ impl Kernel {
     }
 
     /// 메시지에서 보낼 것과 받는 곳, 함께 보낼 파일 번호들을 꺼낸다.
-    fn outgoing(&self, message: u64) -> Result<Outgoing, Errno> {
+    fn outgoing(&mut self, message: u64) -> Result<Outgoing, Errno> {
         let message = self.read_message(message)?;
         let rights = self.rights_of(&message)?;
         let to = if message.name == 0 || message.name_room == 0 {

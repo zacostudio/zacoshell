@@ -1,6 +1,7 @@
 //! 파일을 다루는 시스템 콜.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use zacosh_kernel::domain::account::{self, Identity};
 use zacosh_kernel::domain::permission;
@@ -85,6 +86,33 @@ pub(crate) fn normalize(path: &str) -> String {
         }
     }
     format!("/{}", parts.join("/"))
+}
+
+/// 경로의 이름 하나가 가질 수 있는 길이 (`NAME_MAX`, 바이트).
+const NAME_MAX: usize = 255;
+
+/// 디렉터리임을 확인한 경로를 이만큼 기억한다. 권한 검사가 디렉터리를 기억하는 것처럼 짧다.
+const REMEMBER: Duration = Duration::from_millis(300);
+
+/// 너무 긴 이름이 처음 나오는 자리(바이트). UTF-8이 아니어서 바꿔 읽은 글자는 원래 한 바이트였다고 본다.
+fn overlong(path: &str) -> Option<usize> {
+    let mut at = 0;
+    for part in path.split('/') {
+        if part.len() > NAME_MAX {
+            let replaced = part.matches(char::REPLACEMENT_CHARACTER).count();
+            if part.len() - 2 * replaced > NAME_MAX {
+                return Some(at);
+            }
+        }
+        at += part.len() + 1;
+    }
+    None
+}
+
+/// 경로가 디렉터리를 가리켜야만 하는가: `/`나 `/.`으로 끝난다. 새로 만들 이름(`fresh`)은 `/`로 끝나도 된다.
+fn wants_directory(path: &str, fresh: bool) -> bool {
+    let name = path.trim_end_matches('/');
+    name == "." || name.ends_with("/.") || (!fresh && name.len() < path.len())
 }
 
 /// 파일에 하려는 일.
@@ -195,7 +223,111 @@ impl Kernel {
     }
 
     /// 경로를 절대 경로로 푼다. 상대 경로는 `directory`(파일 번호나 `AT_FDCWD`)에서 시작한다.
-    pub(crate) fn resolve(&self, directory: u64, path: &str) -> Result<String, Errno> {
+    pub(crate) fn resolve(&mut self, directory: u64, path: &str) -> Result<String, Errno> {
+        self.resolve_as(directory, path, false)
+    }
+
+    /// 새로 만들 이름을 푼다 (`mkdir`, `symlink`, `link`): 있는 파일 뒤에 `/`가 붙었으면 `EEXIST`가 될 일이라
+    /// 여기서 막지 않는다.
+    fn resolve_new(&mut self, directory: u64, path: &str) -> Result<String, Errno> {
+        self.resolve_as(directory, path, true)
+    }
+
+    fn resolve_as(&mut self, directory: u64, path: &str, fresh: bool) -> Result<String, Errno> {
+        let full = self.absolute(directory, path)?;
+        if let Some(at) = overlong(path) {
+            // 그 앞에서 먼저 막히면 그것부터 알린다. `/proc`에는 이름의 길이 제한이 없다.
+            let above = match &path[..at] {
+                "" => self.absolute(directory, ".")?,
+                above => self.absolute(directory, above)?,
+            };
+            if !procfs::covers(&above) {
+                let inside = format!("{}/_", above.trim_end_matches('/'));
+                return Err(self.obstacle(&inside).unwrap_or(Errno::ENAMETOOLONG));
+            }
+        }
+        if full != "/"
+            && wants_directory(path, fresh)
+            && self
+                .status_of(&full, true)
+                .is_ok_and(|status| status.kind != Kind::Directory)
+            && self.reaches(&full)
+        {
+            return Err(Errno::ENOTDIR);
+        }
+        self.walked.push(full.clone());
+        Ok(full)
+    }
+
+    fn reaches(&self, path: &str) -> bool {
+        procfs::covers(path) || permission::world().reach(&self.who(), path).is_ok()
+    }
+
+    /// `path`로 가는 길을 위에서부터 짚어 처음 막히는 곳의 오류. 끝 이름은 보지 않는다.
+    fn obstacle(&mut self, path: &str) -> Option<Errno> {
+        for (at, _) in path.match_indices('/').skip(1) {
+            let above = &path[..at];
+            if !self.reaches(above) {
+                return Some(Errno::EACCES);
+            }
+            match self.status_of(above, true) {
+                Ok(status) if status.kind == Kind::Directory => {}
+                Ok(_) => return Some(Errno::ENOTDIR),
+                Err(error) => return Some(error),
+            }
+        }
+        (!self.reaches(path)).then_some(Errno::EACCES)
+    }
+
+    /// 경로를 받는 시스템 콜이 실패한 까닭을 Linux처럼 고친다: 파일을 디렉터리처럼 지나가려 했으면 `ENOTDIR`이다.
+    /// Windows는 그것을 없는 경로라고 하고, 권한 검사는 지나갈 수 없는 디렉터리로 본다.
+    /// 성공한 시스템 콜에 값을 물리지 않게 실패한 뒤에만 본다.
+    pub(crate) fn blamed(&mut self, error: Errno) -> Errno {
+        if !matches!(error, Errno::ENOENT | Errno::EACCES) {
+            return error;
+        }
+        let walked = std::mem::take(&mut self.walked);
+        if walked.is_empty() {
+            return error;
+        }
+        // 프로그램은 같은 디렉터리에서 없는 이름을 잇달아 찾으므로(PATH, 라이브러리, 모듈) 디렉터리임을
+        // 확인한 것을 잠깐 기억한다. 시계를 읽는 값이 싸지 않은 컴퓨터가 있어 한 번만 읽는다.
+        let now = Instant::now();
+        for path in walked {
+            // 아래에서 위로 가며 처음 있는 것을 찾는다: 거의 언제나 바로 위나 그 위다. 그것이 디렉터리면
+            // 그 앞도 모두 디렉터리다.
+            for (at, _) in path.rmatch_indices('/') {
+                let above = &path[..at];
+                if above.is_empty()
+                    || self
+                        .passable
+                        .get(above)
+                        .is_some_and(|at| now.duration_since(*at) < REMEMBER)
+                {
+                    break;
+                }
+                let Ok(status) = self.status_of(above, true) else {
+                    continue;
+                };
+                if status.kind == Kind::Directory {
+                    if self.passable.len() >= 1024 {
+                        self.passable.clear();
+                    }
+                    self.passable.insert(above.to_string(), now);
+                    break;
+                }
+                // 파일을 지나가려 했다. 그 앞에 지나갈 수 없는 디렉터리가 있으면 그것이 먼저다.
+                return match self.obstacle(&path) {
+                    Some(Errno::ENOTDIR) => Errno::ENOTDIR,
+                    _ => error,
+                };
+            }
+        }
+        error
+    }
+
+    /// 글로만 푼 절대 경로.
+    fn absolute(&self, directory: u64, path: &str) -> Result<String, Errno> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -273,8 +405,17 @@ impl Kernel {
         flags: u64,
         permissions: u64,
     ) -> Outcome {
-        let path = self.read_text(path)?;
-        let mut path = self.resolve(directory, &path)?;
+        let text = self.read_text(path)?;
+        // 있는 것의 이름 뒤에 `/`를 붙여 만들려 하면 디렉터리라고 답한다 (`O_CREAT`).
+        let mut path = if flags & 0x40 != 0 && text.ends_with('/') {
+            let path = self.resolve_new(directory, &text)?;
+            if self.reaches(&path) && self.status_of(&path, true).is_ok() {
+                return Err(Errno::EISDIR);
+            }
+            path
+        } else {
+            self.resolve(directory, &text)?
+        };
         // 열어 둔 파일을 가리키는 이름(`/dev/stdin`, `/dev/fd/3`). 경로가 있는 보통 파일과 디렉터리는
         // Linux처럼 그 경로를 새로 연다(자리와 깃발을 나눠 쓰지 않고, 권한도 다시 본다). 파이프, 터미널,
         // 소켓처럼 다시 열 수 없는 것은 그 파일을 하나 더 가리킨다.
@@ -1087,13 +1228,14 @@ impl Kernel {
     }
 
     /// `flags`: `AT_SYMLINK_NOFOLLOW`(0x100), `AT_EMPTY_PATH`(0x1000).
+    /// `AT_EMPTY_PATH`면 경로가 0이어도 빈 글과 같다 (Linux 6.11부터).
     pub(crate) fn status_at(
         &mut self,
         directory: u64,
         path: u64,
         flags: u64,
     ) -> Result<(Status, Owner), Errno> {
-        let text = if path == 0 {
+        let text = if path == 0 && flags & 0x1000 != 0 {
             String::new()
         } else {
             self.read_text(path)?
@@ -1160,8 +1302,8 @@ impl Kernel {
         const NOW: u64 = 0x3fff_ffff;
         const OMIT: u64 = 0x3fff_fffe;
         const NO_FOLLOW: u64 = 0x100;
-        // 경로가 없으면 열린 파일 `directory` 자체다 (`futimens`).
-        let target = if path == 0 {
+        // 경로가 없으면 열린 파일 `directory` 자체다 (`futimens`). 현재 디렉터리에서 푸는 것이면 잘못된 주소다.
+        let target = if path == 0 && directory as i32 != -100 {
             let opened = self.opened(directory)?;
             let path = opened
                 .lock()
@@ -1234,9 +1376,9 @@ impl Kernel {
         Ok(0)
     }
 
-    /// 경로나 열린 파일이 가리키는 것. `path`가 0이면 `directory`가 열린 파일의 번호다.
-    fn target(&mut self, directory: u64, path: u64, follow: bool) -> Result<String, Errno> {
-        if path == 0 {
+    /// 경로나 열린 파일이 가리키는 것. `path`가 없으면 `directory`가 열린 파일의 번호다.
+    fn target(&mut self, directory: u64, path: Option<u64>, follow: bool) -> Result<String, Errno> {
+        let Some(path) = path else {
             let opened = self.opened(directory)?;
             let opened = opened
                 .lock()
@@ -1245,7 +1387,7 @@ impl Kernel {
                 return Err(Errno::EINVAL);
             }
             return Ok(opened.path.clone());
-        }
+        };
         let path = self.read_text(path)?;
         let path = self.resolve(directory, &path)?;
         self.status_of(&path, follow)?;
@@ -1257,7 +1399,7 @@ impl Kernel {
     }
 
     /// `chmod`와 그 친척들: 주인과 `root`만 권한을 바꾼다.
-    pub(crate) fn change_mode(&mut self, directory: u64, path: u64, mode: u64) -> Outcome {
+    pub(crate) fn change_mode(&mut self, directory: u64, path: Option<u64>, mode: u64) -> Outcome {
         let path = self.target(directory, path, true)?;
         let world = permission::world();
         if world.owned(&self.who(), &path).is_err() {
@@ -1273,7 +1415,7 @@ impl Kernel {
     pub(crate) fn change_owner(
         &mut self,
         directory: u64,
-        path: u64,
+        path: Option<u64>,
         user: u64,
         group: u64,
         follow: bool,
@@ -1338,6 +1480,7 @@ impl Kernel {
         } else {
             self.host.unlink(&path)?;
         }
+        self.passable.clear();
         Ok(0)
     }
 
@@ -1348,7 +1491,7 @@ impl Kernel {
         permissions: u64,
     ) -> Outcome {
         let path = self.read_text(path)?;
-        let path = self.resolve(directory, &path)?;
+        let path = self.resolve_new(directory, &path)?;
         if self.host.status(&path, false).is_err() && !self.may(Wish::ChangeEntry, &path) {
             return Err(Errno::EACCES);
         }
@@ -1373,6 +1516,7 @@ impl Kernel {
             return Err(Errno::EACCES);
         }
         self.host.rename(&from, &to)?;
+        self.passable.clear();
         Ok(0)
     }
 
@@ -1383,7 +1527,7 @@ impl Kernel {
             return Err(Errno::ENOENT);
         }
         let link = self.read_text(link)?;
-        let link = self.resolve(directory, &link)?;
+        let link = self.resolve_new(directory, &link)?;
         if !self.may(Wish::ChangeEntry, &link) {
             return Err(Errno::EACCES);
         }
@@ -1402,7 +1546,7 @@ impl Kernel {
         let from = self.read_text(from)?;
         let from = self.resolve(from_directory, &from)?;
         let to = self.read_text(to)?;
-        let to = self.resolve(to_directory, &to)?;
+        let to = self.resolve_new(to_directory, &to)?;
         if !self.may(Wish::ChangeEntry, &to) {
             return Err(Errno::EACCES);
         }
@@ -1635,6 +1779,31 @@ mod tests {
         assert_eq!(normalize("/../.."), "/");
         assert_eq!(normalize("/"), "/");
         assert_eq!(normalize("/a/"), "/a");
+    }
+
+    #[test]
+    fn names_have_a_longest_length_in_bytes() {
+        let long = "n".repeat(255);
+        assert_eq!(overlong(&format!("/a/{long}/b")), None);
+        assert_eq!(overlong(&format!("/a/{long}n/b")), Some(3));
+        assert_eq!(overlong(&format!("{long}n")), Some(0));
+        // 한글은 한 글자가 세 바이트다.
+        assert_eq!(overlong(&"가".repeat(85)), None);
+        assert_eq!(overlong(&"가".repeat(86)), Some(0));
+        // UTF-8이 아닌 이름 100바이트.
+        assert_eq!(overlong(&String::from_utf8_lossy(&[0xb0; 100])), None);
+    }
+
+    #[test]
+    fn a_trailing_slash_wants_a_directory() {
+        for path in ["/a/", "/a//", "a/.", ".", "./", "/a/./"] {
+            assert!(wants_directory(path, false), "{path}");
+        }
+        for path in ["/a", "a", "/a/..", "/a.", "/a/.b"] {
+            assert!(!wants_directory(path, false), "{path}");
+        }
+        assert!(!wants_directory("/a/", true));
+        assert!(wants_directory("/a/.", true));
     }
 
     #[test]

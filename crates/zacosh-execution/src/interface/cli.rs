@@ -78,6 +78,17 @@ pub fn start(args: &[String], startup: Startup, host: Host) -> Start {
         user
     };
     state.umask = mask;
+    // 쉘이 백그라운드 서브쉘을 돌리라고 자기 자신을 띄웠다 (`{ a; b; } &`, `함수 &`).
+    if let [option, places @ ..] = args
+        && option == crate::application::executor::SUBSHELL_OPTION
+    {
+        return Start::Finished(crate::application::executor::resume(
+            places,
+            startup.stdio,
+            state,
+            host,
+        ));
+    }
     let mut files = StartupFiles::default();
     match run_shell(args, startup.stdio, &mut state, host, &mut files) {
         Some(status) => {

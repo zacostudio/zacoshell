@@ -22,6 +22,7 @@ use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::account;
 use zacosh_kernel::domain::exit_status;
 use zacosh_kernel::domain::io_text::describe;
+use zacosh_kernel::domain::pack::{Packer, Unpacker};
 use zacosh_kernel::domain::pattern::Pattern;
 use zacosh_kernel::domain::permission::{self, Wish};
 use zacosh_kernel::domain::vpath;
@@ -31,6 +32,7 @@ use zacosh_syntax::domain::ast::{
     CompoundCommand, FunctionDefinition, ListItem, Pipeline, Program, Redirect, RedirectOp,
     SimpleCommand, TimeFormat, Word, WordPart,
 };
+use zacosh_syntax::domain::codec;
 use zacosh_syntax::domain::printer;
 
 use crate::application::builtins::{self, ARRAY_MARKER, BuiltinContext};
@@ -41,7 +43,7 @@ use crate::application::run_source;
 use crate::application::run_source::Frame;
 use crate::domain::model::traps::{self, ignored_by_default};
 use crate::domain::model::{
-    ArrayLiteral, AssignError, CallFrame, FdTable, FunctionBody, ProcessFile, ShellState, Variable,
+    ArrayLiteral, AssignError, CallFrame, FunctionBody, ProcessFile, ShellState, Variable,
 };
 use crate::domain::model::{Foreground, Job, JobControl, JobTable};
 use crate::domain::port::OpenMode as JobOpenMode;
@@ -170,6 +172,118 @@ impl Assigned {
     }
 }
 
+/// 명령의 리디렉션이 건드린 fd와 그 전의 값 (`None`은 닫혀 있었다). 명령이 끝나면 이것만 되돌린다.
+struct Undo(Vec<(u32, Option<Descriptor>)>);
+
+/// 새 프로세스의 서브쉘이 할 일.
+enum Work {
+    /// 백그라운드로 돌린 목록 (`{ a; b; } &`, `a | b &`).
+    List(AndOr),
+    /// 이미 확장한 단순 명령: 함수나 내장 명령 (`함수 &`).
+    Call {
+        arguments: Vec<String>,
+        lookup: Lookup,
+        arrays: Vec<ArrayLiteral>,
+    },
+}
+
+/// 새 프로세스의 서브쉘로 띄워졌음을 알리는 명령줄 옵션. 쉘이 자기 자신을 띄울 때만 쓴다.
+pub const SUBSHELL_OPTION: &str = "--subshell";
+/// 넘기는 꾸러미의 판. 같은 실행 파일끼리만 주고받지만, 설치본을 바꾸는 사이에 옛 쉘이 새 실행 파일을 띄울 수
+/// 있다. 판이 다르면 받는 쪽이 그만둔다.
+const PARCEL_VERSION: u8 = 1;
+
+/// 새 프로세스로 띄워진 서브쉘이 넘겨받은 것을 풀어 실행한다 ([`Executor::run_in_new_shell`]의 받는 쪽).
+/// `base`는 이 프로세스의 환경으로 갓 만든 쉘 상태다.
+pub fn resume(
+    places: &[String],
+    stdio: [Descriptor; 3],
+    base: ShellState,
+    host: Host,
+) -> ExitStatus {
+    let failed = |stderr: &Descriptor, why: &str| {
+        let _ = crate::domain::port::write_all(
+            stderr.as_ref(),
+            format!("zacosh: cannot start the subshell: {why}\n").as_bytes(),
+        );
+        ExitStatus::SHELL_ERROR
+    };
+    let (bytes, extra) = match host.launcher.handed(places) {
+        Ok(handed) => handed,
+        Err(error) => return failed(&stdio[2], &error.to_string()),
+    };
+    let mut unpacker = Unpacker::new(&bytes);
+    let unpacked = (|| {
+        if unpacker.byte()? != PARCEL_VERSION {
+            return None;
+        }
+        let work = match unpacker.byte()? {
+            0 => Work::List(codec::unpack_and_or(&mut unpacker)?),
+            1 => Work::Call {
+                arguments: unpacker.list(|unpacker| unpacker.text())?,
+                lookup: Lookup {
+                    functions: unpacker.flag()?,
+                    builtins: unpacker.flag()?,
+                    external: unpacker.flag()?,
+                },
+                arrays: unpacker.list(|unpacker| {
+                    unpacker.list(|unpacker| {
+                        Some((
+                            unpacker.maybe(|unpacker| unpacker.text())?,
+                            unpacker.text()?,
+                        ))
+                    })
+                })?,
+            },
+            _ => return None,
+        };
+        let name = unpacker.text()?;
+        let depth = unpacker.size()?;
+        let line = unpacker.size()?;
+        let fixed_line = unpacker.maybe(|unpacker| unpacker.size())?;
+        let body = |unpacker: &mut Unpacker<'_>| {
+            let body: FunctionBody = Arc::new(codec::unpack_function(unpacker)?);
+            Some(body)
+        };
+        let state = base.unpack(&mut unpacker, &body)?;
+        unpacker
+            .is_empty()
+            .then_some((work, name, depth, line, fixed_line, state))
+    })();
+    let Some((work, name, depth, line, fixed_line, mut state)) = unpacked else {
+        return failed(&stdio[2], "the state handed over cannot be read");
+    };
+    for (fd, stream) in (0..).zip(stdio) {
+        state.descriptors.set(fd, stream);
+    }
+    for (fd, stream) in extra {
+        state.descriptors.set(fd, stream);
+    }
+    let mut executor = Executor::new(&mut state, host, &name, depth);
+    executor.line = line;
+    executor.fixed_line = fixed_line;
+    let result = match work {
+        Work::List(node) => executor.run_and_or(&node),
+        Work::Call {
+            arguments,
+            lookup,
+            arrays,
+        } if !arguments.is_empty() => {
+            executor.argument_arrays = arrays;
+            executor.dispatch(&arguments, line, lookup)
+        }
+        Work::Call { .. } => Ok(ExitStatus::SUCCESS),
+    };
+    // 마지막 명령이 도는 동안 온 신호에 `trap`이 있으면 끝나기 전에 실행한다.
+    let result = match executor.check_signals() {
+        Ok(()) => result,
+        Err(interrupt) => Err(interrupt),
+    };
+    let status = executor.conclude(result);
+    super::finish_background(&mut state);
+    status
+}
+
 /// 명령 이름을 어디에서 찾을지.
 #[derive(Clone, Copy)]
 struct Lookup {
@@ -292,7 +406,7 @@ pub(crate) fn process_substitution(
     let path = format!(
         "{}/zacosh-{}-{}.tmp",
         directory.trim_end_matches('/'),
-        state.process_id,
+        state.real_process_id,
         PROCESS_FILE_NUMBER.fetch_add(1, Ordering::Relaxed) + 1
     );
     let file = host
@@ -747,7 +861,7 @@ impl<'e> Executor<'e> {
         if self.state.job.is_some() {
             return Ok(());
         }
-        if !self.state.guarded && self.state.subshell_depth == 0 {
+        if !self.state.guarded && self.state.subshell_depth == self.state.root_depth {
             // 다른 프로세스가 보낸 신호 가운데 쉘이 스스로 다루는 것들을 알려 둔다. 대화형 쉘은 bash처럼
             // SIGINT, SIGQUIT, SIGTERM에 끝나지 않는다.
             self.state.guarded = true;
@@ -985,8 +1099,10 @@ impl<'e> Executor<'e> {
             && !node.first.negated
             && node.first.timed.is_none()
             && matches!(node.first.commands.as_slice(), [Command::Simple(_)]);
+        // 그 밖의 것(`{ a; b; } &`, `a | b &`, `a && b &`)은 새 프로세스의 서브쉘이 실행하고, `$!`는 그
+        // 프로세스의 ID다. 쉘 안의 스레드로 돌리면 쉘이 끝날 때 그것이 끝나기를 기다려야 한다.
         let (sender, receiver) = mpsc::channel();
-        let report = simple.then_some(sender);
+        let report = Some(sender);
         let host = self.host;
         let name = self.name.to_string();
         let (depth, line, fixed_line) = (self.depth, self.line, self.fixed_line);
@@ -1000,7 +1116,21 @@ impl<'e> Executor<'e> {
                 executor.line = line;
                 executor.fixed_line = fixed_line;
                 executor.job_report = report;
-                let result = executor.run_and_or(&node);
+                let handed = if simple {
+                    None
+                } else {
+                    executor.hand_over_list(&node)
+                };
+                let result = match handed {
+                    Some(result) => result,
+                    None => {
+                        // 새 프로세스를 띄우지 못했다. 이 스레드에서 돌린다. 단순 명령이 아니면 `$!`는 가짜 번호다.
+                        if !simple {
+                            executor.job_report = None;
+                        }
+                        executor.run_and_or(&node)
+                    }
+                };
                 // 마지막 명령이 도는 동안 온 `kill`에 `trap`이 있으면 끝나기 전에 실행한다.
                 let result = match executor.job_signal() {
                     Ok(()) => result,
@@ -1032,6 +1162,145 @@ impl<'e> Executor<'e> {
             print_error(self.state, format_args!("[{}] {pid}", job.number));
         }
         Ok(ExitStatus::SUCCESS)
+    }
+
+    /// 백그라운드로 돌린 목록을 새 프로세스의 서브쉘에 넘긴다. 넘기지 못했으면 `None`이다.
+    ///
+    /// 묶음 하나에 리디렉션이 붙은 꼴(`{ … } > 기록 2>&1 &`)이면 리디렉션은 여기서 먼저 한다. 새 프로세스가
+    /// 처음부터 그 파일을 표준 입출력으로 받아야, 이 쉘의 표준 출력(파이프일 수 있다)을 쥐지 않는다. 그래야 이
+    /// 쉘의 출력을 읽는 쪽이 백그라운드 작업이 끝나기를 기다리지 않는다 (bash와 같다).
+    fn hand_over_list(&mut self, node: &AndOr) -> Option<Exec> {
+        if node.rest.is_empty()
+            && !node.first.negated
+            && node.first.timed.is_none()
+            && let [Command::Compound(compound, redirects, line)] = node.first.commands.as_slice()
+            && !redirects.is_empty()
+        {
+            let line = self.at_line(*line);
+            let saved = match self.redirect(redirects, line) {
+                Ok(Some(saved)) => saved,
+                // 리디렉션이 실패했다. 알림은 이미 나갔다.
+                Ok(None) => return Some(Ok(FAILURE)),
+                Err(interrupt) => return Some(Err(interrupt)),
+            };
+            let bare = AndOr {
+                first: Pipeline {
+                    negated: false,
+                    timed: None,
+                    commands: vec![Command::Compound(compound.clone(), Vec::new(), line)],
+                },
+                rest: Vec::new(),
+            };
+            let result = self.run_in_new_shell(&Work::List(bare));
+            // 넘기지 못했으면 부른 쪽이 원래 명령을 이 스레드에서 돌린다. 리디렉션은 그때 다시 한다.
+            self.undo(saved);
+            return result;
+        }
+        self.run_in_new_shell(&Work::List(node.clone()))
+    }
+
+    /// 이 서브쉘이 할 일을 새 프로세스에 넘겨 돌리고 끝나기를 기다린다. 띄우지 못했으면 `None`이다: 부른 쪽이
+    /// 쉘 안에서 돌린다 (그때까지 아무 일도 하지 않았다).
+    ///
+    /// Windows에는 `fork`가 없다. 쉘의 상태(변수, 함수, 옵션, 트랩 등)를 싸서 넘기면 새 프로세스가 그것을 풀어
+    /// 같은 자리에서 이어 간다. 열린 fd는 핸들로 물려준다.
+    fn run_in_new_shell(&mut self, work: &Work) -> Option<Exec> {
+        let program = self.host.launcher.linux_runner()?;
+        let mut packer = Packer::new();
+        packer.byte(PARCEL_VERSION);
+        match work {
+            Work::List(node) => {
+                packer.byte(0);
+                codec::pack_and_or(&mut packer, node);
+            }
+            Work::Call {
+                arguments,
+                lookup,
+                arrays,
+            } => {
+                packer.byte(1);
+                packer.list(arguments, |packer, argument| packer.text(argument));
+                let Lookup {
+                    functions,
+                    builtins,
+                    external,
+                } = lookup;
+                packer.flag(*functions);
+                packer.flag(*builtins);
+                packer.flag(*external);
+                packer.list(arrays, |packer, literal| {
+                    packer.list(literal, |packer, (key, value)| {
+                        packer.maybe(key.as_ref(), |packer, key| packer.text(key));
+                        packer.text(value);
+                    });
+                });
+            }
+        }
+        packer.text(self.name);
+        packer.size(self.depth);
+        packer.size(self.line);
+        packer.maybe(self.fixed_line.as_ref(), |packer, line| packer.size(*line));
+        let body = |packer: &mut Packer, body: &FunctionBody| match body
+            .downcast_ref::<FunctionDefinition>()
+        {
+            Some(definition) => {
+                codec::pack_function(packer, definition);
+                true
+            }
+            None => false,
+        };
+        if !self.state.pack(&mut packer, &body) {
+            return None;
+        }
+        let state = packer.finish();
+        let request = ProcessRequest {
+            program,
+            command_line: CommandLine::Arguments(vec![
+                self.state.shell_name.clone(),
+                SUBSHELL_OPTION.to_string(),
+            ]),
+            environment: self.state.environment(),
+            directory: self.state.directory().to_string(),
+            // 작업 안에서 띄운 것은 그 작업의 프로세스 묶음에 든다.
+            group: self.state.job.as_ref().and_then(|job| job.group().cloned()),
+            terminal: false,
+        };
+        let stdio = [0, 1, 2].map(|fd| self.state.descriptors.get(fd));
+        let extra: Vec<(u32, &Descriptor)> = self
+            .state
+            .descriptors
+            .iter()
+            .filter(|(fd, _)| *fd > 2)
+            .collect();
+        // 백그라운드 작업의 명령이면 `$!`가 이 프로세스의 번호가 된다.
+        let mut report = self.job_report.take();
+        let mut started = |process_id| {
+            if let Some(report) = report.take() {
+                let _ = report.send(process_id);
+            }
+        };
+        let spawned = self
+            .host
+            .launcher
+            .spawn_shell(&request, stdio, &extra, &state, &mut started);
+        let mut process = match spawned {
+            Ok(process) => process,
+            Err(_) => {
+                // 띄우지 못했다. `$!`를 알릴 길을 돌려놓는다: 부른 쪽이 쉘 안에서 돌린다.
+                self.job_report = report;
+                return None;
+            }
+        };
+        Some(match process.wait() {
+            Ok(code) => Ok(exit_status_of(code)),
+            Err(error) => {
+                self.report(
+                    self.line,
+                    format_args!("cannot wait for the subshell: {error}"),
+                );
+                Ok(CANNOT_EXECUTE)
+            }
+        })
     }
 
     fn run_and_or(&mut self, node: &AndOr) -> Exec {
@@ -1331,7 +1600,7 @@ impl<'e> Executor<'e> {
                     return Ok(FAILURE);
                 };
                 let result = self.run_compound(compound);
-                self.state.descriptors = saved;
+                self.undo(saved);
                 result
             }
             Command::FunctionDefinition(definition) => {
@@ -1751,7 +2020,7 @@ impl<'e> Executor<'e> {
                     _ => Ok(()),
                 };
                 let result = entered.and_then(|()| self.run_compound(&definition.body));
-                self.state.descriptors = saved;
+                self.undo(saved);
                 result
             }
             Ok(None) => Ok(FAILURE),
@@ -1786,13 +2055,13 @@ impl<'e> Executor<'e> {
 
     // ---- 리디렉션 ----
 
-    /// 리디렉션들을 fd 표에 적용하고, 명령이 끝난 뒤 되돌릴 때 쓸 이전 표를 돌려준다.
+    /// 리디렉션들을 fd 표에 적용하고, 명령이 끝난 뒤 되돌릴 때 쓸 것을 돌려준다 ([`Self::undo`]).
     /// 실패하면 오류를 알리고 표를 되돌린 뒤 `None`을 돌려준다. 이때 명령은 실행하지 않는다.
-    fn redirect(
-        &mut self,
-        redirects: &[Redirect],
-        line: usize,
-    ) -> Result<Option<FdTable>, Interrupt> {
+    fn redirect(&mut self, redirects: &[Redirect], line: usize) -> Result<Option<Undo>, Interrupt> {
+        // 리디렉션이 없으면 되돌릴 것도 없다. 표를 복사하지 않는다.
+        if redirects.is_empty() {
+            return Ok(Some(Undo(Vec::new())));
+        }
         let saved = self.state.descriptors.clone();
         for redirect in redirects {
             if let Err(failure) = self.apply_redirect(redirect) {
@@ -1811,7 +2080,32 @@ impl<'e> Executor<'e> {
                 return result;
             }
         }
-        Ok(Some(saved))
+        // 리디렉션이 건드린 fd와 그 전의 값만 적어 둔다.
+        let now = &self.state.descriptors;
+        let mut touched: Vec<(u32, Option<Descriptor>)> = saved
+            .iter()
+            .filter(|(fd, before)| !now.get(*fd).is_some_and(|now| Arc::ptr_eq(now, before)))
+            .map(|(fd, before)| (fd, Some(before.clone())))
+            .collect();
+        touched.extend(
+            now.iter()
+                .filter(|(fd, _)| saved.get(*fd).is_none())
+                .map(|(fd, _)| (fd, None)),
+        );
+        Ok(Some(Undo(touched)))
+    }
+
+    /// 명령이 끝났다: 그 명령의 리디렉션이 건드린 fd를 전의 값으로 되돌린다.
+    ///
+    /// 그 밖의 fd는 그대로 둔다. 명령 안에서 `exec`로 연 것은 bash처럼 명령이 끝난 뒤에도 남는다
+    /// (`{ exec 3> 파일; }`, `if …; then exec > 기록; fi`, 함수 안의 `exec`).
+    fn undo(&mut self, undo: Undo) {
+        for (fd, before) in undo.0 {
+            match before {
+                Some(stream) => self.state.descriptors.set(fd, stream),
+                None => self.state.descriptors.close(fd),
+            }
+        }
     }
 
     fn apply_redirect(&mut self, redirect: &Redirect) -> Result<(), RedirectFailure> {
@@ -2124,7 +2418,15 @@ impl<'e> Executor<'e> {
             && arguments[0] == "exec"
             && !self.state.functions.contains_key("exec");
         if !keep {
-            self.state.descriptors = saved;
+            self.undo(saved);
+        } else if self.state.root_depth > 0 && self.state.subshell_depth == self.state.root_depth {
+            // 새 프로세스로 띄워진 백그라운드 서브쉘이 표준 입출력을 아주 돌렸다 (`{ exec > 기록; … } &`).
+            // 처음 받은 표준 핸들을 놓는다: 그것이 파이프면, 읽는 쪽이 이 서브쉘이 끝나기를 기다리지 않게 된다.
+            for (fd, _) in saved.0.iter().filter(|(fd, _)| *fd < 3) {
+                self.host
+                    .streams
+                    .rebind_standard(*fd, self.state.descriptors.get(*fd));
+            }
         }
         result
     }
@@ -2211,6 +2513,23 @@ impl<'e> Executor<'e> {
         if (lookup.functions && self.state.functions.contains_key(name))
             || (lookup.builtins && builtins::is_builtin(name))
         {
+            // 백그라운드로 돌린 함수나 내장 명령(`함수 &`)은 새 프로세스의 서브쉘이 실행한다. 쉘 안의 스레드로
+            // 돌리면 쉘이 끝날 때 그것이 끝나기를 기다려야 한다. 확장은 이미 했으므로 인자를 그대로 넘긴다.
+            if self.job_report.is_some() {
+                let work = Work::Call {
+                    arguments: arguments.to_vec(),
+                    lookup,
+                    arrays: std::mem::take(&mut self.argument_arrays),
+                };
+                match self.run_in_new_shell(&work) {
+                    Some(result) => return result,
+                    None => {
+                        if let Work::Call { arrays, .. } = work {
+                            self.argument_arrays = arrays;
+                        }
+                    }
+                }
+            }
             self.job_report = None;
         }
         if lookup.functions

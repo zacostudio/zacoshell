@@ -84,6 +84,9 @@ dependencies = [
 [[package]]
 name = "zacosh-syntax"
 version = "0.1.26"
+dependencies = [
+ "zacosh-kernel",
+]
 
 [[package]]
 name = "zacosh-tools"

@@ -6,6 +6,7 @@ pub use exit_status::ExitStatus;
 pub mod account;
 pub mod calendar;
 pub mod io_text;
+pub mod pack;
 pub mod pattern;
 pub mod permission;
 pub mod procfs;

@@ -93,6 +93,13 @@ impl Win32Stream {
         })
     }
 
+    /// 콘솔이면 입력 쪽인지(`true`) 출력 쪽인지(`false`). 콘솔이 아니면 `None`이다.
+    pub fn console_side(&self) -> Option<bool> {
+        self.console
+            .as_ref()
+            .map(|console| matches!(console, Console::Input))
+    }
+
     /// 자식 프로세스에 물려줄 핸들.
     pub fn handle(&self) -> BorrowedHandle<'_> {
         self.file.as_handle()
@@ -255,6 +262,28 @@ impl Stream for Win32Stream {
 pub struct Win32Streams;
 
 impl Streams for Win32Streams {
+    fn rebind_standard(&self, fd: u32, stream: Option<&Descriptor>) {
+        // 콘솔은 그대로 둔다. 콘솔에 쓰는 스트림들이 표준 핸들을 거쳐 쓰고, 콘솔은 쥐고 있어도 누가 기다리지
+        // 않는다.
+        let terminal = match fd {
+            0 => io::stdin().is_terminal(),
+            1 => io::stdout().is_terminal(),
+            _ => io::stderr().is_terminal(),
+        };
+        if terminal {
+            return;
+        }
+        let handle = stream
+            .and_then(|stream| stream.as_any().downcast_ref::<Win32Stream>())
+            .filter(|stream| stream.console.is_none())
+            .and_then(|stream| stream.file.try_clone().ok())
+            .or_else(|| OpenOptions::new().read(true).write(true).open("NUL").ok())
+            .map(OwnedHandle::from);
+        if let Some(handle) = handle {
+            let _ = zacosh_win32::privilege::replace_standard(fd as usize, handle);
+        }
+    }
+
     fn open(&self, path: &str, mode: OpenMode) -> io::Result<Descriptor> {
         if matches!(path, "/dev/zero" | "/dev/urandom" | "/dev/random") {
             return endless(path != "/dev/zero");

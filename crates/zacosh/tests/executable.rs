@@ -1089,3 +1089,144 @@ echo nope | su bob -c id; echo "rc=$?"; sudo -n pwd; cd /tmp; sudo -n pwd; sudo 
     );
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+/// 시험마다 따로 쓰는 빈 폴더.
+fn background_folder(name: &str) -> std::path::PathBuf {
+    let folder =
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("background-{name}"));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+/// `{ … } &`와 `함수 &`는 새 프로세스의 서브쉘이 돌린다. 스크립트는 그것을 기다리지 않고 끝나고, 일은 마저 된다.
+#[test]
+fn a_script_does_not_wait_for_a_group_or_function_in_the_background() {
+    let folder = background_folder("no-wait");
+    let started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args([
+            "-c",
+            "work() { sleep 2; echo \"function $1\" > function.txt; }\n\
+             { sleep 2; echo group > group.txt; } > /dev/null 2>&1 &\n\
+             work done > /dev/null 2>&1 &\n\
+             echo started; exit 4",
+        ])
+        .current_dir(&folder)
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(text(&output.stdout).replace("\r\n", "\n"), "started\n");
+    assert_eq!(text(&output.stderr), "");
+    assert!(
+        elapsed < std::time::Duration::from_millis(1500),
+        "{elapsed:?}"
+    );
+    // 뒤에 남은 일이 끝까지 된다.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap_or_default();
+    while (read("group.txt").is_empty() || read("function.txt").is_empty())
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(read("group.txt").replace("\r\n", "\n"), "group\n");
+    assert_eq!(
+        read("function.txt").replace("\r\n", "\n"),
+        "function done\n"
+    );
+    // 파일을 쥔 프로세스가 끝나기를 잠깐 기다린다.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// 새 프로세스의 서브쉘은 쉘의 상태를 그대로 이어받는다.
+#[test]
+fn a_background_group_sees_the_state_of_the_shell() {
+    let folder = background_folder("state");
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args([
+            "-c",
+            "plain=p; export shown=e; declare -i number=5; items=(a 'b c' d); declare -A map=([k]='v w')\n\
+             greet() { local inside=l; { echo \"$1 $inside ${FUNCNAME[0]}\"; } & wait; }\n\
+             set -- one 'two three'; shopt -s extglob; set -o pipefail; cd /; parent=$$\n\
+             exec 3> \"$OLDPWD/fd3.txt\"\n\
+             {\n\
+               echo \"$plain $shown $number ${items[1]} ${#items[@]} ${map[k]} $# [$2]\"\n\
+               number+=1; echo \"$number $PWD\"\n\
+               [ \"$$\" = \"$parent\" ] && [ \"$BASHPID\" != \"$$\" ] && echo \"subshell of $BASH_SUBSHELL\"\n\
+               case xy in @(xy|z)) echo extglob ;; esac; false | true; echo \"pipefail $?\"\n\
+               greet hello; echo fd3 >&3; cat; echo 'no input'\n\
+             } & wait $!; echo \"rc=$? number=$number\"\n\
+             exec 3>&-; cat \"$OLDPWD/fd3.txt\"\n\
+             { exit 7; } & wait $!; echo \"rc=$?\"\n\
+             { trap 'echo trapped; exit 9' TERM; echo ready > \"$OLDPWD/ready\"; while :; do sleep 0.1; done; } &\n\
+             while [ ! -f \"$OLDPWD/ready\" ]; do sleep 0.05; done; kill $!; wait $!; echo \"rc=$?\"",
+        ])
+        .current_dir(&folder)
+        .output()
+        .unwrap();
+    assert_eq!(text(&output.stderr), "");
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "p e 5 b c 3 v w 2 [two three]\n\
+         6 /\n\
+         subshell of 1\n\
+         extglob\n\
+         pipefail 1\n\
+         hello l greet\n\
+         no input\n\
+         rc=0 number=5\n\
+         fd3\n\
+         rc=7\n\
+         trapped\n\
+         rc=9\n"
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// 묶음, `if`, 루프, 함수 안에서 `exec`로 한 리디렉션은 그 명령이 끝난 뒤에도 남는다. 그 명령에 붙은
+/// 리디렉션이 건드린 fd만 되돌린다.
+#[test]
+fn an_exec_redirection_inside_a_compound_command_or_function_stays() {
+    let folder = background_folder("exec");
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args([
+            "-c",
+            "{ exec 3> a.txt; }; echo group >&3\n\
+             if true; then exec 4> b.txt; fi; echo if >&4\n\
+             f() { exec 5> c.txt; }; f; echo function >&5\n\
+             while true; do exec 6> d.txt; break; done; echo loop >&6\n\
+             { exec 7> e.txt; echo inner; } > f.txt; echo outer >&7; echo 'stdout is back'\n\
+             g() { exec > g.txt; echo inside; }; g > h.txt; echo 'after g'\n\
+             x() { exec 8> i.txt; } 8> j.txt; x; echo no 2>/dev/null >&8 || echo 'fd 8 is closed again'\n\
+             ( exec > k.txt; echo sub ); echo 'the parent is not changed'\n\
+             exec 3>&- 4>&- 5>&- 6>&- 7>&-\n\
+             for file in ?.txt; do echo \"$file: $(cat \"$file\" | tr '\\n' '|')\"; done",
+        ])
+        .current_dir(&folder)
+        .output()
+        .unwrap();
+    assert_eq!(text(&output.stderr), "");
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "stdout is back\n\
+         after g\n\
+         fd 8 is closed again\n\
+         the parent is not changed\n\
+         a.txt: group|\n\
+         b.txt: if|\n\
+         c.txt: function|\n\
+         d.txt: loop|\n\
+         e.txt: outer|\n\
+         f.txt: inner|\n\
+         g.txt: inside|\n\
+         h.txt: \n\
+         i.txt: \n\
+         j.txt: \n\
+         k.txt: sub|\n"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}

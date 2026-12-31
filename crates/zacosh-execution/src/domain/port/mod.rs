@@ -374,6 +374,11 @@ pub trait Streams: Sync {
     fn open(&self, path: &str, mode: OpenMode) -> io::Result<Descriptor>;
     /// 파이프를 만든다. (읽는 쪽, 쓰는 쪽)
     fn pipe(&self) -> io::Result<(Descriptor, Descriptor)>;
+
+    /// 쉘이 fd 0, 1, 2를 아주 다른 데로 돌렸다 (`exec > 파일`). 이 프로세스가 처음 받은 표준 핸들도 거기로
+    /// 돌리고 전의 것을 놓는다. 전의 것이 파이프면, 놓아야 그것을 읽는 쪽이 끝을 본다. `stream`이 `None`이면
+    /// 닫은 것이다.
+    fn rebind_standard(&self, _fd: u32, _stream: Option<&Descriptor>) {}
 }
 
 /// 어느 시각에 이 컴퓨터의 현지 시각이 UTC와 얼마나 다른지 아는 것.
@@ -460,6 +465,9 @@ pub trait Process: Send {
     fn id(&self) -> u32;
 }
 
+/// 새 프로세스로 띄워진 서브쉘이 넘겨받은 것: 쉘의 상태를 싼 것과 fd 3 이상.
+pub type Handed = (Vec<u8>, Vec<(u32, Descriptor)>);
+
 pub trait ProcessLauncher: Sync {
     /// 프로그램을 실행한다. `stdio`는 자식의 표준 입력, 표준 출력, 표준 오류다.
     /// `None`인 자리는 자식에게 열린 핸들을 주지 않는다. 그 밖의 핸들은 자식에게 넘어가지 않는다.
@@ -468,6 +476,28 @@ pub trait ProcessLauncher: Sync {
         request: &ProcessRequest,
         stdio: [Option<&Descriptor>; 3],
     ) -> io::Result<Box<dyn Process>>;
+
+    /// 이 쉘의 실행 파일을 새 프로세스로 띄워 서브쉘을 돌리게 한다 (`묶음 &`, `함수 &`). `request`의 명령줄
+    /// 뒤에 넘기는 것들의 자리를 덧붙여 띄우고, `state`(쉘의 상태를 싼 것)를 그 프로세스에 건넨다. `extra`는
+    /// 쉘이 열어 둔 fd 3 이상이다. 띄워진 쪽은 [`Self::handed`]로 받는다. 할 수 없는 환경이면 `Unsupported`다.
+    ///
+    /// 상태를 다 건넨 뒤에 `started`에 그 프로세스의 ID를 알린다. 그 뒤로는 이 쉘이 끝나도 된다.
+    fn spawn_shell(
+        &self,
+        _request: &ProcessRequest,
+        _stdio: [Option<&Descriptor>; 3],
+        _extra: &[(u32, &Descriptor)],
+        _state: &[u8],
+        _started: &mut dyn FnMut(u32),
+    ) -> io::Result<Box<dyn Process>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// [`Self::spawn_shell`]로 띄워진 프로세스가, 명령줄에 덧붙어 온 자리(`places`)에서 넘겨받은 것을 꺼낸다:
+    /// 쉘의 상태를 싼 것과 fd 3 이상.
+    fn handed(&self, _places: &[String]) -> io::Result<Handed> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
     /// Linux 실행 파일을 실행해 주는 프로그램의 경로. 이 쉘의 실행 파일이 그 일을 한다 (`--linux-exec-as`).
     /// 할 수 없는 환경이면 `None`이다.

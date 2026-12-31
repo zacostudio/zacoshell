@@ -26,6 +26,11 @@ impl FdTable {
     pub fn close(&mut self, fd: u32) {
         self.open.remove(&fd);
     }
+
+    /// 열려 있는 fd들. 번호순이다.
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &Descriptor)> {
+        self.open.iter().map(|(fd, stream)| (*fd, stream))
+    }
 }
 
 impl fmt::Debug for FdTable {

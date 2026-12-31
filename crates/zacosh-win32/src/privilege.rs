@@ -492,6 +492,28 @@ pub fn set_standard(index: usize, handle: OwnedHandle) -> io::Result<()> {
     Ok(())
 }
 
+/// 이 프로세스의 표준 입력(0), 출력(1), 오류(2)를 `handle`로 바꾸고, 전에 쓰던 핸들은 닫는다.
+///
+/// 전의 것이 파이프면 닫아야 읽는 쪽이 끝을 본다. 전의 핸들 값을 따로 쥐고 쓰는 코드가 없을 때만 쓴다.
+pub fn replace_standard(index: usize, handle: OwnedHandle) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Console::GetStdHandle;
+    let which = match index {
+        0 => STD_INPUT_HANDLE,
+        1 => STD_OUTPUT_HANDLE,
+        _ => STD_ERROR_HANDLE,
+    };
+    // SAFETY: 인자는 상수다. 표준 핸들이 없으면 NULL이나 INVALID_HANDLE_VALUE를 돌려준다.
+    let old = unsafe { GetStdHandle(which) };
+    set_standard(index, handle)?;
+    if !old.is_null() && old != INVALID_HANDLE_VALUE {
+        // SAFETY: 방금까지 이 프로세스의 표준 핸들이던 값이고, 이제 표준 핸들 자리는 새 핸들을 가리킨다.
+        // 부르는 쪽이 이 값을 따로 쥔 코드가 없다고 약속했다.
+        unsafe { CloseHandle(old) };
+    }
+    Ok(())
+}
+
 /// 지금의 콘솔에서 떨어져 다른 프로세스의 콘솔에 붙는다. 그 프로세스에 콘솔이 없으면 실패한다.
 pub fn attach_console(process: u32) -> io::Result<()> {
     // SAFETY: 인자가 없거나 값뿐이다. 콘솔이 없을 때 떼는 것은 실패할 뿐이다.

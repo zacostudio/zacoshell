@@ -12,6 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::account;
+use zacosh_kernel::domain::pack::{Packer, Unpacker};
 use zacosh_kernel::domain::vpath;
 
 use crate::domain::model::jobs::{JobControl, JobTable};
@@ -119,6 +120,12 @@ pub struct ShellState {
     pub last_status: ExitStatus,
     /// `$$`
     pub process_id: u32,
+    /// 이 쉘이 도는 프로세스의 진짜 ID. 백그라운드 서브쉘을 따로 띄운 프로세스에서는 `process_id`(`$$`,
+    /// 띄운 쉘의 것)와 다르다.
+    pub real_process_id: u32,
+    /// 이 프로세스의 맨 바깥 쉘이 도는 서브쉘 깊이. 보통 0이고, 백그라운드 서브쉘을 따로 띄운 프로세스에서는
+    /// 그 서브쉘의 깊이다. 프로세스에 온 신호는 이 깊이의 쉘이 맡는다.
+    pub root_depth: usize,
     /// 열려 있는 fd들.
     pub descriptors: FdTable,
     /// 정의된 함수들.
@@ -267,6 +274,8 @@ impl ShellState {
             positional: Vec::new(),
             last_status: ExitStatus::SUCCESS,
             process_id,
+            real_process_id: process_id,
+            root_depth: 0,
             descriptors: FdTable::default(),
             functions: BTreeMap::new(),
             function_depth: 0,
@@ -488,7 +497,7 @@ impl ShellState {
                 let now = since_epoch();
                 format!("{}.{:06}", now.as_secs(), now.subsec_micros())
             }
-            "BASHPID" => self.process_id.to_string(),
+            "BASHPID" => self.real_process_id.to_string(),
             "PPID" => self.parent_process_id.to_string(),
             // Windows에는 사용자 번호가 없다. 관리자 권한이면 root(0), 아니면 보통 사용자(1000)로 보인다.
             "UID" | "EUID" => self.uid.to_string(),
@@ -515,7 +524,7 @@ impl ShellState {
     /// 쉘이 스스로 다루는 신호들 (번호 자리의 비트): `trap`을 건 것과, 대화형 쉘이 bash처럼 끝나지 않는
     /// SIGINT, SIGQUIT, SIGTERM.
     pub fn handled_signals(&self) -> u64 {
-        let own = if self.interactive {
+        let own = if self.interactive && self.subshell_depth == 0 {
             1 << 2 | 1 << 3 | 1 << 15
         } else {
             0
@@ -891,6 +900,302 @@ impl arithmetic::Variables for ShellState {
 /// 변수 이름으로 쓸 수 있는 문자열인가.
 pub fn is_variable_name(name: &str) -> bool {
     is_identifier(name)
+}
+
+fn pack_variable(packer: &mut Packer, variable: &Variable) {
+    let Variable {
+        value,
+        exported,
+        readonly,
+        integer,
+        case,
+        unset,
+        array,
+        nameref,
+    } = variable;
+    packer.text(value);
+    packer.flag(*exported);
+    packer.flag(*readonly);
+    packer.flag(*integer);
+    packer.byte(match case {
+        None => 0,
+        Some(LetterCase::Lower) => 1,
+        Some(LetterCase::Upper) => 2,
+    });
+    packer.flag(*unset);
+    match array {
+        None => packer.byte(0),
+        Some(ArrayValue::Indexed(items)) => {
+            packer.byte(1);
+            packer.size(items.len());
+            for (index, item) in items {
+                packer.signed(*index);
+                packer.text(item);
+            }
+        }
+        Some(ArrayValue::Associative(items)) => {
+            packer.byte(2);
+            packer.size(items.len());
+            for (key, item) in items {
+                packer.text(key);
+                packer.text(item);
+            }
+        }
+    }
+    packer.flag(*nameref);
+}
+
+fn unpack_variable(unpacker: &mut Unpacker<'_>) -> Option<Variable> {
+    Some(Variable {
+        value: unpacker.text()?,
+        exported: unpacker.flag()?,
+        readonly: unpacker.flag()?,
+        integer: unpacker.flag()?,
+        case: match unpacker.byte()? {
+            0 => None,
+            1 => Some(LetterCase::Lower),
+            2 => Some(LetterCase::Upper),
+            _ => return None,
+        },
+        unset: unpacker.flag()?,
+        array: match unpacker.byte()? {
+            0 => None,
+            1 => Some(ArrayValue::Indexed(
+                unpacker
+                    .list(|unpacker| Some((unpacker.signed()?, unpacker.text()?)))?
+                    .into_iter()
+                    .collect(),
+            )),
+            2 => Some(ArrayValue::Associative(
+                unpacker
+                    .list(|unpacker| Some((unpacker.text()?, unpacker.text()?)))?
+                    .into_iter()
+                    .collect(),
+            )),
+            _ => return None,
+        },
+        nameref: unpacker.flag()?,
+    })
+}
+
+fn pack_texts(packer: &mut Packer, texts: &[String]) {
+    packer.list(texts, |packer, text| packer.text(text));
+}
+
+fn pack_pairs<'a>(
+    packer: &mut Packer,
+    pairs: impl ExactSizeIterator<Item = (&'a String, &'a String)>,
+) {
+    packer.size(pairs.len());
+    for (name, value) in pairs {
+        packer.text(name);
+        packer.text(value);
+    }
+}
+
+fn unpack_pairs(unpacker: &mut Unpacker<'_>) -> Option<Vec<(String, String)>> {
+    unpacker.list(|unpacker| Some((unpacker.text()?, unpacker.text()?)))
+}
+
+/// 함수 본문을 싸는 함수. 구문 컨텍스트의 값이어서 도메인은 싸는 법을 모른다. 쌀 수 없는 꼴이면 `false`다.
+pub type PackBody<'a> = &'a dyn Fn(&mut Packer, &FunctionBody) -> bool;
+/// 함수 본문을 푸는 함수.
+pub type UnpackBody<'a> = &'a dyn Fn(&mut Unpacker<'_>) -> Option<FunctionBody>;
+
+impl ShellState {
+    /// 백그라운드 서브쉘을 새 프로세스로 띄울 때 넘길 상태를 싼다. 쌀 수 없는 것이 있으면 `false`다.
+    ///
+    /// 열린 fd는 싸지 않는다: 핸들로 따로 넘긴다. 작업 표, 찾아 둔 명령의 자리, 받은 신호의 수처럼 그 프로세스가
+    /// 새로 갖는 것도 싸지 않는다.
+    pub fn pack(&self, packer: &mut Packer, body: PackBody<'_>) -> bool {
+        // 필드를 빠짐없이 적는다: 새 필드를 더하면 여기서 컴파일이 멈춰, 넘길지 말지를 정하게 된다.
+        let Self {
+            variables,
+            passthrough,
+            shell_name,
+            positional,
+            last_status,
+            process_id,
+            real_process_id: _,
+            root_depth: _,
+            descriptors: _,
+            functions,
+            function_depth,
+            loop_depth,
+            frames,
+            function_sources,
+            source_depth,
+            process_files: _,
+            options,
+            errexit_ignored,
+            line,
+            last_argument,
+            aliases,
+            directory_stack,
+            jobs: _,
+            last_background,
+            job: _,
+            command_cache: _,
+            line_interrupted: _,
+            guarded: _,
+            foreground: _,
+            stage,
+            exit_warned: _,
+            interactive,
+            expanding_aliases,
+            traps,
+            signals: _,
+            signals_seen: _,
+            signals_total: _,
+            in_trap,
+            job_owner: _,
+            parent_process_id,
+            // 누구로 도는가와 권한 마스크는 싸지 않는다: 새 프로세스가 다른 쉘처럼 환경에서 알아낸다. 잠긴 루트
+            // 폴더에서는 관리자 권한으로 도는 프로세스만 `root`라는 판단을 넘겨받은 값이 건너뛰면 안 된다.
+            uid: _,
+            umask: _,
+            command_string,
+            subshell_depth,
+            parenthesized,
+            substitution_depth,
+            pipe_status,
+            getopts_position,
+            scopes,
+            started,
+            seed,
+            directory,
+        } = self;
+        packer.size(variables.len());
+        for (name, variable) in variables {
+            packer.text(name);
+            pack_variable(packer, variable);
+        }
+        pack_pairs(
+            packer,
+            passthrough.iter().map(|(name, value)| (name, value)),
+        );
+        packer.text(shell_name);
+        pack_texts(packer, positional);
+        packer.byte(last_status.code());
+        packer.number(u64::from(*process_id));
+        packer.size(functions.len());
+        for (name, function) in functions {
+            packer.text(name);
+            if !body(packer, function) {
+                return false;
+            }
+        }
+        packer.size(*function_depth);
+        packer.size(*loop_depth);
+        packer.list(frames, |packer, frame| {
+            let CallFrame {
+                function,
+                source,
+                line,
+                sourced,
+            } = frame;
+            packer.maybe(function.as_ref(), |packer, name| packer.text(name));
+            packer.text(source);
+            packer.size(*line);
+            packer.flag(*sourced);
+        });
+        pack_pairs(packer, function_sources.iter());
+        packer.size(*source_depth);
+        options.pack(packer);
+        packer.size(*errexit_ignored);
+        packer.size(*line);
+        packer.text(last_argument);
+        pack_pairs(packer, aliases.iter());
+        pack_texts(packer, directory_stack);
+        packer.maybe(last_background.as_ref(), |packer, id| {
+            packer.number(u64::from(*id));
+        });
+        packer.flag(*stage);
+        packer.flag(*interactive);
+        pack_texts(packer, expanding_aliases);
+        traps.pack(packer);
+        packer.number(u64::from(*in_trap));
+        packer.number(u64::from(*parent_process_id));
+        packer.flag(*command_string);
+        packer.size(*subshell_depth);
+        packer.flag(*parenthesized);
+        packer.size(*substitution_depth);
+        packer.list(pipe_status, |packer, status| packer.byte(status.code()));
+        packer.size(getopts_position.0);
+        packer.size(getopts_position.1);
+        packer.list(scopes, |packer, scope| {
+            packer.list(scope, |packer, (name, saved)| {
+                packer.text(name);
+                packer.maybe(saved.as_ref(), pack_variable);
+            });
+        });
+        // `SECONDS`가 이어지게, 쉘이 뜬 뒤로 흐른 시간을 넘긴다.
+        packer.number(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        packer.number(u64::from(seed.0.load(Ordering::Relaxed)));
+        packer.text(directory);
+        true
+    }
+
+    /// [`Self::pack`]이 싼 것을 풀어, 갓 만든 쉘 상태(`self`)에 얹는다. `self`의 fd 표와 진짜 프로세스 ID는
+    /// 그대로 둔다. 망가진 바이트면 `None`이다.
+    pub fn unpack(mut self, unpacker: &mut Unpacker<'_>, body: UnpackBody<'_>) -> Option<Self> {
+        let number = |unpacker: &mut Unpacker<'_>| u32::try_from(unpacker.number()?).ok();
+        let texts = |unpacker: &mut Unpacker<'_>| unpacker.list(|unpacker| unpacker.text());
+        self.variables = unpacker
+            .list(|unpacker| Some((unpacker.text()?, unpack_variable(unpacker)?)))?
+            .into_iter()
+            .collect();
+        self.passthrough = unpack_pairs(unpacker)?;
+        self.shell_name = unpacker.text()?;
+        self.positional = texts(unpacker)?;
+        self.last_status = ExitStatus::new(unpacker.byte()?);
+        self.process_id = number(unpacker)?;
+        self.functions = unpacker
+            .list(|unpacker| Some((unpacker.text()?, body(unpacker)?)))?
+            .into_iter()
+            .collect();
+        self.function_depth = unpacker.size()?;
+        self.loop_depth = unpacker.size()?;
+        self.frames = unpacker.list(|unpacker| {
+            Some(CallFrame {
+                function: unpacker.maybe(|unpacker| unpacker.text())?,
+                source: unpacker.text()?,
+                line: unpacker.size()?,
+                sourced: unpacker.flag()?,
+            })
+        })?;
+        self.function_sources = unpack_pairs(unpacker)?.into_iter().collect();
+        self.source_depth = unpacker.size()?;
+        self.options = ShellOptions::unpack(unpacker)?;
+        self.errexit_ignored = unpacker.size()?;
+        self.line = unpacker.size()?;
+        self.last_argument = unpacker.text()?;
+        self.aliases = unpack_pairs(unpacker)?.into_iter().collect();
+        self.directory_stack = texts(unpacker)?;
+        self.last_background = unpacker.maybe(number)?;
+        self.stage = unpacker.flag()?;
+        self.interactive = unpacker.flag()?;
+        self.expanding_aliases = texts(unpacker)?;
+        self.traps = Traps::unpack(unpacker)?;
+        self.in_trap = number(unpacker)?;
+        self.parent_process_id = number(unpacker)?;
+        self.command_string = unpacker.flag()?;
+        self.subshell_depth = unpacker.size()?;
+        // 이 프로세스에서는 이 서브쉘이 맨 바깥이다.
+        self.root_depth = self.subshell_depth;
+        self.parenthesized = unpacker.flag()?;
+        self.substitution_depth = unpacker.size()?;
+        self.pipe_status = unpacker.list(|unpacker| unpacker.byte().map(ExitStatus::new))?;
+        self.getopts_position = (unpacker.size()?, unpacker.size()?);
+        self.scopes = unpacker.list(|unpacker| {
+            unpacker.list(|unpacker| Some((unpacker.text()?, unpacker.maybe(unpack_variable)?)))
+        })?;
+        let elapsed = std::time::Duration::from_millis(unpacker.number()?);
+        self.started = Instant::now().checked_sub(elapsed).unwrap_or(self.started);
+        self.seed = Seed(AtomicU32::new(number(unpacker)?));
+        self.directory = unpacker.text()?;
+        Some(self)
+    }
 }
 
 #[cfg(test)]

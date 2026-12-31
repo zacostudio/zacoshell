@@ -456,7 +456,7 @@ pub fn kill(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
             status = FAILURE;
             continue;
         };
-        if process_id == context.state.process_id {
+        if process_id == context.state.real_process_id {
             // 쉘 자신에게 보낸 신호. 0번은 살아 있는지만 묻는다. SIGKILL은 잡을 수 없다.
             match signal {
                 0 => {}
@@ -645,7 +645,7 @@ fn stop_or_continue(
             status = FAILURE;
             continue;
         };
-        if process_id == context.state.process_id {
+        if process_id == context.state.real_process_id {
             // 쉘 자신은 멈추지 않는다 (대화형 bash도 SIGTSTP을 무시한다).
             continue;
         }

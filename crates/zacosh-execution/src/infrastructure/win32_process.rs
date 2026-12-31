@@ -17,7 +17,9 @@ use zacosh_win32::process::{Child, SpawnRequest, spawn};
 use crate::domain::port::{
     CommandLine, Descriptor, Process, ProcessGroup, ProcessLauncher, ProcessRequest,
 };
-use crate::infrastructure::win32_stream::Win32Stream;
+use crate::domain::port::{Handed, OpenMode, Streams};
+use crate::infrastructure::win32_stream::{Win32Stream, Win32Streams};
+use std::os::windows::io::OwnedHandle;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Win32ProcessLauncher;
@@ -237,6 +239,91 @@ impl ProcessLauncher for Win32ProcessLauncher {
         request: &ProcessRequest,
         stdio: [Option<&Descriptor>; 3],
     ) -> io::Result<Box<dyn Process>> {
+        spawn_with(request, stdio, &[], &[])
+    }
+
+    fn spawn_shell(
+        &self,
+        request: &ProcessRequest,
+        stdio: [Option<&Descriptor>; 3],
+        extra: &[(u32, &Descriptor)],
+        state: &[u8],
+        started: &mut dyn FnMut(u32),
+    ) -> io::Result<Box<dyn Process>> {
+        use std::io::Write;
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        let value = |handle: &OwnedHandle| handle.as_raw_handle() as usize as u64;
+        // 상태는 파이프로 건넨다. 읽는 쪽 끝을 새 프로세스가 물려받고, 그 값을 명령줄로 알린다. 파이프의
+        // 버퍼를 상태보다 크게 잡아, 새 프로세스가 읽어 가기를 기다리지 않고 다 써 둔다. 이 쉘이 바로 끝나도
+        // (`{ … } & exit`) 써 둔 것은 남는다.
+        let (reader, writer) = zacosh_win32::io::pipe_holding(state.len() + 1)?;
+        let mut writer = std::fs::File::from(writer);
+        let reader = zacosh_win32::process::inheritable(reader.as_handle())?;
+        let mut places = vec![value(&reader).to_string()];
+        let mut handles = vec![reader];
+        for (fd, stream) in extra {
+            let stream = stream
+                .as_any()
+                .downcast_ref::<Win32Stream>()
+                .ok_or_else(|| io::Error::other("the stream has no Windows handle"))?;
+            match stream.console_side() {
+                // 콘솔은 새 프로세스가 스스로 연다.
+                Some(input) => places.push(format!("{fd}=c{}", u8::from(!input))),
+                None => {
+                    let handle = zacosh_win32::process::inheritable(stream.handle())?;
+                    places.push(format!("{fd}={}", value(&handle)));
+                    handles.push(handle);
+                }
+            }
+        }
+        let borrowed: Vec<_> = handles.iter().map(AsHandle::as_handle).collect();
+        let process = spawn_with(request, stdio, &borrowed, &places)?;
+        // 이쪽의 사본은 닫는다. 읽는 쪽이 사라지면(새 프로세스가 죽으면) 아래의 쓰기가 실패로 끝난다.
+        drop(borrowed);
+        drop(handles);
+        // 새 프로세스가 읽지 못하고 끝났으면 쓰기가 실패한다. 그 프로세스의 종료 상태가 말해 준다.
+        let _ = writer.write_all(state);
+        drop(writer);
+        started(process.id());
+        Ok(process)
+    }
+
+    fn handed(&self, places: &[String]) -> io::Result<Handed> {
+        use std::io::Read;
+        let broken = || io::Error::from(io::ErrorKind::InvalidInput);
+        let adopt = |text: &str| {
+            text.parse::<u64>()
+                .ok()
+                .and_then(zacosh_win32::process::adopt_handle)
+                .map(std::fs::File::from)
+                .ok_or_else(broken)
+        };
+        let (first, rest) = places.split_first().ok_or_else(broken)?;
+        let mut state = Vec::new();
+        adopt(first)?.read_to_end(&mut state)?;
+        let mut extra = Vec::new();
+        for place in rest {
+            let (fd, source) = place.split_once('=').ok_or_else(broken)?;
+            let fd: u32 = fd.parse().map_err(|_| broken())?;
+            let stream = match source {
+                "c0" => Win32Streams.open("CONIN$", OpenMode::Read)?,
+                "c1" => Win32Streams.open("CONOUT$", OpenMode::Append)?,
+                handle => Win32Stream::from_file(adopt(handle)?),
+            };
+            extra.push((fd, stream));
+        }
+        Ok((state, extra))
+    }
+}
+
+/// 프로그램을 띄운다. `inherit`는 표준 입출력 말고 더 물려줄 핸들, `more`는 명령줄 뒤에 덧붙일 인자다.
+fn spawn_with(
+    request: &ProcessRequest,
+    stdio: [Option<&Descriptor>; 3],
+    inherit: &[std::os::windows::io::BorrowedHandle<'_>],
+    more: &[String],
+) -> io::Result<Box<dyn Process>> {
+    {
         // 쉘이 주는 경로는 가상 경로다.
         let mounts = zacosh_kernel::domain::vpath::mounts();
         let mut application = mounts.to_windows(&request.program).replace('/', "\\");
@@ -259,7 +346,10 @@ impl ProcessLauncher for Win32ProcessLauncher {
         }
         let directory = mounts.to_windows(&request.directory).replace('/', "\\");
         let command_line = match &request.command_line {
-            CommandLine::Arguments(arguments) => build_command_line(arguments),
+            CommandLine::Arguments(arguments) if more.is_empty() => build_command_line(arguments),
+            CommandLine::Arguments(arguments) => {
+                build_command_line(&[arguments.as_slice(), more].concat())
+            }
             CommandLine::Raw(line) => line.clone(),
         };
         let mut handles = [None, None, None];
@@ -298,7 +388,7 @@ impl ProcessLauncher for Win32ProcessLauncher {
             stderr,
             job: group.map(|group| &group.0),
             new_process_group: group.is_some(),
-            inherit: &[],
+            inherit,
             windowless: false,
         })?;
         if heeds {

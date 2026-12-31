@@ -110,6 +110,21 @@ impl Default for ShellOptions {
 }
 
 impl ShellOptions {
+    /// 새 프로세스에 넘기려고 싼다.
+    pub fn pack(&self, packer: &mut zacosh_kernel::domain::pack::Packer) {
+        let Self { set, shopt } = self;
+        packer.list(set, |packer, on| packer.flag(*on));
+        packer.list(shopt, |packer, on| packer.flag(*on));
+    }
+
+    /// [`Self::pack`]이 싼 것을 푼다. 옵션의 수가 이 쉘의 것과 다르면 `None`이다.
+    pub fn unpack(unpacker: &mut zacosh_kernel::domain::pack::Unpacker<'_>) -> Option<Self> {
+        let set = unpacker.list(|unpacker| unpacker.flag())?;
+        let shopt = unpacker.list(|unpacker| unpacker.flag())?;
+        (set.len() == SET_OPTIONS.len() && shopt.len() == SHOPT_OPTIONS.len())
+            .then_some(Self { set, shopt })
+    }
+
     /// `set -o` 옵션이 켜져 있는가. 모르는 이름은 꺼진 것으로 본다.
     pub fn enabled(&self, name: &str) -> bool {
         SET_OPTIONS

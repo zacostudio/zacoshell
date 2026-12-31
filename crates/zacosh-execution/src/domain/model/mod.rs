@@ -12,6 +12,6 @@ pub use fd_table::FdTable;
 pub use jobs::{Foreground, Job, JobControl, JobTable};
 pub use options::ShellOptions;
 pub use shell_state::{
-    AssignError, CallFrame, FunctionBody, LetterCase, ProcessFile, ShellState, Variable,
-    is_variable_name,
+    AssignError, CallFrame, FunctionBody, LetterCase, PackBody, ProcessFile, ShellState,
+    UnpackBody, Variable, is_variable_name,
 };

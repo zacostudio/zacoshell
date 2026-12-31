@@ -105,7 +105,7 @@ pub fn trap(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
     {
         job.ignore(context.state.traps.ignored());
     }
-    if context.state.subshell_depth == 0 && context.state.job.is_none() {
+    if context.state.subshell_depth == context.state.root_depth && context.state.job.is_none() {
         context.signals.guard(context.state.handled_signals());
         context.state.guarded = true;
     }

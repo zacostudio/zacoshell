@@ -109,6 +109,37 @@ pub struct Traps {
 }
 
 impl Traps {
+    /// 새 프로세스에 넘기려고 싼다.
+    pub fn pack(&self, packer: &mut zacosh_kernel::domain::pack::Packer) {
+        let Self { entries, inherited } = self;
+        packer.size(entries.len());
+        for (signal, Trap { command }) in entries {
+            packer.number(u64::from(*signal));
+            packer.text(command);
+        }
+        packer.flag(*inherited);
+    }
+
+    /// [`Self::pack`]이 싼 것을 푼다.
+    pub fn unpack(unpacker: &mut zacosh_kernel::domain::pack::Unpacker<'_>) -> Option<Self> {
+        let entries = unpacker
+            .list(|unpacker| {
+                let signal = u16::try_from(unpacker.number()?).ok()?;
+                Some((
+                    signal,
+                    Trap {
+                        command: unpacker.text()?,
+                    },
+                ))
+            })?
+            .into_iter()
+            .collect();
+        Some(Self {
+            entries,
+            inherited: unpacker.flag()?,
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

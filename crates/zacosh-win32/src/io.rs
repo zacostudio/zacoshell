@@ -436,3 +436,34 @@ fn console_readable(raw: std::os::windows::io::RawHandle) -> Option<bool> {
         }
     }
 }
+
+/// 버퍼가 적어도 `capacity`바이트인 파이프를 만든다. (읽는 쪽, 쓰는 쪽)
+///
+/// 그만큼까지는 읽는 쪽이 읽어 가지 않아도 쓰기가 바로 끝난다. 쓴 것은 읽는 쪽 핸들을 가진 이가 있는 한,
+/// 쓴 프로세스가 끝난 뒤에도 남는다. 쉘이 새 프로세스에 상태를 건네 놓고 기다리지 않을 때 쓴다.
+pub fn pipe_holding(
+    capacity: usize,
+) -> Result<
+    (
+        std::os::windows::io::OwnedHandle,
+        std::os::windows::io::OwnedHandle,
+    ),
+    Win32Error,
+> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let size = u32::try_from(capacity).unwrap_or(u32::MAX);
+    // SAFETY: 두 포인터는 이 호출 동안 살아 있는 쓰기 가능한 변수다. 보안 속성은 기본값(상속하지 않음)이다.
+    if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), size) } == 0 {
+        return Err(Win32Error::last());
+    }
+    // SAFETY: 방금 만든, 이 값들만이 가리키는 핸들이다.
+    Ok(unsafe {
+        (
+            OwnedHandle::from_raw_handle(read),
+            OwnedHandle::from_raw_handle(write),
+        )
+    })
+}

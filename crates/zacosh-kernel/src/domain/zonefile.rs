@@ -119,7 +119,15 @@ impl ZoneFile {
                 Kind {
                     offset: i32::from_be_bytes([kind[0], kind[1], kind[2], kind[3]]),
                     daylight: kind[4] != 0,
-                    name: String::from_utf8_lossy(&names[start..end]).into_owned(),
+                    // 약어는 영문자, 숫자, `+`, `-`다. 그 밖의 바이트(제어 문자)는 화면에 내지 않는다.
+                    name: names[start..end]
+                        .iter()
+                        .map(|byte| match byte {
+                            b'+' | b'-' => char::from(*byte),
+                            byte if byte.is_ascii_alphanumeric() => char::from(*byte),
+                            _ => '?',
+                        })
+                        .collect(),
                 }
             })
             .collect();
@@ -146,6 +154,16 @@ impl ZoneFile {
             transitions,
             kinds,
             rule,
+        })
+    }
+
+    /// POSIX의 `TZ` 글에 규칙이 적혀 있으면(`CET-1CEST,M3.5.0,M10.5.0/3`, `KST-9`) 그것으로 만든다.
+    pub fn from_posix(text: &str) -> Option<Self> {
+        let rule = rule(text.strip_prefix(':').unwrap_or(text))?;
+        Some(Self {
+            transitions: Vec::new(),
+            kinds: vec![rule.standard.clone()],
+            rule: Some(rule),
         })
     }
 
@@ -181,9 +199,11 @@ impl Rule {
             return &self.standard;
         };
         // 그 시각이 든 해. 해의 경계 근처에서도 한 해의 두 때만 보면 된다: 남반구는 순서가 거꾸로다.
-        let year = year_of(epoch + i64::from(self.standard.offset));
-        let begins = start.moment(year) - i64::from(self.standard.offset);
-        let ends = end.moment(year) - i64::from(daylight.offset);
+        let year = year_of(epoch.saturating_add(i64::from(self.standard.offset)));
+        let begins = start
+            .moment(year)
+            .saturating_sub(i64::from(self.standard.offset));
+        let ends = end.moment(year).saturating_sub(i64::from(daylight.offset));
         let inside = if begins < ends {
             begins <= epoch && epoch < ends
         } else {
@@ -210,7 +230,10 @@ impl Turn {
         while day > length {
             day -= 7;
         }
-        (first + day - 1) * 86400 + self.seconds
+        // 아주 먼 해에서도 넘치지 않게 한다.
+        (first + day - 1)
+            .saturating_mul(86400)
+            .saturating_add(self.seconds)
     }
 }
 
@@ -289,8 +312,9 @@ fn clock(text: &str) -> Option<(i64, &str)> {
         return None;
     }
     let mut seconds = 0;
+    // 시는 167까지 쓸 수 있다. 터무니없이 큰 수는 받지 않는다.
     for (part, scale) in body[..end].split(':').zip([3600, 60, 1]) {
-        seconds += part.parse::<i64>().ok()? * scale;
+        seconds += part.parse::<i64>().ok().filter(|n| *n < 1000)? * scale;
     }
     Some((sign * seconds, &body[end..]))
 }
@@ -436,6 +460,14 @@ mod tests {
         assert_eq!(newfoundland.standard.offset, -12600);
         assert_eq!(newfoundland.daylight.unwrap().0.offset, -9000);
         assert_eq!(rule("EST5EDT,J60,J300"), None);
+        // 규칙 없는 일광 절약 시간, 터무니없이 큰 수.
+        assert_eq!(rule("EST5EDT"), None);
+        assert_eq!(rule("AAA9223372036854775807"), None);
+        assert_eq!(rule("AAA1BBB,M3.2.0/9223372036854775807,M11.1.0"), None);
+        let berlin = ZoneFile::from_posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        assert_eq!(shown(berlin.zone_at(1_782_907_200)), (7200, "CEST".into()));
+        assert_eq!(shown(berlin.zone_at(i64::MAX)), (3600, "CET".into()));
+        assert_eq!(shown(berlin.zone_at(i64::MIN)), (3600, "CET".into()));
     }
 
     #[test]

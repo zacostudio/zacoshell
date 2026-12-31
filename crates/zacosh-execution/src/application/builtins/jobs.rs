@@ -429,11 +429,17 @@ pub fn kill(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
                     && let Some(group) = job.control.group().cloned()
                 {
                     let job = job.clone();
-                    let _ = std::thread::Builder::new().spawn(move || {
-                        if job.wait_for(std::time::Duration::from_secs(2)).is_some() {
+                    // 신호를 무시했거나 `trap`으로 받아 제 일을 마친 작업은 건드리지 않는다: 그 신호로 끝난
+                    // 것일 때만이다.
+                    let follow = std::thread::Builder::new().spawn(move || {
+                        let ended = job.wait_for(std::time::Duration::from_secs(1));
+                        if ended == Some(ExitStatus::new(128 + signal)) {
                             group.terminate(128 + u32::from(signal));
                         }
                     });
+                    if let Ok(follow) = follow {
+                        crate::application::follow_up(follow);
+                    }
                 }
                 // 멈춘 작업은 bash처럼 다시 돌려서 그 신호를 받게 한다.
                 if job.is_stopped() && matches!(signal, 1 | 15) {

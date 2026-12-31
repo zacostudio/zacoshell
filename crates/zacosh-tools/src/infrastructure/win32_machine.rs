@@ -261,3 +261,24 @@ impl Machine for Win32Machine {
         )
     }
 }
+
+/// 이 프로세스가 밖에서 끝내어지면 이것이 띄운 프로세스들도 함께 끝나게 하는 끈.
+///
+/// `nohup`이 쓴다. 유닉스의 `nohup`은 명령으로 바뀌므로(`exec`) `kill`이 곧 명령을 끝낸다. 여기서는
+/// `nohup`이 남아 명령을 기다리므로, `nohup`을 끝내면 명령도 끝나야 한다.
+pub struct Leash(JobObject);
+
+/// 끈을 맨다. 못 매면 `None`이다 (명령은 그대로 돈다).
+pub fn leash() -> Option<Leash> {
+    let job = JobObject::new().ok()?;
+    job.set_kill_on_close(true).ok()?;
+    job.join_self().ok()?;
+    Some(Leash(job))
+}
+
+impl Leash {
+    /// 제 일을 마치고 끝난다: 끈을 푼다. 명령이 남겨 둔 프로세스는 계속 돈다.
+    pub fn release(self) {
+        let _ = self.0.set_kill_on_close(false);
+    }
+}

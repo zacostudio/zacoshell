@@ -298,7 +298,7 @@ Linux 프로그램(T9)이 묻는 `uname`은 이것과 달리 `Linux`라고 답�
 
 | 무엇 | GNU | zacosh | 까닭 |
 |---|---|---|---|
-| 시간대 | `TZ`와 시스템의 시간대 자료 | `TZ`가 POSIX 꼴(`UTC`, `EST5EDT`, `KST-9`)이면 그것. `America/New_York` 같은 이름은 시간대 자료가 설치되어 있으면(`dnf install tzdata`) 거기서 읽고, 일광 절약 시간도 따른다. 그 밖의 경우와 자료에 없는 이름에는 Windows에 설정된 시간대를 쓴다(GNU는 UTC). 없는 현지 시각(봄에 건너뛰는 한 시간)은 그대로 받아들인다(GNU는 "invalid date") | Windows에는 그런 이름의 자료가 없다. Git Bash에서 띄운 쉘은 `TZ=Asia/Seoul`을 물려받는데, 거기서 UTC가 나오면 뜻밖이다 |
+| 시간대 | `TZ`와 시스템의 시간대 자료 | `TZ`가 POSIX 꼴(`UTC`, `EST5EDT`, `KST-9`)이면 그것. `America/New_York`이나 `EST5EDT` 같은 이름은 시간대 자료가 설치되어 있으면(`dnf install tzdata`) 거기서 읽고, 일광 절약 시간도 따른다. 규칙이 적힌 POSIX 글(`CET-1CEST,M3.5.0,M10.5.0/3`)은 자료 없이도 그 규칙을 따른다. 그 밖의 경우와 자료에 없는 이름에는 Windows에 설정된 시간대를 쓴다(GNU는 UTC). 없는 현지 시각(봄에 건너뛰는 한 시간)은 그대로 받아들인다(GNU는 "invalid date") | Windows에는 그런 이름의 자료가 없다. Git Bash에서 띄운 쉘은 `TZ=Asia/Seoul`을 물려받는데, 거기서 UTC가 나오면 뜻밖이다 |
 | `-d`가 읽는 글 | 아주 너그럽다 | 날짜(`2024-03-05`, `20240305`, `Mar 5 2024`, `5 March 2024`), 시각(`14:07:09`, `3pm`, `10:30 PM`), 시간대(`+0900`, `Z`, `UTC`, `EST` 등 약자 몇 가지), `@초`, 요일(`monday`, `next friday`, `last sunday`), 상대 표현(`tomorrow`, `3 days ago`, `+2 hours`, `next month`, `now - 30 minutes`) | 스크립트에서 쓰는 꼴은 GNU와 같은 답을 낸다 |
 | `시각 - 3 hours` | 시간대 `-03:00`에 1시간을 더한 것으로 읽는다 (널리 알려진 함정이다) | 3시간을 뺀다 | 적은 뜻대로 읽는다 |
 | `-s`, 시각을 주는 인자 | 시계를 바꾼다 | 거절한다 | Windows를 바꾸지 않는다 |

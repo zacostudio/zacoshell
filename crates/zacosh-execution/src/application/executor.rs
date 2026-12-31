@@ -2131,6 +2131,10 @@ impl<'e> Executor<'e> {
     /// 놓지 않으면 `pid=$(서버 > 기록 2>&1 & echo $!)`의 명령 치환이 서버가 끝날 때까지 끝나지 않는다:
     /// 이 스레드가 치환의 파이프를 쥐고 있어서다. 프로세스는 제 몫의 핸들을 이미 물려받았다.
     fn release_streams(&mut self) {
+        // `명령 >(받는 명령) &`: 받는 명령은 명령이 끝난 뒤에 이 스레드가 돌리고, 그때 스트림이 있어야 한다.
+        if !self.state.process_files.is_empty() {
+            return;
+        }
         self.undos.clear();
         self.state.descriptors = Default::default();
     }

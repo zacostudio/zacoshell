@@ -220,7 +220,15 @@ fn zone_named(context: &ToolContext<'_>, tz: &str) -> Option<ZoneFile> {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+' | b'.')
             })
     };
-    if name.len() > 255 || !name.split('/').all(plain) {
+    // Windows의 장치 이름(`NUL`, `CON`, `COM1`)은 폴더 안에 적어도 장치를 연다.
+    let device = |part: &str| {
+        let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.ends_with(|c: char| c.is_ascii_digit()))
+    };
+    if name.len() > 255 || !name.split('/').all(|part| plain(part) && !device(part)) {
         return None;
     }
     let mut bytes = Vec::new();
@@ -251,14 +259,16 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         context.variable("TZ").and_then(zone_from_tz)
     };
     // `TZ=Europe/Berlin` 같은 지역 이름은 시간대 자료가 설치되어 있으면(`dnf install tzdata`) 그 파일로 안다.
-    let named = match (&fixed, context.variable("TZ")) {
-        (None, Some(tz)) if !utc => zone_named(context, tz),
+    // 자료에 있는 이름이 먼저다 (`EST5EDT`도 자료에 있고, 거기에는 일광 절약 시간이 적혀 있다). 다음은
+    // 규칙까지 적힌 POSIX 글(`CET-1CEST,M3.5.0,M10.5.0/3`)이다.
+    let named = match context.variable("TZ") {
+        Some(tz) if !utc => zone_named(context, tz).or_else(|| ZoneFile::from_posix(tz)),
         _ => None,
     };
     let clock = context.clock;
-    let zone_at = |epoch: i64| match (&fixed, &named) {
-        (Some(zone), _) => zone.clone(),
-        (None, Some(file)) => file.zone_at(epoch),
+    let zone_at = |epoch: i64| match (&named, &fixed) {
+        (Some(file), _) => file.zone_at(epoch),
+        (None, Some(zone)) => zone.clone(),
         (None, None) => clock.zone_at(epoch),
     };
     let offset_at = |epoch: i64| zone_at(epoch).offset_seconds;

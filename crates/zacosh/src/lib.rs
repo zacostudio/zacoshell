@@ -93,12 +93,17 @@ pub fn run_as_tool(program: &str, arguments: &[String]) -> Option<ExitStatus> {
     let name = std::path::Path::new(program)
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_ascii_lowercase());
-    heed_ignored_signals(if name.as_deref() == Some("nohup") {
-        1 << 1
-    } else {
-        0
-    });
-    tools::run_standalone(program, arguments)
+    let nohup = name.as_deref() == Some("nohup");
+    heed_ignored_signals(if nohup { 1 << 1 } else { 0 });
+    // `kill`로 `nohup`을 끝내면 그것이 돌리던 명령도 끝난다.
+    let leash = nohup
+        .then(zacosh_tools::infrastructure::win32_machine::leash)
+        .flatten();
+    let status = tools::run_standalone(program, arguments);
+    if let Some(leash) = leash {
+        leash.release();
+    }
+    status
 }
 
 /// `root`의 권한을 주는 도우미와 관련해 불렸으면 그 일을 하고 종료 코드를 돌려준다.

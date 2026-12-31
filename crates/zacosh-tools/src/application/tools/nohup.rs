@@ -35,9 +35,10 @@ zacosh_nohup_in=
 if [ -t 1 ]; then
   zacosh_nohup_out=nohup.out
   if ! { : >> "$zacosh_nohup_out"; } 2> /dev/null; then
+    echo "nohup: failed to open 'nohup.out': Permission denied" >&2
+    [ -n "${HOME:-}" ] || exit 125
     zacosh_nohup_out=$HOME/nohup.out
     if ! { : >> "$zacosh_nohup_out"; } 2> /dev/null; then
-      echo "nohup: failed to open 'nohup.out': Permission denied" >&2
       echo "nohup: failed to open '$zacosh_nohup_out': Permission denied" >&2
       exit 125
     fi
@@ -68,9 +69,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         return Ok(context.usage_error(format_args!("missing operand")));
     };
     let words: Vec<String> = parsed.operands.iter().map(|word| quoted(word)).collect();
-    // 함수나 별칭이 아니라 프로그램을 실행한다. 없으면 GNU처럼 127이다.
+    // 함수, 별칭, 쉘의 내장 명령이 아니라 프로그램을 실행한다. 없으면 GNU처럼 127이다.
     let text = format!(
-        "{SCRIPT}command -v -- {name} > /dev/null 2>&1 || {{ echo \"nohup: failed to run command \"{shown}\": No such file or directory\" >&2; exit 127; }}\ncommand -- {words}\n",
+        "{SCRIPT}[ -n \"$(type -P -- {name} 2> /dev/null)\" ] || {{ echo \"nohup: failed to run command \"{shown}\": No such file or directory\" >&2; exit 127; }}\ncommand -- {words}\n",
         name = words[0],
         shown = quoted(&format!("'{command}'")),
         words = words.join(" "),

@@ -2,7 +2,7 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.27 (unreleased)
+## 0.1.27 (2026-12-31)
 
 - Fixed: a script no longer waits at its end for a group or function it started in the background. `{ a; b; } &`, `( a ) &`, `a && b &`, `a | b &` and `function &` now run in a process of their own, as on Linux: the shell ends at once and the job goes on, `$!` is its real process number, and at the prompt `exit` no longer ends a job that ignores SIGHUP. Starting such a job takes about 6 ms.
 - Fixed: `pid=$(server > log 2>&1 & echo $!)` waited until the server ended. A command substitution, and a pipeline, no longer wait for a background job whose output goes elsewhere.

@@ -1,6 +1,7 @@
 //! `echo [-neE] [인자...]`. bash의 `echo`와 같다.
 
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::io_text::describe;
 
 use super::{BuiltinContext, BuiltinResult, FAILURE};
 
@@ -44,7 +45,7 @@ pub(super) fn echo(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Bu
     {
         Ok(()) => Ok(ExitStatus::SUCCESS),
         Err(error) => {
-            context.error("echo", format_args!("write error: {error}"));
+            context.error("echo", format_args!("write error: {}", describe(&error)));
             Ok(FAILURE)
         }
     }

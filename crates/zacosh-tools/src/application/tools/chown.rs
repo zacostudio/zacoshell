@@ -373,12 +373,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let mut status = ExitStatus::SUCCESS;
     for name in files {
         // 따라가지 않는 링크는 링크만 바꾸므로 어디를 가리키든 괜찮다.
-        let itself = !job.follow
-            && context
-                .files
-                .link_metadata(&context.resolve(name))
-                .is_ok_and(|metadata| metadata.is_link());
-        if recursive && preserve && !itself && transfer::refuses_whole(context, name) {
+        if recursive && preserve && transfer::refuses_whole(context, name, job.follow) {
             status = FAILURE;
             continue;
         }

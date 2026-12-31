@@ -3,6 +3,7 @@
 use std::time::SystemTime;
 
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::io_text::describe;
 
 use super::{BuiltinContext, BuiltinResult, FAILURE};
 use crate::application::zone;
@@ -116,7 +117,7 @@ pub fn printf(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
                 .and_then(|()| context.stdout.write_all(&out[shown..]))
                 .and_then(|()| context.stdout.flush());
             if let Err(error) = written {
-                context.error("printf", format_args!("write error: {error}"));
+                context.error("printf", format_args!("write error: {}", describe(&error)));
                 status = FAILURE;
             }
         }

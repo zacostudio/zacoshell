@@ -24,7 +24,7 @@ ln: '/c/Windows' leads to a system folder or one above it: deleting such a link 
 rc=1
 old
 rc=1 
-ln: failed to create hard link 'x': Operation not permitted
+ln: failed to create hard link 'x' => '/c/Windows/win.ini': Operation not permitted
 ln: '/c/Windows/win.ini' leads to a system folder or one above it: deleting such a link by mistake could delete the real files
 rc=1
 rc=1

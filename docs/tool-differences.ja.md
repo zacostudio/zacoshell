@@ -57,7 +57,8 @@ zacoshに含まれるツール(`ls`、`cat`、`sort`など)が、LinuxのGNUツ�
 | `ln -s` | 開発者モードも管理者権限もないとき | 誰でも作れる | リンクをZacoShellの台帳に記録する。シェルとそのツール、Linuxプログラムには、書いた文字列と所有者、時刻をそのまま持つリンクとして見え、リンク先がないときや新しいファイルに置き換わったときも同じである。Windowsプログラムには代わりに置いたものが見える: フォルダーはジャンクション、ファイルはハードリンク(できなければコピー)、存在しないリンク先は何も見えない |
 | `mkdir` | `-m` | 権限を設定する | 受け付けるだけ |
 | `ln`、`cp -l` `-s` `-P` `-d` `-a`、リンクの`mv` | システムフォルダーへのリンク | 作成する | `Operation not permitted`で拒否し、理由を1行書く。下の「システムフォルダーへのリンク」を参照 |
-| `rm -r`、`chmod -R`、`chown -R`、`chgrp -R` | 丸ごと扱えないようにするフォルダー | `/`。最初から防ぐのは`rm`だけで、ほかは`--preserve-root`が必要 | ドライブの最上位(`/c`)、Windows、Program Files、ProgramData、`/c/Users`、ユーザーのプロファイル、ZacoShellのフォルダーとルートも防ぐ。`--no-preserve-root`で解除する |
+| `rm -r`、`chmod -R`、`chown -R`、`chgrp -R` | 丸ごと扱えないようにするフォルダー | `/`。最初から防ぐのは`rm`だけで、ほかは`--preserve-root`が必要 | ドライブの最上位(`/c`)、Windows、Program Files、ProgramData、`/c/Users`、ユーザーのプロファイル、ZacoShellのフォルダーとルートも防ぐ。Windows、Program Files、ProgramDataの中のすべてと、これらを含むフォルダーも防ぐ。`--no-preserve-root`で解除する |
+| `mv`、`find -delete` | 同じフォルダー | 制限なし | `mv`は移動しない。`find -delete`は上から始めたときその中に入らず、フォルダーごとに知らせ、残りを削除して1で終わる。解除するオプションはない |
 | `rm -r` | 末尾に`/`を付けたリンク (`link/`) | リンク先のフォルダーを空にしてから`Not a directory`で失敗する | リンクだけを削除する |
 
 ### システムフォルダーへのリンク
@@ -69,6 +70,8 @@ zacoshに含まれるツール(`ls`、`cat`、`sort`など)が、LinuxのGNUツ�
 - `/c/Users`と各ユーザーのプロファイル(`/c/Users/名前`)。ドキュメントなどプロファイルの中のフォルダーは問題ない
 - ドライブ最上位のSystem Volume Information、`$Recycle.Bin`、Recovery、起動ファイルとページファイル
 - ZacoShellをインストールしたフォルダーと、Linuxのルートがあるフォルダー
+
+この規則はリンクを作成または移動するときに確かめ、`rm -r`、`chmod -R`、`chown -R`、`mv`、`find -delete`が始まる前にもう一度確かめる。移動したフォルダーの中の相対リンクがこうした場所を指すようになることがあるが、そのフォルダーを削除してもリンクだけが消える。
 
 `ln -s /c/work/project ~/project`は以前と同じく使える。メッセージは次のとおり。
 

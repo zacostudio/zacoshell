@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use zacosh_kernel::domain::account::Identity;
 use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::permission::{self, Wish};
+use zacosh_kernel::domain::protected::Guard;
 
 use crate::domain::port::{Create, Entry, FileIdentity, Files, Metadata, Space};
 
@@ -255,8 +256,8 @@ impl Files for Guarded<'_> {
         self.inner.link_refused(target, link)
     }
 
-    fn is_protected(&self, path: &str) -> bool {
-        self.inner.is_protected(path)
+    fn guard(&self, path: &str, follow: bool) -> Guard {
+        self.inner.guard(path, follow)
     }
 
     fn read_link(&self, path: &str) -> io::Result<String> {

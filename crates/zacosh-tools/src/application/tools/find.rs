@@ -8,6 +8,7 @@ use zacosh_kernel::domain::calendar::DateTime;
 use zacosh_kernel::domain::io_text::describe;
 use zacosh_kernel::domain::pattern::{Pattern, PatternPiece};
 use zacosh_kernel::domain::permission::{self, Facts, Wish};
+use zacosh_kernel::domain::protected::Guard;
 use zacosh_kernel::domain::regex::Regex;
 
 use super::find_plan::{self, Cost, NameTest, Needs, Node, Report, Shape, Token, Traits};
@@ -1419,6 +1420,12 @@ struct Finder<'a> {
     debug: Debug,
     /// 지금 보는 파일의 정보를 이미 읽은 셈인가. `-D stat`과 `-D search`가 쓴다.
     known: bool,
+    /// 식에 `-delete`가 있다.
+    deletes: bool,
+    /// 지금 시작점이 지킬 폴더와 어떤 사이인가. `-delete`가 있을 때만 본다.
+    start: Guard,
+    /// `-delete` 때문에 들어가지 않은, 바로 전의 폴더.
+    kept: Option<String>,
     /// 바로 전에 들른 것의 깊이 (`-D search`).
     level_before: i32,
 }
@@ -1726,6 +1733,9 @@ impl Finder<'_> {
             }
             Expr::Delete => {
                 let path = context.resolve(entry.path);
+                if self.keeps(context, entry, &path) {
+                    return Ok(false);
+                }
                 let result = if entry.metadata.is_directory()
                     || (entry.metadata.is_link() && entry.metadata.directory_link)
                 {
@@ -2281,7 +2291,8 @@ impl Finder<'_> {
             && depth < self.settings.max_depth
             && !elsewhere
             && !(self.prune && !self.settings.contents_first)
-            && !self.quit;
+            && !self.quit
+            && !self.stays_out(context, &entry, &resolved);
         let mut left = "FTS_DP";
         if descend {
             let entered = identity.filter(|_| looping);
@@ -2318,6 +2329,49 @@ impl Finder<'_> {
             self.evaluate(context, expression, &entry)?;
         }
         Ok(())
+    }
+
+    /// `-delete`가 있을 때 들어가면 안 되는 폴더면 알리고 참을 돌려준다: 시스템 폴더의 안과, 그 위에서 시작해
+    /// 만난 지킬 폴더다. 지킬 폴더 자신에서 시작했으면 들어간다 (드라이브나 프로필에서 자기 파일을 고르는 것).
+    fn stays_out(&mut self, context: &mut ToolContext<'_>, entry: &Entry<'_>, path: &str) -> bool {
+        if !self.deletes {
+            return false;
+        }
+        let guard = context.files.guard(path, true);
+        if entry.depth == 0 {
+            self.start = guard;
+        }
+        if guard == Guard::Within || guard == Guard::Itself && entry.depth > 0 {
+            self.report_kept(context, entry.path);
+            self.kept = Some(entry.path.to_string());
+            return true;
+        }
+        false
+    }
+
+    /// `-delete`가 지우면 안 되는 것이면 알리고 참을 돌려준다.
+    fn keeps(&mut self, context: &mut ToolContext<'_>, entry: &Entry<'_>, path: &str) -> bool {
+        // 들어가지 않은 폴더는 이미 알렸다.
+        if self.kept.as_deref() == Some(entry.path) {
+            return true;
+        }
+        // 들어간 폴더 안의 파일은 지킬 것이 아니다. 드라이브의 최상위에서 시작했을 때만 바로 아래에 시동 파일이 있다.
+        let deep = entry.depth > 1 || entry.depth == 1 && self.start == Guard::Free;
+        if deep && !entry.metadata.is_directory() {
+            return false;
+        }
+        // 품은 폴더는 비어 있지 않으므로 지우라고 해도 지워지지 않는다. 그 오류가 까닭을 말한다.
+        if matches!(context.files.guard(path, false), Guard::Free | Guard::Above) {
+            return false;
+        }
+        self.report_kept(context, entry.path);
+        true
+    }
+
+    fn report_kept(&mut self, context: &mut ToolContext<'_>, path: &str) {
+        let _ = context.stdout.flush();
+        super::transfer::report_guarded(context, format_args!("cannot delete '{path}'"), path);
+        self.status = FAILURE;
     }
 
     /// GNU가 디렉터리를 읽는 함수(`fts`)가 이 파일을 부르는 이름 (`-D search`).
@@ -2525,6 +2579,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         tests: &tests,
         debug,
         known: false,
+        deletes: tests.iter().any(|test| matches!(test, Expr::Delete)),
+        start: Guard::Free,
+        kept: None,
         level_before: i32::MIN,
     };
     let default = [".".to_string()];

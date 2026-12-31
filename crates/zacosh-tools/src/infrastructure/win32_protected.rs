@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-use zacosh_kernel::domain::protected::Protected;
+use zacosh_kernel::domain::protected::{Guard, Protected};
 use zacosh_kernel::domain::vpath;
 
 fn protected() -> &'static Protected {
@@ -117,16 +117,31 @@ fn climbed(path: &Path) -> PathBuf {
     at
 }
 
-/// 통째로 다루면 안 되는 폴더인가. `native`는 Windows 경로다.
-pub(super) fn is_protected(native: &str) -> bool {
+/// `native`(Windows 경로)가 지킬 폴더와 어떤 사이인가. `follow`가 아니면 마지막 이름이 링크여도 링크가 놓인 자리를
+/// 본다.
+pub(super) fn guard(native: &str, follow: bool) -> Guard {
     if is_device(native) {
-        return false;
+        return Guard::Free;
     }
+    // 없는 것은 다룰 것도 없다. 여는 쪽이 알맞은 오류를 낸다.
     let Ok(path) = std::path::absolute(native) else {
-        return false;
+        return Guard::Free;
     };
-    // 없는 폴더는 지울 것도 없다. 여는 쪽이 알맞은 오류를 낸다.
-    fs::canonicalize(path).is_ok_and(|real| protected().is_protected(&real.to_string_lossy()))
+    let Ok(metadata) = fs::symlink_metadata(&path) else {
+        return Guard::Free;
+    };
+    let real = if metadata.is_symlink() && !follow {
+        path.parent().and_then(resolved).and_then(|folder| {
+            // 폴더를 푼 이름에 링크의 이름만 붙인다.
+            Some(folder.join(path.file_name()?))
+        })
+    } else {
+        resolved(&path)
+    };
+    // 있는데도 풀 수 없으면 무엇인지 모르는 것이다.
+    real.map_or(Guard::Within, |real| {
+        protected().guard(&real.to_string_lossy())
+    })
 }
 
 fn is_device(native: &str) -> bool {
@@ -205,7 +220,17 @@ mod tests {
         for target in ["x", "nothing/here", "NUL", "/dev/stdout"] {
             assert!(!link_refused(target, &link), "{target}");
         }
-        assert!(is_protected(&windows) && is_protected(&format!("{drive}/")));
-        assert!(!is_protected(&format!("{windows}\\System32")) && !is_protected("NUL"));
+        for (path, expected) in [
+            (windows.clone(), Guard::Within),
+            (format!("{drive}/"), Guard::Itself),
+            (format!("{windows}\\System32"), Guard::Within),
+            (format!("{windows}\\System32\\..\\.."), Guard::Itself),
+            (format!("{drive}\\PROGRA~1"), Guard::Within),
+            (format!("{windows}\\nothing here"), Guard::Free),
+            ("NUL".to_string(), Guard::Free),
+        ] {
+            assert_eq!(guard(&path, true), expected, "{path}");
+            assert_eq!(guard(&path, false), expected, "{path}");
+        }
     }
 }

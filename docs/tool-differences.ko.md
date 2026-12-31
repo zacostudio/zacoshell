@@ -57,7 +57,8 @@ zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르�
 | `ln -s` | 개발자 모드도 관리자 권한도 없을 때 | 누구나 만든다 | 링크를 ZacoShell의 장부에 적는다. 쉘과 그 도구, Linux 프로그램에는 적은 글과 주인, 시각을 그대로 지닌 링크로 보이고, 대상이 없거나 새 파일로 바뀌어도 그렇다. Windows 프로그램에는 대신 놓은 것이 보인다: 폴더는 정션, 파일은 하드 링크(안 되면 복사본), 없는 대상은 아무것도 보이지 않는다 |
 | `mkdir` | `-m` | 권한을 정한다 | 받기만 한다 |
 | `ln`, `cp -l` `-s` `-P` `-d` `-a`, 링크의 `mv` | 시스템 폴더로 가는 링크 | 만든다 | `Operation not permitted`로 거절하고 까닭을 한 줄 적는다. 아래 "시스템 폴더로 가는 링크" 참고 |
-| `rm -r`, `chmod -R`, `chown -R`, `chgrp -R` | 통째로 다루지 못하게 막는 폴더 | `/`. `rm`만 처음부터 막고 나머지는 `--preserve-root`를 적어야 막는다 | 드라이브의 최상위(`/c`), Windows, Program Files, ProgramData, `/c/Users`, 사용자 프로필, ZacoShell의 폴더와 루트도 막는다. `--no-preserve-root`로 끈다 |
+| `rm -r`, `chmod -R`, `chown -R`, `chgrp -R` | 통째로 다루지 못하게 막는 폴더 | `/`. `rm`만 처음부터 막고 나머지는 `--preserve-root`를 적어야 막는다 | 드라이브의 최상위(`/c`), Windows, Program Files, ProgramData, `/c/Users`, 사용자 프로필, ZacoShell의 폴더와 루트도 막는다. Windows, Program Files, ProgramData 안의 모든 것과 이런 폴더를 품은 폴더도 막는다. `--no-preserve-root`로 끈다 |
+| `mv`, `find -delete` | 같은 폴더들 | 제한 없음 | `mv`는 옮기지 않는다. `find -delete`는 위에서 시작했을 때 그 안에 들어가지 않고, 폴더마다 알리고, 나머지를 지운 뒤 1로 끝난다. 끄는 옵션은 없다 |
 | `rm -r` | 끝에 `/`를 붙인 링크 (`link/`) | 링크가 가리키는 폴더를 비운 뒤 `Not a directory`로 실패한다 | 링크만 지운다 |
 
 ### 시스템 폴더로 가는 링크
@@ -69,6 +70,8 @@ zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르�
 - `/c/Users`와 각 사용자의 프로필(`/c/Users/이름`). 문서처럼 프로필 안에 있는 폴더는 괜찮다
 - 드라이브 최상위의 System Volume Information, `$Recycle.Bin`, Recovery, 시동 파일과 페이지 파일
 - ZacoShell을 설치한 폴더와 Linux 루트가 든 폴더
+
+이 규칙은 링크를 만들거나 옮길 때 보고, `rm -r`, `chmod -R`, `chown -R`, `mv`, `find -delete`가 시작하기 전에 다시 본다. 옮긴 폴더 안의 상대 링크는 이런 곳에 닿게 될 수 있는데, 그 폴더를 지워도 링크만 지워진다.
 
 `ln -s /c/work/project ~/project`는 전처럼 된다. 메시지는 이렇다.
 

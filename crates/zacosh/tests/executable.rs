@@ -417,6 +417,50 @@ fn libraries_beside_the_program_are_not_loaded() {
 /// 장치 파일은 Linux에서 보이는 대로 보인다: 글자 장치이고 `root`의 것이며, 표준 입출력을 가리키는 이름도 있다.
 /// 링크를 만들 권한이 없는 컴퓨터에서도 (장부에만 적힌 것도) 쉘과 도구에게 링크로 보인다. 기대하는 출력은 GNU 도구와
 /// bash의 것이다.
+/// 임시 폴더에 둔 쉘과 루트가 지킬 폴더를 대신한다. 진짜 시스템 폴더에는 아무것도 시도하지 않는다.
+#[test]
+fn protected_folders_survive_the_tools_that_work_on_whole_trees() {
+    let base = home_directory("protected");
+    std::fs::create_dir_all(base.join("own/root")).unwrap();
+    std::fs::create_dir_all(base.join("own/inst")).unwrap();
+    let shell = base.join("own/inst/zacosh.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), &shell).unwrap();
+    let run = |script: &str| {
+        let output = Command::new(&shell)
+            .args(["-c", script])
+            .env("ZACOSH_ROOT", base.join("own/root"))
+            .env_remove("ZACOSH_EUID")
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        (text(&output.stdout), text(&output.stderr))
+    };
+    // 폴더 자신, 그것을 품은 폴더, 쉘이 펼친 이름들.
+    let script = "mkdir own/plain own/inst/sub; echo x > own/inst/sub/x; echo x > own/plain/x
+        for how in 'rm -r own' 'rm -rf own/inst' 'rm -rf OWN/Inst/' 'mv own gone' 'mv own/inst gone' \\
+            'chmod -R 700 own' 'chown -R 0 own/inst' 'find . -name x -delete'; do
+            $how 2>/dev/null; echo $?
+        done
+        ls; ls own/inst/sub; ls own/plain; rm -rf own/i*; echo $?; rm -r own/inst/sub; echo $?";
+    let (stdout, stderr) = run(script);
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>().join(" "),
+        "1 1 1 1 1 1 1 1 own x 1 0",
+        "{stderr}"
+    );
+    std::fs::write(base.join("own/root/kept"), "x\n").unwrap();
+    // 폴더에 든 상대 링크는 폴더를 옮기면 다른 곳을 가리킨다. 지킬 폴더에 닿게 되어도 링크만 지워진다.
+    let script = "mkdir -p w/dir w/root; ln -s ../root w/dir/l
+        mv w/dir own/; cat own/dir/l/kept; rm -r own/dir; echo $?; cat own/root/kept; ls own";
+    let (stdout, stderr) = run(script);
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>().join(" "),
+        "x 0 x inst plain root",
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn links_look_like_links_to_the_shell_and_its_tools() {
     let base = home_directory("links");

@@ -249,14 +249,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         }
         let path = context.resolve(name);
         // 링크는 링크만 지우므로 어디를 가리키든 괜찮다.
-        let itself = !context
-            .files
-            .link_metadata(&path)
-            .is_ok_and(|metadata| metadata.is_link());
         if options.recursive
             && options.preserve_root
-            && itself
-            && transfer::refuses_whole(context, name)
+            && transfer::refuses_whole(context, name, false)
         {
             status = FAILURE;
             continue;
@@ -284,7 +279,10 @@ mod tests {
     use std::sync::Mutex;
     use std::time::SystemTime;
 
+    use zacosh_kernel::domain::protected::Guard;
+
     use crate::application::{Standard, find, run};
+    use crate::domain::path::normalize;
     use crate::domain::port::{Create, Entry, Files, Kind, Metadata, System, Unavailable};
 
     /// 무엇이든 있는 디렉터리라고 답하고, 지우라는 요청을 받아 적기만 하는 파일 시스템.
@@ -304,9 +302,13 @@ mod tests {
         fn metadata(&self, path: &str) -> io::Result<Metadata> {
             self.link_metadata(path)
         }
-        fn link_metadata(&self, _: &str) -> io::Result<Metadata> {
+        fn link_metadata(&self, path: &str) -> io::Result<Metadata> {
             Ok(Metadata {
-                kind: Kind::Directory,
+                kind: if path.ends_with(".txt") {
+                    Kind::File
+                } else {
+                    Kind::Directory
+                },
                 size: 0,
                 room: 0,
                 marks: None,
@@ -323,8 +325,17 @@ mod tests {
         fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write>> {
             Unavailable.create(path, how)
         }
-        fn read_directory(&self, _: &str) -> io::Result<Vec<Entry>> {
-            Ok(Vec::new())
+        fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>> {
+            let names: &[&str] = match path {
+                "C:/work" => &["a.txt", "kept", "own", "plain"],
+                "C:/work/own" => &["b.txt", "me"],
+                "C:/work/own/me" | "C:/work/kept" | "C:/work/plain" => &["c.txt"],
+                _ => &[],
+            };
+            let entry = |name: &&str| Entry {
+                name: name.to_string(),
+            };
+            Ok(names.iter().map(entry).collect())
         }
         fn create_directory(&self, path: &str) -> io::Result<()> {
             Unavailable.create_directory(path)
@@ -367,15 +378,29 @@ mod tests {
         fn same_file(&self, _: &str, _: &str) -> bool {
             false
         }
+        /// `C:/work/kept`은 안까지, `C:/work/own/me`는 자신만 지킬 폴더다.
+        fn guard(&self, path: &str, _: bool) -> Guard {
+            let path = normalize(path);
+            match path.as_str() {
+                "C:/work/own" => Guard::Above,
+                "C:/work/own/me" => Guard::Itself,
+                _ if path.starts_with("C:/work/kept") => Guard::Within,
+                _ => Guard::Free,
+            }
+        }
     }
 
-    /// `rm`을 `C:/work/dir`에서 실행하고 (종료 상태, 지우려 한 경로들, 표준 오류)를 돌려준다.
     fn rm(arguments: &[&str]) -> (u8, Vec<String>, String) {
+        tool("rm", arguments)
+    }
+
+    /// 도구를 `C:/work/dir`에서 실행하고 (종료 상태, 지우려 한 경로들, 표준 오류)를 돌려준다.
+    fn tool(name: &str, arguments: &[&str]) -> (u8, Vec<String>, String) {
         let recorder = Recorder::default();
         let arguments: Vec<String> = arguments.iter().map(|a| a.to_string()).collect();
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let status = run(
-            find("rm").unwrap(),
+            find(name).unwrap(),
             &arguments,
             Standard {
                 stdin: &mut io::empty(),
@@ -421,6 +446,67 @@ mod tests {
                 "{root}: {stderr}"
             );
         }
+    }
+
+    #[test]
+    fn protected_folders_are_never_removed_recursively() {
+        // 쉘이 `kept/*`를 펼쳐 하나씩 넘긴 것도 막는다.
+        for name in [
+            "../kept",
+            "../kept/a",
+            "../kept/a/b.txt",
+            "../own",
+            "../own/me",
+        ] {
+            let (status, removed, stderr) = rm(&["-rf", name, "x"]);
+            assert_eq!(status, 1, "{name}");
+            assert_eq!(removed, ["C:/work/dir/x"], "{name}");
+            assert!(stderr.contains("dangerous"), "{name}: {stderr}");
+        }
+        let (status, removed, _) = rm(&["-r", "../own/me/x"]);
+        assert_eq!(
+            (status, removed),
+            (0, vec!["C:/work/dir/../own/me/x".to_string()])
+        );
+        let (_, removed, _) = rm(&["-rf", "--no-preserve-root", "../kept/a"]);
+        assert_eq!(removed, ["C:/work/dir/../kept/a"]);
+    }
+
+    #[test]
+    fn find_deletes_around_protected_folders() {
+        // 위에서 시작하면 지킬 폴더에 들어가지 않고, 폴더마다 한 번 알린다.
+        let (status, removed, stderr) = tool("find", &["C:/work", "-name", "*.txt", "-delete"]);
+        assert_eq!(status, 1);
+        assert_eq!(
+            removed,
+            ["C:/work/a.txt", "C:/work/own/b.txt", "C:/work/plain/c.txt"]
+        );
+        assert_eq!(
+            stderr.lines().collect::<Vec<_>>(),
+            [
+                "find: cannot delete 'C:/work/kept': Operation not permitted",
+                "find: 'C:/work/kept' is a system folder, inside one or above one",
+                "find: cannot delete 'C:/work/own/me': Operation not permitted",
+                "find: 'C:/work/own/me' is a system folder, inside one or above one",
+            ]
+        );
+        // 자신만 지킬 폴더에서 시작하면 그 안의 것은 지운다. 자신은 남는다.
+        let (status, removed, _) = tool("find", &["C:/work/own/me", "-delete"]);
+        assert_eq!(status, 1);
+        assert_eq!(removed, ["C:/work/own/me/c.txt"]);
+        // 안까지 지킬 폴더는 거기서 시작해도, 들어가지 말라고 해도 지우지 않는다.
+        for arguments in [
+            &["C:/work/kept", "-delete"][..],
+            &["C:/work/kept", "-maxdepth", "0", "-delete"],
+            &["C:/work/kept/c.txt", "-delete"],
+        ] {
+            let (status, removed, stderr) = tool("find", arguments);
+            assert_eq!((status, removed.len()), (1, 0), "{arguments:?}");
+            assert_eq!(stderr.lines().count(), 2, "{stderr}");
+        }
+        // 지우지 않는 `find`는 아무것도 묻지 않는다.
+        let (status, _, stderr) = tool("find", &["C:/work", "-name", "c.txt"]);
+        assert_eq!((status, stderr.as_str()), (0, ""));
     }
 
     #[test]

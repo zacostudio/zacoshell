@@ -499,7 +499,13 @@ pub fn kill(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
                 .launcher
                 .terminate(process_id, 128 + u32::from(signal))
         {
-            context.error("kill", format_args!("({process_id}) - {error}"));
+            context.error(
+                "kill",
+                format_args!(
+                    "({process_id}) - {}",
+                    zacosh_kernel::domain::io_text::describe(&error)
+                ),
+            );
             status = FAILURE;
         }
     }

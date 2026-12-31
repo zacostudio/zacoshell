@@ -18,6 +18,7 @@ pub(crate) use variables::{attribute_flags, declaration};
 use std::io::Write;
 
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::io_text::describe;
 use zacosh_syntax::domain::ast::FunctionDefinition;
 use zacosh_syntax::domain::printer;
 
@@ -335,7 +336,7 @@ fn pwd(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult 
     match writeln!(context.stdout, "{directory}") {
         Ok(()) => Ok(ExitStatus::SUCCESS),
         Err(error) => {
-            context.error("pwd", format_args!("write error: {error}"));
+            context.error("pwd", format_args!("write error: {}", describe(&error)));
             Ok(FAILURE)
         }
     }

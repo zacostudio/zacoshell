@@ -976,6 +976,8 @@ enum Entered {
     Yes,
     /// 다른 프로세스가 먼저 그 이름의 링크를 만들었다.
     Exists,
+    /// 링크를 놓을 디렉터리가 없다.
+    Nowhere,
     No,
 }
 
@@ -998,7 +1000,12 @@ fn enter(
         return Entered::No;
     }
     let kept = like.map(|kept| kept.0.clone());
-    let parent = identity(above(link));
+    let folder = look(above(link));
+    // 장부에만 적는 링크는 디스크가 거절해 주지 않는다. 놓을 곳이 있는지 여기서 본다.
+    if new && folder.is_none_or(|found| found.shape == Shape::File) {
+        return Entered::Nowhere;
+    }
+    let parent = folder.and_then(|found| found.identity);
     let row = Row {
         target: target.to_string(),
         mark: mark(link, parent),
@@ -1339,6 +1346,7 @@ pub fn make_link(
     match enter(link, target, like, Some(owner), true) {
         Entered::Yes => {}
         Entered::Exists => return Err(io::ErrorKind::AlreadyExists.into()),
+        Entered::Nowhere => return Err(io::ErrorKind::NotFound.into()),
         // 장부를 쓸 수 없으면(쉘의 루트가 없다) 놓은 것만으로 둔다.
         Entered::No if reached.is_some() => {}
         Entered::No => return Err(refused()),
@@ -1962,6 +1970,17 @@ mod tests {
         let shown = shown("/c/r/b/m", None).unwrap();
         assert_eq!(shown.owner, Some((3, 4)));
         assert_eq!(shown.times.unwrap().accessed, (5, 6));
+    }
+
+    #[test]
+    fn a_link_needs_a_folder_to_be_in() {
+        let (disk, _turn) = fake("n");
+        disk.put("C:/n/file", Shape::File, "");
+        for link in ["/c/n/none/l", "/c/n/file/l"] {
+            let error = make_link("nothing", link, None, (0, 0)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound, "{link}");
+            assert!(entry(link).is_none(), "{link}");
+        }
     }
 
     /// 장부와 얽힌 이름만 천천히 옮긴다. 얽힌 것을 놓치면 줄이 옛 이름에 남는다.

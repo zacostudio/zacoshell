@@ -4,6 +4,7 @@ use std::io;
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
+use zacosh_kernel::domain::protected::Guard;
 
 use crate::application::{FAILURE, ToolContext};
 use crate::domain::path::{base_name, is_separator, join, normalize};
@@ -59,9 +60,22 @@ pub(crate) fn report_refused_link(
     ));
 }
 
-/// 통째로 다루면 안 되는 폴더면 알리고 참을 돌려준다.
-pub(crate) fn refuses_whole(context: &mut ToolContext<'_>, name: &str) -> bool {
-    if !context.files.is_protected(&context.resolve(name)) {
+/// 지킬 폴더를 지우거나 옮기지 않았다고 알린다.
+pub(crate) fn report_guarded(
+    context: &mut ToolContext<'_>,
+    what: std::fmt::Arguments<'_>,
+    name: &str,
+) {
+    context.error(format_args!("{what}: Operation not permitted"));
+    context.error(format_args!(
+        "'{name}' is a system folder, inside one or above one"
+    ));
+}
+
+/// 통째로 다루면 안 되는 폴더면 알리고 참을 돌려준다: 지킬 폴더 자신, 그 안, 그것을 품은 폴더. `follow`가 아니면
+/// 링크 자체를 본다.
+pub(crate) fn refuses_whole(context: &mut ToolContext<'_>, name: &str, follow: bool) -> bool {
+    if context.files.guard(&context.resolve(name), follow) == Guard::Free {
         return false;
     }
     context.error(format_args!(
@@ -96,7 +110,13 @@ pub(crate) fn split_operands<'a>(
         }
         return match context.files.metadata(&context.resolve(directory)) {
             Ok(metadata) if metadata.is_directory() => Ok((operands, directory, true)),
-            found => not_a_directory("target directory", directory, found),
+            Ok(_) => Err(OperandError::Target(format!(
+                "target '{directory}' is not a directory"
+            ))),
+            Err(error) => Err(OperandError::Target(format!(
+                "failed to access '{directory}': {}",
+                describe(&error)
+            ))),
         };
     }
     let (target, sources) = match operands {
@@ -106,6 +126,17 @@ pub(crate) fn split_operands<'a>(
     };
     let found = context.files.metadata(&context.resolve(target));
     let is_directory = found.as_ref().is_ok_and(|metadata| metadata.is_directory());
+    // 없는 것이면 만들 이름이다. 볼 수도 없는 것(빈 드라이브, 권한)은 여기서 그만둔다. `ln`은 만들다가 알린다.
+    if let Err(error) = &found
+        && !no_target_directory
+        && context.tool.name != "ln"
+        && describe(error) != describe(&io::ErrorKind::NotFound.into())
+    {
+        return Err(OperandError::Target(format!(
+            "failed to access '{target}': {}",
+            describe(error)
+        )));
+    }
     if no_target_directory {
         return match sources {
             [_] => Ok((sources, target, false)),

@@ -93,6 +93,19 @@ fn link(
         context.resolve(target)
     };
     let target_metadata = context.files.metadata(&target_path);
+    // GNU는 하드 링크를 만들지 못하면 원본도 적는다. 이름이 이미 있거나 디스크 탓이면 적지 않는다.
+    let failed = |reason: &str| {
+        let plain = [
+            "File exists",
+            "No space left on device",
+            "Read-only file system",
+        ];
+        if options.symbolic || plain.contains(&reason) {
+            format!("failed to create {what} '{name}'")
+        } else {
+            format!("failed to create {what} '{name}' => '{target}'")
+        }
+    };
     if !options.symbolic {
         match &target_metadata {
             Ok(metadata) if metadata.is_directory() => {
@@ -111,7 +124,21 @@ fn link(
             }
         }
     }
-    let existing = context.files.link_metadata(&link_path).ok();
+    // `이름/`은 디렉터리의 이름이라 링크가 될 수 없다. 거기에 닿을 수 없는 것(도는 링크, 빈 드라이브)도 여기서 안다.
+    let missing = "No such file or directory";
+    let existing = match context.files.link_metadata(&link_path) {
+        _ if name.is_empty() => Err(missing.to_string()),
+        Err(_) if name.ends_with('/') => Err(missing.to_string()),
+        Err(error) if describe(&error) != missing => Err(describe(&error)),
+        found => Ok(found.ok()),
+    };
+    let existing = match existing {
+        Ok(existing) => existing,
+        Err(reason) => {
+            context.error(format_args!("{}: {reason}", failed(&reason)));
+            return Ok(false);
+        }
+    };
     if existing.is_none() || options.force {
         // 있던 것을 지우기 전에 가린다.
         let pointed = if options.symbolic {
@@ -122,7 +149,7 @@ fn link(
         if context.files.link_refused(pointed, &link_path) {
             transfer::report_refused_link(
                 context,
-                format_args!("failed to create {what} '{name}'"),
+                format_args!("{}", failed("Operation not permitted")),
                 target,
             );
             return Ok(false);
@@ -161,7 +188,8 @@ fn link(
         &link_path,
     ) {
         context.error(format_args!(
-            "failed to create {what} '{name}': Permission denied"
+            "{}: Permission denied",
+            failed("Permission denied")
         ));
         return Ok(false);
     }
@@ -186,7 +214,7 @@ fn link(
             } else {
                 describe(&error)
             };
-            context.error(format_args!("failed to create {what} '{name}': {reason}"));
+            context.error(format_args!("{}: {reason}", failed(&reason)));
             Ok(false)
         }
     }

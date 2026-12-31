@@ -4,6 +4,7 @@ use std::io;
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
+use zacosh_kernel::domain::protected::Guard;
 
 use super::transfer::{self, CopyOptions};
 use crate::application::{FAILURE, Tool, ToolContext};
@@ -66,6 +67,15 @@ fn rename(
             return Ok(false);
         }
     };
+    // 폴더를 옮기면 있던 자리에서는 통째로 사라진 것과 같다. 다른 드라이브로 옮기면 정말로 지운다.
+    if metadata.is_directory() && context.files.guard(&source_path, false) != Guard::Free {
+        transfer::report_guarded(
+            context,
+            format_args!("cannot move '{source}' to '{target}'"),
+            source,
+        );
+        return Ok(false);
+    }
     // 대소문자만 바꾸는 것은 같은 파일이어도 된다 (`mv File file`).
     let case_only =
         source_path != target_path && source_path.to_lowercase() == target_path.to_lowercase();
@@ -100,6 +110,14 @@ fn rename(
             }
             // 빈 디렉터리는 바꿔치기할 수 있다. Windows는 있는 디렉터리 위로 옮기지 못하므로 먼저 지운다.
             (true, true) => {
+                if context.files.guard(&target_path, false) != Guard::Free {
+                    transfer::report_guarded(
+                        context,
+                        format_args!("cannot move '{source}' to '{target}'"),
+                        target,
+                    );
+                    return Ok(false);
+                }
                 if let Err(error) = context.files.remove_directory(&target_path) {
                     context.error(format_args!(
                         "cannot move '{source}' to '{target}': {}",
@@ -118,6 +136,13 @@ fn rename(
         return Ok(false);
     }
 
+    // `이름/`은 디렉터리의 이름이다.
+    if existing.is_none() && !metadata.is_directory() && target.ends_with('/') {
+        context.error(format_args!(
+            "cannot move '{source}' to '{target}': Not a directory"
+        ));
+        return Ok(false);
+    }
     // 상대 경로를 적은 링크는 옮긴 자리에서 다른 곳을 가리킨다.
     if metadata.is_link()
         && let Ok(pointed) = context.files.read_link(&source_path)

@@ -15,6 +15,7 @@ use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use zacosh_kernel::domain::calendar::DateTime;
+use zacosh_kernel::domain::io_text::describe;
 use zacosh_kernel::domain::{ExitStatus, account, permission};
 
 use super::{accounts, unix};
@@ -1483,7 +1484,10 @@ fn start_unit(
         &log_path(name),
     );
     if let Err(error) = spawned {
-        say(context, format_args!("Failed to start {name}: {error}"));
+        say(
+            context,
+            format_args!("Failed to start {name}: {}", describe(&error)),
+        );
         return Ok(FAILURE);
     }
     if !block {
@@ -1850,7 +1854,7 @@ fn enable(context: &mut ToolContext<'_>, name: &str, quiet: bool) -> io::Result<
             Err(error) => {
                 say(
                     context,
-                    format_args!("Failed to enable unit: {link}: {error}"),
+                    format_args!("Failed to enable unit: {link}: {}", describe(&error)),
                 );
                 return Ok(FAILURE);
             }
@@ -1881,7 +1885,7 @@ fn disable(context: &mut ToolContext<'_>, name: &str, quiet: bool) -> io::Result
             Err(error) => {
                 say(
                     context,
-                    format_args!("Failed to disable unit: {link}: {error}"),
+                    format_args!("Failed to disable unit: {link}: {}", describe(&error)),
                 );
                 return Ok(FAILURE);
             }

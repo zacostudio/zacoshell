@@ -4,6 +4,7 @@
 //! 뒤쪽에 구문 오류가 있어도 그 앞줄까지의 명령은 실행하고, 그 뒤에 오류를 알린다.
 
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::io_text::describe;
 use zacosh_syntax::application::parse_lines_from;
 
 use crate::application::context::{Host, Interrupt, print_error};
@@ -127,10 +128,7 @@ pub fn run_script_file(path: &str, state: &mut ShellState, host: Host) -> ExitSt
     match host.files.read(&file) {
         Ok(bytes) => run(&decode(&bytes), Origin::Script(path), state, host, 0),
         Err(error) => {
-            let reason = match error.kind() {
-                std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
-                _ => error.to_string(),
-            };
+            let reason = describe(&error);
             print_error(state, format_args!("zacosh: {path}: {reason}"));
             ExitStatus::new(127)
         }
@@ -165,7 +163,7 @@ pub fn run_standard_input(state: &mut ShellState, host: Host) -> ExitStatus {
         Err(error) => {
             print_error(
                 state,
-                format_args!("zacosh: cannot read standard input: {error}"),
+                format_args!("zacosh: cannot read standard input: {}", describe(&error)),
             );
             ExitStatus::SHELL_ERROR
         }

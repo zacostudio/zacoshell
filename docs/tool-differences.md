@@ -57,7 +57,8 @@ The column layout when writing to a terminal, the quoting of names (`'sp ace'`, 
 | `ln -s` | Without developer mode or administrator rights | Anyone can create one | The link is kept in a list of ZacoShell. The shell, its tools and Linux programs see it as the link it is, with its own text, owner and times, also when the target is missing or replaced. Windows programs see a stand-in: a junction for a folder, a hard link (or a copy) for a file, nothing for a missing target |
 | `mkdir` | `-m` | Sets the permissions | Accepted and ignored |
 | `ln`, `cp -l` `-s` `-P` `-d` `-a`, `mv` of a link | Links to system folders | Made | Refused with `Operation not permitted` and a line that says why. See "Links to system folders" below |
-| `rm -r`, `chmod -R`, `chown -R`, `chgrp -R` | Folders that are kept from recursion | `/`, and only in `rm` unless `--preserve-root` is given | Also a drive root (`/c`), Windows, Program Files, ProgramData, `/c/Users`, a user's profile, the folder of ZacoShell and its root. `--no-preserve-root` turns it off |
+| `rm -r`, `chmod -R`, `chown -R`, `chgrp -R` | Folders that are kept from recursion | `/`, and only in `rm` unless `--preserve-root` is given | Also a drive root (`/c`), Windows, Program Files, ProgramData, `/c/Users`, a user's profile, the folder of ZacoShell and its root. Everything inside Windows, Program Files and ProgramData, and a folder that holds one of these, is refused too. `--no-preserve-root` turns it off |
+| `mv`, `find -delete` | The same folders | No limit | `mv` does not move them. `find -delete` does not go into them from above, names each one, deletes the rest and ends with 1. There is no option to turn it off |
 | `rm -r` | `link/` with a slash at the end | Empties the folder the link points at, then fails with `Not a directory` | Removes the link only |
 
 ### Links to system folders
@@ -69,6 +70,8 @@ A folder that holds a link can be deleted as a whole, and a program that follows
 - `/c/Users` and each user's profile (`/c/Users/name`). Folders inside a profile, such as Documents, are allowed
 - System Volume Information, `$Recycle.Bin`, Recovery, the boot files and page files at the top of a drive
 - the folder ZacoShell is installed in, and the folder that holds its Linux root
+
+The rule is checked when a link is made or moved, and again by `rm -r`, `chmod -R`, `chown -R`, `mv` and `find -delete` before they start. A relative link inside a folder that is moved can come to lead to one of these places; deleting that folder removes only the link.
 
 `ln -s /c/work/project ~/project` works as before. The message is:
 

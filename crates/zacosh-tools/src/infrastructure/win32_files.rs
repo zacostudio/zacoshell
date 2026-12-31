@@ -11,6 +11,7 @@ use zacosh_kernel::domain::account;
 use zacosh_kernel::domain::links::{self, State};
 use zacosh_kernel::domain::permission::Refusal;
 use zacosh_kernel::domain::procfs::Node;
+use zacosh_kernel::domain::protected::Guard;
 use zacosh_kernel::domain::vpath;
 
 use super::win32_protected;
@@ -722,15 +723,26 @@ impl Files for Win32Files {
         } else {
             target.to_string()
         };
-        links::make_link(&target, &links::placed_name(link), None, owner)
+        links::make_link(&target, &links::placed_name(link), None, owner).map_err(|error| {
+            // 링크를 놓을 디렉터리가 없다. 까닭(빈 드라이브, 파일)은 그 디렉터리에 묻는다.
+            if error.kind() != io::ErrorKind::NotFound {
+                return error;
+            }
+            let link = real(link);
+            match Path::new(&link).parent().map(fs::metadata) {
+                Some(Err(reason)) => reason,
+                Some(Ok(found)) if !found.is_dir() => io::ErrorKind::NotADirectory.into(),
+                _ => error,
+            }
+        })
     }
 
     fn link_refused(&self, target: &str, link: &str) -> bool {
         win32_protected::link_refused(&real(target), &real(link))
     }
 
-    fn is_protected(&self, path: &str) -> bool {
-        win32_protected::is_protected(&real(path))
+    fn guard(&self, path: &str, follow: bool) -> Guard {
+        win32_protected::guard(&real(path), follow)
     }
 
     fn read_link(&self, path: &str) -> io::Result<String> {

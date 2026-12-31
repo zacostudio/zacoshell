@@ -27,6 +27,19 @@ pub struct Protected {
     pub ordinary: Vec<String>,
 }
 
+/// 경로와 지킬 폴더의 사이.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guard {
+    /// 보통 폴더다.
+    Free,
+    /// 지킬 폴더를 품었다.
+    Above,
+    /// 자신만 지킬 폴더이거나 드라이브의 최상위다. 안에는 보통 폴더가 있다.
+    Itself,
+    /// 안까지 지킬 폴더이거나 그 안이다. 어디인지 알 수 없는 것도 이것으로 친다.
+    Within,
+}
+
 /// 드라이브마다 최상위에 있는, 시스템이 쓰는 이름들. 그 안도 지킨다.
 const AT_TOP: [&str; 12] = [
     // 복원 지점과 볼륨의 색인.
@@ -141,6 +154,14 @@ fn place(path: &str) -> Place {
     }
 }
 
+/// 드라이브의 최상위에 있는 시스템의 것이거나 그 안인가.
+fn is_at_top(path: &[String]) -> bool {
+    is_drive(&path[0])
+        && path
+            .get(1)
+            .is_some_and(|name| AT_TOP.contains(&name.as_str()))
+}
+
 /// `below`가 `above`이거나 그 안에 있는가.
 fn holds(above: &[String], below: &[String]) -> bool {
     below.starts_with(above)
@@ -159,40 +180,40 @@ impl Protected {
     /// `path`는 링크와 짧은 이름을 모두 푼 Windows의 절대 경로다. 대소문자, `/`와 `\`, `\\?\`와 `\\.\`, 이름 끝의
     /// 점과 빈칸, `..`, 스트림 이름, 관리용 공유는 여기서 맞춘다.
     pub fn refuses(&self, path: &str) -> bool {
+        self.guard(path) != Guard::Free
+    }
+
+    /// 지킬 폴더와 어떤 사이인가. `path`는 [`Protected::refuses`]와 같다.
+    ///
+    /// 통째로 지우거나 바꾸는 것(`rm -r`, `chmod -R`, `mv`)은 [`Guard::Free`]인 것에만 한다. 하나씩 지우며 내려가는
+    /// `find -delete`는 품은 폴더에서는 지킬 폴더만 빼고 지울 수 있으므로 사이를 나누어 본다.
+    pub fn guard(&self, path: &str) -> Guard {
         let path = match place(path) {
             Place::Known(path) => path,
-            Place::Null => return false,
-            Place::Unknown => return true,
+            Place::Null => return Guard::Free,
+            Place::Unknown => return Guard::Within,
         };
         if self.is_exactly(&path) {
-            return true;
+            let whole = known(&self.whole).any(|folder| folder == path) || is_at_top(&path);
+            return if whole { Guard::Within } else { Guard::Itself };
         }
-        // 지킬 폴더의 위.
+        // 보통 폴더라고 받은 것이 시스템 폴더이거나 그 위면 믿지 않는다 (`TEMP=C:\Windows`).
+        let ordinary = known(&self.ordinary).any(|folder| {
+            holds(&folder, &path) && !known(&self.whole).any(|whole| holds(&folder, &whole))
+        });
+        // 안인지를 먼저 본다: `System32`는 서비스의 프로필을 품었지만 그 안의 무엇도 지워지면 안 된다.
+        if !ordinary && (known(&self.whole).any(|folder| holds(&folder, &path)) || is_at_top(&path))
+        {
+            return Guard::Within;
+        }
         if known(&self.whole)
             .chain(known(&self.homes))
             .chain(known(&self.itself))
             .any(|folder| holds(&path, &folder))
         {
-            return true;
+            return Guard::Above;
         }
-        // 보통 폴더라고 받은 것이 시스템 폴더이거나 그 위면 믿지 않는다 (`TEMP=C:\Windows`).
-        if known(&self.ordinary).any(|folder| {
-            holds(&folder, &path) && !known(&self.whole).any(|whole| holds(&folder, &whole))
-        }) {
-            return false;
-        }
-        known(&self.whole).any(|folder| holds(&folder, &path))
-            || is_drive(&path[0]) && AT_TOP.contains(&path[1].as_str())
-    }
-
-    /// 통째로 다루면(`rm -r`, `chmod -R`, `chown -R`) 안 되는가: 지킬 폴더 자신이거나 드라이브의 최상위다.
-    /// 그 안의 폴더와 그것을 품은 폴더는 아니다. `path`는 [`Protected::refuses`]와 같다.
-    pub fn is_protected(&self, path: &str) -> bool {
-        match place(path) {
-            Place::Known(path) => self.is_exactly(&path),
-            Place::Null => false,
-            Place::Unknown => true,
-        }
+        Guard::Free
     }
 
     fn is_exactly(&self, path: &[String]) -> bool {
@@ -206,7 +227,7 @@ impl Protected {
             .any(|folder| folder == path)
             || known(&self.homes)
                 .any(|folder| holds(&folder, path) && path.len() == folder.len() + 1)
-            || path.len() == 2 && is_drive(&path[0]) && AT_TOP.contains(&path[1].as_str())
+            || path.len() == 2 && is_at_top(path)
     }
 }
 
@@ -347,24 +368,39 @@ mod tests {
     }
 
     #[test]
-    fn only_the_folder_itself_is_kept_from_recursion() {
-        for path in [
-            "C:\\",
-            "c:/windows/",
-            "C:\\Users",
-            "C:\\Users\\me",
-            "C:\\Users\\me\\ZacoShell",
-            "D:\\Recovery",
-        ] {
-            assert!(protected().is_protected(path), "{path}");
-        }
-        for path in [
-            "C:\\Windows\\Temp\\x",
-            "E:\\homes",
-            "C:\\Users\\me\\x",
-            "C:\\work",
-        ] {
-            assert!(!protected().is_protected(path), "{path}");
+    fn how_a_folder_relates_to_a_protected_one() {
+        let expected: [(Guard, &[&str]); 4] = [
+            (
+                Guard::Itself,
+                &[
+                    "C:\\",
+                    "C:\\Users",
+                    "C:\\Users\\me",
+                    "C:\\Users\\me\\ZacoShell",
+                ],
+            ),
+            (Guard::Above, &["E:\\homes"]),
+            (
+                Guard::Within,
+                &[
+                    "c:/windows/",
+                    "C:\\Windows\\System32",
+                    "C:\\Program Files\\zacosh",
+                    "D:\\Recovery",
+                    "D:\\Recovery\\x",
+                    "C:\\pagefile.sys",
+                    "Windows",
+                ],
+            ),
+            (
+                Guard::Free,
+                &["C:\\Windows\\Temp\\x", "C:\\Users\\me\\x", "C:\\work"],
+            ),
+        ];
+        for (guard, paths) in expected {
+            for path in paths {
+                assert_eq!(protected().guard(path), guard, "{path}");
+            }
         }
     }
 }

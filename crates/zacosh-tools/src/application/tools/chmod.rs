@@ -428,7 +428,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let preserve = preserves(&parsed);
     let mut status = ExitStatus::SUCCESS;
     for name in files {
-        if job.recursive && preserve && transfer::refuses_whole(context, name) {
+        if job.recursive && preserve && transfer::refuses_whole(context, name, true) {
             status = FAILURE;
             continue;
         }

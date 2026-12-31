@@ -1,6 +1,7 @@
 //! `history`: 대화형 쉘이 기억하는 명령들을 보이고 고친다.
 
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::io_text::describe;
 
 use super::{BuiltinContext, BuiltinResult, FAILURE};
 use crate::domain::service::path;
@@ -21,7 +22,7 @@ pub fn history(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builti
         |context: &mut BuiltinContext<'_>, result: std::io::Result<()>, name: &str| match result {
             Ok(()) => ExitStatus::SUCCESS,
             Err(error) => {
-                context.error("history", format_args!("{name}: {error}"));
+                context.error("history", format_args!("{name}: {}", describe(&error)));
                 FAILURE
             }
         };

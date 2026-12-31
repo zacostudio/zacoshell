@@ -6,6 +6,7 @@
 use std::io;
 
 use zacosh_kernel::domain::account::{self, Accounts, Group, User};
+use zacosh_kernel::domain::io_text::describe;
 use zacosh_kernel::domain::{ExitStatus, permission, vpath};
 
 use super::{accounts, unix};
@@ -587,8 +588,9 @@ fn delete(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<Exi
         } else if context.all_files.metadata(&user.home).is_ok() {
             if let Err(error) = remove_tree(context, &user.home) {
                 context.error(format_args!(
-                    "error removing directory {}: {error}",
-                    user.home
+                    "error removing directory {}: {}",
+                    user.home,
+                    describe(&error)
                 ));
                 return status(12);
             }

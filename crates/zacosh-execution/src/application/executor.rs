@@ -218,7 +218,7 @@ pub fn resume(
     };
     let (bytes, extra) = match host.launcher.handed(places) {
         Ok(handed) => handed,
-        Err(error) => return failed(&stdio[2], &error.to_string()),
+        Err(error) => return failed(&stdio[2], &describe(&error)),
     };
     let mut unpacker = Unpacker::new(&bytes);
     let unpacked = (|| {
@@ -383,7 +383,7 @@ pub(crate) fn capture_output(
     let (reader, writer) = host
         .streams
         .pipe()
-        .map_err(|error| format!("cannot create a pipe: {error}"))?;
+        .map_err(|error| format!("cannot create a pipe: {}", describe(&error)))?;
     let mut child = state.clone();
     child.descriptors.set(1, writer);
     child.substitution_depth += 1;
@@ -411,7 +411,8 @@ pub(crate) fn capture_output(
             .unwrap_or(FAILURE);
         (bytes, status)
     });
-    let bytes = bytes.map_err(|error| format!("cannot read the command output: {error}"))?;
+    let bytes =
+        bytes.map_err(|error| format!("cannot read the command output: {}", describe(&error)))?;
     let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
     Ok((text.trim_end_matches('\n').to_string(), status))
 }
@@ -1229,7 +1230,7 @@ impl<'e> Executor<'e> {
         if let Err(error) = spawned {
             self.report(
                 self.line,
-                format_args!("cannot start a background job: {error}"),
+                format_args!("cannot start a background job: {}", describe(&error)),
             );
             return Ok(FAILURE);
         }
@@ -1384,7 +1385,7 @@ impl<'e> Executor<'e> {
             Err(error) => {
                 self.report(
                     self.line,
-                    format_args!("cannot wait for the subshell: {error}"),
+                    format_args!("cannot wait for the subshell: {}", describe(&error)),
                 );
                 Ok(CANNOT_EXECUTE)
             }
@@ -1526,7 +1527,10 @@ impl<'e> Executor<'e> {
                     }
                     Err(error) => {
                         let line = self.line;
-                        self.report(line, format_args!("cannot create a pipe: {error}"));
+                        self.report(
+                            line,
+                            format_args!("cannot create a pipe: {}", describe(&error)),
+                        );
                         return FAILURE;
                     }
                 }
@@ -1672,7 +1676,8 @@ impl<'e> Executor<'e> {
             });
         if let Err(error) = spawned {
             return Err(RedirectFailure::Message(format!(
-                "cannot start a process substitution: {error}"
+                "cannot start a process substitution: {}",
+                describe(&error)
             )));
         }
         self.state.last_background = Some(pid);
@@ -2501,10 +2506,9 @@ impl<'e> Executor<'e> {
     /// 파이프에 쓰는 일은 다른 스레드가 한다. 파이프의 버퍼보다 긴 본문을 여기서 직접 쓰면
     /// 읽을 명령이 아직 시작하지 않았으므로 쉘이 멈춘다.
     fn reader_from(&mut self, bytes: Vec<u8>) -> Result<Descriptor, RedirectFailure> {
-        let (reader, writer) =
-            self.host.streams.pipe().map_err(|error| {
-                RedirectFailure::Message(format!("cannot create a pipe: {error}"))
-            })?;
+        let (reader, writer) = self.host.streams.pipe().map_err(|error| {
+            RedirectFailure::Message(format!("cannot create a pipe: {}", describe(&error)))
+        })?;
         thread::spawn(move || {
             // 읽는 쪽이 다 읽지 않고 닫으면 쓰기가 실패한다. 그것은 오류가 아니다.
             let _ = write_all(&*writer, &bytes);
@@ -2837,7 +2841,7 @@ impl<'e> Executor<'e> {
         let mut process = match launcher.spawn(&request, stdio) {
             Ok(process) => process,
             Err(error) => {
-                self.report(line, format_args!("{name}: {error}"));
+                self.report(line, format_args!("{name}: {}", describe(&error)));
                 return Ok(CANNOT_EXECUTE);
             }
         };
@@ -2868,7 +2872,7 @@ impl<'e> Executor<'e> {
                 }
             }
             Err(error) => {
-                self.report(line, format_args!("{name}: {error}"));
+                self.report(line, format_args!("{name}: {}", describe(&error)));
                 Ok(CANNOT_EXECUTE)
             }
         }

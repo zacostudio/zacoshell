@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::calendar::Zone;
+use zacosh_kernel::domain::protected::Guard;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -183,9 +184,9 @@ pub trait Files: Sync {
     fn link_refused(&self, _target: &str, _link: &str) -> bool {
         false
     }
-    /// 통째로 지우거나 바꾸면 안 되는 폴더인가. 링크는 따라가서 본다.
-    fn is_protected(&self, _path: &str) -> bool {
-        false
+    /// 지워져서는 안 되는 폴더와 어떤 사이인가. 통째로 지우거나 바꾸기 전에 본다. `follow`가 아니면 링크 자체를 본다.
+    fn guard(&self, _path: &str, _follow: bool) -> Guard {
+        Guard::Free
     }
     /// 접근 시각과 수정 시각을 바꾼다. `None`인 쪽은 그대로 둔다.
     fn set_times(

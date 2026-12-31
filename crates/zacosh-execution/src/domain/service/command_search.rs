@@ -64,8 +64,13 @@ pub fn find_command(
             .map(|extension| format!("{base}{}", extension.to_ascii_lowercase()))
             .find(|candidate| files.is_file(candidate));
     }
-    vpath::split_list(path_variable)
+    let entries = vpath::split_list(path_variable);
+    entries
         .iter()
+        .enumerate()
+        // Windows의 `PATH`에는 같은 폴더가 여러 번 적혀 있기 쉽다. 한 번 찾아본 폴더는 다시 보지 않는다.
+        .filter(|(at, entry)| !entries[..*at].contains(entry))
+        .map(|(_, entry)| entry)
         .map(|entry| entry.trim().trim_matches('"'))
         .filter(|entry| !entry.is_empty())
         .find_map(|entry| {

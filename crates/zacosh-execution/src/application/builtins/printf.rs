@@ -63,13 +63,12 @@ pub fn printf(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
         time.duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs() as i64)
     };
-    let started = seconds(context.state.start_time());
-    let now = seconds(SystemTime::now());
     let (state, files, clock) = (&*context.state, context.files, context.clock);
     let mut formatter = Formatter {
         local_time: &|epoch| zone::local_time(state, files, clock, epoch),
-        started,
-        now,
+        // 시계를 읽는 데 드는 시간이 짧은 `printf` 하나보다 길어서, 쓸 때만 읽는다.
+        started: &|| seconds(state.start_time()),
+        now: &|| seconds(SystemTime::now()),
         values,
         next: 0,
         out: Vec::new(),
@@ -155,8 +154,8 @@ struct Formatter<'a> {
     /// 유닉스 시간의 현지 시각.
     local_time: &'a dyn Fn(i64) -> DateTime,
     /// 쉘이 시작한 시각과 지금 (유닉스 시간).
-    started: i64,
-    now: i64,
+    started: &'a dyn Fn() -> i64,
+    now: &'a dyn Fn() -> i64,
     values: &'a [String],
     next: usize,
     out: Vec<u8>,
@@ -585,12 +584,12 @@ impl Formatter<'_> {
                     at += end + 2;
                     let epoch = if self.next < self.values.len() {
                         match self.integer() {
-                            -1 => self.now,
-                            -2 => self.started,
+                            -1 => (self.now)(),
+                            -2 => (self.started)(),
                             epoch => epoch,
                         }
                     } else {
-                        self.now
+                        (self.now)()
                     };
                     // 빈 형식은 `%X`다.
                     let layout = if layout.is_empty() { "%X" } else { &layout };

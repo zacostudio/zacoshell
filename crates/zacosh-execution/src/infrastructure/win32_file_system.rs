@@ -21,8 +21,12 @@ pub struct Win32FileSystem;
 fn real(path: &str) -> String {
     let path = &*raw_bytes::shown(path);
     let there = links::beyond(path, true);
-    let path = there.as_deref().unwrap_or(path);
-    match made(path) {
+    real_at(there.as_deref().unwrap_or(path))
+}
+
+/// [`real`]과 같되 `path`가 링크를 거쳐 `/proc`에 이르는지는 보지 않는다.
+fn real_at(path: &str) -> String {
+    match made_at(path) {
         Some(Some(Err(target))) => vpath::mounts().to_windows(&target),
         // 링크는 장부를 따라간다. 도는 링크는 아무것도 가리키지 않는다.
         _ => links::followed(path)
@@ -34,9 +38,27 @@ fn real(path: &str) -> String {
 /// 링크가 진짜 파일을 가리키면 그 경로가 `Err`로 온다.
 fn made(path: &str) -> Option<Option<Result<Node, String>>> {
     let there = links::beyond(path, true);
-    let path = there.as_deref().unwrap_or(path);
+    made_at(there.as_deref().unwrap_or(path))
+}
+
+/// [`made`]와 같되 `path`가 링크를 거쳐 `/proc`에 이르는지는 보지 않는다.
+fn made_at(path: &str) -> Option<Option<Result<Node, String>>> {
     zacosh_kernel::domain::procfs::covers(path)
         .then(|| zacosh_kernel::domain::procfs::shown_through(path))
+}
+
+/// 폴더를 읽어 알게 된 항목 하나. 링크만 가리키는 것이 디렉터리인지 열어 본다.
+fn listed(entry: &fs::DirEntry) -> DirectoryEntry {
+    let kind = entry.file_type().ok();
+    let is_link = kind.is_some_and(|kind| kind.is_symlink());
+    DirectoryEntry {
+        name: vpath::shown_name(&entry.file_name().to_string_lossy()),
+        is_link,
+        is_directory: match kind {
+            Some(kind) if !is_link => kind.is_dir(),
+            _ => fs::metadata(entry.path()).is_ok_and(|target| target.is_dir()),
+        },
+    }
 }
 
 /// 가상 폴더(`/`, `/mnt`, `/usr`, `/dev`)가 품은 것으로 보여 줄 이름들.
@@ -91,10 +113,14 @@ impl FileSystem for Win32FileSystem {
     }
 
     fn is_file(&self, path: &str) -> bool {
-        if let Some(Some(Ok(node))) = made(path) {
+        // `PATH`에서 명령 하나를 찾을 때 수백 번 불린다. 링크는 한 번만 푼다.
+        let path = &*raw_bytes::shown(path);
+        let there = links::beyond(path, true);
+        let path = there.as_deref().unwrap_or(path);
+        if let Some(Some(Ok(node))) = made_at(path) {
             return matches!(node, Node::Text(_));
         }
-        fs::metadata(real(path)).is_ok_and(|metadata| metadata.is_file())
+        fs::metadata(real_at(path)).is_ok_and(|metadata| metadata.is_file())
     }
 
     fn remove(&self, path: &str) -> io::Result<()> {
@@ -132,7 +158,7 @@ impl FileSystem for Win32FileSystem {
     fn read_directory(&self, path: &str) -> io::Result<Vec<DirectoryEntry>> {
         let there = links::beyond(path, true);
         let path = there.as_deref().unwrap_or(path);
-        if let Some(Some(Ok(Node::Directory(names)))) = made(path) {
+        if let Some(Some(Ok(Node::Directory(names)))) = made_at(path) {
             return Ok(names
                 .into_iter()
                 .map(|(name, kind)| DirectoryEntry {
@@ -154,29 +180,19 @@ impl FileSystem for Win32FileSystem {
         };
         for entry in listing.into_iter().flatten() {
             let entry = entry?;
-            let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
-            entries.push(DirectoryEntry {
-                is_link,
-                name: vpath::shown_name(&entry.file_name().to_string_lossy()),
-                // 링크는 가리키는 대상을 기준으로 본다.
-                is_directory: fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()),
-            });
+            entries.push(listed(&entry));
         }
         // `/usr/bin`에는 쉘의 도구와 설치한 패키지의 프로그램이 함께 보인다.
         if let Some(overlay) = vpath::mounts().overlay(path)
             && let Ok(found) = fs::read_dir(overlay)
         {
             for entry in found.flatten() {
-                let name = vpath::shown_name(&entry.file_name().to_string_lossy());
+                let found = listed(&entry);
                 if !entries
                     .iter()
-                    .any(|entry| entry.name.eq_ignore_ascii_case(&name))
+                    .any(|entry| entry.name.eq_ignore_ascii_case(&found.name))
                 {
-                    entries.push(DirectoryEntry {
-                        name,
-                        is_link: entry.file_type().is_ok_and(|kind| kind.is_symlink()),
-                        is_directory: fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()),
-                    });
+                    entries.push(found);
                 }
             }
         }

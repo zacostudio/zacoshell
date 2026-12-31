@@ -24,9 +24,22 @@ const MAX_GLOBSTAR_DEPTH: usize = 64;
 
 /// 필드에 살아 있는 글롭 문자가 있는가. `+(a|b)` 같은 확장 글롭도 센다.
 pub fn has_pattern(field: &[PatternPiece]) -> bool {
+    // 닫히지 않은 `[`는 bash처럼 여느 글자다. 가장 흔한 것이 명령 이름 `[`다.
+    let mut opened = false;
+    let mut closes = |text: &str| {
+        text.chars().any(|c| match c {
+            '[' => {
+                opened = true;
+                false
+            }
+            ']' => opened,
+            _ => false,
+        })
+    };
     field.iter().any(|piece| {
         !piece.literal
-            && (piece.text.contains(['*', '?', '['])
+            && (piece.text.contains(['*', '?'])
+                || closes(&piece.text)
                 || ["+(", "@(", "!("]
                     .iter()
                     .any(|open| piece.text.contains(open)))
@@ -251,6 +264,23 @@ fn split_components(field: &[PatternPiece]) -> Vec<Vec<PatternPiece>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unclosed_bracket_is_an_ordinary_character() {
+        let is = |text: &str| has_pattern(&[PatternPiece::pattern(text)]);
+        assert!(!is("[") && !is("a[b") && !is("]") && !is("]["));
+        assert!(is("[a]") && is("[]") && is("[*"));
+        let pieces = [
+            PatternPiece::pattern("["),
+            PatternPiece::literal("a"),
+            PatternPiece::pattern("]"),
+        ];
+        assert!(has_pattern(&pieces));
+        assert!(!has_pattern(&[
+            PatternPiece::pattern("["),
+            PatternPiece::literal("]")
+        ]));
+    }
     use std::io;
 
     /// 정해 둔 파일들만 있는 파일 시스템 대역. 디렉터리는 파일 경로에서 알아낸다.

@@ -87,6 +87,42 @@ pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+/// gnulib이 그 지시자에 받지 않는 `E`·`O` 수식어인가 (GNU date로 하나하나 확인했다).
+fn refuses_modifier(modifier: Option<char>, conversion: char) -> bool {
+    match modifier {
+        Some('E') => "aAbBhdDeFgGHIjklmMNSUVWw".contains(conversion),
+        Some('O') => "aAcDFqxXY".contains(conversion),
+        _ => false,
+    }
+}
+
+/// gnulib의 꼴로 연도(`digits`가 4)나 세기, 연도의 끝 두 자리(2)를 적는다. 부호도 폭에 든다.
+fn year_field(
+    value: u64,
+    negative: bool,
+    digits: usize,
+    flag: Option<char>,
+    width: Option<usize>,
+) -> String {
+    // `+`는 수가 제 자릿수를 넘거나 폭을 그보다 넓게 주었을 때만 부호를 적는다.
+    let limit = if digits == 2 { 99 } else { 9999 };
+    let plus = flag == Some('+') && (value > limit || width.is_some_and(|width| width > digits));
+    let sign = match (negative, plus) {
+        (true, _) => "-",
+        (false, true) => "+",
+        (false, false) => "",
+    };
+    let text = value.to_string();
+    let missing = width
+        .unwrap_or(digits)
+        .saturating_sub(sign.len() + text.len());
+    match flag {
+        Some('-') => format!("{sign}{text}"),
+        Some('_') => format!("{}{sign}{text}", " ".repeat(missing)),
+        _ => format!("{sign}{}{text}", "0".repeat(missing)),
+    }
+}
+
 impl DateTime {
     /// 유닉스 시간을 `zone`의 현지 시각으로 나눈다.
     pub fn new(epoch: i64, zone: Zone) -> Self {
@@ -137,8 +173,84 @@ impl DateTime {
         }
     }
 
-    /// `strftime`처럼 형식을 채운다. GNU의 플래그(`-`, `_`, `0`, `^`, `#`)와 폭을 안다.
+    /// glibc의 `strftime`처럼 형식을 채운다. GNU의 플래그(`-`, `_`, `0`, `^`, `#`)와 폭을 안다.
+    ///
+    /// `printf '%(…)T'`, `awk`, `find`가 쓰는 꼴이다. 연도를 네 자리로 채우지 않는다.
     pub fn format(&self, format: &str) -> String {
+        self.fill(format, false)
+    }
+
+    /// coreutils(gnulib의 `nstrftime`)처럼 형식을 채운다. `date`가 쓰는 꼴이다.
+    ///
+    /// [`DateTime::format`]과 다른 점: 연도를 네 자리로 채우고, `+` 플래그를 알고, `%F`는 다섯 자리가 넘는
+    /// 연도 앞에 `+`를 붙이고, 맞지 않는 `E`·`O` 수식어가 붙은 지시자는 적힌 그대로 내보낸다.
+    pub fn format_gnulib(&self, format: &str) -> String {
+        self.fill(format, true)
+    }
+
+    /// gnulib의 꼴로 연도가 든 지시자를 채운다. 연도와 상관없는 지시자면 `None`이다.
+    /// `flag`는 `-`, `_`, `0`, `+` 가운데 마지막에 적힌 것이다.
+    fn gnulib_year(
+        &self,
+        conversion: char,
+        modifier: Option<char>,
+        flag: Option<char>,
+        width: Option<usize>,
+    ) -> Option<String> {
+        let (value, negative) = (self.year.unsigned_abs(), self.year < 0);
+        // `%c`와 `%x`, `E`가 붙은 것, 음수가 아닌 수에 `O`가 붙은 것은 gnulib도 libc의 `strftime`에 맡긴다.
+        let by_libc = match (conversion, modifier) {
+            ('c' | 'x', _) | ('Y' | 'C' | 'y', Some('E')) | ('y' | 'g', Some('O')) => true,
+            ('C', Some('O')) => !negative,
+            ('G', Some('O')) => self.iso_week().0 >= 0,
+            _ => false,
+        };
+        if by_libc {
+            // libc는 연도를 `int`로 셈해서 2147483647년을 넘으면 음수가 된다.
+            let year = i64::from(self.year as i32);
+            return Some(match conversion {
+                'c' => self.format("%a %b %e %H:%M:%S ") + &year.to_string(),
+                'Y' => year.to_string(),
+                'C' => year.div_euclid(100).to_string(),
+                'G' => i64::from(self.iso_week().0 as i32).to_string(),
+                'g' => format!("{:02}", i64::from(self.iso_week().0 as i32).rem_euclid(100)),
+                _ => self.format(&format!("%{conversion}")),
+            });
+        }
+        Some(match conversion {
+            'Y' => year_field(value, negative, 4, flag, width),
+            // 기원전의 세기는 0 쪽으로 자르고 부호를 따로 적는다 (-1년은 `-0`).
+            'C' => year_field(value / 100, negative, 2, flag, width),
+            'y' => year_field(value % 100, false, 2, flag, width),
+            'G' => {
+                let year = self.iso_week().0;
+                year_field(year.unsigned_abs(), year < 0, 4, flag, width)
+            }
+            'g' => {
+                // gnulib의 셈을 그대로 옮겼다. 1900년부터 센 해의 나머지에 주 때문에 생긴 차이를 더한다.
+                let year = self.iso_week().0;
+                let rest = ((self.year - 1900) % 100 + (year - self.year)) % 100;
+                let rest = match rest {
+                    0.. => rest,
+                    _ if year < 0 => -rest,
+                    _ => rest + 100,
+                };
+                year_field(rest.unsigned_abs(), false, 2, flag, width)
+            }
+            'D' => self.format("%m/%d/") + &year_field(value % 100, false, 2, flag, None),
+            'F' => {
+                // 플래그도 폭도 없으면 `%+4Y-%m-%d`다. 폭은 `-%m-%d`의 여섯 글자를 뺀 만큼이 연도의 것이다.
+                let (flag, width) = match (flag, width) {
+                    (None, None) => (Some('+'), 4),
+                    _ => (flag, width.unwrap_or(0).saturating_sub(6)),
+                };
+                year_field(value, negative, 4, flag, Some(width)) + &self.format("-%m-%d")
+            }
+            _ => return None,
+        })
+    }
+
+    fn fill(&self, format: &str, gnulib: bool) -> String {
         let mut out = String::new();
         let mut chars = format.chars().peekable();
         while let Some(c) = chars.next() {
@@ -146,8 +258,10 @@ impl DateTime {
                 out.push(c);
                 continue;
             }
+            let after_percent = chars.clone();
             let mut pad: Option<char> = None;
             let mut no_pad = false;
+            let mut last_flag: Option<char> = None;
             let (mut upper, mut swap) = (false, false);
             while let Some(flag) = chars.peek().copied() {
                 match flag {
@@ -156,20 +270,42 @@ impl DateTime {
                     '0' => pad = Some('0'),
                     '^' => upper = true,
                     '#' => swap = true,
+                    '+' if gnulib => pad = Some('0'),
                     _ => break,
                 }
+                if matches!(flag, '-' | '_' | '0' | '+') {
+                    last_flag = Some(flag);
+                }
                 chars.next();
+            }
+            if gnulib {
+                no_pad = last_flag == Some('-');
             }
             let mut width: Option<usize> = None;
             while let Some(digit) = chars.peek().and_then(|c| c.to_digit(10)) {
                 width = Some(width.unwrap_or(0) * 10 + digit as usize);
                 chars.next();
             }
-            // `%Ey`, `%Od` 같은 로케일 수식어는 뜻이 없다.
-            while chars.next_if(|c| *c == 'E' || *c == 'O').is_some() {}
+            // `%Ey`, `%Od` 같은 로케일 수식어는 뜻이 없다. gnulib은 하나만 읽는다.
+            let mut modifier = None;
+            while let Some(found) = chars.next_if(|c| *c == 'E' || *c == 'O') {
+                modifier = Some(found);
+                if gnulib {
+                    break;
+                }
+            }
             let Some(conversion) = chars.next() else {
                 out.push('%');
+                if gnulib {
+                    out.extend(after_percent);
+                }
                 break;
+            };
+            // gnulib은 모르는 지시자를 플래그와 폭까지 적힌 그대로 내보낸다.
+            let as_written = || {
+                let length = after_percent.clone().count() - chars.clone().count();
+                let directive: String = after_percent.clone().take(length).collect();
+                format!("%{directive}")
             };
             // 수: (값, 기본 폭, 기본 채움 글자)
             let number = |value: i64, digits: usize, fill: char| (value, digits, fill);
@@ -177,7 +313,17 @@ impl DateTime {
                 Number((i64, usize, char)),
                 Text(String),
             }
+            let year = if gnulib {
+                self.gnulib_year(conversion, modifier, last_flag, width)
+            } else {
+                None
+            };
             let piece = match conversion {
+                _ if gnulib && refuses_modifier(modifier, conversion) => {
+                    swap = false;
+                    Piece::Text(as_written())
+                }
+                _ if let Some(text) = year => Piece::Text(text),
                 'a' => Piece::Text(WEEKDAYS[self.weekday as usize][..3].to_string()),
                 'A' => Piece::Text(WEEKDAYS[self.weekday as usize].to_string()),
                 'b' | 'h' => Piece::Text(MONTHS[self.month as usize - 1][..3].to_string()),
@@ -229,7 +375,23 @@ impl DateTime {
                 }
                 'Z' => Piece::Text(self.zone.name.clone()),
                 '%' => Piece::Text("%".to_string()),
+                _ if gnulib => {
+                    swap = false;
+                    Piece::Text(as_written())
+                }
                 other => Piece::Text(format!("%{other}")),
+            };
+            let piece = match piece {
+                // gnulib은 `O`가 붙은 수를 libc에 맡기고, 폭은 글처럼 채운다. `%s`는 스스로 적는다.
+                Piece::Number((value, digits, fill))
+                    if gnulib && modifier == Some('O') && conversion != 's' && value >= 0 =>
+                {
+                    Piece::Text(match fill {
+                        '0' => format!("{value:0digits$}"),
+                        _ => format!("{value:digits$}"),
+                    })
+                }
+                other => other,
             };
             match piece {
                 Piece::Number((value, digits, fill)) => {
@@ -250,7 +412,7 @@ impl DateTime {
                 Piece::Text(text) => {
                     let text = if upper {
                         text.to_uppercase()
-                    } else if swap {
+                    } else if swap && !(gnulib && conversion == 'c') {
                         // `#`: 대문자뿐인 말은 소문자로, 그 밖에는 대문자로.
                         if text.chars().any(char::is_lowercase) {
                             text.to_uppercase()
@@ -260,6 +422,7 @@ impl DateTime {
                     } else {
                         text
                     };
+                    let width = if gnulib && no_pad { None } else { width };
                     let missing = width.unwrap_or(0).saturating_sub(text.chars().count());
                     let fill = if pad == Some('0') { '0' } else { ' ' };
                     out.extend(std::iter::repeat_n(fill, missing));
@@ -638,6 +801,79 @@ mod tests {
             time.format("%^a|%^B|%#Z|%10A|%-m"),
             "MON|JANUARY|utc|    Monday|1"
         );
+    }
+
+    /// 기댓값은 모두 coreutils 8.32의 `date`가 내는 것이다.
+    #[test]
+    fn gnulib_years() {
+        let show = |epoch| utc(epoch).format_gnulib("%F|%Y|%C|%y|%G|%g|%c|%x|%D");
+        assert_eq!(
+            show(-62_198_755_200),
+            "-001-01-01|-001|-0|01|-002|02|Fri Jan  1 00:00:00 -1|01/01/99|01/01/01"
+        );
+        assert_eq!(
+            show(-62_167_219_200),
+            "0000-01-01|0000|00|00|-001|01|Sat Jan  1 00:00:00 0|01/01/00|01/01/00"
+        );
+        assert_eq!(
+            show(-59_037_897_600),
+            "0099-03-01|0099|00|99|0099|99|Sun Mar  1 00:00:00 99|03/01/99|03/01/99"
+        );
+        assert_eq!(
+            show(1_704_067_200),
+            "2024-01-01|2024|20|24|2024|24|Mon Jan  1 00:00:00 2024|01/01/24|01/01/24"
+        );
+        assert_eq!(
+            show(327_403_382_400),
+            "+12345-01-01|12345|123|45|12345|45|Mon Jan  1 00:00:00 12345|01/01/45|01/01/45"
+        );
+    }
+
+    #[test]
+    fn gnulib_year_flags_and_widths() {
+        let old = utc(-59_037_897_600);
+        assert_eq!(
+            old.format_gnulib("%-Y|%_Y|%5Y|%_5Y|%+Y|%+5Y|%-_6Y|%_-6Y|%EY|%05EY|%_5EY"),
+            "99|  99|00099|   99|0099|+0099|    99|99|99|00099|   99"
+        );
+        assert_eq!(
+            old.format_gnulib("%-F|%+F|%5F|%10F|%_10F|%012F|%+12F|%-12F|%12D|%-12D"),
+            "99-03-01|99-03-01|99-03-01|0099-03-01|  99-03-01|000099-03-01|+00099-03-01|99-03-01|    03/01/99|03/01/99"
+        );
+        let far = utc(327_403_382_400);
+        assert_eq!(
+            far.format_gnulib("%+Y|%+C|%+3y|%+G|%-F|%+F|%10F"),
+            "+12345|+123|+45|+12345|12345-01-01|+12345-01-01|12345-01-01"
+        );
+        assert_eq!(
+            utc(1_104_537_600).format_gnulib("%_D|%-D|%+D"),
+            "01/01/ 5|01/01/5|01/01/05"
+        );
+    }
+
+    #[test]
+    fn gnulib_writes_refused_directives_as_they_are() {
+        let time = utc(0);
+        assert_eq!(
+            time.format_gnulib("%OY|%EF|%12EF|%EEY|%Ed|%Od|%5!|%+!|%#c"),
+            "%OY|%EF|       %12EF|%EEY|%Ed|01|  %5!|%+!|Thu Jan  1 00:00:00 1970"
+        );
+        assert_eq!(time.format_gnulib("%+5"), "%+5");
+        // `O`가 붙은 수는 libc가 적고, 폭은 빈칸으로 채운다.
+        assert_eq!(
+            utc(-59_037_897_600).format_gnulib("%OC|%OG|%5Oy|%5Od|%05Od|%-5Od|%#Ed|%#Q"),
+            "0|99|   99|   01|00001|01|%#Ed|%#Q"
+        );
+    }
+
+    /// `printf '%(…)T'`, `awk`, `find`는 glibc의 꼴이다. gnulib의 꼴이 섞이지 않는다.
+    #[test]
+    fn libc_years_are_not_padded() {
+        assert_eq!(
+            utc(-59_037_897_600).format("%F|%Y|%G|%10F|%+Y"),
+            "99-03-01|99|99|  99-03-01|%+Y"
+        );
+        assert_eq!(utc(327_403_382_400).format("%F"), "12345-01-01");
     }
 
     #[test]

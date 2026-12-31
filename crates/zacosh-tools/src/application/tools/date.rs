@@ -176,12 +176,17 @@ fn render(format: &str, moment: &DateTime, nanos: u32) -> String {
             colons += 1;
             at += 1;
         }
+        // `E`·`O` 수식어는 하나만 읽고, 뜻은 달력 쪽이 안다.
+        let modifier = chars.get(at).copied().filter(|c| matches!(c, 'E' | 'O'));
+        if modifier.is_some() {
+            at += 1;
+        }
         match chars.get(at) {
             None => {
                 out.extend(&chars[start..]);
                 break;
             }
-            Some('N') => {
+            Some('N') if modifier != Some('E') => {
                 let digits = format!("{nanos:09}");
                 if chars[start + 1..flags_end].contains(&'-') {
                     out.push_str(&nanos.to_string());
@@ -197,7 +202,7 @@ fn render(format: &str, moment: &DateTime, nanos: u32) -> String {
             }
             Some(_) => {
                 let directive: String = chars[start..=at].iter().filter(|c| **c != ':').collect();
-                out.push_str(&moment.format(&directive));
+                out.push_str(&moment.format_gnulib(&directive));
             }
         }
         at += 1;
@@ -432,6 +437,10 @@ mod tests {
             "1709615229.123456789 123|+09:00:00|+09|+0900"
         );
         assert_eq!(render("100%% %Z %", &moment, 0), "100% KST %");
+        assert_eq!(
+            render("%EY %OY %EN %O3 %E", &moment, 0),
+            "2024 %OY %EN %O3 %E"
+        );
         assert_eq!(offset_text(-(5 * 3600 + 1800), 3), "-05:30");
     }
 }

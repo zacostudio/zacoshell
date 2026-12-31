@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
 
+use super::unix;
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::date_text::{self, Moment};
 use crate::domain::options::{Mode, Spec};
@@ -57,13 +58,6 @@ fn system_time((seconds, nanos): Moment) -> Option<SystemTime> {
     }
 }
 
-fn moment(time: SystemTime) -> Moment {
-    match time.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(since) => (since.as_secs() as i64, since.subsec_nanos()),
-        Err(before) => (-(before.duration().as_secs() as i64), 0),
-    }
-}
-
 fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
     let parsed = match context.parse(SPECS, arguments, Mode::DEFAULT)? {
         Ok(parsed) => parsed,
@@ -92,8 +86,6 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     }
 
     let now = context.clock.now();
-    let clock = context.clock;
-    let offset_at = |epoch: i64| clock.zone_at(epoch).offset_seconds;
     // 접근 시각과 수정 시각에 넣을 값.
     let (accessed, modified) = if let Some(reference) = parsed.value("reference") {
         match context.files.metadata(&context.resolve(reference)) {
@@ -107,7 +99,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             }
         }
     } else if let Some(text) = parsed.value("date") {
-        match date_text::parse(text, moment(now), &offset_at).and_then(system_time) {
+        match context.read_date(text).and_then(system_time) {
             Some(time) => (time, time),
             None => {
                 context.error(format_args!("invalid date format '{text}'"));
@@ -115,7 +107,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             }
         }
     } else if let Some(text) = parsed.value("t") {
-        match date_text::parse_stamp(text, moment(now), &offset_at).and_then(system_time) {
+        let read =
+            date_text::parse_stamp(text, unix::epoch(now), &date_text::places(context.clock));
+        match read.and_then(system_time) {
             Some(time) => (time, time),
             None => {
                 context.error(format_args!("invalid date format '{text}'"));

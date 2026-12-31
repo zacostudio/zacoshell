@@ -6,6 +6,37 @@
 
 use super::calendar::{Zone, days_from_civil, is_leap};
 
+/// 시간대 자료가 놓이는 곳.
+pub const ZONES: &str = "/usr/share/zoneinfo";
+
+/// `TZ`에 적힌 이름이 가리키는 시간대 파일의 경로. 파일 이름으로 쓸 수 없는 글이면 `None`이다.
+fn path_of(name: &str) -> Option<String> {
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+' | b'.')
+            })
+    };
+    // Windows의 장치 이름(`NUL`, `CON`, `COM1`)은 폴더 안에 적어도 장치를 연다.
+    let device = |part: &str| {
+        let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
+        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.ends_with(|c: char| c.is_ascii_digit()))
+    };
+    let relative = name.strip_prefix('/');
+    let parts = relative.unwrap_or(name);
+    if name.len() > 255 || !parts.split('/').all(|part| plain(part) && !device(part)) {
+        return None;
+    }
+    Some(match relative {
+        Some(_) => name.to_string(),
+        None => format!("{ZONES}/{name}"),
+    })
+}
+
 /// 시간의 한 종류: UTC와의 차이(초), 일광 절약 시간인가, 약어.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Kind {
@@ -173,6 +204,49 @@ impl ZoneFile {
         })
     }
 
+    /// UTC. `TZ`가 비었을 때의 시간대다.
+    pub fn utc() -> Self {
+        Self::fixed(Rule {
+            standard: Kind {
+                offset: 0,
+                daylight: false,
+                name: "UTC".to_string(),
+            },
+            daylight: None,
+        })
+    }
+
+    fn fixed(rule: Rule) -> Self {
+        Self {
+            transitions: Vec::new(),
+            kinds: vec![rule.standard.clone()],
+            rule: Some(rule),
+        }
+    }
+
+    /// `TZ` 변수의 값이 말하는 시간대를 glibc와 같은 차례로 찾는다: 비었으면 UTC, 다음은 시간대 자료의
+    /// 파일(`Europe/Berlin`), 다음은 규칙을 적은 글(`CET-1CEST,M3.5.0,M10.5.0/3`)이다. 어느 것도 아니면
+    /// UTC이고, 앞에 적힌 영문자가 약어로 남는다 (`Foo/Bar`는 `Foo`).
+    ///
+    /// `read`는 파일을 읽는다. 없으면 `None`을 돌려준다. 지역 이름인데 시간대 자료가 설치되어 있지 않으면
+    /// `None`이다: 부른 쪽이 이 컴퓨터의 시간대를 쓴다.
+    pub fn from_variable(tz: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<Self> {
+        let tz = tz.strip_prefix(':').unwrap_or(tz);
+        if tz.is_empty() {
+            return Some(Self::utc());
+        }
+        let found = path_of(tz)
+            .and_then(|path| read(&path))
+            .and_then(|bytes| Self::parse(&bytes));
+        if found.is_some() {
+            return found;
+        }
+        if tz.contains('/') && rule(tz).is_none() && read(&format!("{ZONES}/UTC")).is_none() {
+            return None;
+        }
+        Some(Self::fixed(lenient_rule(tz)))
+    }
+
     /// 그 시각(UTC 초)의 시간대.
     pub fn zone_at(&self, epoch: i64) -> Zone {
         let kind = self.kind_at(epoch);
@@ -212,12 +286,19 @@ impl Rule {
         let Some((daylight, start, end)) = &self.daylight else {
             return &self.standard;
         };
-        // 그 시각이 든 해. 해의 경계 근처에서도 한 해의 두 때만 보면 된다: 남반구는 순서가 거꾸로다.
-        let year = year_of(epoch.saturating_add(i64::from(self.standard.offset)));
+        // 그 시각이 든 해. 한 해의 두 때만 보면 된다: 남반구는 순서가 거꾸로다. glibc는 UTC로 센 해를 쓴다.
+        let year = year_of(epoch);
+        // glibc는 1970년보다 앞의 해에서도 바뀌는 때를 1970년부터 센다. 그래서 그때는 늘 표준시(남반구는
+        // 늘 일광 절약 시간)다.
+        let early = days_from_civil(year, 1, 1).min(0).saturating_mul(86400);
         let begins = start
             .moment(year)
+            .saturating_sub(early)
             .saturating_sub(i64::from(self.standard.offset));
-        let ends = end.moment(year).saturating_sub(i64::from(daylight.offset));
+        let ends = end
+            .moment(year)
+            .saturating_sub(early)
+            .saturating_sub(i64::from(daylight.offset));
         let inside = if begins < ends {
             begins <= epoch && epoch < ends
         } else {
@@ -318,6 +399,80 @@ fn rule(text: &str) -> Option<Rule> {
         standard,
         daylight: Some((daylight, start, end)),
     })
+}
+
+/// `TZ`에 적힌 글을 glibc처럼 너그럽게 읽는다. 읽을 수 있는 데까지만 쓰고, 나머지는 버린다.
+fn lenient_rule(text: &str) -> Rule {
+    let kind = |offset: i64, daylight: bool, name: &str| Kind {
+        offset: offset as i32,
+        daylight,
+        name: name.to_string(),
+    };
+    let only = |standard: Kind| Rule {
+        standard,
+        daylight: None,
+    };
+    let Some((name, rest)) = label(text) else {
+        return only(kind(0, false, ""));
+    };
+    let Some((offset, rest)) = lenient_clock(rest) else {
+        return only(kind(0, false, &name));
+    };
+    let standard = kind(-offset, false, &name);
+    let Some((name, rest)) = label(rest) else {
+        return only(standard);
+    };
+    // 차이를 적지 않으면 표준 시간보다 한 시간 빠르다.
+    let (offset, rest) = lenient_clock(rest).unwrap_or((-i64::from(standard.offset) - 3600, rest));
+    let daylight = kind(-offset, true, &name);
+    let rest = rest.strip_prefix(',').unwrap_or(rest);
+    let mut parts = rest.split(',');
+    // 읽지 못한 때는 glibc에서 그해의 첫 순간으로 남는다. 앞의 것을 읽지 못하면 뒤의 것도 읽지 않는다.
+    let unread = Turn {
+        day: Day::Counted(0),
+        seconds: 0,
+    };
+    let mut next = |american: &str| match parts.next() {
+        None | Some("") => turn(american),
+        Some(text) => turn(text),
+    };
+    let start = next("M3.2.0");
+    let end = start.and_then(|_| next("M11.1.0"));
+    Rule {
+        standard,
+        daylight: Some((daylight, start.unwrap_or(unread), end.unwrap_or(unread))),
+    }
+}
+
+/// `[+-]시[:분[:초]]`를 glibc처럼 읽는다: 시는 24, 분과 초는 59를 넘으면 그 값으로 줄인다.
+fn lenient_clock(text: &str) -> Option<(i64, &str)> {
+    let (sign, mut rest) = match text.as_bytes().first()? {
+        b'-' => (-1, &text[1..]),
+        b'+' => (1, &text[1..]),
+        _ => (1, text),
+    };
+    let mut seconds = 0;
+    for (index, (scale, most)) in [(3600, 24), (60, 59), (1, 59)].into_iter().enumerate() {
+        let part = match index {
+            0 => rest,
+            _ => match rest.strip_prefix(':') {
+                Some(part) => part,
+                None => break,
+            },
+        };
+        let end = part
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(part.len());
+        if end == 0 {
+            if index == 0 {
+                return None;
+            }
+            break;
+        }
+        seconds += part[..end].parse::<i64>().map_or(most, |n| n.min(most)) * scale;
+        rest = &part[end..];
+    }
+    Some((sign * seconds, rest))
 }
 
 /// 약어: 영문자 셋 이상이거나 꺾쇠로 싼 것(`<+0530>`).
@@ -457,6 +612,20 @@ mod tests {
         assert_eq!(shown(seoul.zone_at(1_800_000_000)), (32400, "KST".into()));
     }
 
+    /// 기댓값은 glibc 2.28의 `date`가 내는 것이다.
+    #[test]
+    fn rules_before_1970_follow_glibc() {
+        let name = |tz: &str, epoch| {
+            let zone = ZoneFile::from_variable(tz, &|_| None).unwrap();
+            zone.zone_at(epoch).name
+        };
+        // 1960-06-01과 1960-12-01.
+        for epoch in [-302_490_000, -286_678_800] {
+            assert_eq!(name("CET-1CEST,M3.5.0,M10.5.0/3", epoch), "CET");
+            assert_eq!(name("AEST-10AEDT,M10.1.0,M4.1.0/3", epoch), "AEDT");
+        }
+    }
+
     #[test]
     fn the_rule_at_the_end_decides_after_the_last_time() {
         let berlin = ZoneFile::parse(&file(
@@ -535,6 +704,53 @@ mod tests {
         assert_eq!(shown(berlin.zone_at(1_782_907_200)), (7200, "CEST".into()));
         assert_eq!(shown(berlin.zone_at(i64::MAX)), (3600, "CET".into()));
         assert_eq!(shown(berlin.zone_at(i64::MIN)), (3600, "CET".into()));
+    }
+
+    /// 기댓값은 모두 glibc 2.28이 내는 것이다. 여름은 2024-07-03, 겨울은 2024-01-01이다.
+    #[test]
+    fn the_tz_variable_is_read_as_glibc_does() {
+        let seoul = file(&[], &[(32400, false, "KST")], "KST-9");
+        let read = |path: &str| {
+            matches!(
+                path,
+                "/usr/share/zoneinfo/Asia/Seoul" | "/usr/share/zoneinfo/UTC"
+            )
+            .then(|| seoul.clone())
+        };
+        let at = |tz: &str, epoch: i64| {
+            let zone = ZoneFile::from_variable(tz, &read).unwrap().zone_at(epoch);
+            (zone.offset_seconds, zone.name)
+        };
+        let is = |tz: &str, summer: (i32, &str), winter: (i32, &str)| {
+            assert_eq!(at(tz, 1_720_000_000), (summer.0, summer.1.into()), "{tz}");
+            assert_eq!(at(tz, 1_704_067_200), (winter.0, winter.1.into()), "{tz}");
+        };
+        for tz in [
+            "Asia/Seoul",
+            ":Asia/Seoul",
+            "/usr/share/zoneinfo/Asia/Seoul",
+        ] {
+            is(tz, (32400, "KST"), (32400, "KST"));
+        }
+        is("", (0, "UTC"), (0, "UTC"));
+        is(":", (0, "UTC"), (0, "UTC"));
+        is("Foo/Bar", (0, "Foo"), (0, "Foo"));
+        is("KST", (0, "KST"), (0, "KST"));
+        is("KST-9 ", (32400, "KST"), (32400, "KST"));
+        is("AB-9", (0, ""), (0, ""));
+        is("../etc", (0, ""), (0, ""));
+        is("KST-25", (86400, "KST"), (86400, "KST"));
+        is("KST-24:59:59", (89999, "KST"), (89999, "KST"));
+        is("EST5xxx", (-14400, "xxx"), (-18000, "EST"));
+        is("EST5EDT,J60,J300", (-14400, "EDT"), (-18000, "EST"));
+        is("EST5EDT,junk", (-14400, "EDT"), (-14400, "EDT"));
+        // 시간대 자료가 없으면 지역 이름은 알 수 없다. 규칙을 적은 글은 그래도 안다.
+        let nothing = |_: &str| None;
+        assert_eq!(ZoneFile::from_variable("Asia/Seoul", &nothing), None);
+        assert!(ZoneFile::from_variable("KST-9", &nothing).is_some());
+        for name in ["NUL", "Asia/con.txt", "a//b", "Asia/../UTC", "a b"] {
+            assert_eq!(path_of(name), None, "{name}");
+        }
     }
 
     #[test]

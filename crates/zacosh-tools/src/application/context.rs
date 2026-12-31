@@ -11,6 +11,8 @@ use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
 
 use crate::application::Tool;
+use crate::application::zone::ZonedClock;
+use crate::domain::date_text::{self, Moment};
 use crate::domain::options::{self, Mode, Parsed, Spec};
 use crate::domain::path;
 use crate::domain::port::{
@@ -45,7 +47,10 @@ pub struct ToolContext<'a> {
     pub files: &'a dyn Files,
     /// 권한을 따지지 않는 파일 시스템. 쉘이 스스로 놓는 파일(기본 설정 등)과 `sudo`가 쓴다.
     pub all_files: &'a dyn Files,
+    /// 환경의 `TZ`를 따르는 시계.
     pub clock: &'a dyn Clock,
+    /// `TZ`를 모르는 이 컴퓨터의 시계.
+    pub(crate) system_clock: &'a dyn Clock,
     pub terminal: &'a dyn Terminal,
     pub network: &'a dyn Network,
     pub machine: &'a dyn Machine,
@@ -60,7 +65,61 @@ const NAME_BEFORE_TRY: &[&str] = &["cmp", "diff"];
 
 const USAGE_IN_ERRORS: &[&str] = &["grep"];
 
+/// 환경에 적힌 `TZ`를 따르는 시계.
+pub(crate) fn clock<'a>(
+    system: &'a dyn Clock,
+    files: &'a dyn Files,
+    environment: &[(String, String)],
+) -> ZonedClock<'a> {
+    let tz = environment
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("TZ"))
+        .map(|(_, value)| value.as_str());
+    ZonedClock::new(system, files, tz)
+}
+
 impl ToolContext<'_> {
+    /// 사용자의 `TZ`와 상관없는 이 컴퓨터의 시계. 시스템이 하는 일(타이머, 기록)은 이것을 따른다.
+    pub(crate) fn machine_clock(&self) -> ZonedClock<'_> {
+        ZonedClock::new(self.system_clock, self.files, None)
+    }
+
+    /// 시계만 바꾼 같은 통로 (`date -u`).
+    pub(crate) fn with_clock<'b>(&'b mut self, clock: &'b dyn Clock) -> ToolContext<'b> {
+        ToolContext {
+            tool: self.tool,
+            stdin: &mut *self.stdin,
+            stdout: &mut *self.stdout,
+            stderr: &mut *self.stderr,
+            directory: self.directory,
+            environment: self.environment,
+            interrupted: self.interrupted,
+            stdin_terminal: self.stdin_terminal,
+            stdout_terminal: self.stdout_terminal,
+            files: self.files,
+            all_files: self.all_files,
+            clock,
+            system_clock: self.system_clock,
+            terminal: self.terminal,
+            network: self.network,
+            machine: self.machine,
+            commands: self.commands,
+            output_failed: self.output_failed,
+        }
+    }
+
+    /// 사람이 적은 날짜를 현지 시간으로 읽는다. 앞에 `TZ="지역"`이 있으면 그곳의 시각으로 읽는다.
+    pub(crate) fn read_date(&self, text: &str) -> Option<Moment> {
+        let now = crate::application::tools::unix::epoch(self.clock.now());
+        match date_text::leading_zone(text) {
+            Some((tz, rest)) => {
+                let clock = ZonedClock::new(self.system_clock, self.files, Some(&tz));
+                date_text::parse_in(rest, now, &date_text::places(&clock))
+            }
+            None => date_text::parse_in(text, now, &date_text::places(self.clock)),
+        }
+    }
+
     /// 도구가 받은 파일 이름을 절대 경로로 바꾼다.
     pub fn resolve(&self, name: &str) -> String {
         path::resolve(self.directory, name)
@@ -92,6 +151,7 @@ impl ToolContext<'_> {
             let mut nothing = io::empty();
             // 명령은 받은 환경에 적힌 사용자로 돈다 (`sudo`가 그렇게 `root`로 바꾼다).
             let guarded = crate::application::guard::Guarded::of(self.all_files, environment);
+            let clock = clock(self.system_clock, &guarded, environment);
             let mut nested = ToolContext {
                 tool,
                 stdin: if null_input {
@@ -108,7 +168,8 @@ impl ToolContext<'_> {
                 stdout_terminal: self.stdout_terminal,
                 files: &guarded,
                 all_files: self.all_files,
-                clock: self.clock,
+                clock: &clock,
+                system_clock: self.system_clock,
                 terminal: self.terminal,
                 network: self.network,
                 machine: self.machine,
@@ -239,8 +300,10 @@ impl ToolContext<'_> {
             .map(|(_, value)| value.as_str())
     }
 
-    /// `도구: 메시지`를 표준 오류에 쓴다.
+    /// `도구: 메시지`를 표준 오류에 쓴다. GNU처럼 그때까지의 출력을 먼저 내보내므로, 둘을 한곳으로 보내도
+    /// (`2>&1`) 차례가 맞는다. 내보내지 못한 것은 `output_failed`에 남는다.
     pub fn error(&mut self, message: fmt::Arguments<'_>) {
+        let _ = self.stdout.flush();
         let _ = writeln!(self.stderr, "{}: {message}", self.tool.name);
     }
 

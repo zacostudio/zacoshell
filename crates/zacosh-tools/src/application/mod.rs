@@ -3,6 +3,7 @@
 pub mod context;
 mod guard;
 mod tools;
+mod zone;
 
 use std::io;
 
@@ -149,6 +150,7 @@ pub fn run(
     let mut stderr = context::Diagnostics::new(standard.stderr, interrupted);
     // `root`가 아니면 남의 파일을 고치지 못하게 막아 둔다.
     let guarded = guard::Guarded::of(system.files, environment);
+    let clock = context::clock(system.clock, &guarded, environment);
     let mut context = ToolContext {
         tool,
         stdin: &mut stdin,
@@ -161,7 +163,8 @@ pub fn run(
         stdout_terminal: standard.stdout_terminal,
         files: &guarded,
         all_files: system.files,
-        clock: system.clock,
+        clock: &clock,
+        system_clock: system.clock,
         terminal: system.terminal,
         network: system.network,
         machine: system.machine,

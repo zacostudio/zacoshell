@@ -6,6 +6,8 @@
 
 use zacosh_kernel::domain::calendar::{DateTime, Zone, days_from_civil, is_leap};
 
+use crate::domain::port::Clock;
+
 /// 읽은 시각: 유닉스 시간의 초와 나노초.
 pub type Moment = (i64, u32);
 
@@ -342,21 +344,13 @@ fn finish(
             // 지금에서 센 것이다: GNU는 지금과 같은 쪽(일광 절약 시간이거나 아니거나)의 시계로 읽으려
             // 하고, 가까운 때에 그런 시계가 있으면 그 차이로 센다. 그래서 여름과 겨울을 넘으면 한 시간
             // 어긋난다 (`date -d '6 months'`).
-            const STRIDE: i64 = 601_200;
-            let near = (1..=447).find_map(|step| {
-                [-1, 1].into_iter().find_map(|side| {
-                    let place = place_at(start.checked_add(side * step * STRIDE)?);
-                    (place.daylight == here.daylight).then_some(place.offset)
-                })
-            });
-            if let Some(offset) = near {
+            if let Some(offset) = nearby_offset(start, here.daylight, place_at) {
                 start = local.checked_sub(i64::from(offset))?;
             }
         }
     }
-    let epoch = start.checked_add(fields.extra_seconds)?;
-    // 해가 `struct tm`을 넘는 시각은 없다.
-    (epoch.abs() < 67_768_036_191_676_800).then_some((epoch, fields.nanos))
+    // 해가 `struct tm`을 넘는지는 GNU처럼 적는 쪽이 본다.
+    Some((start.checked_add(fields.extra_seconds)?, fields.nanos))
 }
 
 /// 현지 약어의 표: 지금의 것과, 앞으로 아홉 달 안에 일광 절약 시간 여부가 달라졌을 때의 것 (GNU와 같다).
@@ -369,25 +363,68 @@ fn local_names(now: i64, place_at: &dyn Fn(i64) -> Place) -> Vec<Place> {
     std::iter::once(here).chain(other).collect()
 }
 
-/// `text`를 읽는다. `now`는 지금, `offset_at`은 어느 유닉스 시간에서의 현지 시간대(초)다.
-pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<Moment> {
-    parse_in(text, now, &|epoch| Place {
-        offset: offset_at(epoch),
-        ..Place::default()
-    })
+/// 이 시계가 아는 현지 시간.
+pub fn places(clock: &dyn Clock) -> impl Fn(i64) -> Place + '_ {
+    |epoch| {
+        let zone = clock.zone_at(epoch);
+        Place {
+            offset: zone.offset_seconds,
+            daylight: clock.daylight_at(epoch),
+            name: zone.name,
+        }
+    }
 }
 
-/// [`parse`]와 같되, 현지 시간의 일광 절약 시간 여부와 약어까지 안다. 그래야 시계가 바뀌는 곳에서
-/// GNU `date`와 같은 쪽을 고르고, 현지 약어(`EST`)를 적은 시각을 가려 받는다.
+/// 날짜 앞에 적은 시간대(`TZ="America/New_York" 2024-07-01 12:00`)를 떼어 (시간대, 나머지)로 나눈다.
+/// 따옴표 안의 `\\`와 `\"`는 그 글자다. 닫는 따옴표가 없으면 시간대가 아니다.
+pub fn leading_zone(text: &str) -> Option<(String, &str)> {
+    let body = text.trim_start().strip_prefix("TZ=\"")?;
+    let mut zone = String::new();
+    let mut chars = body.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => return Some((zone, &body[at + 1..])),
+            '\\' => match chars.next()?.1 {
+                escaped @ ('\\' | '"') => zone.push(escaped),
+                _ => return None,
+            },
+            c => zone.push(c),
+        }
+    }
+    None
+}
+
+/// `@` 뒤에 적은 유닉스 시간. 소수점(`.`이나 `,`) 아래는 나노초까지 읽고, 그보다 작은 것은 아래로 버린다.
+fn parse_epoch(text: &str) -> Option<Moment> {
+    let text = text.trim_start();
+    let (whole, fraction) = match text.split_once(['.', ',']) {
+        Some((whole, fraction)) if digits(fraction) => (whole, fraction),
+        Some(_) => return None,
+        None => (text, ""),
+    };
+    let seconds: i64 = whole.parse().ok()?;
+    let padded = format!("{fraction:0<9}");
+    let nanos: u32 = padded[..9].parse().ok()?;
+    if !whole.starts_with('-') {
+        return Some((seconds, nanos));
+    }
+    let nanos = nanos + u32::from(padded[9..].bytes().any(|digit| digit != b'0'));
+    if nanos == 0 {
+        return Some((seconds, 0));
+    }
+    // -1.5초는 -2초에서 0.5초 뒤다.
+    let seconds = seconds.checked_sub(1)?;
+    Some((seconds, 1_000_000_000 - nanos))
+}
+
+/// `text`를 읽는다. `now`는 지금, `place_at`은 어느 유닉스 시간에서의 현지 시간이다.
+///
+/// 일광 절약 시간 여부와 약어까지 알아야 시계가 바뀌는 곳에서 GNU `date`와 같은 쪽을 고르고,
+/// 현지 약어(`EST`)를 적은 시각을 가려 받는다.
 pub fn parse_in(text: &str, now: Moment, place_at: &dyn Fn(i64) -> Place) -> Option<Moment> {
     let text = text.trim();
     if let Some(epoch) = text.strip_prefix('@') {
-        let (seconds, fraction) = epoch.split_once('.').unwrap_or((epoch, ""));
-        if !(fraction.is_empty() || digits(fraction)) {
-            return None;
-        }
-        let nanos: u32 = format!("{fraction:0<9}")[..9].parse().ok()?;
-        return Some((seconds.parse().ok()?, nanos));
+        return parse_epoch(epoch);
     }
     let today = DateTime::new(
         now.0,
@@ -642,7 +679,7 @@ pub fn parse_in(text: &str, now: Moment, place_at: &dyn Fn(i64) -> Place) -> Opt
 }
 
 /// `touch -t`의 꼴: `[[CC]YY]MMDDhhmm[.ss]`. 현지 시각이다.
-pub fn parse_stamp(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<Moment> {
+pub fn parse_stamp(text: &str, now: Moment, place_at: &dyn Fn(i64) -> Place) -> Option<Moment> {
     let (main, seconds) = text.split_once('.').unwrap_or((text, "0"));
     if !digits(main) || !digits(seconds) || seconds.len() > 2 {
         return None;
@@ -651,7 +688,7 @@ pub fn parse_stamp(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> O
     let this_year = DateTime::new(
         now.0,
         Zone {
-            offset_seconds: offset_at(now.0),
+            offset_seconds: place_at(now.0).offset,
             name: String::new(),
         },
     )
@@ -702,11 +739,53 @@ pub fn parse_stamp(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> O
             weekday: None,
         },
         now,
-        &|epoch| Place {
-            offset: offset_at(epoch),
-            ..Place::default()
-        },
+        place_at,
     )
+}
+
+/// 그곳의 시계로 읽은 값(UTC인 것처럼 센 초)을 C의 `mktime`처럼 유닉스 시간으로 바꾼다.
+/// `daylight`는 `tm_isdst`다: 적은 시각이 그때의 시계와 어긋나면, 가까운 때에 그런 시계가 있으면 그 차이로,
+/// 없으면 한 시간 차이로 센다. `hint`는 앞서 찾은 시간대의 차이다.
+pub fn from_local(
+    local: i64,
+    daylight: Option<bool>,
+    hint: i64,
+    place_at: &dyn Fn(i64) -> Place,
+) -> Option<i64> {
+    let (epoch, _) = to_epoch(local, hint, place_at)?;
+    let Some(wanted) = daylight else {
+        return Some(epoch);
+    };
+    let here = place_at(epoch);
+    let offset = if here.daylight != wanted {
+        // 건너뛴 시각이면 건너뛰기 전의 시계가 그런 시계일 수 있다. 아니면 이 값은 `here`와 같다.
+        let before = place_at(local.checked_sub(i64::from(here.offset))?);
+        if before.daylight == wanted {
+            Some(before.offset)
+        } else {
+            nearby_offset(epoch, wanted, place_at)
+        }
+    } else if epoch.checked_add(i64::from(here.offset))? == local {
+        return Some(epoch);
+    } else {
+        // 시계가 건너뛴 시각이다. 적은 쪽의 시계가 그대로 갔다고 보고 센다.
+        Some(here.offset)
+    };
+    match offset {
+        Some(offset) => local.checked_sub(i64::from(offset)),
+        None => epoch.checked_add(if wanted { -3600 } else { 3600 }),
+    }
+}
+
+/// 가까운 때 가운데 일광 절약 시간 여부가 `daylight`인 때의 UTC와의 차이. 찾는 간격과 범위는 glibc의 것이다.
+fn nearby_offset(epoch: i64, daylight: bool, place_at: &dyn Fn(i64) -> Place) -> Option<i32> {
+    const STRIDE: i64 = 601_200;
+    (1..=447).find_map(|step| {
+        [-1, 1].into_iter().find_map(|side| {
+            let place = place_at(epoch.checked_add(side * step * STRIDE)?);
+            (place.daylight == daylight).then_some(place.offset)
+        })
+    })
 }
 
 #[cfg(test)]
@@ -716,12 +795,15 @@ mod tests {
     /// 2024-03-05 12:00:00 KST.
     const NOW: Moment = (1_709_607_600, 0);
 
-    fn kst(_: i64) -> i32 {
-        9 * 3600
+    fn kst(_: i64) -> Place {
+        Place {
+            offset: 9 * 3600,
+            ..Place::default()
+        }
     }
 
     fn read(text: &str) -> Option<i64> {
-        parse(text, NOW, &kst).map(|(seconds, _)| seconds)
+        parse_in(text, NOW, &kst).map(|(seconds, _)| seconds)
     }
 
     #[test]
@@ -734,7 +816,66 @@ mod tests {
         assert_eq!(read("2024-03-05T12:00:00+09:00"), Some(NOW.0));
         assert_eq!(read("@1700000000"), Some(1_700_000_000));
         assert_eq!(read("13:30"), Some(NOW.0 + 5400));
-        assert_eq!(parse("@5.25", NOW, &kst), Some((5, 250_000_000)));
+        // 1970년보다 앞의 소수는 아래로 센다: 나노초는 늘 0 이상이다.
+        let epoch = |text: &str| parse_in(text, NOW, &kst);
+        assert_eq!(epoch("@5.25"), Some((5, 250_000_000)));
+        assert_eq!(epoch("@5,5"), Some((5, 500_000_000)));
+        assert_eq!(epoch("@ +5 "), Some((5, 0)));
+        assert_eq!(epoch("@1.123456789987"), Some((1, 123_456_789)));
+        assert_eq!(epoch("@-1.5"), Some((-2, 500_000_000)));
+        assert_eq!(epoch("@-0.5"), Some((-1, 500_000_000)));
+        assert_eq!(epoch("@-1.0"), Some((-1, 0)));
+        assert_eq!(epoch("@-1.9999999999"), Some((-2, 0)));
+        for wrong in [
+            "@",
+            "@5.",
+            "@.5",
+            "@-1.",
+            "@1e3",
+            "@5 days",
+            "@9223372036854775808",
+        ] {
+            assert_eq!(epoch(wrong), None, "{wrong}");
+        }
+    }
+
+    /// 기댓값은 gawk(glibc 2.28)의 `mktime`이 `TZ=America/New_York`에서 내는 것이다.
+    #[test]
+    fn local_time_with_a_daylight_flag() {
+        let place = |epoch: i64| {
+            let daylight = (1_710_054_000..1_730_613_600).contains(&epoch);
+            Place {
+                offset: if daylight { -14_400 } else { -18_000 },
+                daylight,
+                name: String::new(),
+            }
+        };
+        let read = |local, flag| from_local(local, flag, 0, &place);
+        // 2024-07-01 12:00.
+        assert_eq!(read(1_719_835_200, Some(true)), Some(1_719_849_600));
+        assert_eq!(read(1_719_835_200, Some(false)), Some(1_719_853_200));
+        // 2024-11-03 01:30은 두 번 온다.
+        assert_eq!(read(1_730_597_400, Some(true)), Some(1_730_611_800));
+        assert_eq!(read(1_730_597_400, Some(false)), Some(1_730_615_400));
+        // 2024-03-10 02:30은 없다.
+        assert_eq!(read(1_710_037_800, None), Some(1_710_055_800));
+        assert_eq!(read(1_710_037_800, Some(true)), Some(1_710_052_200));
+        assert_eq!(read(1_710_037_800, Some(false)), Some(1_710_055_800));
+    }
+
+    #[test]
+    fn a_zone_before_the_date() {
+        let split = |text| leading_zone(text).map(|(tz, rest)| (tz, rest.to_string()));
+        assert_eq!(
+            split("TZ=\"America/New_York\" 9:00"),
+            Some(("America/New_York".into(), " 9:00".into()))
+        );
+        assert_eq!(
+            split(r#"TZ="a\"b\\" x"#),
+            Some((r#"a"b\"#.into(), " x".into()))
+        );
+        assert_eq!(split("TZ=\"open 9:00"), None);
+        assert_eq!(split("9:00"), None);
     }
 
     #[test]

@@ -229,7 +229,14 @@ pub(crate) fn device(path: &str) -> u64 {
 pub(crate) fn epoch(time: SystemTime) -> (i64, u32) {
     match time.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(since) => (since.as_secs() as i64, since.subsec_nanos()),
-        Err(before) => (-(before.duration().as_secs() as i64), 0),
+        Err(before) => {
+            // 1970년보다 앞이다. 나노초는 늘 0 이상이므로 초를 아래로 내린다.
+            let before = before.duration();
+            match before.subsec_nanos() {
+                0 => (-(before.as_secs() as i64), 0),
+                nanos => (-(before.as_secs() as i64) - 1, 1_000_000_000 - nanos),
+            }
+        }
     }
 }
 

@@ -257,6 +257,23 @@ pub(crate) fn size(text: &str) -> Option<u64> {
     number.checked_mul(multiplier)
 }
 
+/// `words`에서 `given`이나 그것으로 시작하는 말을 찾아 그 값을 준다. 값이 다른 말이 여럿 걸리면 모호하다.
+pub(crate) fn choose(given: &str, words: &[(&str, usize)]) -> Result<usize, &'static str> {
+    if let Some((_, value)) = words.iter().find(|(word, _)| *word == given) {
+        return Ok(*value);
+    }
+    let mut found = words
+        .iter()
+        .filter(|(word, _)| word.starts_with(given))
+        .map(|(_, value)| *value);
+    let first = found.next().ok_or("invalid")?;
+    if found.all(|value| value == first) {
+        Ok(first)
+    } else {
+        Err("ambiguous")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

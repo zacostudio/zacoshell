@@ -20,7 +20,7 @@ use zacosh_kernel::domain::{ExitStatus, account, permission};
 use super::{accounts, unix};
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
-use crate::domain::port::{CommandRequest, Create};
+use crate::domain::port::{Clock, CommandRequest, Create};
 use crate::domain::unit::{self, Kind, Unit};
 
 pub(crate) const TOOL: Tool = Tool {
@@ -473,8 +473,9 @@ fn say(context: &mut ToolContext<'_>, message: std::fmt::Arguments<'_>) {
 
 /// 감독이 유닛의 기록에 관리자(systemd)의 말을 한 줄 적는다. 감독의 표준 출력이 그 유닛의 기록이다.
 fn log_line(context: &mut ToolContext<'_>, message: std::fmt::Arguments<'_>) {
-    let stamp =
-        DateTime::new(now(context), context.clock.zone_at(now(context))).format("%b %d %H:%M:%S");
+    let now = now(context);
+    let zone = context.machine_clock().zone_at(now);
+    let stamp = DateTime::new(now, zone).format("%b %d %H:%M:%S");
     let host = context.machine.host_name();
     let host = host.split('.').next().unwrap_or("localhost").to_lowercase();
     let _ = writeln!(context.stdout, "{stamp} {host} systemd[1]: {message}");
@@ -1013,7 +1014,9 @@ fn timer_next(
 ) -> Option<i64> {
     // 서비스가 뜨거나 끝난 때에서 세는 간격은 적어도 1초다: 0이면 쉬지 않고 띄우게 된다.
     let seconds = |span: &Duration| i64::try_from(span.as_secs()).unwrap_or(i64::MAX).max(1);
-    let zone = |epoch: i64| context.clock.zone_at(epoch);
+    // 타이머는 띄운 사람의 `TZ`가 아니라 이 컴퓨터의 시간대로 돈다.
+    let clock = context.machine_clock();
+    let zone = |epoch: i64| clock.zone_at(epoch);
     let mut next: Option<i64> = None;
     let mut consider = |at: i64| next = Some(next.map_or(at, |other: i64| other.min(at)));
     for (calendar, _) in &unit.timer.calendar {
@@ -1105,7 +1108,9 @@ fn supervise_timer(
     if unit.timer.persistent
         && let Some(remembered) = remembered
     {
-        let zone = |epoch: i64| context.clock.zone_at(epoch);
+        // 타이머는 띄운 사람의 `TZ`가 아니라 이 컴퓨터의 시간대로 돈다.
+        let clock = context.machine_clock();
+        let zone = |epoch: i64| clock.zone_at(epoch);
         let missed = unit
             .timer
             .calendar

@@ -12,6 +12,7 @@ use super::value::Value;
 use super::{Awk, Run, Stream, fatal};
 use crate::application::ToolContext;
 use crate::domain::awk::syntax::{self, Builtin, Expr};
+use crate::domain::date_text::{from_local, places};
 
 /// 글자 `count`개가 차지하는 바이트 수.
 fn byte_offset(text: &str, count: usize) -> usize {
@@ -125,6 +126,30 @@ fn matches(regex: &Regex, text: &str, mut each: impl FnMut(&[Option<(usize, usiz
 }
 
 /// 유닉스 시간. `mktime`이 읽는 `년 월 일 시 분 초`를 현지 시각으로 본다.
+/// `mktime`에 준 글(`YYYY MM DD HH MM SS [DST]`)을 C의 `sscanf`처럼 읽는다: 수가 아닌 글자에서 멈추고, 여섯을
+/// 읽지 못했거나 해가 `struct tm`에 들어가지 않으면 `None`이다. 둘째 값은 일광 절약 시간인가다.
+fn mktime_fields(text: &str) -> Option<([i64; 6], Option<bool>)> {
+    let mut rest = text;
+    let mut next = || -> Option<i64> {
+        rest = rest.trim_ascii_start();
+        let signed = usize::from(rest.starts_with(['+', '-']));
+        let digits = rest[signed..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        let (number, after) = rest.split_at(signed + digits);
+        rest = after;
+        number.parse().ok()
+    };
+    let mut parts = [0; 6];
+    for (index, part) in parts.iter_mut().enumerate() {
+        *part = next()?;
+        i32::try_from(if index == 0 { *part - 1900 } else { *part }).ok()?;
+    }
+    let daylight = next().filter(|flag| *flag >= 0).map(|flag| flag > 0);
+    Some((parts, daylight))
+}
+
 fn civil_seconds(parts: &[i64]) -> i64 {
     let (year, month) = {
         // 달이 1…12를 벗어나면 해로 넘긴다.
@@ -495,29 +520,33 @@ impl<'a> Awk<'_, 'a> {
                 } else {
                     context.clock.zone_at(seconds)
                 };
-                Value::Str(Rc::from(DateTime::new(seconds, zone).format(&format)))
+                let moment = DateTime::new(seconds, zone);
+                // gawk은 `localtime`이 받지 않는 시각에 빈 글을 준다.
+                Value::Str(Rc::from(if moment.fits() {
+                    moment.format(&format)
+                } else {
+                    String::new()
+                }))
             }
             Builtin::Mktime => {
                 let text = self.text_argument(context, &arguments[0])?;
-                let parts: Vec<i64> = text
-                    .split_ascii_whitespace()
-                    .map_while(|part| part.parse().ok())
-                    .collect();
-                if parts.len() < 6 {
+                let Some((parts, daylight)) = mktime_fields(&text) else {
                     return Ok(Value::Num(-1.0));
-                }
+                };
                 let utc = match arguments.get(1) {
                     Some(utc) => self.eval(context, utc)?.truthy(),
                     None => false,
                 };
                 let local = civil_seconds(&parts);
-                if utc {
-                    return Ok(Value::Num(local as f64));
+                let seconds = if utc {
+                    Some(local)
+                } else {
+                    from_local(local, daylight, self.zone_hint, &places(context.clock))
+                };
+                if let (false, Some(seconds)) = (utc, seconds) {
+                    self.zone_hint = local - seconds;
                 }
-                // 그 시각의 시간대를 두 번 물어 서머타임 경계를 맞춘다.
-                let guess = local - i64::from(context.clock.zone_at(local).offset_seconds);
-                let seconds = local - i64::from(context.clock.zone_at(guess).offset_seconds);
-                Value::Num(seconds as f64)
+                Value::Num(seconds.map_or(-1.0, |seconds| seconds as f64))
             }
             Builtin::Strtonum => {
                 let value = self.eval(context, &arguments[0])?;

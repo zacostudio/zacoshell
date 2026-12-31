@@ -1,17 +1,19 @@
 //! `du`: 파일과 디렉터리가 디스크에서 차지하는 크기를 센다.
 
-use std::io::{self, Write};
+use std::io;
+use std::time::SystemTime;
 
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::calendar::DateTime;
 use zacosh_kernel::domain::io_text::describe;
 use zacosh_kernel::domain::pattern::{Pattern, PatternPiece};
 
 use super::ls::human;
-use super::text;
+use super::{text, unix};
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
 use crate::domain::path::{base_name, join};
-use crate::domain::port::Kind;
+use crate::domain::port::{Clock, Kind, Metadata};
 
 pub(crate) const TOOL: Tool = Tool {
     name: "du",
@@ -101,12 +103,82 @@ const SPECS: &[Spec] = &[
     Spec::new("t", "threshold").value(),
     Spec::new("x", "one-file-system"),
     Spec::long("exclude").value(),
+    Spec::long("time").optional(),
+    Spec::long("time-style").value(),
 ];
 
 #[derive(Clone, Copy)]
 enum Unit {
     Blocks(u64),
     Human(u64),
+}
+
+/// 크기와 함께 적을 시각 (`--time`).
+struct Times {
+    /// 수정 시각 대신 접근 시각을 적는다.
+    accessed: bool,
+    /// `date`의 형식.
+    format: String,
+}
+
+impl Times {
+    fn of(&self, metadata: &Metadata) -> SystemTime {
+        if self.accessed {
+            metadata.accessed
+        } else {
+            // Windows에는 상태가 바뀐 시각이 따로 없다. `ctime`도 수정 시각이다.
+            metadata.modified
+        }
+    }
+
+    fn text(&self, clock: &dyn Clock, time: SystemTime) -> String {
+        let (seconds, nanos) = unix::epoch(time);
+        DateTime::new(seconds, clock.zone_at(seconds)).format_gnulib(&self.format, nanos)
+    }
+}
+
+/// 차지하는 바이트 수와, 그 안에서 가장 늦은 시각.
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    bytes: u64,
+    latest: Option<SystemTime>,
+}
+
+impl Usage {
+    fn add(&mut self, other: Self) {
+        self.bytes += other.bytes;
+        self.latest = self.latest.max(other.latest);
+    }
+}
+
+/// `--time-style`(없으면 `TIME_STYLE`)이 말하는 형식.
+fn time_format(context: &mut ToolContext<'_>, given: Option<&str>) -> Result<String, ExitStatus> {
+    let style = match given {
+        Some(style) => style.to_string(),
+        None => {
+            let mut style = context.variable("TIME_STYLE").unwrap_or("long-iso");
+            while let Some(rest) = style.strip_prefix("posix-") {
+                style = rest;
+            }
+            match style {
+                "locale" => "long-iso".to_string(),
+                // `ls`는 줄을 나누어 형식 둘을 받는다. 여기서는 첫 줄만 쓴다.
+                style if style.starts_with('+') => style.lines().next().unwrap_or("+").to_string(),
+                style => style.to_string(),
+            }
+        }
+    };
+    if let Some(format) = style.strip_prefix('+') {
+        return Ok(format.to_string());
+    }
+    match text::choose(&style, &[("full-iso", 0), ("long-iso", 1), ("iso", 2)]) {
+        Ok(0) => Ok("%Y-%m-%d %H:%M:%S.%N %z".to_string()),
+        Ok(1) => Ok("%Y-%m-%d %H:%M".to_string()),
+        Ok(_) => Ok("%Y-%m-%d".to_string()),
+        Err(problem) => Err(context.usage_error(format_args!(
+            "{problem} argument '{style}' for 'time style'\nValid arguments are:\n  - 'full-iso'\n  - 'long-iso'\n  - 'iso'"
+        ))),
+    }
 }
 
 struct Job {
@@ -124,11 +196,13 @@ struct Job {
     threshold: i128,
     excluded: Vec<Pattern>,
     end: u8,
+    times: Option<Times>,
     failed: bool,
 }
 
 impl Job {
-    fn line(&self, out: &mut dyn Write, bytes: u64, name: &str) -> io::Result<()> {
+    fn line(&self, context: &mut ToolContext<'_>, usage: Usage, name: &str) -> io::Result<()> {
+        let bytes = usage.bytes;
         if self.threshold > 0 && i128::from(bytes) < self.threshold
             || self.threshold < 0 && i128::from(bytes) > -self.threshold
         {
@@ -138,17 +212,25 @@ impl Job {
             Unit::Blocks(size) => format!("{}{}", bytes.div_ceil(size), self.suffix),
             Unit::Human(base) => human(bytes, base),
         };
-        out.write_all(format!("{size}\t{name}").as_bytes())?;
-        out.write_all(&[self.end])
+        let time = match (&self.times, usage.latest) {
+            (Some(times), Some(latest)) => format!("{}\t", times.text(context.clock, latest)),
+            // 하나도 재지 못한 합계는 GNU에서 가장 이른 시각이다. 여기서는 비워 둔다.
+            (Some(_), None) => "\t".to_string(),
+            (None, _) => String::new(),
+        };
+        context
+            .stdout
+            .write_all(format!("{size}\t{time}{name}").as_bytes())?;
+        context.stdout.write_all(&[self.end])
     }
 
-    /// `name`과 그 아래가 차지하는 바이트 수. 가면서 적을 것을 적는다.
+    /// `name`과 그 아래가 차지하는 것. 가면서 적을 것을 적는다.
     fn measure(
         &mut self,
         context: &mut ToolContext<'_>,
         name: &str,
         depth: usize,
-    ) -> io::Result<u64> {
+    ) -> io::Result<Usage> {
         context.check()?;
         let path = context.resolve(name);
         let found = if self.follow || depth == 0 && name.ends_with('/') {
@@ -161,7 +243,7 @@ impl Job {
             Err(error) => {
                 context.error(format_args!("cannot access '{name}': {}", describe(&error)));
                 self.failed = true;
-                return Ok(0);
+                return Ok(Usage::default());
             }
         };
         let own = match metadata.kind {
@@ -183,9 +265,13 @@ impl Job {
                     * 512
             }
         };
+        let own = Usage {
+            bytes: own,
+            latest: self.times.as_ref().map(|times| times.of(&metadata)),
+        };
         if metadata.kind != Kind::Directory {
             if self.all && self.depth.is_none_or(|most| depth <= most) || depth == 0 {
-                self.line(&mut *context.stdout, own, name)?;
+                self.line(context, own, name)?;
             }
             return Ok(own);
         }
@@ -208,7 +294,7 @@ impl Job {
                         .is_ok_and(|metadata| metadata.kind == Kind::Directory);
                     let size = self.measure(context, &child, depth + 1)?;
                     if !(self.separate && directory) {
-                        total += size;
+                        total.add(size);
                     }
                 }
             }
@@ -221,7 +307,7 @@ impl Job {
             }
         }
         if self.depth.is_none_or(|most| depth <= most) {
-            self.line(&mut *context.stdout, total, name)?;
+            self.line(context, total, name)?;
         }
         Ok(total)
     }
@@ -243,11 +329,13 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         threshold: 0,
         excluded: Vec::new(),
         end: if parsed.has("null") { 0 } else { b'\n' },
+        times: None,
         failed: false,
     };
     let summarize = parsed.has("summarize");
-    for (name, value) in &parsed.options {
-        let value = value.as_deref().unwrap_or("");
+    let mut accessed = false;
+    for (name, given) in &parsed.options {
+        let value = given.as_deref().unwrap_or("");
         match *name {
             "apparent-size" => job.apparent = true,
             "bytes" => (job.apparent, job.unit) = (true, Unit::Blocks(1)),
@@ -297,6 +385,26 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                     }
                 }
             }
+            "time" => {
+                let words = [
+                    ("atime", 0),
+                    ("access", 0),
+                    ("use", 0),
+                    ("ctime", 1),
+                    ("status", 1),
+                ];
+                accessed = match given.as_deref() {
+                    None => false,
+                    Some(word) => match text::choose(word, &words) {
+                        Ok(kind) => kind == 0,
+                        Err(problem) => {
+                            return Ok(context.usage_error(format_args!(
+                                "{problem} argument '{word}' for '--time'\nValid arguments are:\n  - 'atime', 'access', 'use'\n  - 'ctime', 'status'"
+                            )));
+                        }
+                    },
+                };
+            }
             "exclude" => job
                 .excluded
                 .push(Pattern::new(&[PatternPiece::pattern(value)])),
@@ -317,13 +425,19 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         }
         job.depth = Some(0);
     }
+    if parsed.has("time") {
+        match time_format(context, parsed.value("time-style")) {
+            Ok(format) => job.times = Some(Times { accessed, format }),
+            Err(status) => return Ok(status),
+        }
+    }
     let here = [".".to_string()];
     let operands = if parsed.operands.is_empty() {
         &here[..]
     } else {
         &parsed.operands[..]
     };
-    let mut grand = 0;
+    let mut grand = Usage::default();
     for name in operands {
         if job
             .excluded
@@ -332,11 +446,11 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         {
             continue;
         }
-        grand += job.measure(context, name, 0)?;
+        grand.add(job.measure(context, name, 0)?);
     }
     if parsed.has("total") {
         job.threshold = 0;
-        job.line(&mut *context.stdout, grand, "total")?;
+        job.line(context, grand, "total")?;
     }
     Ok(if job.failed {
         FAILURE

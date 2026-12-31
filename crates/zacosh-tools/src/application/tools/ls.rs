@@ -15,6 +15,8 @@ use zacosh_kernel::domain::pattern::Pattern;
 use zacosh_kernel::domain::width::text_width;
 use zacosh_kernel::domain::{account, vpath};
 
+use super::text;
+use super::unix::epoch;
 use crate::application::{Tool, ToolContext};
 use crate::domain::options::{Mode, Parsed, Spec};
 use crate::domain::path::join;
@@ -215,7 +217,9 @@ struct Options {
     ignore_backups: bool,
     ignore: Vec<Pattern>,
     hide: Vec<Pattern>,
-    time_style: String,
+    /// 시각의 형식: 여섯 달 안의 것과 그 밖의 것.
+    recent_time: String,
+    old_time: String,
     quoting: Quoting,
     /// 따옴표 친 이름과 치지 않은 이름의 줄을 맞추는가.
     align_quotes: bool,
@@ -318,7 +322,8 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
         ignore_backups: false,
         ignore: Vec::new(),
         hide: Vec::new(),
-        time_style: String::new(),
+        recent_time: String::new(),
+        old_time: String::new(),
         quoting: Quoting::Literal,
         align_quotes: false,
         tab_size: 8,
@@ -328,6 +333,7 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
     let mut width: Option<usize> = None;
     let mut quoting: Option<Quoting> = None;
     let mut tab_size: Option<usize> = None;
+    let mut time_style: Option<&str> = None;
     for (key, value) in &parsed.options {
         let value = value.as_deref();
         match *key {
@@ -380,7 +386,7 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
             }
             "full-time" => {
                 options.layout = Layout::Long;
-                options.time_style = "full-iso".to_string();
+                time_style = Some("full-iso");
             }
             "g" => (options.layout, options.owner) = (Layout::Long, false),
             "o" => (options.layout, options.group) = (Layout::Long, false),
@@ -432,19 +438,7 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
                     word => return Err(choice(context, "time", word)),
                 }
             }
-            "time-style" => {
-                let given = value.unwrap_or_default();
-                let style = given.strip_prefix("posix-").unwrap_or(given);
-                if !(matches!(style, "full-iso" | "long-iso" | "iso" | "locale")
-                    || style.starts_with('+'))
-                {
-                    context.usage_error(format_args!(
-                        "invalid argument '{given}' for 'time style'\nValid arguments are:\n  - [posix-]full-iso\n  - [posix-]long-iso\n  - [posix-]iso\n  - [posix-]locale\n  - +FORMAT (e.g., +%H:%M) for a 'date'-style format"
-                    ));
-                    return Err(ExitStatus::new(2));
-                }
-                options.time_style = style.to_string();
-            }
+            "time-style" => time_style = value,
             "escape" => quoting = Some(Quoting::Escape),
             "quoting-style" => match Quoting::from_word(value.unwrap_or_default()) {
                 Some(style) => quoting = Some(style),
@@ -470,6 +464,9 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
             "1" if options.layout != Layout::Long => options.layout = Layout::Single,
             _ => {}
         }
+    }
+    if options.layout == Layout::Long {
+        (options.recent_time, options.old_time) = time_formats(context, time_style)?;
     }
     // 이름에 따옴표를 치는 방식: 옵션, `QUOTING_STYLE`, 그리고 터미널이면 쉘 방식이다.
     options.quoting = quoting
@@ -504,6 +501,45 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
             .unwrap_or(80),
     };
     Ok(options)
+}
+
+/// `--time-style`(없으면 `TIME_STYLE`)이 말하는 형식 둘: 여섯 달 안의 것과 그 밖의 것.
+fn time_formats(
+    context: &mut ToolContext<'_>,
+    given: Option<&str>,
+) -> Result<(String, String), ExitStatus> {
+    let style = given
+        .or_else(|| context.variable("TIME_STYLE"))
+        .unwrap_or("locale")
+        .to_string();
+    if let Some(formats) = style.strip_prefix('+') {
+        // 줄을 나누어 적으면 첫 줄이 오래된 것, 둘째 줄이 최근 것의 형식이다.
+        let (old, recent) = formats.split_once('\n').unwrap_or((formats, formats));
+        if recent.contains('\n') {
+            context.error(format_args!(
+                "invalid time style format {}",
+                quote(formats, Quoting::ShellEscapeAlways, false).0
+            ));
+            return Err(ExitStatus::new(2));
+        }
+        return Ok((recent.to_string(), old.to_string()));
+    }
+    let words = [("full-iso", 0), ("long-iso", 1), ("iso", 2), ("locale", 3)];
+    let (recent, old) = match text::choose(&style, &words) {
+        // `posix-`가 붙은 것은 C 로케일에서 늘 보통 꼴이다. 이 쉘의 로케일이 그것이다.
+        _ if style.starts_with("posix-") => ("%b %e %H:%M", "%b %e  %Y"),
+        Ok(0) => ("%Y-%m-%d %H:%M:%S.%N %z", "%Y-%m-%d %H:%M:%S.%N %z"),
+        Ok(1) => ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M"),
+        Ok(2) => ("%m-%d %H:%M", "%Y-%m-%d "),
+        Ok(_) => ("%b %e %H:%M", "%b %e  %Y"),
+        Err(problem) => {
+            context.usage_error(format_args!(
+                "{problem} argument '{style}' for 'time style'\nValid arguments are:\n  - [posix-]full-iso\n  - [posix-]long-iso\n  - [posix-]iso\n  - [posix-]locale\n  - +FORMAT (e.g., +%H:%M) for a 'date'-style format"
+            ));
+            return Err(ExitStatus::new(2));
+        }
+    };
+    Ok((recent.to_string(), old.to_string()))
 }
 
 /// `a10`이 `a9` 뒤에 오게 견준다: 숫자 덩어리는 수로 견준다.
@@ -839,14 +875,6 @@ struct Printer<'a> {
     used_color: std::cell::Cell<bool>,
 }
 
-/// 유닉스 시간의 초와 나노초.
-fn epoch(time: SystemTime) -> (i64, u32) {
-    match time.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(since) => (since.as_secs() as i64, since.subsec_nanos()),
-        Err(before) => (-(before.duration().as_secs() as i64), 0),
-    }
-}
-
 /// 크기를 `1.5K`, `23M`처럼 적는다. GNU처럼 올림한다.
 pub(crate) fn human(size: u64, base: u64) -> String {
     if size < base {
@@ -1043,19 +1071,12 @@ impl Printer<'_> {
         let (now, _) = epoch(self.now);
         // 여섯 달 안의 것은 시각을, 그보다 오래됐거나 앞날의 것은 해를 적는다.
         let recent = seconds > now - 15_778_476 && seconds <= now;
-        match self.options.time_style.as_str() {
-            "full-iso" => format!(
-                "{}.{nanos:09} {}",
-                moment.format("%Y-%m-%d %H:%M:%S"),
-                moment.format("%z")
-            ),
-            "long-iso" => moment.format("%Y-%m-%d %H:%M"),
-            "iso" if recent => moment.format("%m-%d %H:%M"),
-            "iso" => moment.format("%Y-%m-%d "),
-            style if style.starts_with('+') => moment.format(&style[1..]),
-            _ if recent => moment.format("%b %e %H:%M"),
-            _ => moment.format("%b %e  %Y"),
-        }
+        let format = if recent {
+            &self.options.recent_time
+        } else {
+            &self.options.old_time
+        };
+        moment.format_gnulib(format, nanos)
     }
 
     fn long(&self, context: &mut ToolContext<'_>, items: &[Item]) -> io::Result<()> {

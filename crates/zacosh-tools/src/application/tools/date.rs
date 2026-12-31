@@ -1,17 +1,16 @@
 //! `date`: 시각을 정해진 모양으로 보여 준다.
 
 use std::io;
-use std::time::SystemTime;
 
 use zacosh_kernel::domain::ExitStatus;
-use zacosh_kernel::domain::calendar::{DateTime, Zone, zone_from_tz};
+use zacosh_kernel::domain::calendar::DateTime;
 use zacosh_kernel::domain::io_text::describe;
-use zacosh_kernel::domain::zonefile::ZoneFile;
 
 use super::{text, unix};
+use crate::application::zone::ZonedClock;
 use crate::application::{FAILURE, Tool, ToolContext};
-use crate::domain::date_text;
-use crate::domain::options::{Mode, Spec};
+use crate::domain::date_text::Moment;
+use crate::domain::options::{Mode, Parsed, Spec};
 
 pub(crate) const TOOL: Tool = Tool {
     name: "date",
@@ -135,168 +134,21 @@ const SPECS: &[Spec] = &[
     Spec::long("universal"),
 ];
 
-/// 시간대의 차이를 `+09:00`처럼 적는다. `colons`는 `%:z`의 쌍점 수다.
-fn offset_text(seconds: i32, colons: usize) -> String {
-    let sign = if seconds < 0 { '-' } else { '+' };
-    let total = seconds.unsigned_abs();
-    let (hours, minutes, rest) = (total / 3600, total / 60 % 60, total % 60);
-    match colons {
-        1 => format!("{sign}{hours:02}:{minutes:02}"),
-        2 => format!("{sign}{hours:02}:{minutes:02}:{rest:02}"),
-        _ if rest != 0 => format!("{sign}{hours:02}:{minutes:02}:{rest:02}"),
-        _ if minutes != 0 => format!("{sign}{hours:02}:{minutes:02}"),
-        _ => format!("{sign}{hours:02}"),
-    }
-}
-
-/// 형식을 채운다. 달력 쪽이 모르는 `%N`(나노초)과 `%:z`는 여기서 채운다.
-fn render(format: &str, moment: &DateTime, nanos: u32) -> String {
-    let chars: Vec<char> = format.chars().collect();
-    let mut out = String::new();
-    let mut at = 0;
-    while at < chars.len() {
-        if chars[at] != '%' {
-            out.push(chars[at]);
-            at += 1;
-            continue;
-        }
-        let start = at;
-        at += 1;
-        while at < chars.len() && matches!(chars[at], '-' | '_' | '0' | '^' | '#' | '+') {
-            at += 1;
-        }
-        let flags_end = at;
-        let mut width: Option<usize> = None;
-        while let Some(digit) = chars.get(at).and_then(|c| c.to_digit(10)) {
-            width = Some(width.unwrap_or(0) * 10 + digit as usize);
-            at += 1;
-        }
-        let mut colons = 0;
-        while chars.get(at) == Some(&':') {
-            colons += 1;
-            at += 1;
-        }
-        // `E`·`O` 수식어는 하나만 읽고, 뜻은 달력 쪽이 안다.
-        let modifier = chars.get(at).copied().filter(|c| matches!(c, 'E' | 'O'));
-        if modifier.is_some() {
-            at += 1;
-        }
-        match chars.get(at) {
-            None => {
-                out.extend(&chars[start..]);
-                break;
-            }
-            Some('N') if modifier != Some('E') => {
-                let digits = format!("{nanos:09}");
-                if chars[start + 1..flags_end].contains(&'-') {
-                    out.push_str(&nanos.to_string());
-                } else {
-                    // 폭을 주면 앞에서부터 그만큼만 적는다 (`%3N`은 밀리초).
-                    let width = width.unwrap_or(9);
-                    out.push_str(&digits[..width.min(9)]);
-                    out.push_str(&"0".repeat(width.saturating_sub(9)));
-                }
-            }
-            Some('z') if colons > 0 => {
-                out.push_str(&offset_text(moment.zone.offset_seconds, colons));
-            }
-            Some(_) => {
-                let directive: String = chars[start..=at].iter().filter(|c| **c != ':').collect();
-                out.push_str(&moment.format_gnulib(&directive));
-            }
-        }
-        at += 1;
-    }
-    out
-}
-
-/// 시간대 자료가 놓이는 곳.
-const ZONES: &str = "/usr/share/zoneinfo";
-
-/// 이름이 가리키는 시간대 파일을 읽는다. 자료가 없거나 그런 이름이 없으면 `None`이다.
-fn zone_named(context: &ToolContext<'_>, tz: &str) -> Option<ZoneFile> {
-    use std::io::Read;
-    let name = tz.strip_prefix(':').unwrap_or(tz);
-    // 자료 폴더 안의 파일만 읽는다.
-    let plain = |part: &str| {
-        !part.is_empty()
-            && !part.starts_with('.')
-            && part.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'+' | b'.')
-            })
-    };
-    // Windows의 장치 이름(`NUL`, `CON`, `COM1`)은 폴더 안에 적어도 장치를 연다.
-    let device = |part: &str| {
-        let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
-        matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || (stem.len() == 4
-                && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                && stem.ends_with(|c: char| c.is_ascii_digit()))
-    };
-    if name.len() > 255 || !name.split('/').all(|part| plain(part) && !device(part)) {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    // 시간대 파일은 몇 KB다. 그보다 훨씬 큰 것은 시간대 파일이 아니다.
-    context
-        .files
-        .open(&context.resolve(&format!("{ZONES}/{name}")))
-        .ok()?
-        .take(1 << 20)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    ZoneFile::parse(&bytes)
-}
-
 fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
     let parsed = match context.parse(SPECS, arguments, Mode::DEFAULT)? {
         Ok(parsed) => parsed,
         Err(status) => return Ok(status),
     };
-    let utc = parsed.has("utc") || parsed.has("universal");
-    // `TZ`가 있으면 그 시간대, 없으면 Windows에 설정된 시간대다.
-    let fixed = if utc {
-        Some(Zone {
-            offset_seconds: 0,
-            name: "UTC".to_string(),
-        })
-    } else {
-        context.variable("TZ").and_then(zone_from_tz)
-    };
-    // `TZ=Europe/Berlin` 같은 지역 이름은 시간대 자료가 설치되어 있으면(`dnf install tzdata`) 그 파일로 안다.
-    // 자료에 있는 이름이 먼저다 (`EST5EDT`도 자료에 있고, 거기에는 일광 절약 시간이 적혀 있다). 다음은
-    // 규칙까지 적힌 POSIX 글(`CET-1CEST,M3.5.0,M10.5.0/3`)이다.
-    let named = match context.variable("TZ") {
-        Some(tz) if !utc => zone_named(context, tz).or_else(|| ZoneFile::from_posix(tz)),
-        _ => None,
-    };
-    let clock = context.clock;
-    let zone_at = |epoch: i64| match (&named, &fixed) {
-        (Some(file), _) => file.zone_at(epoch),
-        (None, Some(zone)) => zone.clone(),
-        (None, None) => clock.zone_at(epoch),
-    };
-    // 글로 적은 날짜를 읽을 때 쓰는 현지 시간. 시간대 파일이 없으면(Windows의 시간대) 일광 절약 시간인지는
-    // 반년 앞뒤보다 시계가 앞서 있는가로 안다.
-    let place_at = |epoch: i64| {
-        let zone = zone_at(epoch);
-        let daylight = match (&named, &fixed) {
-            (Some(file), _) => file.daylight_at(epoch),
-            (None, Some(_)) => false,
-            (None, None) => {
-                const HALF_YEAR: i64 = 182 * 86_400;
-                [-HALF_YEAR, HALF_YEAR].into_iter().any(|shift| {
-                    clock.zone_at(epoch.saturating_add(shift)).offset_seconds < zone.offset_seconds
-                })
-            }
-        };
-        date_text::Place {
-            offset: zone.offset_seconds,
-            daylight,
-            name: zone.name,
-        }
-    };
+    // `-u`는 GNU처럼 `TZ`를 바꾸어 놓고 돈다.
+    if parsed.has("utc") || parsed.has("universal") {
+        let clock = ZonedClock::new(context.system_clock, context.files, Some("UTC0"));
+        let mut universal = context.with_clock(&clock);
+        return show(&mut universal, &parsed);
+    }
+    show(context, &parsed)
+}
 
+fn show(context: &mut ToolContext<'_>, parsed: &Parsed) -> io::Result<ExitStatus> {
     let mut format: Option<String> = None;
     let mut choose = |context: &mut ToolContext<'_>, wanted: String| -> Option<ExitStatus> {
         if format.is_some() {
@@ -369,10 +221,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         )));
     }
     let mut status = ExitStatus::SUCCESS;
-    let mut moments: Vec<(i64, u32)> = Vec::new();
     if let Some(wanted) = parsed.value("date") {
-        match date_text::parse_in(wanted, now, &place_at) {
-            Some(moment) => moments.push(moment),
+        match context.read_date(wanted) {
+            Some(moment) => write(context, &format, moment, &mut status)?,
             None => {
                 context.error(format_args!("invalid date '{wanted}'"));
                 return Ok(FAILURE);
@@ -380,7 +231,14 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         }
     } else if let Some(name) = parsed.value("reference") {
         match context.files.metadata(&context.resolve(name)) {
-            Ok(metadata) => moments.push(unix::epoch(metadata.modified)),
+            Ok(metadata) => {
+                write(
+                    context,
+                    &format,
+                    unix::epoch(metadata.modified),
+                    &mut status,
+                )?;
+            }
             Err(error) => {
                 context.error(format_args!("{name}: {}", describe(&error)));
                 return Ok(FAILURE);
@@ -397,8 +255,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             }
         };
         for line in String::from_utf8_lossy(&bytes).lines() {
-            match date_text::parse_in(line, now, &place_at) {
-                Some(moment) => moments.push(moment),
+            context.check()?;
+            match context.read_date(line) {
+                Some(moment) => write(context, &format, moment, &mut status)?,
                 None => {
                     context.error(format_args!("invalid date '{line}'"));
                     status = FAILURE;
@@ -406,41 +265,24 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             }
         }
     } else {
-        moments.push(now);
+        write(context, &format, now, &mut status)?;
     }
-    for (seconds, nanos) in moments {
-        let moment = DateTime::new(seconds, zone_at(seconds));
-        let line = render(&format, &moment, nanos);
-        context.stdout.write_all(format!("{line}\n").as_bytes())?;
-    }
-    let _ = SystemTime::UNIX_EPOCH;
     Ok(status)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nanoseconds_and_colon_offsets_are_filled_here() {
-        let zone = Zone {
-            offset_seconds: 9 * 3600,
-            name: "KST".to_string(),
-        };
-        let moment = DateTime::new(1_709_615_229, zone);
-        assert_eq!(
-            render("%Y-%m-%dT%H:%M:%S%:z", &moment, 0),
-            "2024-03-05T14:07:09+09:00"
-        );
-        assert_eq!(
-            render("%s.%N %3N|%::z|%:::z|%z", &moment, 123_456_789),
-            "1709615229.123456789 123|+09:00:00|+09|+0900"
-        );
-        assert_eq!(render("100%% %Z %", &moment, 0), "100% KST %");
-        assert_eq!(
-            render("%EY %OY %EN %O3 %E", &moment, 0),
-            "2024 %OY %EN %O3 %E"
-        );
-        assert_eq!(offset_text(-(5 * 3600 + 1800), 3), "-05:30");
+/// 한 줄을 적는다. 해가 C의 `struct tm`에 들어가지 않는 시각은 GNU처럼 오류다.
+fn write(
+    context: &mut ToolContext<'_>,
+    format: &str,
+    (seconds, nanos): Moment,
+    status: &mut ExitStatus,
+) -> io::Result<()> {
+    let moment = DateTime::new(seconds, context.clock.zone_at(seconds));
+    if !moment.fits() {
+        context.error(format_args!("time '{seconds}' is out of range"));
+        *status = FAILURE;
+        return Ok(());
     }
+    let line = moment.format_gnulib(format, nanos);
+    writeln!(context.stdout, "{line}")
 }

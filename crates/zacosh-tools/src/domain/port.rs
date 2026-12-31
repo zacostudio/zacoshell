@@ -135,6 +135,14 @@ pub trait Clock: Sync {
     fn now(&self) -> SystemTime;
     /// 유닉스 시간 `epoch_seconds`에서의 현지 시간대.
     fn zone_at(&self, epoch_seconds: i64) -> Zone;
+    /// 그 시각이 일광 절약 시간인가.
+    fn daylight_at(&self, _epoch_seconds: i64) -> bool {
+        false
+    }
+    /// 이 컴퓨터가 있는 곳을 시간대 자료에서 부르는 이름 (`Asia/Seoul`).
+    fn region(&self) -> Option<String> {
+        None
+    }
     fn sleep(&self, duration: Duration);
 }
 

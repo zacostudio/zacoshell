@@ -632,13 +632,6 @@ fn kind_letter(metadata: &Metadata) -> char {
     }
 }
 
-fn since_epoch(time: SystemTime) -> (i64, u32) {
-    match time.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(since) => (since.as_secs() as i64, since.subsec_nanos()),
-        Err(before) => (-(before.duration().as_secs() as i64), 0),
-    }
-}
-
 struct Finder<'a> {
     settings: Settings,
     batches: Vec<Batch>,
@@ -995,7 +988,7 @@ impl Finder<'_> {
             };
             at += 1;
             let time = |stamp: Stamp, out: &mut String, at: &mut usize, whole: bool| {
-                let (seconds, nanos) = since_epoch(Self::stamp(entry, stamp));
+                let (seconds, nanos) = super::unix::epoch(Self::stamp(entry, stamp));
                 let moment = DateTime::new(seconds, context.clock.zone_at(seconds));
                 let fraction = format!("{nanos:09}0");
                 if whole {
@@ -1020,6 +1013,10 @@ impl Finder<'_> {
                     }
                     'T' => {
                         out.push_str(&moment.format("%H:%M:%S."));
+                        out.push_str(&fraction);
+                    }
+                    'X' => {
+                        out.push_str(&moment.format("%X."));
                         out.push_str(&fraction);
                     }
                     other => out.push_str(&moment.format(&format!("%{other}"))),

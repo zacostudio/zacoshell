@@ -12,6 +12,8 @@ use super::signals::{self, Pump, Signals, Wake, Woke};
 use crate::domain::elf;
 use crate::domain::errno::Errno;
 use crate::domain::layout::{Layout, Spans};
+use crate::domain::lent;
+use crate::domain::port::Stream;
 use crate::domain::port::{
     Children, Courier, Entry, File, Host, Kicker, Memory, Signal, Socket, SystemCalls, Thread,
 };
@@ -35,6 +37,28 @@ pub(crate) struct Descriptor {
     pub(crate) socket: Option<Arc<dyn Socket>>,
     /// `epoll`이면 지켜보는 목록.
     pub(crate) poller: Option<Arc<Mutex<super::epoll::Poller>>>,
+}
+
+impl Descriptor {
+    /// 띄운 쪽에게서 물려받은 것.
+    fn inherited(stream: Stream) -> Self {
+        let device = super::devices::Device::at(&stream.path, || 0);
+        Self {
+            opened: Arc::new(Mutex::new(Opened {
+                file: match device {
+                    Some(device) => Box::new(device),
+                    None => stream.file,
+                },
+                path: stream.path,
+                flags: stream.flags,
+                entries: None,
+                entry_at: 0,
+            })),
+            close_on_exec: false,
+            socket: None,
+            poller: None,
+        }
+    }
 }
 
 /// 프로그램을 올린 결과: 시작할 주소와 스택 꼭대기.
@@ -215,25 +239,7 @@ impl Kernel {
     ) -> Self {
         super::mounts::set_booted(host.booted());
         let files = (0..3)
-            .map(|number| {
-                let stream = host.standard(number);
-                let device = super::devices::Device::at(&stream.path, || 0);
-                Some(Descriptor {
-                    opened: Arc::new(Mutex::new(Opened {
-                        file: match device {
-                            Some(device) => Box::new(device),
-                            None => stream.file,
-                        },
-                        path: stream.path,
-                        flags: stream.flags,
-                        entries: None,
-                        entry_at: 0,
-                    })),
-                    close_on_exec: false,
-                    socket: None,
-                    poller: None,
-                })
-            })
+            .map(|number| Some(Descriptor::inherited(host.standard(number))))
             .collect();
         let map_ceiling = layout.high.end;
         let children = host.children();
@@ -391,6 +397,20 @@ impl Kernel {
     /// 새 파일의 권한에서 뺄 비트를 정한다 (쉘이 환경 변수로 전해 준 `umask`).
     pub fn set_mask(&mut self, mask: u32) {
         self.mask = u64::from(mask & 0o777);
+    }
+
+    /// 쉘이 넘겨준 3번부터의 파일들을 받는다. `text`는 [`lent::VARIABLE`]의 값이다.
+    pub fn take_lent(&mut self, text: &str) {
+        for (number, stream) in lent::parse(text)
+            .map(|lent| self.host.lent(&lent))
+            .unwrap_or_default()
+        {
+            let number = number as usize;
+            if self.files.len() <= number {
+                self.files.resize(number + 1, None);
+            }
+            self.files[number] = Some(Descriptor::inherited(stream));
+        }
     }
 
     /// 띄운 쪽이 무시하던 신호들을 처음부터 무시한다 (`mask`는 신호 번호 자리의 비트).

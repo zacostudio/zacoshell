@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zacosh_kernel::domain::links::{self, hashed, since_1970};
 use zacosh_kernel::domain::{exit_status, vpath};
-use zacosh_win32::io::FileFacts;
+use zacosh_win32::io::{FileFacts, HandleKind};
 use zacosh_win32::process::{self, Child, SpawnRequest};
 
 use super::pipe::Pipe;
@@ -20,6 +20,7 @@ use super::{fifo, guarded, roster, tty};
 
 use super::lock_table::{self, Keeper};
 use crate::domain::errno::Errno;
+use crate::domain::lent::Lent;
 use crate::domain::locks::Lock;
 use crate::domain::port::{
     Allocate, Children, Courier, Ends, Entry, File, Host, Kind, Machine, Member, Mount, Open,
@@ -497,8 +498,12 @@ fn terminal_behind(handle: BorrowedHandle<'_>) -> Option<Stream> {
 /// 물려받은 표준 입출력이 파일이나 파이프, `NUL`이면 그것으로 다룬다. 그래야 `stat`과 자리 옮기기, `/dev/stdin`으로 다시
 /// 여는 것이 Linux와 같다. 터미널이거나 알 수 없는 것이면 `None`이다.
 fn inherited(number: u32) -> Option<Stream> {
-    use zacosh_win32::io::HandleKind;
-    let handle = standard_handle(number)?;
+    taken_over(standard_handle(number)?, number)
+}
+
+/// 물려받은 핸들을 그것이 가리키는 것으로 다룬다. `number`는 표준 입출력의 번호이고, 다른 번호의 것이면 읽는 것은 0, 쓰는
+/// 것은 1이다.
+fn taken_over(handle: BorrowedHandle<'_>, number: u32) -> Option<Stream> {
     // FILE_READ_DATA, FILE_WRITE_DATA, FILE_APPEND_DATA.
     let access = zacosh_win32::io::access_of(handle).unwrap_or(if number == 0 { 1 } else { 2 });
     let (reads, writes) = (access & 1 != 0, access & 6 != 0);
@@ -540,6 +545,41 @@ fn inherited(number: u32) -> Option<Stream> {
         }),
         HandleKind::Unknown => None,
     }
+}
+
+/// 쉘이 넘겨준 파일 하나. 다룰 수 없는 종류(이벤트, 프로세스 등)면 `None`이다.
+fn lent_stream(handle: OwnedHandle, lent: &Lent, keeper: Option<Keeper>) -> Option<Stream> {
+    let borrowed = handle.as_handle();
+    // 화면이나 글쇠: Linux에서는 모두 같은 터미널이다.
+    if zacosh_win32::console::is_console(borrowed) {
+        return Some(Stream {
+            file: Box::new(Standard {
+                number: CONTROLLING,
+            }),
+            path: String::new(),
+            flags: 2,
+        });
+    }
+    let disk = zacosh_win32::io::handle_kind(borrowed) == HandleKind::Disk;
+    let mut stream = taken_over(borrowed, u32::from(lent.write))?;
+    if disk {
+        let native = zacosh_win32::io::current_path(borrowed).unwrap_or_default();
+        let append = stream.flags & 0x400 != 0;
+        let file = fs::File::from(handle);
+        let keeper = Kept::new(keeper);
+        stream.file = if file.metadata().is_ok_and(|found| found.is_dir()) {
+            Box::new(Directory {
+                path: native,
+                keeper,
+            })
+        } else {
+            Box::new(Regular {
+                keeper,
+                ..Regular::new(file, native, append)
+            })
+        };
+    }
+    Some(stream)
 }
 
 /// 이 프로세스의 표준 입출력 핸들. 없으면 `None`이다. 번호가 [`CONTROLLING`]이면 터미널의 화면이다.
@@ -824,7 +864,9 @@ fn kind_of(tag: u32) -> Kind {
 /// 실행할 수 있는 파일인가. Windows의 파일에는 실행 권한이 없어서 첫머리로 알아본다: Linux 프로그램,
 /// Windows 프로그램, `#!`로 시작하는 스크립트. 파일마다 열어 보면 느리므로, 프로그램의 이름일 법한 것만 본다
 /// (확장자가 없거나 스크립트·프로그램의 확장자).
-fn runs(path: &str, length: u64) -> bool {
+///
+/// 이미 연 파일(`open`)이면 경로로 다시 찾지 않고 그 핸들에서 연다: 더 빠르고, 그사이 이름이 바뀌었어도 그 파일이다.
+fn runs(path: &str, length: u64, open: Option<&fs::File>) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let likely = match name.rsplit_once('.') {
         None => true,
@@ -840,9 +882,11 @@ fn runs(path: &str, length: u64) -> bool {
     }
     let mut head = [0u8; 4];
     // 상태를 묻는 것만으로 접근 시각이 바뀌면 안 된다. 0x80: FILE_READ_ATTRIBUTES, 0x100: FILE_WRITE_ATTRIBUTES.
-    let quiet = fs::OpenOptions::new()
-        .access_mode(0x1 | 0x80 | 0x100)
-        .open(path)
+    const QUIET: u32 = 0x1 | 0x80 | 0x100;
+    let quiet = open
+        .and_then(|file| zacosh_win32::io::reopen(file.as_handle(), QUIET).ok())
+        .map(fs::File::from)
+        .map_or_else(|| fs::OpenOptions::new().access_mode(QUIET).open(path), Ok)
         .inspect(|file| {
             let _ = zacosh_win32::io::keep_access_time(file.as_handle());
         });
@@ -862,6 +906,19 @@ fn runs(path: &str, length: u64) -> bool {
 }
 
 pub(super) fn status(path: &str, look: &Look) -> Status {
+    with_mode(path, look, None)
+}
+
+fn with_mode(path: &str, look: &Look, open: Option<&fs::File>) -> Status {
+    let mut status = status_but_mode(path, look);
+    if status.kind == Kind::Regular && runs(path, look.metadata.len(), open) {
+        status.permissions |= 0o111;
+    }
+    status
+}
+
+/// [`status`]이되, 실행할 수 있는지 파일을 열어 보지 않는다.
+fn status_but_mode(path: &str, look: &Look) -> Status {
     let metadata = &look.metadata;
     let kind = if metadata.file_type().is_symlink() {
         Kind::Link
@@ -874,9 +931,6 @@ pub(super) fn status(path: &str, look: &Look) -> Status {
         Kind::Regular | Kind::Pipe => 0o644,
         _ => 0o755,
     };
-    if kind == Kind::Regular && runs(path, metadata.len()) {
-        permissions |= 0o111;
-    }
     if metadata.permissions().readonly() {
         permissions &= !0o222;
     }
@@ -1200,7 +1254,13 @@ impl File for Regular {
     }
 
     fn status(&mut self) -> Result<Status, Errno> {
-        Ok(status(&self.path, &Look::of(&self.file).map_err(errno)?))
+        let look = Look::of(&self.file).map_err(errno)?;
+        Ok(with_mode(&self.path, &look, Some(&self.file)))
+    }
+
+    fn status_but_mode(&mut self) -> Result<Status, Errno> {
+        let look = Look::of(&self.file).map_err(errno)?;
+        Ok(status_but_mode(&self.path, &look))
     }
 
     fn kind(&mut self) -> Result<Kind, Errno> {
@@ -2241,6 +2301,29 @@ impl Host for WindowsHost {
             path: String::new(),
             flags,
         }
+    }
+
+    fn lent(&mut self, lent: &[Lent]) -> Vec<(u32, Stream)> {
+        let marks = lent.iter().map(|one| one.keeper.1);
+        let values: Vec<u64> = lent
+            .iter()
+            .map(|one| one.handle)
+            .chain(marks.filter(|mark| *mark != 0))
+            .collect();
+        let Some(mut handles) = process::adopt_inherited(&values) else {
+            return Vec::new();
+        };
+        let mut marks = handles.split_off(lent.len()).into_iter();
+        lent.iter()
+            .zip(handles)
+            .filter_map(|(one, handle)| {
+                let keeper = (one.keeper.1 != 0)
+                    .then(|| marks.next())
+                    .flatten()
+                    .and_then(|mark| Keeper::with(one.keeper.0, mark));
+                Some((one.number, lent_stream(handle, one, keeper)?))
+            })
+            .collect()
     }
 
     fn launched_in(&mut self) -> Option<Member> {

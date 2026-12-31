@@ -366,6 +366,29 @@ fn line(link: &str, row: &Row) -> String {
     )
 }
 
+/// 링크를 나누어 적은 표에서 `link`의 자리를 옮긴다. 아직 만들지 않은 표면 둔다.
+fn refile<K: Eq + std::hash::Hash>(
+    table: Option<&mut HashMap<K, Vec<String>>>,
+    link: &str,
+    from: Option<K>,
+    to: Option<K>,
+) {
+    let Some(table) = table.filter(|_| from != to) else {
+        return;
+    };
+    if let Some(from) = from
+        && let Some(links) = table.get_mut(&from)
+    {
+        links.retain(|other| other != link);
+        if links.is_empty() {
+            table.remove(&from);
+        }
+    }
+    if let Some(to) = to {
+        table.entry(to).or_default().push(link.to_string());
+    }
+}
+
 impl Ledger {
     fn read(path: &str) -> Self {
         // 읽는 사이에 바뀌면 다음에 다시 읽게, 읽기 전의 것을 적어 둔다.
@@ -375,7 +398,16 @@ impl Ledger {
         for (link, row) in rows_of(old_file(path)).0 {
             entries.entry(link).or_insert(row);
         }
-        let mut ledger = Self {
+        let mut waiting: HashMap<String, Vec<String>> = HashMap::new();
+        for (link, row) in &entries {
+            if !matches!(row.mark, Some(Mark::Placed(..) | Mark::Junction(..))) {
+                waiting
+                    .entry(pointed(link, &row.target))
+                    .or_default()
+                    .push(link.clone());
+            }
+        }
+        Self {
             entries,
             inside: None,
             numbered: None,
@@ -386,36 +418,80 @@ impl Ledger {
             outward: None,
             words: None,
             named: None,
-            waiting: HashMap::new(),
+            waiting,
             lines,
             seen,
             turn,
             checked: coarse_clock::now(),
             doubted: false,
-        };
-        ledger.index();
-        ledger
+        }
     }
 
+    /// 줄들에서 만들어 둔 것들을 버린다. 쓸 때 다시 만든다.
     fn index(&mut self) {
         self.inside = None;
-        self.numbered = None;
-        self.placed = None;
-        self.counted.clear();
         self.held = None;
-        self.absent = None;
-        self.outward = None;
         self.words = None;
-        self.named = None;
-        self.waiting.clear();
-        for (link, row) in &self.entries {
-            if !matches!(row.mark, Some(Mark::Placed(..) | Mark::Junction(..))) {
-                self.waiting
-                    .entry(pointed(link, &row.target))
-                    .or_default()
-                    .push(link.clone());
-            }
+    }
+
+    /// 줄 하나를 바꾸거나 지운다. 링크마다 묻는 것들은 그 줄만 고친다: 링크를 백 개 지우며 백 번 새로 만들지 않는다.
+    fn put(&mut self, link: String, row: Option<Row>) {
+        let before = self.entries.get(&link);
+        let known = |row: Option<&Row>| {
+            row.is_none_or(|row| matches!(row.mark, Some(Mark::Placed(..) | Mark::Junction(..))))
+        };
+        if !(known(before) && known(row.as_ref())) {
+            self.absent = None;
         }
+        let fresh = row.as_ref();
+        let name = |row: &Row| {
+            let name = link.rsplit('/').next().unwrap_or("");
+            row.parent.map(|_| name.to_string())
+        };
+        let place = |row: &Row| match row.mark {
+            Some(Mark::Placed(volume, index)) => Some((volume, index)),
+            _ => None,
+        };
+        for file in [before.and_then(place), fresh.and_then(place)] {
+            self.counted.remove(&file.unwrap_or_default());
+        }
+        let number = |row: &Row| row.number(&link);
+        refile(
+            self.placed.as_mut(),
+            &link,
+            before.and_then(place),
+            fresh.and_then(place),
+        );
+        refile(
+            self.numbered.as_mut(),
+            &link,
+            before.map(number),
+            fresh.map(number),
+        );
+        refile(
+            self.named.as_mut(),
+            &link,
+            before.and_then(name),
+            fresh.and_then(name),
+        );
+        // 바깥으로 가는 줄이 없어지면 넘치게 알 뿐이다. 넘치면 한 번 더 볼 뿐 틀리지 않는다.
+        if fresh.is_some_and(|row| is_outside(&pointed(&link, &row.target))) {
+            self.outward = Some(true);
+        }
+        let waits = |row: &Row| {
+            let placed = matches!(row.mark, Some(Mark::Placed(..) | Mark::Junction(..)));
+            (!placed).then(|| pointed(&link, &row.target))
+        };
+        refile(
+            Some(&mut self.waiting),
+            &link,
+            before.and_then(waits),
+            fresh.and_then(waits),
+        );
+        match row {
+            Some(row) => self.entries.insert(link, row),
+            None => self.entries.remove(&link),
+        };
     }
 
     /// 고친 줄들을 반영하고 파일에 덧붙인다. `None`은 지운 것이다.
@@ -425,11 +501,11 @@ impl Ledger {
             match row {
                 Some(row) => {
                     text.push_str(&line(&link, &row));
-                    self.entries.insert(link, row);
+                    self.put(link, Some(row));
                 }
                 None => {
                     text.push_str(&format!("{link}\t\n"));
-                    self.entries.remove(&link);
+                    self.put(link, None);
                 }
             }
             self.lines += 1;

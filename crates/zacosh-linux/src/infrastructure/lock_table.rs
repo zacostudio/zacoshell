@@ -3,11 +3,11 @@
 //! 잠금은 쥔 쪽의 번호로 적는다. 쥔 쪽(프로세스나 열린 파일)이 살아 있는지는 [`Keeper`]가 알려 준다: 그것을 쥔 핸들이
 //! 하나도 없어지면 Windows가 거두므로, 프로세스가 어떻게 죽든 그 잠금은 풀린 것이 된다.
 
-use std::os::windows::io::IntoRawHandle;
+use std::os::windows::io::{IntoRawHandle, OwnedHandle};
 use std::sync::OnceLock;
 
 use zacosh_win32::process;
-use zacosh_win32::shared::{Block, Presence};
+use zacosh_win32::shared::{Block, LOCK_TABLE, LockOwner, Presence};
 
 use crate::domain::errno::Errno;
 use crate::domain::locks::{Family, Lock};
@@ -15,51 +15,41 @@ use crate::domain::locks::{Family, Lock};
 /// 적을 수 있는 잠금의 수. 다 차면 `ENOLCK`이다.
 const MOST: usize = 4096;
 const ENTRY: usize = 64;
-const SIZE: usize = 8 + MOST * ENTRY;
+const _: () = assert!(LOCK_TABLE.1 == 8 + MOST * ENTRY);
 
 fn table() -> Option<&'static Block> {
     static TABLE: OnceLock<Option<Block>> = OnceLock::new();
     TABLE
         .get_or_init(|| {
-            Block::create("filelocks", SIZE)
+            Block::create(LOCK_TABLE.0, LOCK_TABLE.1)
                 .ok()
                 .map(|(block, _)| block)
         })
         .as_ref()
 }
 
-fn name(owner: u64) -> String {
-    format!("lockowner-{owner:016x}")
-}
-
 /// 잠금을 쥔 쪽이 있다는 표시.
 #[derive(Debug)]
-pub(super) struct Keeper {
-    owner: u64,
-    presence: Presence,
-}
+pub(super) struct Keeper(LockOwner);
 
 impl Keeper {
     pub(super) fn new() -> Option<Self> {
-        // 이 프로세스가 다른 프로세스보다 먼저 끝나도 표가 남아 있으려면, 넘겨받는 쪽도 표를 쥐고 있어야 한다.
-        table()?;
-        let mut owner = [0; 8];
-        zacosh_win32::random::fill(&mut owner).then_some(())?;
-        let owner = u64::from_le_bytes(owner) | 1;
-        Some(Self {
-            owner,
-            presence: Presence::new(&name(owner)).ok()?,
-        })
+        LockOwner::new().ok().map(Self)
+    }
+
+    /// 쉘이 만들어 넘겨준 표시.
+    pub(super) fn with(owner: u64, mark: OwnedHandle) -> Option<Self> {
+        LockOwner::with(owner, Presence::adopt(mark)).ok().map(Self)
     }
 
     pub(super) fn owner(&self) -> u64 {
-        self.owner
+        self.0.number()
     }
 
     /// 다른 프로세스에게 넘길 (번호, 핸들).
     pub(super) fn pass(&self) -> (u64, u64) {
-        process::inheritable(self.presence.handle()).map_or((0, 0), |handle| {
-            (self.owner, handle.into_raw_handle() as usize as u64)
+        process::inheritable(self.0.handle()).map_or((0, 0), |handle| {
+            (self.owner(), handle.into_raw_handle() as usize as u64)
         })
     }
 
@@ -67,16 +57,12 @@ impl Keeper {
         if owner == 0 || handle == 0 {
             return None;
         }
-        table()?;
-        Some(Self {
-            owner,
-            presence: Presence::adopt(process::adopt_handle(handle)?),
-        })
+        Self::with(owner, process::adopt_handle(handle)?)
     }
 }
 
 pub(super) fn is_alive(owner: u64) -> bool {
-    Presence::exists(&name(owner))
+    Presence::exists(&Presence::of_lock_owner(owner))
 }
 
 fn read(bytes: &[u8]) -> Lock {

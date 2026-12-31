@@ -201,6 +201,11 @@ impl Presence {
         event(&path(name), true).map(Self)
     }
 
+    /// 잠금의 임자 `owner`의 표시의 이름.
+    pub fn of_lock_owner(owner: u64) -> String {
+        format!("lockowner-{owner:016x}")
+    }
+
     /// 물려받은 핸들로.
     pub fn adopt(handle: OwnedHandle) -> Self {
         Self(handle)
@@ -215,6 +220,52 @@ impl Presence {
         held(&path(name))
     }
 }
+
+/// 열린 파일이 쥔 잠금의 임자. 이 값(과 넘겨준 복제본)이 하나도 남지 않으면 그 임자의 잠금은 풀린 것이다.
+///
+/// 쉘은 3번부터의 열린 파일마다 하나를 두고 프로그램에 함께 넘긴다: `exec 9>잠금; flock -n 9`의 잠금은 `flock`이 끝난
+/// 뒤에도 쉘이 그 파일을 닫을 때까지 남는다.
+#[derive(Debug)]
+pub struct LockOwner {
+    number: u64,
+    presence: Presence,
+    /// 잠금의 표. 쥔 프로세스가 하나도 없으면 표가 사라지므로 잠금을 쥔 쪽이 함께 쥔다.
+    _table: Block,
+}
+
+impl LockOwner {
+    pub fn new() -> io::Result<Self> {
+        let mut number = [0; 8];
+        if !crate::random::fill(&mut number) {
+            return Err(io::Error::other("no random numbers"));
+        }
+        let number = u64::from_le_bytes(number) | 1;
+        let presence = Presence::new(&Presence::of_lock_owner(number))?;
+        Self::with(number, presence)
+    }
+
+    /// 물려받은 번호와 표시로.
+    pub fn with(number: u64, presence: Presence) -> io::Result<Self> {
+        let (table, _) = Block::create(LOCK_TABLE.0, LOCK_TABLE.1)?;
+        Ok(Self {
+            number,
+            presence,
+            _table: table,
+        })
+    }
+
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// 표시의 핸들. 자식에게는 [`crate::process::inheritable`]로 복제해 넘긴다.
+    pub fn handle(&self) -> BorrowedHandle<'_> {
+        self.presence.handle()
+    }
+}
+
+/// 파일 잠금의 표의 이름과 크기.
+pub const LOCK_TABLE: (&str, usize) = ("filelocks", 8 + 4096 * 64);
 
 /// 기다리는 쪽 하나를 깨우는 종.
 #[derive(Debug)]

@@ -81,6 +81,14 @@ pub fn execute(name: &str, arguments: &[String]) -> u8 {
     // 띄운 쪽이 무시하던 신호 (`trap '' HUP; 프로그램`). 프로그램에는 이 변수를 보이지 않는다.
     kernel.ignore_signals(zacosh_kernel::domain::exit_status::ignored(&environment));
     environment.retain(|(name, _)| name != zacosh_kernel::domain::exit_status::IGNORED_VARIABLE);
+    // 쉘이 넘겨준 3번부터의 파일 (`exec 9>잠금; flock -n 9`). 다른 Linux 프로그램이 시작한 것이면 파일 표를 통째로 받는다.
+    let lent = environment
+        .iter()
+        .position(|(name, _)| name == zacosh_linux::domain::lent::VARIABLE)
+        .map(|at| environment.remove(at).1);
+    if let (None, Some(lent)) = (&state, lent) {
+        kernel.take_lent(&lent);
+    }
     if let Some(state) = state
         && let Err(errno) = kernel.inherit(&state)
     {

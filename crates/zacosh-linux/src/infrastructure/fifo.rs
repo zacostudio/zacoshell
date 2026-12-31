@@ -52,9 +52,13 @@ impl Named {
         needs_reader: bool,
     ) -> Result<Self, Errno> {
         let file = node(&native).map_err(errno)?;
-        let (volume, index) =
-            zacosh_win32::io::file_identity(file.as_handle()).map_err(|_| Errno::EIO)?;
-        match Fifo::open(&format!("{volume:x}-{index:x}"), read, write, needs_reader) {
+        let identity = zacosh_win32::io::file_identity(file.as_handle()).map_err(|_| Errno::EIO)?;
+        match Fifo::open(
+            &zacosh_win32::fifo::name_of(identity),
+            read,
+            write,
+            needs_reader,
+        ) {
             Ok(Ok(fifo)) => Ok(Self {
                 fifo,
                 path: native,

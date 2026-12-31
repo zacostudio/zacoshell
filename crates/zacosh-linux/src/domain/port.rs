@@ -890,6 +890,10 @@ pub trait File {
     fn renew(&mut self, _bytes: Vec<u8>) {}
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<usize, Errno>;
     fn status(&mut self) -> Result<Status, Errno>;
+    /// [`File::status`]이되 권한은 맞지 않아도 된다: 파일에 적힌 것([`File::marks`])을 부르는 쪽이 안다.
+    fn status_but_mode(&mut self) -> Result<Status, Errno> {
+        self.status()
+    }
     /// 파일의 종류만. 연 뒤로 바뀌지 않으므로 [`File::status`]보다 빨리 답할 수 있다.
     fn kind(&mut self) -> Result<Kind, Errno> {
         Ok(self.status()?.kind)
@@ -1050,6 +1054,11 @@ pub trait Host {
     }
     /// 물려받은 표준 입출력 (0, 1, 2).
     fn standard(&mut self, number: u32) -> Stream;
+    /// 쉘이 넘겨준 3번부터의 파일들. 핸들이 이 프로세스가 물려받은 것이 아니면 하나도 받지 않고, 다룰 수 없는 종류면
+    /// 그것만 뺀다.
+    fn lent(&mut self, _lent: &[super::lent::Lent]) -> Vec<(u32, Stream)> {
+        Vec::new()
+    }
     /// 가상 터미널 안에서 Windows 프로그램(쉘 등)을 거쳐 떴으면 그 터미널과 세션, 그룹이 든 것.
     fn launched_in(&mut self) -> Option<Member> {
         None

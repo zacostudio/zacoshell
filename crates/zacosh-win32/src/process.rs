@@ -487,6 +487,52 @@ pub fn adopt_handle(value: u64) -> Option<OwnedHandle> {
     Some(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
+/// 부모가 넘겨주었다고 하는 핸들들을 소유한다. 믿을 수 없는 곳(환경 변수)에서 온 값에 쓴다.
+///
+/// 하나라도 이 프로세스가 부모에게서 물려받은 핸들이 아니거나, 표준 입출력이거나, 두 번 나오면 `None`이고 아무것도 건드리지
+/// 않는다. 이 프로세스가 스스로 연 핸들은 상속하지 않는 것이라 받아들이지 않는다. 받은 것은 더 상속되지 않는다.
+///
+/// 다른 스레드가 자식을 만들기 전에, 프로그램이 시작할 때 부른다.
+pub fn adopt_inherited(values: &[u64]) -> Option<Vec<OwnedHandle>> {
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE_FLAG_INHERIT, HANDLE_FLAG_PROTECT_FROM_CLOSE,
+        SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    let standard = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|which| {
+        // SAFETY: 이 프로세스의 표준 핸들 값을 묻기만 한다.
+        (unsafe { GetStdHandle(which) }) as usize as u64
+    });
+    for (at, value) in values.iter().enumerate() {
+        let mut flags = 0u32;
+        // 아래 두 비트는 핸들을 고르는 데 쓰이지 않는다: 값이 달라도 같은 핸들일 수 있다. 음수는 프로세스 자신 같은 가짜 핸들이다.
+        let plain = *value & 3 == 0 && *value != 0 && *value <= u64::from(u32::MAX >> 1);
+        if !plain || standard.contains(value) || values[..at].contains(value) {
+            return None;
+        }
+        // SAFETY: 값이 핸들인지 묻기만 한다. 핸들이 아니면 실패를 돌려준다.
+        let known = unsafe { GetHandleInformation(*value as usize as HANDLE, &mut flags) } != 0;
+        if !known || flags & (HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE) != 1 {
+            return None;
+        }
+    }
+    Some(
+        values
+            .iter()
+            .map(|value| {
+                let handle = *value as usize as HANDLE;
+                // SAFETY: 위에서 유효한 핸들임을 확인했다. 상속 표시만 지운다.
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+                // SAFETY: 부모에게서 물려받은 유효한 핸들이다. 표준 입출력이 아니고 겹치지 않으며, 상속 표시를 지웠으므로
+                // 다시 불러도 받아들이지 않는다. 그래서 소유자는 하나다.
+                unsafe { OwnedHandle::from_raw_handle(handle) }
+            })
+            .collect(),
+    )
+}
+
 /// 프로세스 `owner`가 가진 핸들 `value`를 이 프로세스로 옮겨 온다: 복제본을 받고 그쪽의 것은 닫는다.
 /// 받은 값은 [`adopt_handle`]에 한 번 넘겨 소유한다.
 ///

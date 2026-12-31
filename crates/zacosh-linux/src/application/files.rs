@@ -1115,6 +1115,14 @@ impl Kernel {
     /// 연 파일과, 그 파일 자신에 적힌 주인과 권한.
     fn look_open(&mut self, number: u64) -> Result<(Option<Marks>, Status, String), Errno> {
         let marked = self.marks_open(number);
+        if marked.is_some() {
+            let opened = self.opened(number)?;
+            let mut opened = opened
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let path = opened.path.clone();
+            return Ok((marked, placed(&path, opened.file.status_but_mode()?), path));
+        }
         let (status, path) = self.status_open(number)?;
         Ok((marked, status, path))
     }
@@ -1252,7 +1260,7 @@ impl Kernel {
         if permission::world().mounts.root.is_empty() {
             return Err(Errno::ENOENT);
         }
-        if path != "/dev" {
+        if path.starts_with("/dev/") {
             self.status_of("/dev")?;
         }
         match self.host.make_directory(path, 0o755) {
@@ -1300,7 +1308,9 @@ impl Kernel {
                 return Ok(status);
             }
             // Linux에는 언제나 있는 폴더들이다.
-            Err(Errno::ENOENT) if matches!(path, "/dev" | "/dev/pts" | "/dev/shm") => {
+            Err(Errno::ENOENT)
+                if matches!(path, "/dev" | "/dev/pts" | "/dev/shm" | "/mnt" | "/run") =>
+            {
                 self.make_standing(path)?;
                 self.host.status(path, false)?
             }
@@ -3479,9 +3489,12 @@ impl Kernel {
             return entries;
         }
         let mut links = Vec::new();
-        for name in ["bin", "lib", "lib64", "proc", "sbin", "sys", "tmp"] {
+        for name in [
+            "bin", "lib", "lib64", "mnt", "proc", "run", "sbin", "sys", "tmp",
+        ] {
             if let Ok(status) = self.status_of(&format!("/{name}"))
-                && (status.kind == Kind::Link || matches!(name, "proc" | "sys" | "tmp"))
+                && (status.kind == Kind::Link
+                    || matches!(name, "mnt" | "proc" | "run" | "sys" | "tmp"))
             {
                 links.push(Entry {
                     name: name.to_string(),

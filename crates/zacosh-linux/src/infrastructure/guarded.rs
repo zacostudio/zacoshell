@@ -108,7 +108,23 @@ fn resolved(path: &Path) -> Option<PathBuf> {
 }
 
 /// Windows의 절대 경로 `native`가 지킬 폴더에 닿는가. 알 수 없으면 닿는 것으로 친다.
+///
+/// Windows가 이름 끝에서 버리는 점과 빈칸을 쉘은 다른 글자로 바꾸어 적는다([`vpath::stored_name`]). 그래서 `/c/Windows.`은
+/// Windows 폴더가 아닌 다른 이름이지만, 그 옮겨 적기에 기대지 않고 바꾸기 전의 글자로 읽어도 닿지 않아야 한다.
 pub(super) fn refuses(native: &str) -> bool {
+    let plain: String = native
+        .chars()
+        .map(|c| match c {
+            '\u{f020}' => ' ',
+            '\u{f02e}' => '.',
+            '\u{f03a}' => ':',
+            c => c,
+        })
+        .collect();
+    plain != native && refuses_exactly(&plain) || refuses_exactly(native)
+}
+
+fn refuses_exactly(native: &str) -> bool {
     // `/dev/null`. 폴더가 아니고, 어느 경로로도 풀리지 않는다.
     if native.eq_ignore_ascii_case("NUL") {
         return false;
@@ -158,7 +174,11 @@ pub(super) fn refuses_walked(path: &str) -> bool {
             .strip_prefix(&lower)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
-    if ordinary && !native.contains('~') && !protected().itself.iter().any(|folder| holds(folder)) {
+    // 끝의 점이나 빈칸을 옮겨 적은 이름이 섞였어도 마찬가지다.
+    if ordinary
+        && !native.contains(['~', '\u{f020}', '\u{f02e}', '\u{f03a}'])
+        && !protected().itself.iter().any(|folder| holds(folder))
+    {
         return false;
     }
     refuses(&native)
@@ -211,6 +231,9 @@ mod tests {
             format!("{drive}\\PROGRA~1"),
             format!("{drive}\\System Volume Information"),
             format!("{drive}\\SYSTEM~1"),
+            format!("{windows}\u{f02e}"),
+            format!("{windows}.\u{f020}\\System32"),
+            format!("{windows}\u{f020}"),
         ] {
             assert!(refuses(&path), "{path}");
         }

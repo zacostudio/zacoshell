@@ -27,6 +27,13 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::error::Win32Error;
 
+/// 이름 붙은 파이프의 이름: 파이프 파일이 누구인지([`crate::io::file_identity`])로 정한다. 어느 이름으로 열어도 같은 파이프다.
+///
+/// Linux 프로그램과 쉘, 쉘의 도구가 모두 이것으로 이름을 짓는다.
+pub fn name_of((volume, index): (u64, u64)) -> String {
+    format!("{volume:x}-{index:x}")
+}
+
 /// 담을 수 있는 바이트의 수 (Linux의 기본값).
 pub const CAPACITY: usize = 65_536;
 /// 이만큼까지는 한 번에 통째로 쓴다 (`PIPE_BUF`).

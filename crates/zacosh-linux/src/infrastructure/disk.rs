@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::windows::io::AsHandle;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zacosh_kernel::domain::links::{Disk, Found, Shape};
@@ -43,13 +43,70 @@ fn changed(path: &str) {
     }
 }
 
+/// 열어 둔 파일과, 그것을 연 장부의 경로.
+type Opened = Mutex<Option<(String, Arc<fs::File>)>>;
+
+/// 고치려고 열어 둔 장부. 한 번이라도 고친 프로세스만 쥔다.
+static LEDGER: Opened = Mutex::new(None);
+
+/// 열어 둔 장부가 아직 그 이름의 파일인가. 다른 프로세스가 새것으로 바꿔 놓았으면 이름이 없는 옛 파일이다.
+fn is_there(file: &fs::File) -> bool {
+    zacosh_win32::io::file_facts(file.as_handle()).is_ok_and(|facts| facts.links > 0)
+}
+
+/// 장부 `path`를 위해 열어 둔 파일. 없거나 더 쓸 수 없으면 `open`으로 연다. 장부를 처음 만드는 때라 폴더가 없으면 만든다.
+fn held(
+    slot: &Opened,
+    path: &str,
+    is_usable: impl Fn(&fs::File) -> bool,
+    open: impl Fn() -> io::Result<fs::File>,
+) -> io::Result<Arc<fs::File>> {
+    let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, file)) = slot
+        .as_ref()
+        .filter(|(known, file)| known == path && is_usable(file))
+    {
+        return Ok(Arc::clone(file));
+    }
+    let file = open().or_else(|error| {
+        if error.kind() == io::ErrorKind::NotFound
+            && let Some(folder) = Path::new(path).parent()
+        {
+            fs::create_dir_all(folder)?;
+        }
+        open()
+    })?;
+    let file = Arc::new(file);
+    *slot = Some((path.to_string(), Arc::clone(&file)));
+    Ok(file)
+}
+
+/// 잡아 둔 장부. 버리면 풀린다. 프로세스가 갑자기 끝나도 Windows가 푼다.
+struct Locked(Arc<fs::File>);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Disk for WindowsDisk {
     fn load(&self, path: &str) -> Option<Vec<u8>> {
         fs::read(path).ok()
     }
 
     fn stamp(&self, path: &str) -> Option<(u64, SystemTime)> {
-        let metadata = fs::metadata(path).ok()?;
+        let open = LEDGER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|(known, file)| known == path && is_there(file))
+            .map(|(_, file)| Arc::clone(file));
+        let metadata = match open {
+            Some(file) => file.metadata(),
+            None => fs::metadata(path),
+        }
+        .ok()?;
         Some((metadata.len(), metadata.modified().ok()?))
     }
 
@@ -58,18 +115,13 @@ impl Disk for WindowsDisk {
     }
 
     fn append(&self, path: &str, text: &str) -> io::Result<()> {
-        let open = || fs::OpenOptions::new().append(true).create(true).open(path);
-        open()
-            .or_else(|error| {
-                if error.kind() == io::ErrorKind::NotFound
-                    && let Some(folder) = Path::new(path).parent()
-                {
-                    fs::create_dir_all(folder)?;
-                }
-                open()
-            })?
-            .write_all(text.as_bytes())
-            .inspect(|()| changed(path))
+        // 파일을 열고 닫는 것이 덧붙이는 것보다 훨씬 오래 걸리므로 열어 둔다.
+        let file = held(&LEDGER, path, is_there, || {
+            fs::OpenOptions::new().append(true).create(true).open(path)
+        })?;
+        (&*file).write_all(text.as_bytes())?;
+        changed(path);
+        Ok(())
     }
 
     fn replace(&self, path: &str, text: &str) -> io::Result<()> {
@@ -92,27 +144,27 @@ impl Disk for WindowsDisk {
     }
 
     fn lock(&self, path: &str) -> Option<Box<dyn Any>> {
-        let lock = format!("{path}.lock");
+        static OPEN: Opened = Mutex::new(None);
+        let file = held(
+            &OPEN,
+            path,
+            |_| true,
+            || {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(format!("{path}.guard"))
+            },
+        )
+        .ok()?;
         let until = Instant::now() + Duration::from_secs(2);
         loop {
-            let opened = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .share_mode(0)
-                .open(&lock);
-            match opened {
-                Ok(file) => return Some(Box::new(file)),
-                // ERROR_SHARING_VIOLATION: 다른 프로세스가 잡고 있다.
-                Err(error) if error.raw_os_error() == Some(32) && Instant::now() < until => {
+            match file.try_lock() {
+                Ok(()) => return Some(Box::new(Locked(file))),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                // 장부를 처음 만드는 때라 폴더가 없다.
-                Err(error)
-                    if error.kind() == io::ErrorKind::NotFound
-                        && let Some(folder) = Path::new(path).parent()
-                        && !folder.exists()
-                        && fs::create_dir_all(folder).is_ok() => {}
                 Err(_) => return None,
             }
         }

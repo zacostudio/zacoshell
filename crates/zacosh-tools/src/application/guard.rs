@@ -246,11 +246,9 @@ impl Files for Guarded<'_> {
     fn symbolic_link(&self, target: &str, link: &str, directory: bool) -> io::Result<()> {
         self.reach(link)?;
         self.change_entry(link)?;
-        self.inner.symbolic_link(target, link, directory)?;
         // 진짜 링크든 장부의 링크든 만든 사람의 것이다.
-        let _ =
-            permission::world().set_owner(link, Some(self.who.user), Some(self.who.group), false);
-        Ok(())
+        self.inner
+            .owned_link(target, link, directory, (self.who.user, self.who.group))
     }
 
     fn link_refused(&self, target: &str, link: &str) -> bool {

@@ -29,6 +29,16 @@ fn main() {
         manifest.display()
     );
 
+    // 거의 쓰지 않는 DLL은 처음 쓸 때 올린다. 뜰 때마다 모두 올리면 스크립트 하나가 뜨는 시간의 5분의 1쯤이 든다.
+    // 이렇게 올리는 것에는 위의 `/DEPENDENTLOADFLAG`가 듣지 않는다. `main`이 맨 먼저 `system_libraries_only`를 불러
+    // Windows의 시스템 폴더에서만 찾게 한다.
+    println!("cargo:rustc-link-arg-bin=zacosh=delayimp.lib");
+    for library in [
+        "advapi32", "combase", "iphlpapi", "ktmw32", "shell32", "user32", "winhttp", "ws2_32",
+    ] {
+        println!("cargo:rustc-link-arg-bin=zacosh=/DELAYLOAD:{library}.dll");
+    }
+
     let icon = Path::new(&directory).join("zacosh.ico");
     let bytes = fs::read(&icon).unwrap_or_else(|e| panic!("{}: {e}", icon.display()));
     let resources =

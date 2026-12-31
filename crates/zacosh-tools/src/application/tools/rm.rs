@@ -309,6 +309,7 @@ mod tests {
                 kind: Kind::Directory,
                 size: 0,
                 room: 0,
+                marks: None,
                 modified: SystemTime::UNIX_EPOCH,
                 accessed: SystemTime::UNIX_EPOCH,
                 created: SystemTime::UNIX_EPOCH,

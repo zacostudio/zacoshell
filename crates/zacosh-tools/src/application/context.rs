@@ -193,6 +193,31 @@ impl ToolContext<'_> {
         directory: &str,
         null_input: bool,
     ) -> io::Result<Option<ExitStatus>> {
+        self.run_reporting(arguments, environment, directory, null_input, None)
+    }
+
+    /// 다른 명령을 실행하고 종료 상태와 프로세스의 번호를 돌려준다. 새 프로세스를 띄우지 않았으면(도구, 쉘이
+    /// 스스로 하는 명령) 이 프로세스의 번호다.
+    pub fn run_numbered(
+        &mut self,
+        arguments: &[String],
+        environment: &[(String, String)],
+        directory: &str,
+    ) -> io::Result<(Option<ExitStatus>, u32)> {
+        let process = Cell::new(std::process::id());
+        let status =
+            self.run_reporting(arguments, environment, directory, false, Some(&process))?;
+        Ok((status, process.get()))
+    }
+
+    fn run_reporting(
+        &mut self,
+        arguments: &[String],
+        environment: &[(String, String)],
+        directory: &str,
+        null_input: bool,
+        process: Option<&Cell<u32>>,
+    ) -> io::Result<Option<ExitStatus>> {
         let Some(name) = arguments.first() else {
             return Ok(None);
         };
@@ -250,6 +275,7 @@ impl ToolContext<'_> {
             input: None,
             capture: None,
             limit: None,
+            process,
         }))
     }
 
@@ -270,6 +296,7 @@ impl ToolContext<'_> {
             input: None,
             capture: None,
             limit: Some(limit),
+            process: None,
         }))
     }
 
@@ -290,6 +317,7 @@ impl ToolContext<'_> {
             input: None,
             capture: None,
             limit: Some(limit),
+            process: None,
         }))
     }
 
@@ -315,6 +343,7 @@ impl ToolContext<'_> {
             input,
             capture: capture.then_some(&mut output),
             limit: None,
+            process: None,
         });
         Ok(status.map(|status| (status, output)))
     }

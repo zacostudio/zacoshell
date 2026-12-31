@@ -18,6 +18,13 @@ fn zone(epoch_seconds: i64) -> Option<LocalZone> {
     local_zone(epoch_seconds).or_else(|| local_zone(epoch_seconds.rem_euclid(CYCLE)))
 }
 
+/// 기억해 둔 것이 낡았는지 볼 때 읽는 싼 시계를 알려 둔다. 프로그램이 뜰 때 한 번 부른다.
+pub fn install() {
+    zacosh_kernel::domain::coarse_clock::install(|| {
+        Duration::from_millis(zacosh_win32::time::uptime())
+    });
+}
+
 impl Clock for Win32Clock {
     fn now(&self) -> SystemTime {
         SystemTime::now()

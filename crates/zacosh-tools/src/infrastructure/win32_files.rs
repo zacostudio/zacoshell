@@ -15,7 +15,7 @@ use zacosh_kernel::domain::vpath;
 
 use super::win32_protected;
 use crate::domain::port::{
-    Create, DIRECTORY_SIZE, Entry, FileIdentity, Files, Kind, Metadata, Space,
+    Create, DIRECTORY_SIZE, Entry, FileIdentity, Files, Kind, Marks, Metadata, Space,
 };
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -50,6 +50,7 @@ fn describe(metadata: &fs::Metadata) -> Metadata {
         created: time(metadata.created()),
         readonly: metadata.file_attributes() & FILE_ATTRIBUTE_READONLY != 0,
         directory_link: file_type.is_symlink_dir(),
+        marks: None,
     }
 }
 
@@ -73,19 +74,53 @@ fn reached(path: &str) -> io::Result<String> {
     Ok(real(&links::followed(path)?))
 }
 
-/// `native`의 정보. 구멍이 있는 파일은 실제로 차지한 자리를 묻는다.
-fn taken(native: &str, metadata: &fs::Metadata) -> Metadata {
+/// `native`의 정보. 여는 값이 묻는 값보다 훨씬 커서, 번호와 이름의 수, 바뀐 시각까지 한 번 열어 알아 둔다.
+/// 구멍이 있는 파일은 실제로 차지한 자리를 묻는다.
+fn taken(native: &str, follow: bool) -> io::Result<Metadata> {
     /// `FILE_ATTRIBUTE_SPARSE_FILE`.
     const SPARSE: u32 = 0x200;
-    let mut described = describe(metadata);
+    let opened = quietly(native, follow).and_then(|file| Ok((file.metadata()?, file)));
+    let Ok((metadata, file)) = opened else {
+        // 다른 프로그램이 혼자 쓰는 파일도 디렉터리에 적힌 정보는 볼 수 있다.
+        let metadata = if follow {
+            fs::metadata(native)
+        } else {
+            fs::symlink_metadata(native)
+        };
+        return metadata.map(|metadata| describe(&metadata));
+    };
+    let mut described = describe(&metadata);
+    described.marks = zacosh_win32::io::file_facts(file.as_handle())
+        .ok()
+        .map(|found| Marks {
+            identity: FileIdentity {
+                device: found.volume,
+                file: found.index,
+            },
+            names: u64::from(found.links),
+            changed: changed(&file).ok(),
+        });
     if described.kind == Kind::File
         && metadata.file_attributes() & SPARSE != 0
-        && let Ok(file) = OpenOptions::new().access_mode(0).open(native)
         && let Ok(room) = zacosh_win32::io::allocated_size(file.as_handle())
     {
         described.room = room.min(described.size);
     }
-    described
+    Ok(described)
+}
+
+/// 상태가 바뀐 시각.
+fn changed(file: &File) -> io::Result<SystemTime> {
+    /// 1601년부터 1970년까지를 100나노초로 센 것.
+    const BEFORE: i64 = 116_444_736_000_000_000;
+    let ticks = zacosh_win32::io::change_time(file.as_handle())?;
+    // 0은 파일 시스템이 적지 않은 것이다.
+    if ticks <= 0 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let ticks = ticks - BEFORE;
+    let nanoseconds = ticks.rem_euclid(10_000_000) as u32 * 100;
+    Ok(moment((ticks.div_euclid(10_000_000), nanoseconds)))
 }
 
 /// 장부의 시각을 시계의 시각으로.
@@ -103,22 +138,30 @@ fn moment((seconds, nanoseconds): (i64, u32)) -> SystemTime {
 
 /// 정션과 디렉터리로 가는 링크는 디렉터리를 지우듯, 나머지는 파일을 지우듯 지운다. 가리키는 것은 그대로다.
 fn delete(native: &str) -> io::Result<()> {
-    if fs::symlink_metadata(native)?.file_type().is_symlink_dir() {
-        fs::remove_dir(native)
-    } else {
-        fs::remove_file(native)
+    // 거의 모두 파일이다. 되지 않을 때만 무엇인지 본다.
+    let Err(error) = fs::remove_file(native) else {
+        return Ok(());
+    };
+    if fs::symlink_metadata(native).is_ok_and(|found| found.file_type().is_symlink_dir()) {
+        return fs::remove_dir(native);
     }
+    Err(error)
 }
 
 /// `path`를 내용을 읽을 권한 없이 연다. `follow`가 아니면 링크 자신을 연다.
 fn look_at(path: &str, follow: bool) -> io::Result<File> {
+    if follow {
+        quietly(&reached(path)?, true)
+    } else {
+        quietly(&real(path), false)
+    }
+}
+
+/// Windows 경로 `native`를 정보만 보게 연다.
+fn quietly(native: &str, follow: bool) -> io::Result<File> {
     /// `FILE_FLAG_OPEN_REPARSE_POINT`: 링크를 따라가지 않고 링크 자체를 연다.
     const OPEN_ITSELF: u32 = 0x0020_0000;
-    let (native, itself) = if follow {
-        (reached(path)?, 0)
-    } else {
-        (real(path), OPEN_ITSELF)
-    };
+    let itself = if follow { 0 } else { OPEN_ITSELF };
     OpenOptions::new()
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | itself)
@@ -128,6 +171,11 @@ fn look_at(path: &str, follow: bool) -> io::Result<File> {
 fn facts(path: &str, follow: bool) -> io::Result<zacosh_win32::io::FileFacts> {
     let file = look_at(path, follow)?;
     zacosh_win32::io::file_facts(file.as_handle()).map_err(io::Error::from)
+}
+
+/// `/dev`는 Linux에서 따로 붙은 파일 시스템이라, 번호를 지어낸다.
+fn is_apart(path: &str) -> bool {
+    path == "/dev" || path.starts_with("/dev/")
 }
 
 /// `/dev/zero`와 `/dev/urandom`: 읽는 만큼 끝없이 나온다.
@@ -181,6 +229,7 @@ fn made_metadata(kind: Kind) -> Metadata {
         created: now,
         readonly: true,
         directory_link: false,
+        marks: None,
     }
 }
 
@@ -222,7 +271,11 @@ impl Files for Win32Files {
             return Ok(made_metadata(Kind::Character));
         }
         let native = reached(path)?;
-        fs::metadata(&native).map(|metadata| taken(&native, &metadata))
+        let mut metadata = taken(&native, true)?;
+        if is_apart(path) {
+            metadata.marks = None;
+        }
+        Ok(metadata)
     }
 
     fn link_metadata(&self, path: &str) -> io::Result<Metadata> {
@@ -257,7 +310,10 @@ impl Files for Win32Files {
             }
             return Ok(metadata);
         }
-        let mut metadata = taken(path, &fs::symlink_metadata(path)?);
+        let mut metadata = taken(path, false)?;
+        if is_apart(shown) {
+            metadata.marks = None;
+        }
         if metadata.kind == Kind::Link {
             metadata.size = self
                 .read_link(shown)
@@ -361,8 +417,7 @@ impl Files for Win32Files {
         } else {
             path
         };
-        // `/dev`는 Linux에서 따로 붙은 파일 시스템이다.
-        if is_character_device(path) || path == "/dev" || path.starts_with("/dev/") {
+        if is_character_device(path) || is_apart(path) {
             return Ok(invented(1, path));
         }
         if !follow && let Some((link, _)) = links::described(path) {
@@ -379,8 +434,6 @@ impl Files for Win32Files {
     }
 
     fn change_time(&self, path: &str, follow: bool) -> io::Result<SystemTime> {
-        /// 1601년부터 1970년까지를 100나노초로 센 것.
-        const BEFORE: i64 = 116_444_736_000_000_000;
         let path = &*known(path);
         if zacosh_kernel::domain::procfs::covers(path) || is_character_device(path) {
             return Err(io::ErrorKind::Unsupported.into());
@@ -391,14 +444,7 @@ impl Files for Win32Files {
         {
             return Ok(moment(times.changed));
         }
-        let ticks = zacosh_win32::io::change_time(look_at(path, follow)?.as_handle())?;
-        // 0은 파일 시스템이 적지 않은 것이다.
-        if ticks <= 0 {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
-        let ticks = ticks - BEFORE;
-        let nanoseconds = ticks.rem_euclid(10_000_000) as u32 * 100;
-        Ok(moment((ticks.div_euclid(10_000_000), nanoseconds)))
+        changed(&look_at(path, follow)?)
     }
 
     fn head(&self, path: &str, buffer: &mut [u8]) -> io::Result<usize> {
@@ -656,7 +702,17 @@ impl Files for Win32Files {
         Ok(())
     }
 
-    fn symbolic_link(&self, target: &str, link: &str, _directory: bool) -> io::Result<()> {
+    fn symbolic_link(&self, target: &str, link: &str, directory: bool) -> io::Result<()> {
+        self.owned_link(target, link, directory, owner())
+    }
+
+    fn owned_link(
+        &self,
+        target: &str,
+        link: &str,
+        _directory: bool,
+        owner: (u32, u32),
+    ) -> io::Result<()> {
         if zacosh_kernel::domain::procfs::covers(link) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -666,7 +722,7 @@ impl Files for Win32Files {
         } else {
             target.to_string()
         };
-        links::make_link(&target, &links::placed_name(link), None, owner())
+        links::make_link(&target, &links::placed_name(link), None, owner)
     }
 
     fn link_refused(&self, target: &str, link: &str) -> bool {
@@ -792,6 +848,10 @@ fn owner() -> (u32, u32) {
 /// 이름을 바꾸고, 장부의 줄도 따라 옮긴다.
 fn rename(from: &str, to: &str) -> io::Result<()> {
     let (source, target) = (real(from), real(to));
+    // 링크와 얽힌 것이 없으면 이름만 바꾼다. 되지 않으면 아래에서 덮이는 것이 무엇인지부터 본다.
+    if !links::concerns(from) && !links::concerns(to) && fs::rename(&source, &target).is_ok() {
+        return Ok(());
+    }
     // 정션은 디렉터리의 한 가지라, 디렉터리가 아닌 것으로 덮지 못한다. Linux의 링크는 덮인다: 치우고 옮긴다.
     let covered = fs::symlink_metadata(&target)
         .is_ok_and(|found| found.file_type().is_symlink_dir())

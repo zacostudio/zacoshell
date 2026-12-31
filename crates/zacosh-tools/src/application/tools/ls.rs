@@ -1442,7 +1442,16 @@ impl Printer<'_> {
                     .metadata
                     .as_ref()
                     .is_some_and(|metadata| metadata.kind == Kind::Character);
-                let (user, group) = match world.link_facts(&item.path) {
+                let link = item
+                    .metadata
+                    .as_ref()
+                    .is_none_or(|metadata| metadata.kind == Kind::Link);
+                let facts = if link {
+                    world.link_facts(&item.path)
+                } else {
+                    world.facts(&item.path)
+                };
+                let (user, group) = match facts {
                     _ if device => (account::ROOT, account::ROOT),
                     Some(facts) => (facts.user, facts.group),
                     None => {

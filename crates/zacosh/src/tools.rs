@@ -68,6 +68,7 @@ impl Commands for ShellCommands<'_> {
                     expired: limit.expired,
                     killed: limit.killed,
                 }),
+            process: request.process,
         })
     }
 }
@@ -164,6 +165,9 @@ impl Commands for ProcessCommands {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
             Err(_) => return Some(ExitStatus::new(126)),
         };
+        if let Some(process) = request.process {
+            process.set(child.id());
+        }
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
         std::thread::scope(|scope| {
             // 쓰는 일과 읽는 일을 함께 해야 서로 막히지 않는다.

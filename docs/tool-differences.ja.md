@@ -146,7 +146,8 @@ ln: '/c/Windows' leads to a system folder or one above it: deleting such a link 
 | `find` | `-executable` | 実行権限 | ディレクトリであるか`PATHEXT`の拡張子 |
 | `find` | `-fstype` | マウントしたファイルシステムを見る | すべてのファイルが`ntfs` |
 | `find` | `-newerBX`、`-newerXB`、`-printf %B` (作成時刻) | 4.8は読み取れない: `This system does not provide a way to find the birth time of a file.` | 使える。Windowsが記録した作成時刻を使う |
-| `find` | `-D` | 診断を出力する | 名前を受け付けるだけで何も出力しない (`-D help`は同じ) |
+| `find` | `-D` | 診断を出力する | 同じ。組み込みコマンドや付属のツール、存在しないコマンドを実行するとき、`-D exec`のプロセス番号は`find`自身かシェルのものになる |
+| `find` | 最適化が順序を変えるときの式の中の`,` (`find -size +4 , -type f`) | 4.8は両側を入れ替え、違う側の結果を使うことがある | 両側を入れ替えない。マニュアルのとおり最後の結果を使う |
 | `find` | `-ok` | 端末から答えを読む | 標準入力から答えを読む |
 | `find` | `-exec … {} +`がまとめる量 | 128KiBほど | 30000文字 (Windowsのコマンドラインの上限) |
 | `find` | エラー文言の引用符 | 一部の文言は`` `-name' ``の形 | 同じ (findutilsにそのまま従う) |

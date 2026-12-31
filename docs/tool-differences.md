@@ -146,7 +146,8 @@ The regular expression engine is written from scratch. It knows basic regular ex
 | `find` | `-executable` | Execute permission | A directory or an extension in `PATHEXT` |
 | `find` | `-fstype` | Looks at the mounted file systems | Every file is on `ntfs` |
 | `find` | `-newerBX`, `-newerXB`, `-printf %B` (birth time) | 4.8 cannot read it: `This system does not provide a way to find the birth time of a file.` | Works, with the creation time Windows keeps |
-| `find` | `-D` | Prints diagnostics | Accepts the names and prints nothing (`-D help` is the same) |
+| `find` | `-D` | Prints diagnostics | The same. For a builtin or a bundled tool, and for a command that does not exist, the process number of `-D exec` is that of `find` itself or of the shell |
+| `find` | `,` in an expression, when the optimiser changes the order (`find -size +4 , -type f`) | 4.8 may swap the two sides and then use the result of the wrong one | The sides stay in place; the result is that of the last one, as the manual says |
 | `find` | `-ok` | Reads the answer from the terminal | Reads the answer from standard input |
 | `find` | How much `-exec … {} +` gathers | About 128KiB | 30000 characters (the Windows command line limit) |
 | `find` | Quotation marks in error messages | Some messages have the form `` `-name' `` | Same (follows findutils as it is) |

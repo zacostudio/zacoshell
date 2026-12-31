@@ -107,6 +107,8 @@ pub struct Executor<'e> {
     /// 백그라운드로 시작한 단순 명령이 외부 프로세스를 띄우면 그 ID를 여기로 알린다 (`$!`).
     /// 띄우지 않게 되면 버린다. 그러면 기다리던 쪽이 가짜 번호를 쓴다.
     job_report: Option<Sender<u32>>,
+    /// 마지막으로 띄운 프로그램의 프로세스 번호.
+    launched: Option<u32>,
     /// 이 프로세스가 `nohup 명령` 하나만 하려고 뜬 서브쉘이다 (`nohup 명령 &`을 넘겨받았거나
     /// `( nohup 명령 ) &`). bash에서는 그 서브쉘이 곧 `nohup`이 된다.
     sole_nohup: bool,
@@ -552,9 +554,16 @@ fn run_for_tool(
         builtins: true,
         external: true,
     };
-    let run = |executor: &mut Executor<'_>| match executor.dispatch(command.arguments, 0, lookup) {
-        Ok(status) | Err(Interrupt::Exit(status) | Interrupt::Return(status)) => status,
-        Err(_) => ExitStatus::new(1),
+    let process = command.process;
+    let run = |executor: &mut Executor<'_>| {
+        let status = match executor.dispatch(command.arguments, 0, lookup) {
+            Ok(status) | Err(Interrupt::Exit(status) | Interrupt::Return(status)) => status,
+            Err(_) => ExitStatus::new(1),
+        };
+        if let (Some(process), Some(id)) = (process, executor.launched) {
+            process.set(id);
+        }
+        status
     };
     let Some(limit) = command.limit else {
         return Some(run(&mut executor));
@@ -737,6 +746,7 @@ impl<'e> Executor<'e> {
             fixed_line: None,
             argument_arrays: Vec::new(),
             job_report: None,
+            launched: None,
             sole_nohup: false,
             undos: Vec::new(),
         }
@@ -2831,6 +2841,7 @@ impl<'e> Executor<'e> {
                 return Ok(CANNOT_EXECUTE);
             }
         };
+        self.launched = Some(process.id());
         if let Some(report) = report {
             let _ = report.send(process.id());
             if front.is_none() {

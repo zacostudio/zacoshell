@@ -316,14 +316,17 @@ impl Job {
             }
         };
         let directory = metadata.is_directory();
-        // 누구인지 묻는 데는 파일을 열어야 한다. 꼭 필요할 때만 묻는다.
+        // 누구인지 따로 묻는 데는 파일을 열어야 한다. 꼭 필요할 때만 묻는다.
         let remember = !self.count_links && (!directory || self.remember_directories);
         let watch = directory && self.follow == Follow::Always;
         let identity = if remember || watch || self.one_file_system {
-            context
-                .files
-                .identity(&path, follow || name.ends_with('/'))
-                .ok()
+            let known = metadata.marks.map(|marks| marks.identity);
+            known.or_else(|| {
+                context
+                    .files
+                    .identity(&path, follow || name.ends_with('/'))
+                    .ok()
+            })
         } else {
             None
         };

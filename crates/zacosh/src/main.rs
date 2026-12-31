@@ -4,6 +4,8 @@ use std::thread;
 use zacosh::{Invocation, SHELL_STACK_SIZE};
 
 fn main() -> ExitCode {
+    // 처음 쓸 때 올리는 DLL이 있다 (`build.rs`). 다른 일을 하기 전에 찾는 곳부터 정한다.
+    zacosh::restrict_libraries();
     // 유니코드로 표현할 수 없는 인자는 대체 문자로 바뀐다.
     let mut arguments = std::env::args_os().map(|text| text.to_string_lossy().into_owned());
     if let Some(program) = arguments.next() {

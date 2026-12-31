@@ -7,8 +7,11 @@ use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::calendar::DateTime;
 use zacosh_kernel::domain::io_text::describe;
 use zacosh_kernel::domain::pattern::{Pattern, PatternPiece};
-use zacosh_kernel::domain::regex::{Regex, Syntax};
+use zacosh_kernel::domain::permission::{self, Facts, Wish};
+use zacosh_kernel::domain::regex::Regex;
 
+use super::find_plan::{self, Cost, NameTest, Needs, Node, Report, Shape, Token, Traits};
+use super::find_regex::Dialect;
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::path::{base_name, directory_name, join};
 use crate::domain::port::{BLOCK, Create, FileIdentity, Kind, Metadata};
@@ -53,7 +56,7 @@ Actions: -delete -print0 -printf FORMAT -fprintf FILE FORMAT -print
     usage_status: 1,
 };
 
-/// `-D help`가 보여 주는 것. 이 구현은 이름만 받고 진단은 적지 않는다.
+/// `-D help`가 보여 주는 것.
 const DEBUG_HELP: &str = "\
 Valid arguments for -D:
 exec       Show diagnostic information relating to -exec, -execdir, -ok and -okdir
@@ -66,6 +69,46 @@ tree       Display the expression tree
 all        Set all of the debug flags (but help)
 help       Explain the various -D options
 ";
+
+/// `-D`로 보기로 한 것들.
+#[derive(Debug, Clone, Copy, Default)]
+struct Debug {
+    exec: bool,
+    optimiser: bool,
+    rates: bool,
+    search: bool,
+    stat: bool,
+    time: bool,
+    tree: bool,
+}
+
+impl Debug {
+    /// 이름 하나를 켠다. 모르는 이름이면 거짓이다.
+    fn turn_on(&mut self, name: &str) -> bool {
+        match name {
+            "exec" => self.exec = true,
+            "opt" => self.optimiser = true,
+            "rates" => self.rates = true,
+            "search" => self.search = true,
+            "stat" => self.stat = true,
+            "time" => self.time = true,
+            "tree" => self.tree = true,
+            "all" => {
+                *self = Self {
+                    exec: true,
+                    optimiser: true,
+                    rates: true,
+                    search: true,
+                    stat: true,
+                    time: true,
+                    tree: true,
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
 
 /// 하루와 1초를 나노초로 센 것. 시각의 비교는 모두 나노초로 한다.
 const DAY: i128 = 86_400 * SECOND;
@@ -136,11 +179,12 @@ impl Window {
             b'-' => (Compare::Greater, &text[1..]),
             _ => (Compare::Equal, text),
         };
-        let number = digits.as_bytes();
-        if !number.iter().any(u8::is_ascii_digit)
-            || !number
-                .iter()
-                .all(|byte| byte.is_ascii_digit() || *byte == b'.')
+        // 부호를 떼고 남은 수에도 부호가 있을 수 있다 (`+-1`).
+        let number = digits.strip_prefix(['-', '+']).unwrap_or(digits).as_bytes();
+        if !number
+            .first()
+            .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
+            || !number.iter().any(u8::is_ascii_digit)
         {
             return None;
         }
@@ -186,6 +230,7 @@ enum PermissionTest {
     Any,
 }
 
+/// 술어 하나. 술어들을 잇는 연산자는 [`Node`]에 있다.
 enum Expr {
     Constant(bool),
     /// 주인(`-user`, `-uid`)이나 그룹(`-group`, `-gid`)의 번호가 맞는가.
@@ -198,10 +243,6 @@ enum Expr {
     Unknown {
         group: bool,
     },
-    Not(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
-    Comma(Box<Expr>, Box<Expr>),
     Name(Pattern),
     Path(Pattern),
     LinkName(Pattern),
@@ -216,7 +257,8 @@ enum Expr {
     /// 이 시각이 기준보다 뒤인가.
     Newer(Stamp, i128),
     Inode(Compare, u64),
-    Permission(PermissionTest, u32),
+    /// 견줄 권한. `X`가 든 것은 디렉터리에서 다르므로 디렉터리의 것을 뒤에 따로 둔다.
+    Permission(PermissionTest, u32, u32),
     Readable,
     Writable,
     Executable,
@@ -270,8 +312,12 @@ struct Settings {
     one_device: bool,
 }
 
-/// `-exec … {} +`가 모아 둔 인자들.
+/// `-exec … {} +`와 `-execdir … {} +`가 모아 둔 인자들.
 struct Batch {
+    /// 명령을 실행할 디렉터리. 비어 있으면 현재 디렉터리다.
+    directory: String,
+    /// `-execdir`의 것이다. 다른 디렉터리로 가기 전에 실행한다.
+    in_directory: bool,
     words: Vec<String>,
     names: Vec<String>,
     length: usize,
@@ -285,7 +331,7 @@ struct Parser<'a, 'c> {
     batches: Vec<Batch>,
     targets: Vec<Target>,
     has_action: bool,
-    syntax: Regextype,
+    syntax: Dialect,
     now: SystemTime,
     /// `-mtime` 따위가 세기 시작하는 시각: 하루 전이고, `-daystart` 뒤에는 오늘 0시다.
     day_start: i128,
@@ -293,69 +339,21 @@ struct Parser<'a, 'c> {
     full_days: bool,
     /// 자리를 잘못 잡은 옵션을 알린다 (`-warn`).
     warn: bool,
-    warnings: Vec<String>,
     /// 옵션이 아닌 첫 술어.
     first_test: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Regextype {
-    Emacs,
-    Basic,
-    Extended,
+    /// 식에 적힌 것들. 맨 앞은 식 전체를 묶을 때 쓸 괄호다.
+    tokens: Vec<Token>,
+    tests: Vec<Expr>,
+    debug: Debug,
+    /// `-help`나 `-version`을 만났다. 이것만 보여 주고 끝낸다.
+    answer: Option<String>,
+    /// 식을 읽는 동안 `-D`로 보여 줄 것.
+    trace: String,
 }
 
 type Parsed<T> = Result<T, String>;
 
-/// Emacs식 정규식을 기본 정규식으로 옮겨 적는다: `+`와 `?`가 역슬래시 없이 반복 기호다.
-pub(super) fn emacs_to_basic(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 4);
-    let mut chars = text.chars().peekable();
-    let mut in_class = false;
-    while let Some(c) = chars.next() {
-        if in_class {
-            out.push(c);
-            if c == ']' {
-                in_class = false;
-            }
-            continue;
-        }
-        match c {
-            '\\' => match chars.next() {
-                // 역슬래시를 붙인 `+`와 `?`는 글자 그대로다.
-                Some(next @ ('+' | '?')) => out.push(next),
-                Some(next) => {
-                    out.push('\\');
-                    out.push(next);
-                }
-                None => out.push('\\'),
-            },
-            '[' => {
-                in_class = true;
-                out.push('[');
-                // 맨 앞의 `^`와 `]`는 대괄호 식을 닫지 않는다.
-                if chars.peek() == Some(&'^') {
-                    out.push(chars.next().unwrap_or('^'));
-                }
-                if chars.peek() == Some(&']') {
-                    out.push(chars.next().unwrap_or(']'));
-                }
-            }
-            '+' | '?' => {
-                out.push('\\');
-                out.push(c);
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 impl Parser<'_, '_> {
-    fn peek(&self) -> Option<&str> {
-        self.words.get(self.at).map(String::as_str)
-    }
-
     fn argument(&mut self, name: &str) -> Parsed<String> {
         let value = self
             .words
@@ -370,79 +368,309 @@ impl Parser<'_, '_> {
         Compare::parse(&text).ok_or_else(|| format!("invalid argument `{text}' to `{name}'"))
     }
 
-    fn comma(&mut self) -> Parsed<Expr> {
-        let mut left = self.or()?;
-        while self.peek() == Some(",") {
+    /// 적힌 것을 끝까지 읽는다. 괄호와 연산자가 맞는지는 다 읽은 뒤에 본다.
+    fn read(&mut self) -> Parsed<()> {
+        while let Some(word) = self.words.get(self.at) {
+            let shape = match word.as_str() {
+                "(" => Shape::Open,
+                ")" => Shape::Close,
+                "!" | "-not" => Shape::Not,
+                "-a" | "-and" => Shape::And,
+                "-o" | "-or" => Shape::Or,
+                "," => Shape::Comma,
+                _ => {
+                    self.read_test()?;
+                    continue;
+                }
+            };
             self.at += 1;
-            let right = self.or()?;
-            left = Expr::Comma(Box::new(left), Box::new(right));
+            self.first_test.get_or_insert_with(|| word.clone());
+            find_plan::push(&mut self.tokens, Token::operator(shape, word));
         }
-        Ok(left)
+        Ok(())
     }
 
-    fn or(&mut self) -> Parsed<Expr> {
-        let mut left = self.and()?;
-        while matches!(self.peek(), Some("-o" | "-or")) {
-            let operator = self.peek().unwrap_or_default().to_string();
-            self.at += 1;
-            if matches!(self.peek(), None | Some(")" | "," | "-o" | "-or")) {
-                return Err(format!("expected an expression after '{operator}'"));
+    fn read_test(&mut self) -> Parsed<()> {
+        let start = self.at + 1;
+        let test = self.primary()?;
+        let name = self.words[start - 1].clone();
+        let argument = self.words[start..self.at].first();
+        if name == "-daystart" {
+            // GNU는 이 옵션을 식에 넣지 않고, 바로 앞에 적은 것의 이름만 이것으로 바꾼다.
+            if let Some(last) = self.tokens.last_mut() {
+                last.name = name;
+                last.argument = None;
             }
-            let right = self.and()?;
-            left = Expr::Or(Box::new(left), Box::new(right));
+            return Ok(());
         }
-        Ok(left)
+        let traits = self.traits(&name, argument.map_or("", String::as_str), &test);
+        if self.debug.tree || self.debug.optimiser {
+            self.trace_comparison(&name, &test);
+        }
+        let argument = argument.map(|argument| match name.as_str() {
+            _ if name.starts_with("-newer") && name != "-newer" => name.clone(),
+            "-size" => argument
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                .to_string(),
+            "-printf" => half_unescaped(argument),
+            _ => argument.clone(),
+        });
+        self.add(name, argument, traits, test);
+        Ok(())
     }
 
-    fn and(&mut self) -> Parsed<Expr> {
-        if let Some(operator @ ("-o" | "-or" | "-a" | "-and" | ",")) = self.peek() {
-            return Err(format!(
-                "invalid expression; you have used a binary operator '{operator}' with nothing before it."
-            ));
-        }
-        let mut left = self.not()?;
-        loop {
-            match self.peek() {
-                None | Some(")" | "," | "-o" | "-or") => return Ok(left),
-                Some("-a" | "-and") => {
-                    let operator = self.peek().unwrap_or_default().to_string();
-                    self.at += 1;
-                    if matches!(self.peek(), None | Some(")" | "," | "-o" | "-or")) {
-                        return Err(format!("expected an expression after '{operator}'"));
+    fn add(&mut self, name: String, argument: Option<String>, traits: Traits, test: Expr) {
+        let token = Token {
+            shape: Shape::Primary(self.tests.len()),
+            name,
+            argument,
+            traits,
+        };
+        self.tests.push(test);
+        find_plan::push(&mut self.tokens, token);
+    }
+
+    /// `-printf`의 형식에서 모르는 것을 알린다.
+    fn check_format(&mut self, format: &str) -> Parsed<()> {
+        let mut chars = format.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    None => self.warn("escape `\\' followed by nothing at all"),
+                    Some('a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v' | '\\' | '0'..='7') => {}
+                    Some('c') => return Ok(()),
+                    Some(other) => self.warn(&format!("unrecognized escape `\\{other}'")),
+                }
+            }
+            if c != '%' {
+                continue;
+            }
+            let Some(mut letter) = chars.next() else {
+                return Err("error: % at end of format string".to_string());
+            };
+            while matches!(letter, '-' | '+' | ' ' | '#' | '.' | '0'..='9') {
+                letter = chars.next().unwrap_or('\0');
+            }
+            match letter {
+                '\0' | '{' | '[' | '(' => {
+                    return Err(format!(
+                        "error: the format directive `%{letter}' is reserved for future use"
+                    ));
+                }
+                'A' | 'B' | 'C' | 'T' => {
+                    if chars.next().is_none() {
+                        self.warn(&format!(
+                            "format directive `%{letter}' should be followed by another character"
+                        ));
                     }
                 }
-                Some(_) => {}
+                _ if KNOWN_DIRECTIVES.contains(letter) => {}
+                _ => {
+                    self.warn(&format!("unrecognized format directive `%{letter}'"));
+                }
             }
-            let right = self.not()?;
-            left = Expr::And(Box::new(left), Box::new(right));
+        }
+        Ok(())
+    }
+
+    /// 다 읽은 것을 나무로 묶는다. 동작이 없으면 전체를 묶고 `-print`를 붙인다.
+    fn finish(&mut self) -> Parsed<Box<Node>> {
+        let closed = !self.has_action && self.tokens.len() > 1;
+        if closed {
+            self.tokens.push(Token::operator(Shape::Close, ")"));
+        } else {
+            self.tokens.remove(0);
+        }
+        if !self.has_action {
+            let test = Expr::Print(Out::Stdout, b'\n');
+            let traits = self.traits("-print", "", &test);
+            self.add("-print".to_string(), None, traits, test);
+        }
+        if self.debug.tree || self.debug.optimiser {
+            self.trace.push_str(&find_plan::list(&self.tokens));
+        }
+        find_plan::tree(std::mem::take(&mut self.tokens), closed)
+    }
+
+    /// 술어의 품과 참일 비율. 비율은 GNU가 어림해 둔 값이다.
+    fn traits(&self, name: &str, argument: &str, test: &Expr) -> Traits {
+        let stat = Needs {
+            stat: true,
+            ..Needs::default()
+        };
+        let known = Needs { kind: true, ..stat };
+        // 기준 시각이 며칠 전인지로 어림한다.
+        let recent = |reference: i128| match (self.day_start + DAY - reference).div_euclid(DAY) {
+            ..=1 => 0.01,
+            2..=101 => 0.39,
+            _ => 0.3,
+        };
+        // 글자 그대로가 아닌 무늬는 맞는 것이 많다고 본다.
+        let pattern = |text: &str, signs: &str| {
+            if text.contains(|c| signs.contains(c)) {
+                0.8
+            } else {
+                0.1
+            }
+        };
+        let kinds = |letters: &[char]| {
+            letters
+                .iter()
+                .map(|letter| match letter {
+                    'f' => 0.875,
+                    'd' => 0.0922,
+                    'l' => 0.0311,
+                    'b' => 0.000_888,
+                    'c' => 0.000_443,
+                    's' => 1.59e-5,
+                    _ => 7.554e-6,
+                })
+                .sum::<f32>()
+                .clamp(0.0, 1.0)
+        };
+        let account = |id: u64| if id < 100 { 0.99 } else { 0.2 };
+        let (cost, rate, needs) = match test {
+            Expr::Constant(value) if name == "-fstype" && *value => (Cost::Stat, 0.7, known),
+            Expr::Constant(value) => (Cost::Nothing, f32::from(u8::from(*value)), Needs::default()),
+            Expr::Name(_) | Expr::Path(_) => {
+                (Cost::Nothing, pattern(argument, "*?["), Needs::default())
+            }
+            Expr::Regex(_) => (Cost::Nothing, pattern(argument, "*?[."), Needs::default()),
+            Expr::LinkName(_) => (Cost::LinkName, 0.1 * pattern(argument, "*?["), known),
+            Expr::Type(letters) => (
+                Cost::Kind,
+                kinds(letters),
+                Needs {
+                    kind: true,
+                    ..Needs::default()
+                },
+            ),
+            Expr::XType(letters) => (Cost::Stat, kinds(letters), stat),
+            Expr::Empty | Expr::Used(_) => (Cost::Stat, 0.01, known),
+            Expr::SameFile(_) => (Cost::Stat, 0.01, stat),
+            Expr::Size(compare, count, unit) => {
+                let large = count.saturating_mul(*unit) > 20 * 1024;
+                let rate = match (compare, large) {
+                    (Compare::Equal, _) => 0.01,
+                    (Compare::Greater, true) | (Compare::Less, false) => 0.1,
+                    (Compare::Greater, false) | (Compare::Less, true) => 0.9,
+                };
+                (Cost::Stat, rate, stat)
+            }
+            Expr::Age(_, window) => (Cost::Stat, recent(window.reference), known),
+            Expr::Newer(_, reference) => (Cost::Stat, recent(*reference), known),
+            Expr::Inode(..) => (
+                Cost::Inode,
+                1e-6,
+                Needs {
+                    inode: true,
+                    ..Needs::default()
+                },
+            ),
+            Expr::Permission(test, file, directory) => {
+                let rate = match test {
+                    PermissionTest::Exact => 0.01,
+                    PermissionTest::All => 0.2,
+                    PermissionTest::Any if file | directory == 0 => 0.9986,
+                    PermissionTest::Any => 0.3,
+                };
+                (Cost::Stat, rate, known)
+            }
+            Expr::Readable | Expr::Writable => (Cost::Access, 0.9, Needs::default()),
+            Expr::Executable => (Cost::Access, 0.2, Needs::default()),
+            Expr::Links(_, count) => {
+                let rate = match count {
+                    1 => 0.99,
+                    2 => 0.01,
+                    _ => 0.001,
+                };
+                (Cost::Stat, rate, known)
+            }
+            Expr::Owner { .. } if name == "-group" => (Cost::Stat, 0.99, known),
+            Expr::Owner { id, .. } => (Cost::Stat, account(*id), known),
+            Expr::Unknown { group } => (Cost::Stat, if *group { 1e-4 } else { 1e-3 }, known),
+            // 안의 것을 먼저 보는 중이면 하는 일이 없다.
+            Expr::Prune if self.settings.contents_first => (Cost::Nothing, 1.0, Needs::default()),
+            Expr::Prune | Expr::List(_) => (Cost::Stat, 1.0, known),
+            Expr::Quit | Expr::Print(..) => (Cost::Nothing, 1.0, Needs::default()),
+            Expr::Printf(_, format) => {
+                let (cost, needs) = format_cost(format);
+                (cost, 1.0, needs)
+            }
+            Expr::Delete => (Cost::Disk, 1.0, Needs::default()),
+            Expr::Exec { batch, ask, .. } => {
+                let cost = match (ask, batch) {
+                    (true, _) => Cost::User,
+                    (false, Some(_)) => Cost::LaterCommand,
+                    (false, None) => Cost::Command,
+                };
+                (cost, 1.0, Needs::default())
+            }
+        };
+        Traits {
+            cost,
+            rate,
+            needs,
+            acts: matches!(
+                test,
+                Expr::Prune
+                    | Expr::Quit
+                    | Expr::Print(..)
+                    | Expr::Printf(..)
+                    | Expr::List(_)
+                    | Expr::Delete
+                    | Expr::Exec { .. }
+            ),
+            pattern: match test {
+                Expr::Name(_) | Expr::Path(_) => NameTest::Glob,
+                Expr::Regex(_) => NameTest::Regex,
+                _ => NameTest::None,
+            },
         }
     }
 
-    fn not(&mut self) -> Parsed<Expr> {
-        match self.peek() {
-            Some("!" | "-not") => {
-                self.at += 1;
-                if matches!(self.peek(), None | Some(")")) {
-                    return Err("expected an expression after '!'".to_string());
+    /// 수나 시각과 견주는 술어가 무엇과 견주는지 적는다 (`-D tree`, `-D opt`).
+    fn trace_comparison(&mut self, name: &str, test: &Expr) {
+        let (compare, lines) = match test {
+            Expr::Age(_, window) if name.ends_with("time") => {
+                let moment = |time: i128| {
+                    let seconds = time.div_euclid(SECOND) as i64;
+                    format!("{seconds} {}", self.moment(seconds))
+                };
+                let mut lines = vec![moment(window.reference)];
+                if window.compare == Compare::Equal {
+                    lines.push(moment(window.reference + window.length));
                 }
-                Ok(Expr::Not(Box::new(self.not()?)))
+                (window.compare, lines)
             }
-            Some("(") => {
-                self.at += 1;
-                if self.peek() == Some(")") {
-                    return Err(
-                        "invalid expression; empty parentheses are not allowed.".to_string()
-                    );
-                }
-                let inner = self.comma()?;
-                if self.peek() != Some(")") {
-                    return Err("invalid expression; I was expecting to find a ')' somewhere but did not see one.".to_string());
-                }
-                self.at += 1;
-                Ok(inner)
-            }
-            _ => self.primary(),
+            Expr::Links(compare, number)
+            | Expr::Inode(compare, number)
+            | Expr::Owner {
+                compare,
+                id: number,
+                ..
+            } if !matches!(name, "-user" | "-group") => (*compare, vec![number.to_string()]),
+            _ => return,
+        };
+        let (kind, sign) = match (compare, lines.len()) {
+            (Compare::Less, _) => ("lt", " <"),
+            (Compare::Greater, _) => ("gt", " >"),
+            (Compare::Equal, 1) => ("eq", " ="),
+            (Compare::Equal, _) => ("eq", ">="),
+        };
+        self.trace.push_str(&format!(
+            "inserting {}\n    type: {kind}    {sign}  {}\n",
+            &name[1..],
+            lines[0]
+        ));
+        if let Some(end) = lines.get(1) {
+            self.trace.push_str(&format!("                 <  {end}\n"));
         }
+    }
+
+    /// C의 `ctime`이 적는 꼴.
+    fn moment(&self, seconds: i64) -> String {
+        DateTime::new(seconds, self.context.clock.zone_at(seconds)).format("%a %b %e %H:%M:%S %Y")
     }
 
     fn glob(&mut self, name: &str, ignore_case: bool) -> Parsed<Pattern> {
@@ -493,10 +721,18 @@ impl Parser<'_, '_> {
     }
 
     /// 파일의 정보. `-L`이나 `-H`가 아니면 링크 자체를 본다.
-    fn reference(&self, file: &str) -> Parsed<Metadata> {
+    fn reference(&mut self, file: &str) -> Parsed<Metadata> {
         let follow = self.settings.follow != Follow::Never;
-        super::unix::look(self.context, file, follow)
-            .map_err(|error| format!("'{file}': {}", describe(&error)))
+        let mut found = super::unix::look(self.context, file, follow);
+        if self.debug.stat {
+            self.trace
+                .push_str(&stat_trace(file, follow && found.is_err()));
+        }
+        // 끊어진 링크면 링크 자체를 본다.
+        if follow && found.is_err() {
+            found = super::unix::look(self.context, file, false);
+        }
+        found.map_err(|error| format!("'{file}': {}", describe(&error)))
     }
 
     /// `-newerXY`: 파일의 X 시각이 기준의 Y 시각보다 뒤인가. X와 Y는 접근(`a`), 생성(`B`), 상태(`c`),
@@ -521,7 +757,10 @@ impl Parser<'_, '_> {
         };
         self.at += 1;
         let reference = match of {
-            Some(of) => nanoseconds(stamp_of(self.context, &given, &self.reference(&given)?, of)),
+            Some(of) => {
+                let metadata = self.reference(&given)?;
+                nanoseconds(stamp_of(self.context, &given, &metadata, of))
+            }
             None => {
                 let now = super::unix::epoch(self.now);
                 let (seconds, nanos) =
@@ -532,6 +771,11 @@ impl Parser<'_, '_> {
             }
         };
         Ok(Expr::Newer(tested, reference))
+    }
+
+    fn warn(&mut self, message: &str) {
+        self.trace
+            .push_str(&format!("{}: warning: {message}\n", self.context.tool.name));
     }
 
     /// 전역 옵션이 술어 뒤에 왔으면 알린다. 그래도 옵션은 앞에 적은 것처럼 듣는다.
@@ -550,8 +794,9 @@ impl Parser<'_, '_> {
                 if self.warn
                     && let Some(first) = &self.first_test
                 {
-                    self.warnings.push(format!(
-                        "warning: you have specified the global option {name} after the argument {first}, but global options are not positional, i.e., {name} affects tests specified before it as well as those specified after it.  Please specify global options before other arguments."
+                    let first = first.clone();
+                    self.warn(&format!(
+                        "you have specified the global option {name} after the argument {first}, but global options are not positional, i.e., {name} affects tests specified before it as well as those specified after it.  Please specify global options before other arguments."
                     ));
                 }
             }
@@ -569,20 +814,33 @@ impl Parser<'_, '_> {
         Ok(match name {
             "-true" => Expr::Constant(true),
             "-false" => Expr::Constant(false),
-            "-name" => Expr::Name(self.glob(name, false)?),
-            "-iname" => Expr::Name(self.glob(name, true)?),
-            "-path" | "-wholename" => Expr::Path(self.glob(name, false)?),
-            "-ipath" | "-iwholename" => Expr::Path(self.glob(name, true)?),
+            "-name" | "-iname" => {
+                let pattern = self.glob(name, name == "-iname")?;
+                let text = &self.words[self.at - 1];
+                if self.warn && text.contains('/') {
+                    let instead = name.replace("name", "wholename");
+                    self.warn(&format!(
+                        "'{name}' matches against basenames only, but the given pattern contains a directory separator ('/'), thus the expression will evaluate to false all the time.  Did you mean '{instead}'?"
+                    ));
+                }
+                Expr::Name(pattern)
+            }
+            "-path" | "-wholename" | "-ipath" | "-iwholename" => {
+                let pattern = self.glob(name, name.starts_with("-i"))?;
+                let text = &self.words[self.at - 1];
+                if text.ends_with('/') {
+                    let text = text.clone();
+                    self.warn(&format!(
+                        "{name} {text} will not match anything because it ends with /."
+                    ));
+                }
+                Expr::Path(pattern)
+            }
             "-lname" => Expr::LinkName(self.glob(name, false)?),
             "-ilname" => Expr::LinkName(self.glob(name, true)?),
             "-regex" | "-iregex" => {
                 let text = self.argument(name)?;
-                let regex = match self.syntax {
-                    Regextype::Emacs => Regex::compile(&emacs_to_basic(&text), Syntax::Basic),
-                    Regextype::Basic => Regex::compile(&text, Syntax::Basic),
-                    Regextype::Extended => Regex::compile(&text, Syntax::Extended),
-                }
-                .map_err(|error| {
+                let regex = self.syntax.compile(&text).map_err(|error| {
                     format!("failed to compile regular expression '{text}': {error}")
                 })?;
                 let regex = if name == "-iregex" {
@@ -595,44 +853,38 @@ impl Parser<'_, '_> {
             }
             "-regextype" => {
                 let kind = self.argument(name)?;
-                self.syntax = match kind.as_str() {
-                    "emacs" | "findutils-default" => Regextype::Emacs,
-                    "posix-basic" | "grep" | "sed" | "ed" => Regextype::Basic,
-                    "posix-extended"
-                    | "egrep"
-                    | "posix-egrep"
-                    | "awk"
-                    | "posix-awk"
-                    | "gnu-awk"
-                    | "posix-minimal-basic" => Regextype::Extended,
-                    _ => {
-                        return Err(format!(
-                            "Unknown regular expression type '{kind}'; valid types are 'findutils-default', 'ed', 'emacs', 'gnu-awk', 'grep', 'posix-awk', 'awk', 'posix-basic', 'posix-egrep', 'egrep', 'posix-extended', 'posix-minimal-basic', 'sed'."
-                        ));
-                    }
-                };
+                self.syntax = Dialect::named(&kind).ok_or_else(|| {
+                    format!(
+                        "Unknown regular expression type '{kind}'; valid types are 'findutils-default', 'ed', 'emacs', 'gnu-awk', 'grep', 'posix-awk', 'awk', 'posix-basic', 'posix-egrep', 'egrep', 'posix-extended', 'posix-minimal-basic', 'sed'."
+                    )
+                })?;
                 Expr::Constant(true)
             }
             "-type" | "-xtype" => {
                 let text = self.argument(name)?;
+                if text.is_empty() {
+                    return Err(format!(
+                        "Arguments to {name} should contain at least one letter"
+                    ));
+                }
                 let mut kinds = Vec::new();
-                for part in text.split(',') {
-                    let mut letters = part.chars();
-                    match (letters.next(), letters.next()) {
-                        (Some(letter @ ('f' | 'd' | 'l' | 'b' | 'c' | 'p' | 's')), None) => {
-                            kinds.push(letter);
-                        }
-                        (Some(_), Some(_)) => {
+                let mut letters = text.chars().peekable();
+                while let Some(letter) = letters.next() {
+                    if !matches!(letter, 'f' | 'd' | 'l' | 'b' | 'c' | 'p' | 's') {
+                        return Err(format!("Unknown argument to {name}: {letter}"));
+                    }
+                    kinds.push(letter);
+                    match letters.next() {
+                        None => {}
+                        Some(',') if letters.peek().is_none() => {
                             return Err(format!(
-                                "Must separate multiple arguments to {name} using: ','"
+                                "Last file type in list argument to {name} is missing, i.e., list is ending on: ','"
                             ));
                         }
-                        (Some(letter), None) => {
-                            return Err(format!("Unknown argument to {name}: {letter}"));
-                        }
-                        (None, _) => {
+                        Some(',') => {}
+                        Some(_) => {
                             return Err(format!(
-                                "Arguments to {name} should contain at least one letter"
+                                "Must separate multiple arguments to {name} using: ','"
                             ));
                         }
                     }
@@ -646,7 +898,7 @@ impl Parser<'_, '_> {
             "-empty" => Expr::Empty,
             "-size" => {
                 let text = self.argument(name)?;
-                let invalid = || format!("invalid argument `{text}' to `-size'");
+                let invalid = || format!("Invalid argument `{text}' to -size");
                 let (number, unit) = match text.chars().last() {
                     Some('c') => (&text[..text.len() - 1], 1),
                     Some('w') => (&text[..text.len() - 1], 2),
@@ -670,7 +922,7 @@ impl Parser<'_, '_> {
             "-used" => {
                 let text = self.argument(name)?;
                 let window = Window::elapsed(&text, DAY)
-                    .ok_or_else(|| format!("invalid argument `{text}' to `{name}'"))?;
+                    .ok_or_else(|| format!("Invalid argument {text} to -used"))?;
                 Expr::Used(window)
             }
             "-newer" | "-anewer" | "-cnewer" => {
@@ -688,7 +940,11 @@ impl Parser<'_, '_> {
             }
             "-samefile" => {
                 let file = self.argument(name)?;
+                // GNU는 있는지 볼 때와 정보를 읽을 때 두 번 본다.
                 self.reference(&file)?;
+                if self.debug.stat {
+                    self.reference(&file)?;
+                }
                 Expr::SameFile(self.context.resolve(&file))
             }
             "-perm" => {
@@ -698,11 +954,15 @@ impl Parser<'_, '_> {
                     Some(b'/') => (PermissionTest::Any, &text[1..]),
                     _ => (PermissionTest::Exact, text.as_str()),
                 };
-                let mode = u32::from_str_radix(digits, 8)
-                    .ok()
-                    .filter(|mode| *mode <= 0o7777)
-                    .ok_or_else(|| format!("invalid mode '{text}'"))?;
-                Expr::Permission(test, mode)
+                let wanted =
+                    super::chmod::wanted(digits).ok_or_else(|| format!("invalid mode '{text}'"))?;
+                let mode = |directory| super::chmod::apply(&wanted, 0, directory, 0);
+                if test == PermissionTest::Any && mode(false) == 0 && mode(true) == 0 {
+                    self.warn(&format!(
+                        "you have specified a mode pattern {text} (which is equivalent to /000). The meaning of -perm /000 has now been changed to be consistent with -perm -000; that is, while it used to match no files, it now matches all files."
+                    ));
+                }
+                Expr::Permission(test, mode(false), mode(true))
             }
             "-readable" => Expr::Readable,
             "-writable" => Expr::Writable,
@@ -714,6 +974,13 @@ impl Parser<'_, '_> {
             "-user" | "-group" => {
                 let wanted = self.argument(name)?;
                 let group = name == "-group";
+                if wanted.is_empty() {
+                    return Err(if group {
+                        "argument to -group is empty, but should be a group name".to_string()
+                    } else {
+                        "The argument to -user should not be empty".to_string()
+                    });
+                }
                 let book = zacosh_kernel::domain::account::accounts();
                 // 쉘을 쓰는 사람의 이름은 환경이 정한 대로도 받는다.
                 let me = super::unix::login(self.context);
@@ -724,8 +991,12 @@ impl Parser<'_, '_> {
                 }
                 .or_else(|| (wanted == me).then_some(zacosh_kernel::domain::account::USER));
                 let Some(id) = id else {
-                    let what = if group { "group" } else { "user" };
-                    return Err(format!("‘{wanted}’ is not the name of a known {what}"));
+                    let what = if group {
+                        "an existing group"
+                    } else {
+                        "a known user"
+                    };
+                    return Err(format!("'{wanted}' is not the name of {what}"));
                 };
                 Expr::Owner {
                     group,
@@ -749,10 +1020,7 @@ impl Parser<'_, '_> {
                 Expr::Inode(compare, number)
             }
             "-prune" => Expr::Prune,
-            "-quit" => {
-                self.has_action = true;
-                Expr::Quit
-            }
+            "-quit" => Expr::Quit,
             "-print" | "-print0" | "-fprint" | "-fprint0" => {
                 self.has_action = true;
                 let out = if name.starts_with("-f") {
@@ -764,7 +1032,9 @@ impl Parser<'_, '_> {
             }
             "-printf" => {
                 self.has_action = true;
-                Expr::Printf(Out::Stdout, self.argument(name)?)
+                let format = self.argument(name)?;
+                self.check_format(&format)?;
+                Expr::Printf(Out::Stdout, format)
             }
             "-fprintf" => {
                 self.has_action = true;
@@ -773,7 +1043,9 @@ impl Parser<'_, '_> {
                     return Err(format!("invalid argument `{file}' to `{name}'"));
                 }
                 let out = self.target(name)?;
-                Expr::Printf(out, self.argument(name)?)
+                let format = self.argument(name)?;
+                self.check_format(&format)?;
+                Expr::Printf(out, format)
             }
             "-ls" => {
                 self.has_action = true;
@@ -786,6 +1058,7 @@ impl Parser<'_, '_> {
             // 파일 시스템은 모두 NTFS다.
             "-fstype" => Expr::Constant(self.argument(name)? == "ntfs"),
             "-context" => {
+                self.argument(name)?;
                 return Err("invalid predicate -context: SELinux is not enabled.".to_string());
             }
             "-delete" => {
@@ -795,19 +1068,40 @@ impl Parser<'_, '_> {
             }
             "-exec" | "-execdir" | "-ok" | "-okdir" => {
                 self.has_action = true;
-                let mut words = Vec::new();
+                let start = self.at;
+                let mut words: Vec<String> = Vec::new();
                 let mut batch = None;
+                let once = name.starts_with("-ok");
                 loop {
                     let Some(word) = self.words.get(self.at) else {
                         return Err(format!("missing argument to `{name}'"));
                     };
                     self.at += 1;
                     if word == ";" {
+                        if self.at == start + 1 {
+                            return Err(format!("invalid argument `;' to `{name}'"));
+                        }
                         break;
                     }
-                    if word == "+" && words.last().is_some_and(|last| last == "{}") {
+                    let last = words.last().filter(|last| last.contains("{}"));
+                    if word == "+"
+                        && !once
+                        && let Some(last) = last
+                    {
+                        if words.iter().filter(|word| word.contains("{}")).count() > 1 {
+                            return Err(format!(
+                                "Only one instance of {{}} is supported with {name} ... +"
+                            ));
+                        }
+                        if last != "{}" {
+                            return Err(format!(
+                                "In '{name} ... {{}} +' the '{{}}' must appear by itself, but you specified '{last}'"
+                            ));
+                        }
                         words.pop();
                         self.batches.push(Batch {
+                            directory: String::new(),
+                            in_directory: name.ends_with("dir"),
                             words: words.clone(),
                             names: Vec::new(),
                             length: 0,
@@ -817,9 +1111,6 @@ impl Parser<'_, '_> {
                     }
                     words.push(word.clone());
                 }
-                if words.is_empty() {
-                    return Err(format!("missing argument to `{name}'"));
-                }
                 Expr::Exec {
                     words,
                     batch,
@@ -828,16 +1119,22 @@ impl Parser<'_, '_> {
                 }
             }
             "-depth" | "-d" => {
+                if name == "-d" && self.warn {
+                    self.warn("the -d option is deprecated; please use -depth instead, because the latter is a POSIX-compliant feature.");
+                }
                 self.settings.contents_first = true;
                 Expr::Constant(true)
             }
             "-maxdepth" | "-mindepth" => {
                 let text = self.argument(name)?;
-                let level = text.parse::<usize>().map_err(|_| {
-                    format!(
+                if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(format!(
                         "Expected a positive decimal integer argument to {name}, but got '{text}'"
-                    )
-                })?;
+                    ));
+                }
+                let level = text
+                    .parse::<usize>()
+                    .map_err(|_| format!("{text}: Numerical result out of range"))?;
                 if name == "-maxdepth" {
                     self.settings.max_depth = level;
                 } else {
@@ -874,32 +1171,168 @@ impl Parser<'_, '_> {
             "-noleaf" | "-xautofs" | "-ignore_readdir_race" | "-noignore_readdir_race" => {
                 Expr::Constant(true)
             }
-            ")" => return Err("you have too many ')'".to_string()),
+            "-help" | "--help" => {
+                self.answer = Some(TOOL.help.to_string());
+                return Err(String::new());
+            }
+            "-version" | "--version" => {
+                self.answer = Some(version());
+                return Err(String::new());
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown predicate `{other}'"));
             }
-            other => return Err(format!("paths must precede expression: `{other}'")),
+            other => {
+                let mut message = format!("paths must precede expression: `{other}'");
+                // 앞의 무늬를 쉘이 파일 이름들로 바꾼 것 같으면 알려 준다.
+                if let Some(before) = self.tokens.last()
+                    && self
+                        .context
+                        .files
+                        .metadata(&self.context.resolve(other))
+                        .is_ok()
+                {
+                    message.push_str(&format!(
+                        "\n{}: possible unquoted pattern after predicate `{}'?",
+                        self.context.tool.name, before.name
+                    ));
+                }
+                return Err(message);
+            }
         })
     }
 }
 
-/// C의 `%g`: 유효 숫자 여섯 자리로 적고 끝의 0을 뗀다.
-fn shortest(value: f64) -> String {
-    let scientific = format!("{value:.5e}");
-    let (digits, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let trim = |text: &str| {
-        if text.contains('.') {
-            text.trim_end_matches('0').trim_end_matches('.').to_string()
-        } else {
-            text.to_string()
-        }
-    };
-    if (-4..6).contains(&exponent) {
-        return trim(&format!("{value:.*}", (5 - exponent) as usize));
+/// 파일의 정보를 읽을 때 `-D stat`이 적는 것. `broken`이면 끊어진 링크라 링크 자체를 본 것이다.
+fn stat_trace(path: &str, broken: bool) -> String {
+    let mut out = format!("debug_stat ({path})\n");
+    if broken {
+        out.push_str(&format!(
+            "fallback_stat(): stat({path}) failed; falling back on lstat()\n"
+        ));
     }
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{}e{sign}{:02}", trim(digits), exponent.abs())
+    out
+}
+
+/// 진단에 적는 이름: 따옴표로 두르고, 따옴표와 역슬래시, 제어 문자는 C처럼 적는다.
+fn quoted(name: &str) -> String {
+    let mut out = "'".to_string();
+    for c in name.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\x07' => out.push_str("\\a"),
+            '\x08' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\x0b' => out.push_str("\\v"),
+            '\x0c' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\{:03o}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// GNU가 `-printf`의 형식을 읽고 난 뒤의 모습: 역슬래시 자리에 그 글자가 들어가고 뒤의 글자는 남는다.
+/// `-D tree`는 이것을 그대로 보여 준다.
+fn half_unescaped(format: &str) -> String {
+    let mut out = String::new();
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let Some(next) = chars.next() else {
+            out.push(c);
+            break;
+        };
+        match next {
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'f' => out.push('\x0c'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\x0b'),
+            '0'..='7' => {
+                let mut value = next as u32 - '0' as u32;
+                let mut digits = next.to_string();
+                while digits.len() < 3
+                    && let Some(digit) = chars.peek().and_then(|digit| digit.to_digit(8))
+                {
+                    value = value * 8 + digit;
+                    digits.extend(chars.next());
+                }
+                match char::from_u32(value & 0xff) {
+                    // C의 문자열은 여기서 끝난다.
+                    None | Some('\0') => return out,
+                    Some(letter) => out.push(letter),
+                }
+                out.push_str(&digits);
+                continue;
+            }
+            _ => out.push('\\'),
+        }
+        out.push(next);
+    }
+    out
+}
+
+/// `-printf`가 아는 글자들. 시각의 `A`, `B`, `C`, `T`는 뒤에 글자가 하나 더 붙어 따로 본다.
+const KNOWN_DIRECTIVES: &str = "%abcdDfFgGhHiklmMnpPsStuUyYZ";
+
+/// `-printf`의 형식이 쓰는 정보와 그 품.
+fn format_cost(format: &str) -> (Cost, Needs) {
+    let (mut cost, mut needs) = (Cost::Nothing, Needs::default());
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                chars.next();
+                continue;
+            }
+            '%' => {}
+            _ => continue,
+        }
+        let letter = chars
+            .by_ref()
+            .find(|c| !matches!(c, '-' | '+' | ' ' | '#' | '.' | '0'..='9'));
+        let Some(letter) = letter else {
+            break;
+        };
+        let own = match letter {
+            'i' => {
+                needs.inode = true;
+                Cost::Inode
+            }
+            'y' => {
+                needs.kind = true;
+                Cost::Kind
+            }
+            'Z' => Cost::Access,
+            'l' => {
+                needs.stat = true;
+                Cost::LinkName
+            }
+            'a' | 'b' | 'c' | 'D' | 'F' | 'g' | 'G' | 'k' | 'm' | 'M' | 'n' | 's' | 'S' | 't'
+            | 'u' | 'U' | 'Y' => {
+                needs.stat = true;
+                Cost::Stat
+            }
+            'A' | 'B' | 'C' | 'T' => {
+                chars.next();
+                needs.stat = true;
+                Cost::Stat
+            }
+            _ => Cost::Nothing,
+        };
+        cost = cost.max(own);
+    }
+    (cost, needs)
 }
 
 /// `-ls`가 이름을 적는 꼴: 빈칸과 따옴표, 제어 문자 앞에 역슬래시를 붙인다.
@@ -981,7 +1414,13 @@ struct Finder<'a> {
     quit: bool,
     /// 지금 보는 디렉터리 안으로 들어가지 않는다 (`-prune`).
     prune: bool,
-    expression: &'a Expr,
+    expression: &'a Node,
+    tests: &'a [Expr],
+    debug: Debug,
+    /// 지금 보는 파일의 정보를 이미 읽은 셈인가. `-D stat`과 `-D search`가 쓴다.
+    known: bool,
+    /// 바로 전에 들른 것의 깊이 (`-D search`).
+    level_before: i32,
 }
 
 impl Finder<'_> {
@@ -989,15 +1428,6 @@ impl Finder<'_> {
         let _ = context.stdout.flush();
         context.error(message);
         self.status = FAILURE;
-    }
-
-    fn executable(&self, entry: &Entry<'_>) -> bool {
-        let lower = entry.path.to_lowercase();
-        entry.metadata.is_directory()
-            || self
-                .extensions
-                .iter()
-                .any(|extension| lower.ends_with(extension))
     }
 
     /// 파일의 주인, 그룹, 권한: `ls -l`이 보여 주는 것과 같다.
@@ -1010,8 +1440,149 @@ impl Finder<'_> {
         )
     }
 
+    /// 지금 사용자가 파일을 읽거나 쓰거나 실행할 수 있는가. 링크면 가리키는 것을 본다.
+    fn permits(&self, context: &ToolContext<'_>, entry: &Entry<'_>, wish: Wish) -> bool {
+        let target;
+        let entry = if entry.metadata.is_link() {
+            match context.files.metadata(&context.resolve(entry.path)) {
+                Ok(metadata) => target = metadata,
+                Err(_) => return false,
+            }
+            &Entry {
+                metadata: &target,
+                ..*entry
+            }
+        } else {
+            entry
+        };
+        let seen = self.seen(context, entry);
+        let facts = Facts {
+            user: seen.user,
+            group: seen.group,
+            mode: seen.mode & 0o7777,
+            directory: entry.metadata.is_directory(),
+            exact: true,
+        };
+        permission::permits(&super::unix::identity(context), &facts, wish)
+    }
+
     fn mode(&self, context: &ToolContext<'_>, entry: &Entry<'_>) -> u32 {
         self.seen(context, entry).mode & 0o7777
+    }
+
+    /// 이 깊이에서 링크를 따라가는가.
+    fn follows(&self, depth: usize) -> bool {
+        match self.settings.follow {
+            Follow::Always => true,
+            Follow::CommandLine => depth == 0,
+            Follow::Never => false,
+        }
+    }
+
+    /// `-D`로 보기로 한 것을 적는다. 지금까지 찾은 것이 먼저 나가게 한다.
+    fn trace(&self, context: &mut ToolContext<'_>, text: &str) -> io::Result<()> {
+        // GNU는 터미널이 아니면 모아 둔 출력을 내보내지 않고 진단부터 적는다.
+        if context.stdout_terminal {
+            context.stdout.flush()?;
+        }
+        context.stderr.write_all(text.as_bytes())
+    }
+
+    /// 파일을 다루는 데 쓰는 이름. GNU는 `-L`이 아니면 디렉터리로 들어가서 이름만 쓴다.
+    fn short_name(&self, path: &str, depth: usize) -> String {
+        if depth == 0 || self.settings.follow == Follow::Always {
+            path.to_string()
+        } else {
+            base_name(path).to_string()
+        }
+    }
+
+    /// 파일에 들른다. `-D search`면 들렀다고 적는다.
+    fn arrive(
+        &mut self,
+        context: &mut ToolContext<'_>,
+        place: (&str, usize),
+        how: &str,
+    ) -> io::Result<()> {
+        let (path, depth) = place;
+        // 시작점은 저마다 다른 디렉터리에 있을 수 있다.
+        if depth == 0 || self.level_before != depth as i32 {
+            self.flush_directory(context)?;
+        }
+        if !self.debug.search {
+            self.level_before = depth as i32;
+            return Ok(());
+        }
+        let name = quoted(path);
+        let text = format!(
+            "consider_visiting (early): {name}: fts_info={how:<6}, fts_level={depth:>2}, prev_depth={} fts_path={name}, fts_accpath={}\n",
+            self.level_before,
+            quoted(&self.short_name(path, depth)),
+        );
+        self.level_before = depth as i32;
+        self.trace(context, &text)
+    }
+
+    /// 들른 파일을 식으로 확인할지 정했다고 적는다 (`-D search`).
+    fn consider(
+        &self,
+        context: &mut ToolContext<'_>,
+        entry: &Entry<'_>,
+        how: &str,
+        ignore: bool,
+    ) -> io::Result<()> {
+        if !self.debug.search {
+            return Ok(());
+        }
+        let text = format!(
+            "consider_visiting (late): {}: fts_info={how:<6}, isdir={} ignore={} have_stat={} have_type=1 \n",
+            quoted(entry.path),
+            u8::from(entry.metadata.is_directory()),
+            u8::from(ignore),
+            u8::from(self.known),
+        );
+        self.trace(context, &text)
+    }
+
+    /// 식을 확인한다. 연산자마다 몇 번 참이었는지 센다.
+    fn evaluate(
+        &mut self,
+        context: &mut ToolContext<'_>,
+        node: &Node,
+        entry: &Entry<'_>,
+    ) -> io::Result<bool> {
+        let holds = match node.shape {
+            Shape::Primary(at) => {
+                if self.debug.stat && node.traits.needs.stat && !self.known {
+                    self.known = true;
+                    let name = self.short_name(entry.path, entry.depth);
+                    self.trace(context, &stat_trace(&name, false))?;
+                }
+                let tests = self.tests;
+                self.test(context, &tests[at], entry)?
+            }
+            shape => {
+                let first = match &node.left {
+                    Some(left) => self.evaluate(context, left, entry)?,
+                    None => shape != Shape::Or,
+                };
+                // `-quit`는 그 자리에서 끝낸다. 뒤에 이어진 것도 하지 않는다.
+                if self.quit {
+                    return Ok(false);
+                }
+                match (&node.right, shape) {
+                    (Some(_), Shape::And) if !first => false,
+                    (Some(_), Shape::Or) if first => true,
+                    (Some(right), _) => {
+                        self.evaluate(context, right, entry)? != (shape == Shape::Not)
+                    }
+                    (None, _) => first,
+                }
+            }
+        };
+        node.visits.set(node.visits.get() + 1);
+        node.successes.set(node.successes.get() + u64::from(holds));
+        Ok(holds)
     }
 
     fn test(
@@ -1022,17 +1593,6 @@ impl Finder<'_> {
     ) -> io::Result<bool> {
         Ok(match expr {
             Expr::Constant(value) => *value,
-            Expr::Not(inner) => !self.test(context, inner, entry)?,
-            Expr::And(left, right) => {
-                self.test(context, left, entry)? && self.test(context, right, entry)?
-            }
-            Expr::Or(left, right) => {
-                self.test(context, left, entry)? || self.test(context, right, entry)?
-            }
-            Expr::Comma(left, right) => {
-                self.test(context, left, entry)?;
-                self.test(context, right, entry)?
-            }
             Expr::Name(pattern) => pattern.matches(&base_name(entry.path)),
             Expr::Path(pattern) => pattern.matches(entry.path),
             Expr::LinkName(pattern) => {
@@ -1045,11 +1605,26 @@ impl Finder<'_> {
             Expr::Regex(regex) => regex.is_match(entry.path),
             Expr::Type(kinds) => kinds.contains(&kind_letter(entry.metadata)),
             Expr::XType(kinds) => {
-                let letter = if entry.metadata.is_link() {
-                    match context.files.metadata(&context.resolve(entry.path)) {
+                let path = context.resolve(entry.path);
+                let letter = if self.follows(entry.depth) {
+                    // 링크를 따라가는 중이면 거꾸로 링크 자체를 본다.
+                    context
+                        .files
+                        .link_metadata(&path)
+                        .map_or_else(|_| kind_letter(entry.metadata), |own| kind_letter(&own))
+                } else if entry.metadata.is_link() {
+                    match context.files.metadata(&path) {
                         Ok(target) => kind_letter(&target),
                         // 끊어진 링크는 링크다. 도는 링크 같은 다른 오류는 알린다.
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => 'l',
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            if self.debug.stat {
+                                let name = self.short_name(entry.path, entry.depth);
+                                let lines = stat_trace(&name, true);
+                                let line = lines.split_inclusive('\n').next_back();
+                                self.trace(context, line.unwrap_or_default())?;
+                            }
+                            'l'
+                        }
                         Err(error) => {
                             self.complain(
                                 context,
@@ -1094,17 +1669,22 @@ impl Finder<'_> {
                 nanoseconds(stamp_of(context, entry.path, entry.metadata, *stamp)) > *reference
             }
             Expr::Inode(compare, number) => compare.holds(entry.inode(context), *number),
-            Expr::Permission(test, wanted) => {
+            Expr::Permission(test, file, directory) => {
                 let mode = self.mode(context, entry);
+                let wanted = if entry.metadata.is_directory() {
+                    directory
+                } else {
+                    file
+                };
                 match test {
                     PermissionTest::Exact => mode == *wanted,
                     PermissionTest::All => mode & wanted == *wanted,
                     PermissionTest::Any => *wanted == 0 || mode & wanted != 0,
                 }
             }
-            Expr::Readable => true,
-            Expr::Writable => !entry.metadata.readonly,
-            Expr::Executable => self.executable(entry),
+            Expr::Readable => self.permits(context, entry, Wish::Read),
+            Expr::Writable => self.permits(context, entry, Wish::Write),
+            Expr::Executable => self.permits(context, entry, Wish::Execute),
             Expr::Links(compare, count) => compare.holds(entry.links(context), *count),
             Expr::Owner { group, compare, id } => {
                 let seen = self.seen(context, entry);
@@ -1188,15 +1768,12 @@ impl Finder<'_> {
                     if !batch.names.is_empty()
                         && fixed + batch.length + name.len() + 3 > COMMAND_LIMIT
                     {
-                        self.flush_batch(context, *index, &directory)?;
+                        self.flush_batch(context, *index)?;
                     }
                     let batch = &mut self.batches[*index];
                     batch.length += name.len() + 3;
                     batch.names.push(name);
-                    if *in_directory {
-                        // 디렉터리마다 따로 실행해야 하므로 모으지 않는다.
-                        self.flush_batch(context, *index, &directory)?;
-                    }
+                    batch.directory = directory;
                     return Ok(true);
                 }
                 let arguments: Vec<String> =
@@ -1274,25 +1851,46 @@ impl Finder<'_> {
         directory: &str,
     ) -> io::Result<Option<bool>> {
         let environment = context.environment;
-        match context.run_command(arguments, environment, directory, false)? {
-            Some(status) => Ok(Some(status == ExitStatus::SUCCESS)),
+        if self.debug.exec {
+            let words: String = arguments
+                .iter()
+                .map(|word| format!(" {}", quoted(word)))
+                .collect();
+            let count = arguments.len();
+            self.trace(
+                context,
+                &format!("DebugExec: launching process (argc={count}):{words}\n"),
+            )?;
+        }
+        let (status, process) = context.run_numbered(arguments, environment, directory)?;
+        let ended = |status: ExitStatus| {
+            format!(
+                "DebugExec: process (PID={process}) terminated with exit status: {}\n",
+                status.code()
+            )
+        };
+        match status {
+            Some(status) => {
+                if self.debug.exec {
+                    self.trace(context, &ended(status))?;
+                }
+                Ok(Some(status == ExitStatus::SUCCESS))
+            }
             None => {
                 let _ = context.stdout.flush();
                 context.error(format_args!(
                     "'{}': No such file or directory",
                     arguments[0]
                 ));
+                if self.debug.exec {
+                    self.trace(context, &ended(FAILURE))?;
+                }
                 Ok(None)
             }
         }
     }
 
-    fn flush_batch(
-        &mut self,
-        context: &mut ToolContext<'_>,
-        index: usize,
-        directory: &str,
-    ) -> io::Result<()> {
+    fn flush_batch(&mut self, context: &mut ToolContext<'_>, index: usize) -> io::Result<()> {
         let batch = &mut self.batches[index];
         if batch.names.is_empty() {
             return Ok(());
@@ -1300,8 +1898,23 @@ impl Finder<'_> {
         let mut arguments = batch.words.clone();
         arguments.append(&mut batch.names);
         batch.length = 0;
-        if self.execute(context, &arguments, directory)? == Some(false) {
+        let directory = if batch.in_directory {
+            batch.directory.clone()
+        } else {
+            context.directory.to_string()
+        };
+        if self.execute(context, &arguments, &directory)? != Some(true) {
             self.status = FAILURE;
+        }
+        Ok(())
+    }
+
+    /// `-execdir … {} +`로 모아 둔 것을 실행한다. 다른 깊이로 갈 때와 끝날 때 부른다.
+    fn flush_directory(&mut self, context: &mut ToolContext<'_>) -> io::Result<()> {
+        for index in 0..self.batches.len() {
+            if self.batches[index].in_directory {
+                self.flush_batch(context, index)?;
+            }
         }
         Ok(())
     }
@@ -1358,6 +1971,7 @@ impl Finder<'_> {
                 continue;
             }
             // 깃발과 폭.
+            let start = at - 1;
             let mut left = false;
             let mut spec = String::new();
             while let Some(flag @ ('-' | '+' | ' ' | '#' | '0')) = chars.get(at).copied() {
@@ -1397,6 +2011,7 @@ impl Finder<'_> {
                     return;
                 }
                 let Some(kind) = chars.get(*at).copied() else {
+                    out.extend(&chars[start..*at]);
                     return;
                 };
                 *at += 1;
@@ -1423,6 +2038,11 @@ impl Finder<'_> {
             };
             let mut text = String::new();
             match directive {
+                // `%5%`는 앞의 것만 그대로 적는다.
+                '%' if at - start > 2 => {
+                    chars[start..at - 1].iter().for_each(|c| push(&mut out, *c));
+                    continue;
+                }
                 '%' => text.push('%'),
                 'p' => text.push_str(entry.path),
                 'f' => text.push_str(&base_name(entry.path)),
@@ -1506,7 +2126,11 @@ impl Finder<'_> {
                     let size = entry.metadata.size as f64;
                     let taken = (entry.metadata.blocks() * BLOCK) as f64;
                     let ratio = if size == 0.0 { 1.0 } else { taken / size };
-                    text.push_str(&shortest(ratio));
+                    text.push_str(&find_plan::general(
+                        ratio,
+                        precision.take().unwrap_or(6),
+                        false,
+                    ));
                 }
                 'i' => text.push_str(&entry.inode(context).to_string()),
                 'k' => text.push_str(&entry.metadata.blocks().div_ceil(2).to_string()),
@@ -1518,13 +2142,33 @@ impl Finder<'_> {
                 'A' => time(Stamp::Accessed, &mut text, &mut at, false),
                 'C' => time(Stamp::Changed, &mut text, &mut at, false),
                 'B' => time(Stamp::Created, &mut text, &mut at, false),
-                other => {
-                    text.push('%');
-                    text.push_str(&spec);
-                    text.push(other);
+                _ => {
+                    // 모르는 것은 적힌 그대로 둔다.
+                    chars[start..at].iter().for_each(|c| push(&mut out, *c));
+                    continue;
                 }
             }
-            if let Some(precision) = precision {
+            // `%d`, `%m`, `%S`는 C의 수를 적는 형식을, 나머지는 글을 적는 형식을 따른다.
+            if matches!(directive, 'd' | 'm' | 'S') {
+                let exact = precision.is_some();
+                if let Some(digits) = precision {
+                    text = format!("{text:0>digits$}");
+                }
+                if directive == 'm' && spec.contains('#') && !text.starts_with('0') {
+                    text.insert(0, '0');
+                }
+                let sign = match directive {
+                    'm' => "",
+                    _ if spec.contains('+') => "+",
+                    _ if spec.contains(' ') => " ",
+                    _ => "",
+                };
+                if spec.contains('0') && !left && !exact {
+                    let digits = width.saturating_sub(sign.len());
+                    text = format!("{text:0>digits$}");
+                }
+                text.insert_str(0, sign);
+            } else if let Some(precision) = precision {
                 text = text.chars().take(precision).collect();
             }
             let length = text.chars().count();
@@ -1552,11 +2196,7 @@ impl Finder<'_> {
         }
         context.check()?;
         let resolved = context.resolve(path);
-        let follow = match self.settings.follow {
-            Follow::Always => true,
-            Follow::CommandLine => depth == 0,
-            Follow::Never => false,
-        };
+        let follow = self.follows(depth);
         let look = |follow| {
             if depth == 0 {
                 // 시작점은 사용자가 적은 이름이라 끝에 `/`가 붙을 수 있다.
@@ -1579,6 +2219,7 @@ impl Finder<'_> {
         let metadata = match metadata {
             Ok(metadata) => metadata,
             Err(error) => {
+                self.arrive(context, (path, depth), "FTS_NS")?;
                 self.complain(context, format_args!("'{path}': {}", describe(&error)));
                 return Ok(());
             }
@@ -1592,7 +2233,8 @@ impl Finder<'_> {
         // `-L`로 링크를 따라가다 자기를 담은 디렉터리로 돌아왔으면 알리고 지나간다. `-xdev`는 장치를 본다.
         let looping = self.settings.follow == Follow::Always;
         let identity = if metadata.is_directory() && (looping || self.settings.one_device) {
-            context.files.identity(&resolved, true).ok()
+            let known = metadata.marks.map(|marks| marks.identity);
+            known.or_else(|| context.files.identity(&resolved, true).ok())
         } else {
             None
         };
@@ -1604,6 +2246,7 @@ impl Finder<'_> {
             && let Some((_, above)) = self.above.iter().find(|(above, _)| *above == identity)
         {
             let above = above.clone();
+            self.arrive(context, (path, depth), "FTS_DC")?;
             self.complain(
                 context,
                 format_args!(
@@ -1616,15 +2259,30 @@ impl Finder<'_> {
             && identity.is_some_and(|identity| Some(identity.device) != self.device);
         let expression = self.expression;
         let evaluate = depth >= self.settings.min_depth;
+        let last = self.settings.contents_first;
         self.prune = false;
-        if evaluate && !self.settings.contents_first {
-            self.test(context, expression, &entry)?;
+        if !self.debug.search && !self.debug.stat {
+            self.arrive(context, (path, depth), "")?;
+        } else {
+            let how = self.kind_of_visit(context, &entry, &resolved, follow);
+            self.known = how != "FTS_NSOK";
+            self.arrive(context, (path, depth), how)?;
+            if how == "FTS_SLNONE" && self.debug.stat {
+                let name = self.short_name(path, depth);
+                self.trace(context, &stat_trace(&name, true))?;
+            }
+            let ignore = !evaluate || (last && metadata.is_directory());
+            self.consider(context, &entry, how, ignore)?;
+        }
+        if evaluate && !last {
+            self.evaluate(context, expression, &entry)?;
         }
         let descend = metadata.is_directory()
             && depth < self.settings.max_depth
             && !elsewhere
             && !(self.prune && !self.settings.contents_first)
             && !self.quit;
+        let mut left = "FTS_DP";
         if descend {
             let entered = identity.filter(|_| looping);
             self.above
@@ -1639,6 +2297,8 @@ impl Finder<'_> {
                     }
                 }
                 Err(error) => {
+                    left = "FTS_DNR";
+                    self.arrive(context, (path, depth), left)?;
                     self.complain(context, format_args!("'{path}': {}", describe(&error)));
                 }
             }
@@ -1646,15 +2306,60 @@ impl Finder<'_> {
         if descend && looping && identity.is_some() {
             self.above.pop();
         }
-        if evaluate && self.settings.contents_first && !self.quit {
-            self.test(context, expression, &entry)?;
+        if self.quit {
+            return Ok(());
+        }
+        if metadata.is_directory() && left == "FTS_DP" {
+            self.known = true;
+            self.arrive(context, (path, depth), left)?;
+            self.consider(context, &entry, left, !(evaluate && last))?;
+        }
+        if evaluate && last {
+            self.evaluate(context, expression, &entry)?;
         }
         Ok(())
     }
+
+    /// GNU가 디렉터리를 읽는 함수(`fts`)가 이 파일을 부르는 이름 (`-D search`).
+    fn kind_of_visit(
+        &self,
+        context: &ToolContext<'_>,
+        entry: &Entry<'_>,
+        resolved: &str,
+        follow: bool,
+    ) -> &'static str {
+        if entry.metadata.is_directory() {
+            "FTS_D"
+        } else if entry.metadata.is_link() && follow {
+            "FTS_SLNONE"
+        } else if entry.depth == 0 {
+            match entry.metadata.kind {
+                Kind::Link => "FTS_SL",
+                Kind::Character => "FTS_DEFAULT",
+                _ => "FTS_F",
+            }
+        } else if follow
+            && context
+                .files
+                .link_metadata(resolved)
+                .is_ok_and(|metadata| metadata.is_link())
+        {
+            "FTS_F"
+        } else {
+            // 디렉터리에 적힌 종류만 알고 정보는 아직 읽지 않았다.
+            "FTS_NSOK"
+        }
+    }
+}
+
+fn version() -> String {
+    format!("find (zacosh) {}\n", env!("CARGO_PKG_VERSION"))
 }
 
 fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
     let mut follow = Follow::Never;
+    let mut debug = Debug::default();
+    let mut level = 2;
     let mut at = 0;
     while let Some(argument) = arguments.get(at) {
         match argument.as_str() {
@@ -1672,7 +2377,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                             context.stdout.write_all(DEBUG_HELP.as_bytes())?;
                             return Ok(ExitStatus::SUCCESS);
                         }
-                        "exec" | "opt" | "rates" | "search" | "stat" | "time" | "tree" | "all" => {}
+                        _ if debug.turn_on(flag) => {}
                         _ => {
                             context.error(format_args!("Ignoring unrecognised debug flag '{flag}'"))
                         }
@@ -1685,11 +2390,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 return Ok(ExitStatus::SUCCESS);
             }
             "--version" => {
-                writeln!(
-                    context.stdout,
-                    "find (zacosh) {}",
-                    env!("CARGO_PKG_VERSION")
-                )?;
+                context.stdout.write_all(version().as_bytes())?;
                 return Ok(ExitStatus::SUCCESS);
             }
             "-O" => {
@@ -1699,12 +2400,30 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 return Ok(FAILURE);
             }
             option if option.starts_with("-O") => {
-                if !option.as_bytes()[2].is_ascii_digit() {
+                let digits = &option[2..];
+                if !digits.as_bytes()[0].is_ascii_digit() {
                     context.error(format_args!(
                         "Please specify a decimal number immediately after -O"
                     ));
                     return Ok(FAILURE);
                 }
+                if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    context.error(format_args!("Invalid optimisation level {digits}"));
+                    return Ok(FAILURE);
+                }
+                level = match digits.parse::<u64>() {
+                    Ok(number) if number <= 0xffff => number as u32,
+                    Ok(number) => {
+                        context.error(format_args!("Optimisation level {number} is too high.  If you want to find files very quickly, consider using GNU locate."));
+                        return Ok(FAILURE);
+                    }
+                    Err(_) => {
+                        context.error(format_args!(
+                            "Invalid optimisation level {digits}: Numerical result out of range"
+                        ));
+                        return Ok(FAILURE);
+                    }
+                };
             }
             "--" => {
                 at += 1;
@@ -1718,8 +2437,8 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let expression_start = rest
         .iter()
         .position(|word| {
-            (word.starts_with('-') && word.len() > 1)
-                || matches!(word.as_str(), "(" | ")" | "!" | ",")
+            // 맨 앞의 `)`와 `,`는 시작점의 이름으로 본다.
+            (word.starts_with('-') && word.len() > 1) || matches!(word.as_str(), "(" | "!")
         })
         .unwrap_or(rest.len());
     let (starts, words) = rest.split_at(expression_start);
@@ -1738,29 +2457,32 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         batches: Vec::new(),
         targets: Vec::new(),
         has_action: false,
-        syntax: Regextype::Emacs,
+        syntax: Dialect::Default,
         now,
         day_start: nanoseconds(now) - DAY,
         full_days: false,
         // GNU는 표준 입력이 터미널일 때 알린다.
         warn: context.stdin_terminal,
-        warnings: Vec::new(),
         first_test: None,
+        tokens: vec![Token::operator(Shape::Open, "(")],
+        tests: Vec::new(),
+        debug,
+        trace: String::new(),
+        answer: None,
     };
-    let parsed = if words.is_empty() {
-        Ok(Expr::Constant(true))
-    } else {
-        parser.comma().and_then(|expression| match parser.peek() {
-            None => Ok(expression),
-            Some(")") => Err("you have too many ')'".to_string()),
-            Some(other) => Err(format!("paths must precede expression: `{other}'")),
-        })
-    };
-    let warnings = parser.warnings;
+    if debug.time {
+        let (seconds, _) = super::unix::epoch(now);
+        let day = parser.moment(seconds - 86_400);
+        parser.trace = format!("cur_day_start = {day}\n");
+    }
+    let parsed = parser.read().and_then(|()| parser.finish());
+    let (tests, trace, answer) = (parser.tests, parser.trace, parser.answer);
     let targets = parser.targets;
-    let (settings, batches, has_action) = (parser.settings, parser.batches, parser.has_action);
-    for warning in warnings {
-        context.error(format_args!("{warning}"));
+    let (settings, batches) = (parser.settings, parser.batches);
+    context.stderr.write_all(trace.as_bytes())?;
+    if let Some(answer) = answer {
+        context.stdout.write_all(answer.as_bytes())?;
+        return Ok(ExitStatus::SUCCESS);
     }
     let expression = match parsed {
         Ok(expression) => expression,
@@ -1769,15 +2491,17 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             return Ok(FAILURE);
         }
     };
-    // 동작이 없으면 `-print`를 붙인다.
-    let expression = if has_action {
-        expression
-    } else {
-        Expr::And(
-            Box::new(expression),
-            Box::new(Expr::Print(Out::Stdout, b'\n')),
-        )
+    let report = Report {
+        tree: debug.tree,
+        optimiser: debug.optimiser,
+        level,
     };
+    let mut trace = String::new();
+    let expression = find_plan::optimise(expression, report, &mut trace);
+    if debug.tree || debug.optimiser {
+        trace.push_str(&find_plan::line(&expression, debug.rates));
+        context.stderr.write_all(trace.as_bytes())?;
+    }
     let extensions = context
         .variable("PATHEXT")
         .unwrap_or(".COM;.EXE;.BAT;.CMD")
@@ -1798,6 +2522,10 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         quit: false,
         prune: false,
         expression: &expression,
+        tests: &tests,
+        debug,
+        known: false,
+        level_before: i32::MIN,
     };
     let default = [".".to_string()];
     let starts = if starts.is_empty() {
@@ -1811,9 +2539,15 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             break;
         }
     }
-    let directory = context.directory.to_string();
+    if debug.rates && !finder.quit {
+        let text = format!(
+            "Predicate success rates after completion:\n{}",
+            find_plan::line(&expression, true)
+        );
+        finder.trace(context, &text)?;
+    }
     for index in 0..finder.batches.len() {
-        finder.flush_batch(context, index, &directory)?;
+        finder.flush_batch(context, index)?;
     }
     for mut target in finder.targets {
         let result = io::Write::flush(&mut target.file);

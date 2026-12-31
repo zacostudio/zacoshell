@@ -24,14 +24,14 @@
 //! 옮기고 `links.old`로 이름을 바꿔 둔다 ([`convert`]). 이름이 달라서, 예전 버전으로 되돌려도 새 줄을 잘못 읽지 않는다.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::domain::permission::{self, Refusal};
-use crate::domain::vpath;
+use crate::domain::{coarse_clock, vpath};
 
 /// 장부와 링크가 놓이는 진짜 디스크. 경로는 모두 Windows의 것이다.
 pub trait Disk: Send + Sync {
@@ -230,9 +230,13 @@ struct Ledger {
     /// 대신 놓은 파일의 (볼륨, 번호)마다 그 링크들. 처음 물을 때 만든다.
     placed: Option<HashMap<(u64, u64), Vec<String>>>,
     /// 파일마다 센 [`stand_ins`]와 그때. 링크가 많이 걸린 파일을 볼 때마다 하나씩 열어 보지 않는다.
-    counted: HashMap<(u64, u64), (Instant, u64)>,
+    counted: HashMap<(u64, u64), (Duration, u64)>,
     /// 든 디렉터리의 번호마다 그 안의 링크들. 처음 물을 때 만든다.
     held: Option<HashMap<u64, Vec<String>>>,
+    /// [`Ledger::absent`]의 답. 처음 물을 때 만든다.
+    absent: Option<Option<HashSet<(u64, u64)>>>,
+    /// 링크와, 놓지 못한 링크가 가리키는 경로에 든 이름들 (소문자로). 처음 물을 때 만든다.
+    words: Option<HashSet<String>>,
     /// 이름마다 그 이름의 링크들. 처음 물을 때 만든다.
     named: Option<HashMap<String, Vec<String>>>,
     /// 놓지 못한 링크들: 가리키는 가상 경로에서 링크로.
@@ -243,7 +247,7 @@ struct Ledger {
     seen: Option<(u64, SystemTime)>,
     /// 읽기 전의 [`Disk::turn`].
     turn: Option<u64>,
-    checked: Instant,
+    checked: Duration,
     /// 다른 프로세스가 고쳤을 만한 일이 있었다. 다음에 볼 때 파일부터 확인한다.
     doubted: bool,
 }
@@ -369,12 +373,14 @@ impl Ledger {
             placed: None,
             counted: HashMap::new(),
             held: None,
+            absent: None,
+            words: None,
             named: None,
             waiting: HashMap::new(),
             lines,
             seen,
             turn,
-            checked: Instant::now(),
+            checked: coarse_clock::now(),
             doubted: false,
         };
         ledger.index();
@@ -387,6 +393,8 @@ impl Ledger {
         self.placed = None;
         self.counted.clear();
         self.held = None;
+        self.absent = None;
+        self.words = None;
         self.named = None;
         self.waiting.clear();
         for (link, row) in &self.entries {
@@ -423,7 +431,7 @@ impl Ledger {
         }
         self.turn = turn(path);
         self.seen = stamp(path);
-        self.checked = Instant::now();
+        self.checked = coarse_clock::now();
     }
 
     fn rewrite(&mut self, path: &str) {
@@ -578,10 +586,10 @@ fn with<T>(action: impl FnOnce(&mut Ledger, &str) -> T) -> Option<T> {
     if let Some(ledger) = guard.as_mut()
         && let turn = turn(&path)
         // 수로 바로 알지만, 다른 세션이나 이 수를 모르는 예전 버전이 고친 것도 있으므로 파일도 때때로 본다.
-        && (ledger.turn != turn || ledger.doubted || ledger.checked.elapsed() >= RECHECK)
+        && (ledger.turn != turn || ledger.doubted || coarse_clock::since(ledger.checked) >= RECHECK)
     {
         if ledger.turn == turn && ledger.seen == stamp(&path) {
-            ledger.checked = Instant::now();
+            ledger.checked = coarse_clock::now();
             ledger.doubted = false;
         } else {
             *guard = None;
@@ -922,7 +930,7 @@ pub fn below(path: &str) -> Vec<(String, String)> {
 pub fn stand_ins(volume: u64, index: u64) -> u64 {
     let counted = with(|ledger, _| ledger.counted.get(&(volume, index)).copied()).flatten();
     if let Some((at, count)) = counted
-        && at.elapsed() < RECHECK
+        && coarse_clock::since(at) < RECHECK
     {
         return count;
     }
@@ -957,7 +965,7 @@ pub fn stand_ins(volume: u64, index: u64) -> u64 {
     with(|ledger, _| {
         ledger
             .counted
-            .insert((volume, index), (Instant::now(), count))
+            .insert((volume, index), (coarse_clock::now(), count))
     });
     count
 }
@@ -1447,6 +1455,10 @@ fn directory_name(path: &str) -> Option<String> {
 /// `path`에 있는 링크. 링크를 풀지 않은 경로를 주는 쪽(쉘과 그 도구)이 쓴다.
 pub fn entry(path: &str) -> Option<Entry> {
     let plain = normalize(path);
+    // 최상위는 링크일 수 없다. 쉘이 뜰 때마다 묻는 것이라 장부를 읽지 않고 답한다.
+    if plain == "/" {
+        return None;
+    }
     let hint = with(|ledger, _| ledger.hint(&plain))?;
     known(plain, hint)
 }
@@ -1549,6 +1561,25 @@ pub fn followed(path: &str) -> io::Result<Cow<'_, str>> {
 }
 
 impl Ledger {
+    /// 놓지 못한 링크가 든 디렉터리의 번호들. 무엇인지 적히지 않은 줄이 있으면 알 수 없으므로 `None`이다.
+    fn absent(&mut self) -> Option<&HashSet<(u64, u64)>> {
+        let entries = &self.entries;
+        self.absent
+            .get_or_insert_with(|| {
+                let mut places = HashSet::new();
+                for row in entries.values() {
+                    match row.mark? {
+                        Mark::Missing(volume, index) => {
+                            places.insert((volume, index));
+                        }
+                        Mark::Placed(..) | Mark::Junction(..) => {}
+                    }
+                }
+                Some(places)
+            })
+            .as_ref()
+    }
+
     /// 지나가는 폴더 가운데 놓지 못했을 수 있는 링크와 그것이 가리키는 곳.
     fn unplaced(&self, plain: &str) -> Option<(String, String)> {
         if self.entries.is_empty() {
@@ -1574,7 +1605,11 @@ fn through_missing(path: &str, (link, target): (String, String)) -> Option<Strin
 pub fn described(path: &str) -> Option<(Shown, String)> {
     let link = entry(path)?;
     let seen = match link.state {
-        State::Placed => Some(identity(&link.path)?),
+        // 놓인 것은 방금 장부의 번호와 견주어 보았으므로 다시 열지 않는다.
+        State::Placed => Some(match row_of(&link.path)?.mark {
+            Some(Mark::Placed(volume, index) | Mark::Junction(volume, index)) => (volume, index),
+            _ => identity(&link.path)?,
+        }),
         State::Missing => None,
     };
     Some((shown(&link.path, seen)?, link.target))
@@ -1582,18 +1617,51 @@ pub fn described(path: &str) -> Option<(Shown, String)> {
 
 /// 디렉터리 `path`에 있지만 Windows의 목록(`listed`)에는 없는 링크들의 이름.
 pub fn unlisted(path: &str, listed: impl Fn(&str) -> bool) -> Vec<String> {
-    if is_empty() {
+    // 거의 모든 디렉터리에는 없다. 디렉터리를 열어 보기 전에 장부만 보고 안다.
+    if with(|ledger, _| ledger.absent().is_some_and(HashSet::is_empty)) != Some(false) {
+        return Vec::new();
+    }
+    let here = identity(path);
+    let holds = with(|ledger, _| {
+        ledger
+            .absent()
+            .is_none_or(|places| here.is_some_and(|here| places.contains(&here)))
+    });
+    if holds != Some(true) {
         return Vec::new();
     }
     let Some(path) = directory_name(path) else {
         return Vec::new();
     };
-    let here = identity(&path).map(|(_, index)| index);
+    let here = here.map(|(_, index)| index);
     inside(&path, here, |name| listed(name).then_some(0))
         .into_iter()
         .map(|(name, _)| name)
         .filter(|name| !listed(name))
         .collect()
+}
+
+/// `path`가 옮겨지거나 바뀔 때 장부를 고치거나 링크를 놓을 일이 있을 수 있는가. 그 이름이 장부의 어느 경로에도 없으면
+/// 없다: 앞의 폴더를 다른 이름으로 보았더라도 마지막 이름은 같다. 폴더를 열어 보지 않으므로 싸다.
+pub fn concerns(path: &str) -> bool {
+    let plain = normalize(path);
+    let name = plain.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    with(|ledger, _| {
+        if ledger.entries.is_empty() {
+            return false;
+        }
+        let (entries, waiting) = (&ledger.entries, &ledger.waiting);
+        let words = ledger.words.get_or_insert_with(|| {
+            entries
+                .keys()
+                .chain(waiting.keys())
+                .flat_map(|path| path.split('/'))
+                .map(str::to_ascii_lowercase)
+                .collect()
+        });
+        name.is_empty() || words.contains(&name)
+    })
+    .unwrap_or(false)
 }
 
 /// 장부가 비어 있는가. 비어 있으면 아무것도 찾아볼 필요가 없다.
@@ -1894,6 +1962,32 @@ mod tests {
         let shown = shown("/c/r/b/m", None).unwrap();
         assert_eq!(shown.owner, Some((3, 4)));
         assert_eq!(shown.times.unwrap().accessed, (5, 6));
+    }
+
+    /// 장부와 얽힌 이름만 천천히 옮긴다. 얽힌 것을 놓치면 줄이 옛 이름에 남는다.
+    #[test]
+    fn names_in_the_ledger_concern_it() {
+        // 장부는 시험들이 함께 쓰므로 여기에만 있는 이름을 쓴다.
+        let (disk, _turn) = fake("w");
+        disk.put("C:/w/WideDir", Shape::Directory, "");
+        make_link("../laterwide/x", "/c/w/WideDir/l", None, (0, 0)).unwrap();
+        // 링크, 그것이 든 폴더(다른 길로 본 것도), 기다리는 이름과 그 위의 폴더.
+        for path in [
+            "/c/w/WideDir/l",
+            "/c/w/widedir",
+            "/other/WideDir/",
+            "/c/w/laterwide",
+            "/c/w/laterwide/x",
+        ] {
+            assert!(concerns(path), "{path}");
+        }
+        for path in ["/c/w/WideDir/other", "/c/w/lat", "/c/w/WideDir/lone"] {
+            assert!(!concerns(path), "{path}");
+        }
+        assert_eq!(unlisted("/c/w/WideDir", |_| false), ["l"]);
+        assert!(unlisted("/c/w", |_| false).is_empty());
+        forget("/c/w/WideDir/l");
+        assert!(!concerns("/c/w/WideDir"));
     }
 
     #[test]

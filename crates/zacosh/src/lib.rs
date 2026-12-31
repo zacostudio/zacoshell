@@ -60,6 +60,11 @@ pub fn run_as_setup(program: &str, arguments: &[String]) -> Option<u8> {
     )
 }
 
+/// 이 뒤로 올리는 DLL은 Windows의 시스템 폴더에서만 찾는다. 실행 파일 옆에 누가 놓아 둔 DLL을 올리지 않는다.
+pub fn restrict_libraries() {
+    zacosh_tools::infrastructure::win32_machine::restrict_libraries();
+}
+
 /// 띄운 쪽이 무시하던 신호가 있으면(`nohup sleep 100`) 이 도구도 무시한다.
 ///
 /// 도구는 신호를 받는 우편함이 없어서, 보내는 쪽이 어떤 신호든 프로세스를 끝내는 것으로 옮긴다. 무시할 것이
@@ -252,6 +257,7 @@ fn tools_folder() -> Option<std::path::PathBuf> {
 pub fn install_mounts() {
     // 쉘과 도구가 `/proc`과 `/sys`를 볼 때 상태를 알아 오는 길.
     zacosh_linux::infrastructure::machine::install();
+    zacosh_tools::infrastructure::win32_clock::install();
     use std::path::{Path, PathBuf};
     use zacosh_kernel::domain::vpath::{self, Mounts};
 
@@ -761,6 +767,7 @@ pub fn run_captured(
 ) -> io::Result<Captured> {
     // 링크를 만드는 길은 쉘을 어떻게 부르든 같아야 한다.
     zacosh_linux::infrastructure::machine::install();
+    zacosh_tools::infrastructure::win32_clock::install();
     let (output_reader, output_writer) = io::pipe()?;
     let (error_reader, error_writer) = io::pipe()?;
     let stdio = [

@@ -32,6 +32,18 @@ pub struct Metadata {
     pub readonly: bool,
     /// `Kind::Link`일 때: 디렉터리를 가리키는 링크(디렉터리 심벌릭 링크, 정션)인가.
     pub directory_link: bool,
+    /// 정보를 볼 때 함께 알게 된 것. 없으면 따로 물어야 한다 ([`Files::identity`], [`Files::links`], [`Files::change_time`]).
+    pub marks: Option<Marks>,
+}
+
+/// 파일을 한 번 열어 크기, 시각과 함께 아는 것.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Marks {
+    pub identity: FileIdentity,
+    /// 파일 시스템이 센 이름의 수. 링크를 대신해 놓은 것까지 셌을 수 있다.
+    pub names: u64,
+    /// 상태가 바뀐 시각. 파일 시스템이 적지 않으면 없다.
+    pub changed: Option<SystemTime>,
 }
 
 impl Metadata {
@@ -154,6 +166,17 @@ pub trait Files: Sync {
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()>;
     /// `target`은 적힌 그대로 링크에 들어간다. `directory`는 디렉터리를 가리키는 링크로 만들라는 뜻이다.
     fn symbolic_link(&self, target: &str, link: &str, directory: bool) -> io::Result<()>;
+
+    /// 주인과 그룹이 `owner`인 심볼릭 링크를 만든다. 주인을 적을 줄 모르면 그냥 만든다.
+    fn owned_link(
+        &self,
+        target: &str,
+        link: &str,
+        directory: bool,
+        _owner: (u32, u32),
+    ) -> io::Result<()> {
+        self.symbolic_link(target, link, directory)
+    }
     fn read_link(&self, path: &str) -> io::Result<String>;
     /// `link`라는 이름으로 `target`을 가리키는 링크를 만들면 지워져서는 안 되는 폴더(시스템 폴더, 드라이브의
     /// 최상위 등)에 닿는가. 그런 링크는 `hard_link`와 `symbolic_link`도 거절한다.
@@ -248,6 +271,8 @@ pub struct CommandRequest<'a> {
     pub capture: Option<&'a mut Vec<u8>>,
     /// 있으면 시간 제한을 둔다.
     pub limit: Option<Limit<'a>>,
+    /// 있으면 띄운 프로세스의 번호를 여기에 적는다. 프로세스를 띄우지 않았으면 그대로 둔다.
+    pub process: Option<&'a std::cell::Cell<u32>>,
 }
 
 /// 명령에 주는 시간 제한 (`timeout`).

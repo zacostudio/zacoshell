@@ -25,6 +25,13 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - `du`, `ls -s` and `stat %b` count in units of 4 KiB as Linux file systems do, so a small file takes 4 KiB. A sparse file counts what it really takes.
 - `ls` has all kinds of `LS_COLORS`, `--hyperlink`, `-D` and `-Z`. `ls -c` and `ls -u` without `-l` sort by that time, as in GNU. Fixed: `ls -l` and `[ -x ]` changed the access time of files they looked at.
 - `wc --files0-from`, `touch -` (the file standard output goes to), `find -xautofs` and `find -printf %B` now work. `wc < file` uses as many columns as GNU.
+- `find -D` prints the diagnostics of GNU (`tree`, `opt`, `rates`, `search`, `stat`, `exec`, `time`, `all`), and `-O` puts the cheap tests first in the same order as GNU does.
+- Fixed: `find -execdir … {} +` ran the command once for each file; it now runs once for each folder, as GNU does. `find -quit` stops at once and does not turn off the default `-print`.
+- Fixed: `find -perm` takes modes in letters with `-` and `/` (`-perm -u+w`, `-perm /a+x`). `-readable`, `-writable` and `-executable` look at the real permissions and follow links, and `-xtype` with `-L` or `-H` looks at the link itself.
+- Fixed: `find -regextype` treated some kinds of regular expressions alike (`posix-minimal-basic`, `awk`, `emacs`). They now differ where GNU differs, also in `tac -r`. The warnings and errors for wrong arguments, expressions and `-printf` formats are those of GNU.
+- Fixed: `stat -L`, `find -L` and `chmod` took 777 as the mode of a file seen through a link; they now use the mode of the file.
+- `stat`, `ls -i` and `find -ls` are faster: a file is opened once for all that is shown about it.
+- The shell and its tools start faster, about 21 ms instead of 26: Windows libraries that few commands need are loaded at first use, and only from the system folder of Windows.
 - Fixed: `find -used` compared the wrong way round. `stat` prints `?` for an unknown letter in a format and reports a width without a letter (`%5`), as in GNU.
 - Fixed: a link made or removed by a Linux program could stay unseen by the shell for up to 0.2 seconds after the program ended.
 

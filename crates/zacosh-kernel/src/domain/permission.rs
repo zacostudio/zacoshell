@@ -9,9 +9,10 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::domain::account::{self, Identity, ROOT, USER};
+use crate::domain::coarse_clock;
 use crate::domain::links;
 use crate::domain::vpath::{self, Mounts};
 
@@ -193,7 +194,7 @@ pub fn runs_by_name(path: &str) -> bool {
     })
 }
 
-type Cache = Mutex<HashMap<String, (Instant, Option<Facts>)>>;
+type Cache = Mutex<HashMap<String, (Duration, Option<Facts>)>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -316,14 +317,14 @@ impl World<'_> {
         self.look(path, false)
     }
 
-    /// `now`는 이 검사를 시작한 때다. 시계를 읽는 값이 싸지 않은 컴퓨터가 있어 디렉터리마다 읽지 않는다.
-    fn directory(&self, path: &str, now: Instant) -> Option<Facts> {
+    /// `now`는 이 검사를 시작한 때다.
+    fn directory(&self, path: &str, now: Duration) -> Option<Facts> {
         if !self.cached {
             return self.facts(path);
         }
         if let Ok(cache) = cache().lock()
             && let Some((at, facts)) = cache.get(path)
-            && now.duration_since(*at) < REMEMBER
+            && now.saturating_sub(*at) < REMEMBER
         {
             return *facts;
         }
@@ -356,7 +357,7 @@ impl World<'_> {
         let Some(parts) = normal(self.mounts, path) else {
             return Ok(());
         };
-        let now = Instant::now();
+        let now = coarse_clock::now();
         for depth in 0..parts.len() {
             // 없는 디렉터리는 그냥 지난다. 하려던 일이 "그런 파일이 없다"로 실패할 것이다.
             let above = joined(&parts[..depth]);
@@ -407,7 +408,7 @@ impl World<'_> {
         self.reach(who, &parent)?;
         // 그 디렉터리는 방금 지나온 것들처럼 잠깐 기억해 둔 것을 쓴다: 한 디렉터리에 파일을 여럿 만들거나
         // 지울 때 디렉터리를 번번이 다시 열지 않는다.
-        let Some(above) = self.directory(&parent, Instant::now()) else {
+        let Some(above) = self.directory(&parent, coarse_clock::now()) else {
             return Ok(());
         };
         if !permits(who, &above, Wish::Write) || !permits(who, &above, Wish::Execute) {
@@ -450,7 +451,7 @@ impl World<'_> {
         let mut group = who.group;
         if let Some(mut parts) = normal(self.mounts, path)
             && parts.pop().is_some()
-            && let Some(above) = self.directory(&joined(&parts), Instant::now())
+            && let Some(above) = self.directory(&joined(&parts), coarse_clock::now())
             && above.mode & SET_GROUP != 0
         {
             group = above.group;

@@ -123,7 +123,12 @@ pub(crate) fn seen(path: &str, metadata: &Metadata, name: &str, extensions: &[St
             mode: plain,
         };
     }
-    let facts = permission::world().link_facts(path);
+    // 링크를 따라가서 본 것이면 권한과 주인도 링크가 아니라 가리키는 것의 것이다.
+    let facts = if metadata.kind == Kind::Link {
+        permission::world().link_facts(path)
+    } else {
+        permission::world().facts(path)
+    };
     let user = facts.map_or_else(|| account::owner(vpath::mounts(), path), |facts| facts.user);
     let group = facts.map_or(
         if user == account::ROOT {
@@ -203,6 +208,9 @@ pub(crate) fn mode_text_marked(mode: u32) -> String {
 /// `ls -i`, `stat`, `find`가 함께 쓰는 아이노드 번호: Linux 프로그램이 보는 것과 같은 파일 번호다. 번호가 없는 것(만들어
 /// 보여 주는 것)은 경로에서 지어낸다. `metadata`가 링크면 링크 자신의 번호다.
 pub(super) fn inode_of(context: &ToolContext<'_>, path: &str, metadata: &Metadata) -> u64 {
+    if let Some(marks) = metadata.marks {
+        return marks.identity.file;
+    }
     match context.files.identity(path, !metadata.is_link()) {
         Ok(found) => found.file,
         Err(_) => inode(&context.files.canonical(path).unwrap_or(path.to_string())),
@@ -211,6 +219,9 @@ pub(super) fn inode_of(context: &ToolContext<'_>, path: &str, metadata: &Metadat
 
 /// 상태가 바뀐 시각. 파일 시스템이 적지 않으면 수정 시각이다. `metadata`가 링크면 링크 자신의 것이다.
 pub(super) fn changed_of(context: &ToolContext<'_>, path: &str, metadata: &Metadata) -> SystemTime {
+    if let Some(marks) = metadata.marks {
+        return marks.changed.unwrap_or(metadata.modified);
+    }
     let follow = !metadata.is_link();
     context
         .files
@@ -221,6 +232,9 @@ pub(super) fn changed_of(context: &ToolContext<'_>, path: &str, metadata: &Metad
 /// 이름(하드 링크)의 수. 파일과 링크만 센다. 디렉터리는 Linux 프로그램에도 하나로 보인다.
 pub(super) fn links_of(context: &ToolContext<'_>, path: &str, metadata: &Metadata) -> u64 {
     if !matches!(metadata.kind, Kind::File | Kind::Link) {
+        return 1;
+    }
+    if metadata.marks.is_some_and(|marks| marks.names <= 1) {
         return 1;
     }
     let follow = !metadata.is_link();
@@ -314,6 +328,7 @@ mod tests {
             kind: Kind::File,
             size: 0,
             room: 0,
+            marks: None,
             modified: SystemTime::UNIX_EPOCH,
             accessed: SystemTime::UNIX_EPOCH,
             created: SystemTime::UNIX_EPOCH,

@@ -146,7 +146,8 @@ ln: '/c/Windows' leads to a system folder or one above it: deleting such a link 
 | `find` | `-executable` | 실행 권한 | 디렉터리이거나 `PATHEXT`의 확장자 |
 | `find` | `-fstype` | 마운트한 파일 시스템을 본다 | 모든 파일이 `ntfs`다 |
 | `find` | `-newerBX`, `-newerXB`, `-printf %B` (만든 시각) | 4.8은 읽지 못한다: `This system does not provide a way to find the birth time of a file.` | 된다. Windows가 적어 둔 만든 시각을 쓴다 |
-| `find` | `-D` | 진단을 적는다 | 이름만 받고 아무것도 적지 않는다 (`-D help`는 같다) |
+| `find` | `-D` | 진단을 적는다 | 같다. 내장 명령이나 함께 설치된 도구, 없는 명령을 실행할 때 `-D exec`의 프로세스 번호는 `find` 자신이나 쉘의 것이다 |
+| `find` | 최적화가 순서를 바꿀 때 식 안의 `,` (`find -size +4 , -type f`) | 4.8은 양쪽을 맞바꾸고 엉뚱한 쪽의 결과를 쓸 때가 있다 | 양쪽을 바꾸지 않는다. 설명서대로 마지막 것의 결과를 쓴다 |
 | `find` | `-ok` | 터미널에서 답을 읽는다 | 표준 입력에서 답을 읽는다 |
 | `find` | `-exec … {} +`가 모으는 양 | 128KiB쯤 | 30000자 (Windows 명령줄 한도) |
 | `find` | 오류 문구의 따옴표 | 일부 문구는 `` `-name' `` 꼴 | 같다 (findutils를 그대로 따른다) |

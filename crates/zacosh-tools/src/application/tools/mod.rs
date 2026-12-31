@@ -23,6 +23,8 @@ pub(crate) mod env;
 pub(crate) mod expand;
 pub(crate) mod expr;
 pub(crate) mod find;
+mod find_plan;
+mod find_regex;
 pub(crate) mod fold;
 pub(crate) mod getent;
 pub(crate) mod grep;

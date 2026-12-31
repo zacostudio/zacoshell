@@ -379,6 +379,40 @@ cd /usr/bin && echo inst* && ls /usr/bin/inst* /bin/c[a]t*; which installed; ins
     std::fs::remove_dir_all(&base).unwrap();
 }
 
+/// 거의 쓰지 않는 DLL은 처음 쓸 때 올린다 (`build.rs`). 그때도 실행 파일 옆에 놓인 것이 아니라 Windows의 것을 올려야 한다.
+#[test]
+fn libraries_beside_the_program_are_not_loaded() {
+    let base = home_directory("libraries");
+    let root = base.join("root");
+    for name in ["etc/yum.repos.d", "var", "usr/bin"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    // 아무도 듣지 않는 곳이라 바로 실패한다. 그러려면 `winhttp`를 올려야 한다.
+    std::fs::write(
+        root.join("etc/yum.repos.d/x.repo"),
+        "[x]\nname=x\nbaseurl=http://127.0.0.1:1/\nenabled=1\ngpgcheck=0\n",
+    )
+    .unwrap();
+    let shell = base.join("zacosh.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), &shell).unwrap();
+    for name in [
+        "winhttp", "ws2_32", "iphlpapi", "ktmw32", "combase", "shell32",
+    ] {
+        std::fs::write(base.join(format!("{name}.dll")), "not a library").unwrap();
+    }
+    let output = Command::new(&shell)
+        .args(["-c", "dnf makecache; echo \"rc=$?\""])
+        .env("ZACOSH_ROOT", &root)
+        .env_remove("ZACOSH_EUID")
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    let errors = text(&output.stderr);
+    assert!(errors.contains("could not connect"), "{errors}");
+    assert_eq!(text(&output.stdout).lines().last(), Some("rc=1"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// 쉘과 그 도구도 `/proc`과 `/sys`를 본다: 내용은 Linux 프로그램이 보는 것과 같다.
 /// 장치 파일은 Linux에서 보이는 대로 보인다: 글자 장치이고 `root`의 것이며, 표준 입출력을 가리키는 이름도 있다.
 /// 링크를 만들 권한이 없는 컴퓨터에서도 (장부에만 적힌 것도) 쉘과 도구에게 링크로 보인다. 기대하는 출력은 GNU 도구와
@@ -492,6 +526,32 @@ rc=1
 "#,
             r#"../case.sh: line 2: cd: y: Too many levels of symbolic links
 "#,
+        ),
+        (
+            r#"echo hi > f; chmod 640 f; mkdir d; chmod 750 d; ln -s f lf; ln -s d ld; ln -s none lx
+stat -L -c '%a %n' lf ld; find -L lf ld -maxdepth 0 -perm 640; find . -perm -u=rw,g=r ! -perm /o=r | sort; find -L . -type l
+find . -readable | sort; find lx -writable -o -executable; find -H lf lx -xtype l; find -L lf lx -xtype l; find lf lx -xtype f -printf '%p %y %Y\n'; find -L . -samefile f | sort
+"#,
+            r#"640 lf
+750 ld
+lf
+./d
+./f
+./lx
+.
+./d
+./f
+./ld
+./lf
+lf
+lx
+lf
+lx
+lf l f
+./f
+./lf
+"#,
+            "",
         ),
     ];
     for (number, (script, out, errors)) in cases.into_iter().enumerate() {

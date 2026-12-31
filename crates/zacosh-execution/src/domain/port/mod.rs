@@ -293,6 +293,8 @@ pub struct ToolCommand<'a> {
     pub capture: Option<&'a mut Vec<u8>>,
     /// 있으면 시간 제한을 둔다 (`timeout`).
     pub limit: Option<ToolLimit<'a>>,
+    /// 있으면 띄운 프로세스의 번호를 여기에 적는다 (`find -D exec`).
+    pub process: Option<&'a std::cell::Cell<u32>>,
 }
 
 /// 도구가 부탁한 명령의 시간 제한.

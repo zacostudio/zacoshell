@@ -685,6 +685,7 @@ impl Service {
             input: None,
             capture: None,
             limit: None,
+            process: None,
         });
         let status = match status {
             // 쉘이 프로그램을 찾지 못했다.

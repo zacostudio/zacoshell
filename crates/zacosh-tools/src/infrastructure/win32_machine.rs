@@ -269,6 +269,11 @@ impl Machine for Win32Machine {
 /// `nohup`이 남아 명령을 기다리므로, `nohup`을 끝내면 명령도 끝나야 한다.
 pub struct Leash(JobObject);
 
+/// 이 뒤로 올리는 DLL은 Windows의 시스템 폴더에서만 찾는다.
+pub fn restrict_libraries() {
+    zacosh_win32::privilege::system_libraries_only();
+}
+
 /// 끈을 맨다. 못 매면 `None`이다 (명령은 그대로 돈다).
 pub fn leash() -> Option<Leash> {
     let job = JobObject::new().ok()?;

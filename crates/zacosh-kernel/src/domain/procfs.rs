@@ -187,6 +187,8 @@ pub struct Source {
     pub mounts: fn() -> Vec<Mount>,
     /// 들여다보는 이 프로세스.
     pub own: fn() -> Own,
+    /// 파일 잠금들 (`/proc/locks`).
+    pub locks: fn() -> String,
 }
 
 static SOURCE: OnceLock<Source> = OnceLock::new();
@@ -567,6 +569,7 @@ fn proc_node(parts: &[&str], view: &View<'_>) -> Option<Node> {
                 ("cpuinfo", Kind::Regular),
                 ("filesystems", Kind::Regular),
                 ("loadavg", Kind::Regular),
+                ("locks", Kind::Regular),
                 ("meminfo", Kind::Regular),
                 ("mounts", Kind::Link),
                 ("net", Kind::Directory),
@@ -596,6 +599,9 @@ fn proc_node(parts: &[&str], view: &View<'_>) -> Option<Node> {
         ["cpuinfo"] => cpuinfo(machine),
         ["uptime"] => uptime(machine),
         ["loadavg"] => loadavg(machine),
+        ["locks"] => SOURCE
+            .get()
+            .map_or_else(String::new, |source| (source.locks)()),
         ["filesystems"] => super::mounts::kinds(),
         ["version"] => "Linux version 6.6.0-zacosh (zacosh) #1 SMP zacosh\n".to_string(),
         // 쪽을 들이고 낸 횟수는 Windows가 같은 꼴로 세지 않는다.

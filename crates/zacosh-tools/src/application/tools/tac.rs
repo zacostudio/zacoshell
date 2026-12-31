@@ -5,10 +5,11 @@ use std::io::{self, Write};
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
 
+use super::find_regex::Dialect;
 use super::text;
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
-use zacosh_kernel::domain::regex::{Regex, Syntax};
+use zacosh_kernel::domain::regex::Regex;
 
 pub(crate) const TOOL: Tool = Tool {
     name: "tac",
@@ -126,7 +127,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     }
     let separator = if parsed.has("regex") {
         // GNU tac의 정규식은 Emacs식이다: `+`와 `?`가 역슬래시 없이 반복 기호다.
-        match Regex::compile(&super::find::emacs_to_basic(text), Syntax::Basic) {
+        match Dialect::Emacs.compile(text) {
             Ok(regex) => Separator::Pattern(Box::new(regex)),
             Err(error) => {
                 context.error(format_args!("{error}"));

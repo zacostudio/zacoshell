@@ -2,7 +2,7 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.23 (unreleased)
+## 0.1.23 (2026-12-31)
 
 - Setup now waits for the earlier version to stop before it replaces the files. If shells, tools or services of the installed ZacoShell are still running, it lists them and waits until they have ended, so nothing keeps running the old version. Press Enter to go on without waiting, or start setup with `--no-wait`. Where no one can press Enter, it goes on after one minute.
 

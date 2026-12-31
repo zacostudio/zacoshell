@@ -2,6 +2,10 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
+## 0.1.26 (unreleased)
+
+- Fixed: `dnf install` could fail with "the server has no such file (status 404)". The package list is kept for two days, and in that time the repository may replace a package by a newer one. `dnf` now gets the new list and starts again by itself when that happens.
+
 ## 0.1.25 (2026-12-31)
 
 - Fixed: GNU `tar` (`sudo dnf install tar`) could not write a compressed archive. `tar czf file.tar.gz folder/` failed with "Cannot open: Function not implemented". The Linux `creat` system call was missing.

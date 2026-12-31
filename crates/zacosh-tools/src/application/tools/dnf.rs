@@ -904,7 +904,55 @@ fn agreed(context: &mut ToolContext<'_>, parsed: &Parsed) -> io::Result<bool> {
 const RULE: &str =
     "================================================================================";
 
+/// 받아 둔 패키지 목록이 낡았다: 목록에 있는 파일이 저장소에는 이미 없다.
+#[derive(Debug)]
+struct Stale {
+    repository: String,
+    message: String,
+}
+
+impl std::fmt::Display for Stale {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Stale {}
+
+/// 설치나 올리기를 한다. 받아 둔 목록이 낡아서 패키지를 받지 못했으면 목록을 새로 받아 한 번 더 한다.
+///
+/// 저장소는 패키지의 새 판을 올리면서 옛 파일을 지운다. 목록은 이틀 동안 받아 둔 것을 쓰므로, 그 사이에
+/// 바뀐 패키지는 "서버에 그런 파일이 없다"(404)로 끝났다. 새 목록에서는 판이 달라졌을 수 있어 처음부터 다시
+/// 푼다 (물음도 다시 한다).
 fn transaction(
+    context: &mut ToolContext<'_>,
+    parsed: &Parsed,
+    upgrade: bool,
+    names: &[String],
+) -> io::Result<ExitStatus> {
+    let stale = match transaction_once(context, parsed, upgrade, names) {
+        Err(error) if error.get_ref().is_some_and(|inner| inner.is::<Stale>()) => error,
+        other => return other,
+    };
+    let repository = stale
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Stale>())
+        .map(|stale| stale.repository.clone())
+        .unwrap_or_default();
+    writeln!(
+        context.stdout,
+        "The package list of repo '{repository}' was out of date. Getting the new list and starting again."
+    )?;
+    match transaction_once(context, parsed, upgrade, names) {
+        Err(error) if error.get_ref().is_some_and(|inner| inner.is::<Stale>()) => {
+            fail(context, format_args!("{error}"));
+            Ok(FAILURE)
+        }
+        other => other,
+    }
+}
+
+fn transaction_once(
     context: &mut ToolContext<'_>,
     parsed: &Parsed,
     upgrade: bool,
@@ -1220,10 +1268,22 @@ fn transaction(
                 } else {
                     error.to_string()
                 };
-                fail(
-                    context,
-                    format_args!("Error downloading packages:\n  {file}: {why}"),
-                );
+                let message = format!("Error downloading packages:\n  {file}: {why}");
+                // 서버에 그 파일이 없다: 받아 둔 목록이 낡았다. 목록을 버리고 부른 쪽이 다시 하게 한다.
+                let index = format!("{}/{}/repomd.xml", cache(context), repository.id);
+                if error.kind() == io::ErrorKind::NotFound
+                    && !parsed.has("cacheonly")
+                    && context.files.remove_file(&index).is_ok()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        Stale {
+                            repository: repository.id.clone(),
+                            message,
+                        },
+                    ));
+                }
+                fail(context, format_args!("{message}"));
                 return Ok(FAILURE);
             }
         }

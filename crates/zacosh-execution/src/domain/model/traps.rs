@@ -63,9 +63,9 @@ pub fn signal_name(number: u8) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
-/// 받아도 아무 일도 하지 않는 것이 기본인 신호인가 (SIGCHLD, SIGCONT, SIGWINCH).
+/// 받아도 아무 일도 하지 않는 것이 기본인 신호인가 (SIGCHLD, SIGCONT, SIGURG, SIGWINCH).
 pub fn ignored_by_default(number: u8) -> bool {
-    matches!(number, 17 | 18 | 28)
+    matches!(number, 17 | 18 | 23 | 28)
 }
 
 /// `trap`의 신호 자리에 쓴 말을 열쇠로 바꾼다: `EXIT`, `0`, `INT`, `SIGINT`, `2`, `ERR`, `DEBUG`, `RETURN`.

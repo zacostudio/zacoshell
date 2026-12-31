@@ -751,14 +751,13 @@ impl<'e> Executor<'e> {
             // 다른 프로세스가 보낸 신호 가운데 쉘이 스스로 다루는 것들을 알려 둔다. 대화형 쉘은 bash처럼
             // SIGINT, SIGQUIT, SIGTERM에 끝나지 않는다.
             self.state.guarded = true;
-            let own = if self.state.interactive {
-                1 << 2 | 1 << 3 | 1 << 15
-            } else {
-                0
-            };
-            self.host.signals.guard(self.state.traps.handled() | own);
+            self.host.signals.guard(self.state.handled_signals());
         }
-        for signal in self.state.take_signals(self.host.signals) {
+        let signals = self.state.take_signals(self.host.signals);
+        if !signals.is_empty() {
+            self.host.signals.noticed();
+        }
+        for signal in signals {
             let trap = self
                 .state
                 .traps

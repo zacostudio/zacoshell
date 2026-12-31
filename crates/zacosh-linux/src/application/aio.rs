@@ -67,7 +67,7 @@ impl Kernel {
         let count = count.min(ROOM_LIMIT);
         let mut taken = 0;
         while taken < count {
-            match self.aio_one(context, list + taken * 8) {
+            match self.aio_one(context, list.checked_add(taken * 8).ok_or(Errno::EFAULT)?) {
                 Ok(()) => taken += 1,
                 // 하나라도 받아들였으면 그 수를 알린다. 프로그램이 나머지를 다시 낸다.
                 Err(_) if taken > 0 => break,

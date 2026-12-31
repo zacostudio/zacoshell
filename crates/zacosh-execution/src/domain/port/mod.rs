@@ -399,6 +399,9 @@ pub trait Signals: Sync {
     /// 받는 쪽이 대신 끝낸다.
     fn guard(&self, _handled: u64) {}
 
+    /// 쉘이 지금까지 온 신호를 처리하기 시작했다: 그 신호들로 쉘을 대신 끝내지 않아도 된다.
+    fn noticed(&self) {}
+
     /// 다른 프로세스가 `kill`로 보낸 신호의 수. 터미널이 보낸 것(Ctrl+C)은 세지 않는다: 그것은 앞쪽의
     /// 프로그램도 함께 받는다.
     fn posted(&self) -> u64 {

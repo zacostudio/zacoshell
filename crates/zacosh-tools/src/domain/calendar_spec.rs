@@ -209,7 +209,6 @@ impl Calendar {
         for day in first_day..first_day + 366 * 8 + 2 {
             // 그날 낮 12시로 그날의 날짜와 시간대를 안다 (서머타임이 바뀌는 날에도 날짜는 맞다).
             let noon = day * 86_400 + 43_200;
-            let offset = i64::from(zone_at(noon).offset_seconds);
             let date = DateTime::new(noon, Zone::default());
             if !self.year.has(u32::try_from(date.year).ok()?)
                 || !self.month.has(date.month)
@@ -218,6 +217,7 @@ impl Calendar {
             {
                 continue;
             }
+            let offset = i64::from(zone_at(noon).offset_seconds);
             let floor = if day == first_day {
                 (start.hour, start.minute, start.second)
             } else {
@@ -233,7 +233,12 @@ impl Calendar {
                     };
                     if let Some(second) = (least..60).find(|second| self.second.has(*second)) {
                         let local = day * 86_400 + i64::from(hour * 3600 + minute * 60 + second);
-                        let epoch = local - offset;
+                        // 서머타임이 바뀌는 날에는 그 시각의 시간대가 낮 12시의 것과 다를 수 있다.
+                        let mut epoch = local - offset;
+                        let exact = i64::from(zone_at(epoch).offset_seconds);
+                        if exact != offset {
+                            epoch = local - exact;
+                        }
                         if epoch > after {
                             return Some(epoch);
                         }

@@ -512,6 +512,17 @@ impl ShellState {
     }
 
     /// 이 쉘이 아직 처리하지 않은 신호들의 번호. 부르면 처리한 것으로 적는다.
+    /// 쉘이 스스로 다루는 신호들 (번호 자리의 비트): `trap`을 건 것과, 대화형 쉘이 bash처럼 끝나지 않는
+    /// SIGINT, SIGQUIT, SIGTERM.
+    pub fn handled_signals(&self) -> u64 {
+        let own = if self.interactive {
+            1 << 2 | 1 << 3 | 1 << 15
+        } else {
+            0
+        };
+        self.traps.handled() | own
+    }
+
     pub fn take_signals(&mut self, outside: &dyn Signals) -> Vec<u8> {
         let total = self.signals.total().wrapping_add(outside.total());
         if total == self.signals_total {

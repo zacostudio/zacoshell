@@ -1011,7 +1011,8 @@ fn timer_next(
     started: i64,
     last: Option<i64>,
 ) -> Option<i64> {
-    let seconds = |span: &Duration| i64::try_from(span.as_secs()).unwrap_or(i64::MAX);
+    // 서비스가 뜨거나 끝난 때에서 세는 간격은 적어도 1초다: 0이면 쉬지 않고 띄우게 된다.
+    let seconds = |span: &Duration| i64::try_from(span.as_secs()).unwrap_or(i64::MAX).max(1);
     let zone = |epoch: i64| context.clock.zone_at(epoch);
     let mut next: Option<i64> = None;
     let mut consider = |at: i64| next = Some(next.map_or(at, |other: i64| other.min(at)));

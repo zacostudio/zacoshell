@@ -26,6 +26,8 @@ static HANDLED: AtomicU64 = AtomicU64::new(u64::MAX);
 /// 받으면 끝나야 하는 신호를 쉘이 이만큼 지나도록 처리하지 못하면 프로세스를 끝낸다. 쉘은 명령과 명령
 /// 사이에서 신호를 보는데, 오래 걸리는 일(`exec sleep 300`, 파이프에서 읽기)에 붙들려 있을 수 있다.
 const GRACE: Duration = Duration::from_millis(400);
+/// 쉘이 처리하기 시작한 신호의 수 ([`Signals::noticed`]): 그때까지 온 것은 쉘이 맡았다.
+static NOTICED: AtomicU64 = AtomicU64::new(0);
 
 /// 다른 프로세스가 `kill`로 보내는 신호를 받기 시작한다. 받은 것은 Ctrl+C처럼 세어 두고, 쉘이 명령
 /// 사이에서 `trap`을 실행하거나 스스로 끝낸다. 실패하면 그런 `kill`은 전처럼 프로세스를 바로 끝낸다.
@@ -58,16 +60,20 @@ pub fn listen() {
                     continue;
                 }
                 POSTED[signal as usize].fetch_add(1, Ordering::SeqCst);
-                POSTED_TOTAL.fetch_add(1, Ordering::SeqCst);
-                // SIGCHLD, SIGCONT, SIGURG, SIGWINCH는 받아도 아무 일이 없다.
-                let fatal = !matches!(signal, 17 | 18 | 23 | 28)
-                    && HANDLED.load(Ordering::SeqCst) & (1 << signal) == 0;
+                let order = POSTED_TOTAL.fetch_add(1, Ordering::SeqCst) + 1;
+                // SIGCHLD, SIGCONT, SIGURG, SIGWINCH는 받아도 아무 일이 없다. 쉘은 64번에 `trap`을 걸 수 없다.
+                let handled = signal < 64 && HANDLED.load(Ordering::SeqCst) & (1u64 << signal) != 0;
+                let fatal = !matches!(signal, 17 | 18 | 23 | 28) && !handled;
                 if fatal {
                     // 쉘이 제때 스스로 끝나면 이 스레드도 함께 사라진다.
                     let _ = std::thread::Builder::new()
                         .stack_size(64 << 10)
                         .spawn(move || {
                             std::thread::sleep(GRACE);
+                            // 쉘이 이 신호를 보고 스스로 끝나는 중이면(`EXIT` 트랩 등) 맡겨 둔다.
+                            if NOTICED.load(Ordering::SeqCst) >= order {
+                                return;
+                            }
                             let _ =
                                 zacosh_win32::process::terminate(std::process::id(), 128 + signal);
                         });
@@ -87,6 +93,10 @@ impl Signals for Win32Signals {
 
     fn guard(&self, handled: u64) {
         HANDLED.store(handled, Ordering::SeqCst);
+    }
+
+    fn noticed(&self) {
+        NOTICED.fetch_max(POSTED_TOTAL.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
     fn count(&self, number: u8) -> u64 {

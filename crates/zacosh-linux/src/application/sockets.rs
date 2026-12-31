@@ -751,16 +751,18 @@ impl Kernel {
         let mut at = message.control;
         while at + 16 <= end {
             let length = self.read_u64(at)?;
-            if length < 16 || at + length > end {
+            // `end`는 넘치지 않는 값이므로 남은 자리와 견준다 (큰 길이로 더하면 넘친다).
+            if length < 16 || length > end - at {
                 return Err(Errno::EINVAL);
             }
             if self.read_u32(at + 8)? == SOL_SOCKET && self.read_u32(at + 12)? == SCM_RIGHTS {
-                for index in 0..(length - 16) / 4 {
+                let count = (length - 16) / 4;
+                if numbers.len() as u64 + count > RIGHTS_LIMIT as u64 {
+                    return Err(Errno::EINVAL);
+                }
+                for index in 0..count {
                     let number = self.read_u32(at + 16 + index * 4)?;
                     numbers.push(u64::from(number));
-                }
-                if numbers.len() > RIGHTS_LIMIT {
-                    return Err(Errno::EINVAL);
                 }
             }
             at += (length + 7) & !7;
@@ -811,7 +813,12 @@ impl Kernel {
             Ok(sent) => Ok(sent as u64),
             // 기다리는 소켓이 꽉 찼다: 적어 둔 것은 그대로 두고 기다려 보낸다.
             Err(Errno::EAGAIN) if waits && flags & DONT_WAIT == 0 => {
-                self.transmit(socket, waits, bytes, to, flags)
+                let sent = self.transmit(Arc::clone(&socket), waits, bytes, to, flags);
+                // 끝내 보내지 못했으면(신호에 끊김 등) 적어 둔 것을 거둔다: 다시 보낼 때 두 번 딸려 가지 않게.
+                if sent.is_err() && socket.detach() {
+                    self.release_files(&files);
+                }
+                sent
             }
             Err(errno) => {
                 if socket.detach() {

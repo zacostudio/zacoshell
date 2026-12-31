@@ -102,6 +102,8 @@ pub(crate) struct WinSocket {
     /// 이 끝으로 보내고 받은 양 (`socketpair`로 만든 것만 센다): 흐름 소켓은 바이트, 데이터그램은 개수.
     sent: AtomicU64,
     received: AtomicU64,
+    /// 쌍의 두 끝만 아는 난수. 대기열의 이름에 넣는다. 없으면 파일을 딸려 보내지 못한다.
+    secret: String,
     rights: Mutex<Rights>,
 }
 
@@ -227,8 +229,17 @@ pub(crate) fn pair(kind: u32) -> Result<crate::domain::port::SocketPair, Errno> 
         }
         _ => return Err(Errno::ESOCKTNOSUPPORT),
     };
-    let wrap =
-        |socket| -> Arc<dyn Socket> { Arc::new(WinSocket::new(socket, UNIX, kind, 0, true)) };
+    let mut random = [0u8; 16];
+    let secret = if zacosh_win32::random::fill(&mut random) {
+        random.iter().map(|byte| format!("{byte:02x}")).collect()
+    } else {
+        String::new()
+    };
+    let wrap = |socket| -> Arc<dyn Socket> {
+        let mut socket = WinSocket::new(socket, UNIX, kind, 0, true);
+        socket.secret = secret.clone();
+        Arc::new(socket)
+    };
     Ok((wrap(first), wrap(second)))
 }
 
@@ -243,12 +254,17 @@ pub(crate) fn adopt(passed: &Passed) -> Result<Arc<dyn Socket>, Errno> {
         name,
         sent,
         received,
+        secret,
     } = passed
     else {
         return Err(Errno::EBADF);
     };
     let socket = win::Socket::inherited(*handle).ok_or(Errno::EBADF)?;
-    let adopted = WinSocket::new(socket, *domain, *kind, *protocol, *paired);
+    let mut adopted = WinSocket::new(socket, *domain, *kind, *protocol, *paired);
+    // 넘겨받은 값은 이름에 들어간다: 우리가 만든 꼴(16진수)일 때만 쓴다.
+    if secret.len() == 32 && secret.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        adopted.secret = secret.clone();
+    }
     adopted.sent.store(*sent, Ordering::SeqCst);
     adopted.received.store(*received, Ordering::SeqCst);
     adopted.state().name = (!name.is_empty()).then(|| name.clone());
@@ -389,6 +405,7 @@ impl WinSocket {
             state: Mutex::new(State::default()),
             sent: AtomicU64::new(0),
             received: AtomicU64::new(0),
+            secret: String::new(),
             rights: Mutex::new(Rights::default()),
         }
     }
@@ -402,6 +419,9 @@ impl WinSocket {
     /// 한쪽 방향의 대기열 이름. 쌍의 두 끝은 이 컴퓨터 안의 포트 둘로 이어져 있어서, 살아 있는 동안
     /// 그 두 번호가 그 쌍을 가리킨다. `outgoing`이면 이 끝에서 저 끝으로 가는 방향이다.
     fn rights_name(&self, outgoing: bool) -> Option<String> {
+        if self.secret.is_empty() {
+            return None;
+        }
         let port = |address: io::Result<Vec<u8>>| {
             let address = address.ok()?;
             let port = u16::from_be_bytes([*address.get(2)?, *address.get(3)?]);
@@ -412,7 +432,10 @@ impl WinSocket {
             port(self.socket.peer_address())?,
         );
         let (from, to) = if outgoing { (own, other) } else { (other, own) };
-        Some(format!("Local\\zacosh-rights-{}-{from}-{to}", self.kind))
+        Some(format!(
+            "Local\\zacosh-rights-{}-{}-{from}-{to}",
+            self.secret, self.kind
+        ))
     }
 
     /// 받은 것에 딸린 글을 꺼낸다: 맨 앞의 것이 `before`보다 앞자리의 것이면.
@@ -875,6 +898,7 @@ impl Socket for WinSocket {
             name: self.state().name.clone().unwrap_or_default(),
             sent: self.sent.load(Ordering::SeqCst),
             received: self.received.load(Ordering::SeqCst),
+            secret: self.secret.clone(),
         })
     }
 }

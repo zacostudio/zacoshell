@@ -140,6 +140,7 @@ fn put_file(out: &mut Writer, file: &PassedFile) {
             name,
             sent,
             received,
+            secret,
         } => {
             out.number(5);
             out.number(*handle);
@@ -150,6 +151,7 @@ fn put_file(out: &mut Writer, file: &PassedFile) {
             out.text(name);
             out.number(*sent);
             out.number(*received);
+            out.text(secret);
         }
     }
     out.text(&file.path);
@@ -189,6 +191,7 @@ fn take_file(input: &mut Reader<'_>) -> Option<PassedFile> {
             name: input.text()?,
             sent: input.number()?,
             received: input.number()?,
+            secret: input.text()?,
         },
         _ => return None,
     };
@@ -410,6 +413,7 @@ mod tests {
                     name: String::new(),
                     sent: 320,
                     received: 16,
+                    secret: "0f".repeat(16),
                 },
                 path: String::new(),
                 flags: 2,

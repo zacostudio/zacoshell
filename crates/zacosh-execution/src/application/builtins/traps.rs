@@ -97,8 +97,11 @@ pub fn trap(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
             None => context.state.traps.reset(key),
         }
     }
-    // 어느 신호를 쉘이 다루는지가 달라졌다. 다음 명령 앞에서 다시 알린다.
-    context.state.guarded = false;
+    // 어느 신호를 쉘이 다루는지가 달라졌다. 바로 알린다: `trap … && 긴 명령`의 긴 명령이 도는 동안에도 맞아야 한다.
+    if context.state.subshell_depth == 0 && context.state.job.is_none() {
+        context.signals.guard(context.state.handled_signals());
+        context.state.guarded = true;
+    }
     Ok(status)
 }
 

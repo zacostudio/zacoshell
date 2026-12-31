@@ -642,10 +642,13 @@ impl Kernel {
         environment: &[(String, String)],
         hardware: u64,
     ) -> Result<Start, LoadError> {
+        // 링크를 대신해 놓은 하드 링크는 옛 파일일 수 있다(가리키는 파일을 새것으로 바꿔 놓았을 때). 링크를 풀어
+        // 가리키는 파일을 연다. 이름은 불린 그대로 둔다.
+        let real = self.real_path(path.to_string());
         let mut file = self
             .host
             .open(
-                path,
+                &real,
                 Open {
                     read: true,
                     ..Open::default()
@@ -669,10 +672,11 @@ impl Kernel {
                     errno.0
                 ))
             };
+            let real = self.real_path(interpreter.clone());
             let mut linker_file = self
                 .host
                 .open(
-                    interpreter,
+                    &real,
                     Open {
                         read: true,
                         ..Open::default()

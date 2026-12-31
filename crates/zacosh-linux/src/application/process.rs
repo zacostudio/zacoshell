@@ -412,6 +412,12 @@ impl Kernel {
     /// 다른 프로세스가 넘겨준 파일 하나를 되살린다. 핸들은 이미 이 프로세스의 것이어야 한다.
     pub(crate) fn reopen(&mut self, passed: &PassedFile) -> Option<Adopted> {
         let file: Box<dyn File + Send> = match &passed.passed {
+            Passed::Made { path, .. } if passed.flags & super::files::PATH_ONLY != 0 => {
+                Box::new(super::files::Place {
+                    path: path.clone(),
+                    status: self.status_of(path).ok()?,
+                })
+            }
             Passed::Device { kind, state } => Box::new(Device::revive(*kind, *state)?),
             Passed::Made { path, position } => Box::new(self.open_made(path, *position).ok()?),
             socket @ Passed::Socket { .. } => {
@@ -740,14 +746,37 @@ impl Kernel {
             })
     }
 
-    pub(crate) fn execute(&mut self, path: u64, arguments: u64, environment: u64) -> Outcome {
-        let path = self.read_text(path)?;
-        // `/proc/self/exe`를 다시 실행하는 프로그램이 있다. 가리키는 진짜 파일을 실행한다.
-        let program = self.resolve(-100i64 as u64, &path)?;
-        let mut program = self.through_made(program)?;
-        if super::procfs::covers(&program) {
+    /// 실행할 파일의 경로. 지나갈 수 없거나 실행할 수 없는 것이면 오류다. 프로그램은 제 이름(`comm`)을 불린
+    /// 이름에서 얻으므로 링크를 따라간 이름으로 바꾸지 않는다: 바꿔야 찾을 수 있는 것(`/proc/self/exe`)만 바꾼다.
+    fn runnable(&mut self, path: &str) -> Result<String, Errno> {
+        use zacosh_kernel::domain::permission;
+        let (real, status) = self.existing(-100i64 as u64, path)?;
+        if status.kind != crate::domain::port::Kind::Regular || super::procfs::covers(&real) {
             return Err(Errno::EACCES);
         }
+        // 권한이 적힌 파일이면 실행 권한이 있어야 한다. 적히지 않은 것은 Windows처럼 실행할 수 있다고 본다.
+        let who = zacosh_kernel::domain::account::Identity::of(self.user);
+        if permission::world().facts(&real).is_some_and(|facts| {
+            facts.exact && !permission::permits(&who, &facts, permission::Wish::Execute)
+        }) {
+            return Err(Errno::EACCES);
+        }
+        let named = super::files::normalize(&format!(
+            "{}/{path}",
+            if path.starts_with('/') {
+                ""
+            } else {
+                &self.directory
+            }
+        ));
+        let straight =
+            !path.contains("..") && !super::procfs::covers(&named) && !named.starts_with("/dev/");
+        Ok(if straight { named } else { real })
+    }
+
+    pub(crate) fn execute(&mut self, path: u64, arguments: u64, environment: u64) -> Outcome {
+        let path = self.read_text(path)?;
+        let mut program = self.runnable(&path)?;
         let mut arguments = self.read_texts(arguments)?;
         let mut environment: Vec<(String, String)> = self
             .read_texts(environment)?
@@ -767,7 +796,8 @@ impl Kernel {
         // `#!`로 시작하는 파일은 거기 적힌 해석기가 실행한다.
         let mut linux = false;
         for depth in 0.. {
-            let head = self.host.peek(&program, 256)?;
+            let real = self.real_path(program.clone());
+            let head = self.host.peek(&real, 256)?;
             if head.starts_with(b"\x7fELF") {
                 linux = true;
                 break;
@@ -815,7 +845,7 @@ impl Kernel {
             replaced.push(program.clone());
             replaced.extend(arguments.drain(..).skip(1));
             arguments = replaced;
-            program = self.resolve(-100i64 as u64, interpreter)?;
+            program = self.runnable(interpreter)?;
         }
         let (files, opened) = self.pass_files(true);
         let passed: Vec<Passed> = opened.iter().map(|file| file.passed.clone()).collect();
@@ -961,6 +991,9 @@ impl Kernel {
                 Some(signal) => signal & 0x7f,
                 None => (code as u32 & 0xff) << 8,
             };
+            // 끝난 자식이 디렉터리나 권한을 바꿨을 수 있다.
+            kernel.forget_directories();
+            zacosh_kernel::domain::permission::forget();
             if status != 0 {
                 kernel.write_bytes(status, &word.to_le_bytes())?;
             }

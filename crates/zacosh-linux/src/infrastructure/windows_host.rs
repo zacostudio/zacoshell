@@ -1,10 +1,13 @@
 //! 손님이 보는 파일과 시계를 Windows의 것으로 댄다. 경로는 쉘과 같은 가상 경로다.
 
+use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, IntoRawHandle, OwnedHandle};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1200,31 +1203,43 @@ fn stand_in(pointed: &std::path::Path, link: &str) -> io::Result<()> {
     made
 }
 
+/// 링크 `link`가 가리키는 곳의 Windows 경로. 상대 경로도 가상 경로로 푼다: Windows에게 풀게 하면 `..`으로 쉘의
+/// 루트 밖까지 나간다.
+fn pointed(link: &str, target: &str) -> PathBuf {
+    PathBuf::from(windows(&links::pointed(link, target)))
+}
+
 /// 장부에만 있던 링크들 가운데 가리키는 것이 생긴 것에 대신할 것을 놓는다. 링크가 링크를 가리킬 수 있어서
-/// 더 놓을 것이 없을 때까지 되풀이한다.
-fn settle_links() {
-    for _ in 0..8 {
-        let mut placed = false;
-        for (link, target) in links::all() {
-            let native = windows(&link);
-            if fs::symlink_metadata(&native).is_ok() {
-                continue;
+/// 놓은 것마다 다시 본다. 이 프로세스가 처음 부를 때는 모두 살핀다: 쉘의 도구가 만든 것을 가리키는 링크가 있다.
+fn settle_links(which: links::Which<'_>) {
+    static LOOKED: AtomicBool = AtomicBool::new(false);
+    let place = |link: &str, target: &str| {
+        let pointed = pointed(link, target);
+        fs::metadata(&pointed).is_ok() && stand_in(&pointed, &windows(link)).is_ok()
+    };
+    let mut placed = links::settle(which, place);
+    if !LOOKED.swap(true, Ordering::Relaxed) {
+        placed.extend(links::settle(links::Which::All, place));
+    }
+    while let Some(link) = placed.pop() {
+        placed.extend(links::settle(links::Which::Into(&link), place));
+    }
+}
+
+/// 옮겨 간 링크들 가운데 상대 경로를 적은 정션은 옛 자리에서 푼 곳을 가리키고 있다. 새 자리에서 다시 놓는다.
+fn replace_junctions(arrived: &[String]) {
+    for link in arrived {
+        let native = windows(link);
+        if fs::symlink_metadata(&native).is_ok_and(|found| found.file_type().is_symlink_dir())
+            && let Some((target, links::State::Placed)) = links::found(link)
+            && !target.starts_with('/')
+            && fs::remove_dir(&native).is_ok()
+        {
+            let pointed = pointed(link, &target);
+            if fs::metadata(&pointed).is_ok() {
+                let _ = stand_in(&pointed, &native);
             }
-            let pointed = if target.starts_with('/') {
-                PathBuf::from(windows(&target))
-            } else {
-                let base = PathBuf::from(&native);
-                base.parent()
-                    .map(PathBuf::from)
-                    .unwrap_or_default()
-                    .join(&target)
-            };
-            if fs::metadata(&pointed).is_ok() && stand_in(&pointed, &native).is_ok() {
-                placed = true;
-            }
-        }
-        if !placed {
-            break;
+            links::record(link, &target);
         }
     }
 }
@@ -1309,6 +1324,9 @@ impl Host for WindowsHost {
             .truncate(options.truncate && options.write)
             .open(&native)
             .map_err(errno)?;
+        if options.create && !links::is_empty() {
+            settle_links(links::Which::To(path));
+        }
         Ok(Box::new(Regular {
             file,
             path: native,
@@ -1361,14 +1379,18 @@ impl Host for WindowsHost {
             fs::symlink_metadata(&native)
         };
         match metadata {
+            // 정션이나 진짜 링크. 크기는 묻는 쪽이 채운다 (링크를 지나갈 때마다 읽지 않는다).
+            Ok(metadata) if metadata.file_type().is_symlink() => Ok(Status {
+                permissions: 0o777,
+                size: 0,
+                ..status(&native, &metadata)
+            }),
             // 링크를 대신해 놓아 둔 파일이면 링크라고 답한다 (권한이 없어 진짜 링크를 만들지 못한 것).
-            // 디렉터리를 대신하는 것은 언제나 정션이다. 진짜 디렉터리면 장부가 낡은 것이다 (쉘이 지웠다).
             Ok(metadata)
                 if !follow
-                    && !metadata.file_type().is_symlink()
                     && !metadata.is_dir()
                     && !links::is_empty()
-                    && let Some(target) = links::target_of(path) =>
+                    && let Some((target, _)) = links::found(path) =>
             {
                 Ok(Status {
                     kind: Kind::Link,
@@ -1383,7 +1405,7 @@ impl Host for WindowsHost {
                 if !follow
                     && error.kind() == io::ErrorKind::NotFound
                     && !links::is_empty()
-                    && let Some(target) = links::target_of(path) =>
+                    && let Some((target, _)) = links::found(path) =>
             {
                 Ok(Status {
                     kind: Kind::Link,
@@ -1420,13 +1442,16 @@ impl Host for WindowsHost {
             return Ok(target);
         }
         match fs::read_link(&native) {
-            Ok(target) => Ok(vpath::mounts().to_virtual(&target.to_string_lossy())),
+            // 정션에는 푼 절대 경로만 들어 있다. 만들 때 적은 글은 장부에 있다.
+            Ok(target) => Ok((!links::is_empty())
+                .then(|| links::trusted(path))
+                .flatten()
+                .unwrap_or_else(|| vpath::mounts().to_virtual(&target.to_string_lossy()))),
             Err(_)
                 if !links::is_empty()
-                    && links::target_of(path).is_some()
-                    && !fs::symlink_metadata(&native).is_ok_and(|metadata| metadata.is_dir()) =>
+                    && let Some((target, _)) = links::found(path) =>
             {
-                links::target_of(path).ok_or(Errno::EINVAL)
+                Ok(target)
             }
             // 있지만 링크가 아니다.
             Err(_) if fs::symlink_metadata(&native).is_ok() => Err(Errno::EINVAL),
@@ -1456,35 +1481,114 @@ impl Host for WindowsHost {
                 Ok(())
             }
             // 장부에만 있는 링크.
-            Err(_) if !links::is_empty() && links::forget(path) => Ok(()),
+            Err(_) if !links::is_empty() && links::found(path).is_some() => {
+                links::forget(path);
+                Ok(())
+            }
             Err(error) => Err(errno(error)),
         }
     }
 
     fn make_directory(&mut self, path: &str, _permissions: u32) -> Result<(), Errno> {
-        fs::create_dir(windows(path)).map_err(errno)
+        fs::create_dir(windows(path)).map_err(errno)?;
+        if !links::is_empty() {
+            settle_links(links::Which::To(path));
+        }
+        Ok(())
     }
 
     fn remove_directory(&mut self, path: &str) -> Result<(), Errno> {
-        fs::remove_dir(windows(path)).map_err(errno)
+        if links::is_empty() {
+            return fs::remove_dir(windows(path)).map_err(errno);
+        }
+        // 장부에만 있는 링크도 그 안에 든 것이다.
+        let native = windows(path);
+        if !links::hidden(path, |name| {
+            fs::symlink_metadata(format!("{native}/{name}")).is_ok()
+        })
+        .is_empty()
+        {
+            return Err(Errno::ENOTEMPTY);
+        }
+        fs::remove_dir(native).map_err(errno)?;
+        links::forget_inside(path);
+        Ok(())
+    }
+
+    fn hidden_links(&mut self, path: &str, listed: &[Entry]) -> Vec<Entry> {
+        if links::is_empty() {
+            return Vec::new();
+        }
+        let above = windows(path);
+        let above = above.trim_end_matches('/');
+        let names: OnceCell<HashSet<&str>> = OnceCell::new();
+        links::hidden(path, |name| {
+            names
+                .get_or_init(|| listed.iter().map(|entry| entry.name.as_str()).collect())
+                .contains(name)
+        })
+        .into_iter()
+        .map(|name| Entry {
+            kind: Kind::Link,
+            inode: inode(&format!("{above}/{name}")),
+            name,
+        })
+        .collect()
+    }
+
+    fn drop_doubtful_link(&mut self, path: &str) -> bool {
+        !links::is_empty() && links::is_doubtful(path) && links::forget(path)
+    }
+
+    fn shares_target(&mut self, path: &str) -> bool {
+        !links::is_empty()
+            && links::found(path).is_some()
+            && !fs::symlink_metadata(windows(path))
+                .is_ok_and(|found| found.file_type().is_symlink())
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Errno> {
-        if links::is_empty() {
-            return fs::rename(windows(from), windows(to)).map_err(errno);
-        }
         let (source, target) = (windows(from), windows(to));
-        let renamed = if fs::symlink_metadata(&source).is_err() && links::target_of(from).is_some()
-        {
-            // 장부에만 있는 링크다. 덮이는 것이 있으면 치운다.
-            let _ = fs::remove_file(&target);
-            Ok(())
-        } else {
-            fs::rename(&source, &target).map_err(errno)
+        // 정션은 디렉터리의 한 가지라, 디렉터리가 아닌 것으로 덮지 못한다. Linux의 링크는 덮인다: 치우고 옮긴다.
+        let covered = fs::symlink_metadata(&target)
+            .is_ok_and(|found| found.file_type().is_symlink_dir())
+            .then(|| (fs::read_link(&target), links::trusted(to)));
+        let carry = || -> io::Result<()> {
+            if covered.is_some() {
+                fs::remove_dir(&target)?;
+            }
+            let moved = fs::rename(&source, &target);
+            if moved.is_err()
+                && let Some((Ok(pointed), _)) = &covered
+                && stand_in(pointed, &target).is_ok()
+                && let Some((_, Some(text))) = &covered
+            {
+                links::record(to, text);
+            }
+            moved
         };
-        renamed?;
-        links::moved(from, to);
-        settle_links();
+        if links::is_empty() {
+            return carry().map_err(errno);
+        }
+        if fs::symlink_metadata(&source).is_err() && links::found(from).is_some() {
+            // 장부에만 있는 링크다. 덮이는 것이 있으면 치운다.
+            match fs::symlink_metadata(&target) {
+                Ok(found) if found.file_type().is_symlink_dir() => fs::remove_dir(&target),
+                Ok(_) => fs::remove_file(&target),
+                Err(_) => Ok(()),
+            }
+            .map_err(errno)?;
+        } else {
+            carry().map_err(errno)?;
+        }
+        let arrived = links::moved(from, to);
+        replace_junctions(&arrived);
+        settle_links(links::Which::Into(to));
+        for link in &arrived {
+            if let Some((target, links::State::Missing)) = links::found(link) {
+                settle_links(links::Which::To(&links::pointed(link, &target)));
+            }
+        }
         Ok(())
     }
 
@@ -1495,17 +1599,22 @@ impl Host for WindowsHost {
         if fs::symlink_metadata(&native).is_ok() {
             return Err(Errno::EEXIST);
         }
-        // 링크가 가리키는 곳의 Windows 경로. 절대 경로는 가상 경로를 풀고, 상대 경로는 그대로 둔다.
-        let (written, pointed) = if target.starts_with('/') {
-            let absolute = windows(target);
-            (absolute.replace('/', "\\"), PathBuf::from(absolute))
+        let pointed = pointed(link, target);
+        let written = if target.starts_with('/') {
+            windows(target).replace('/', "\\")
         } else {
-            let base = PathBuf::from(&native);
-            let base = base.parent().map(PathBuf::from).unwrap_or_default();
-            (target.replace('/', "\\"), base.join(target))
+            target.replace('/', "\\")
         };
-        let directory = fs::metadata(&pointed).is_ok_and(|metadata| metadata.is_dir());
-        let made = if directory {
+        // 권한이 없음을 한 번 알았으면 다시 해 보지 않는다. 해 볼 때마다 Windows는 파일을 만들었다 지우고, 그
+        // 이름은 바이러스 검사가 놓을 때까지 쓸 수 없다.
+        static REFUSED: AtomicBool = AtomicBool::new(false);
+        let found = fs::metadata(&pointed);
+        let exists = found.is_ok();
+        let directory = found.is_ok_and(|metadata| metadata.is_dir());
+        let refused = REFUSED.load(Ordering::Relaxed);
+        let made = if refused {
+            Err(io::Error::from_raw_os_error(PRIVILEGE_NOT_HELD))
+        } else if directory {
             std::os::windows::fs::symlink_dir(&written, &native)
         } else {
             std::os::windows::fs::symlink_file(&written, &native)
@@ -1516,14 +1625,22 @@ impl Host for WindowsHost {
             Err(error) if error.raw_os_error() == Some(PRIVILEGE_NOT_HELD) => {
                 // 장부에 적어 둔다: `readlink`와 `lstat`가 링크라고 답하고, 가리키는 것이 아직 없으면
                 // 생겼을 때 대신할 것을 놓는다. 장부를 쓸 수 없으면(쉘의 루트가 없다) 전처럼 한다.
-                let exists = fs::metadata(&pointed).is_ok();
+                REFUSED.store(true, Ordering::Relaxed);
                 if exists {
-                    stand_in(&pointed, &native).map_err(errno)?;
+                    let mut round = 0;
+                    while let Err(error) = stand_in(&pointed, &native) {
+                        round += 1;
+                        if refused || round > 40 || error.kind() != io::ErrorKind::PermissionDenied
+                        {
+                            return Err(errno(error));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                 }
                 if !links::record(link, target) && !exists {
                     return Err(Errno::EPERM);
                 }
-                settle_links();
+                settle_links(links::Which::Into(link));
                 Ok(())
             }
             result => result.map_err(errno),
@@ -1533,7 +1650,7 @@ impl Host for WindowsHost {
     fn hard_link(&mut self, from: &str, to: &str) -> Result<(), Errno> {
         fs::hard_link(windows(from), windows(to)).map_err(errno)?;
         if !links::is_empty() {
-            settle_links();
+            settle_links(links::Which::To(to));
         }
         Ok(())
     }

@@ -105,10 +105,8 @@ pub struct Kernel {
     /// `ls -l`이 파일마다 상태를 읽은 뒤 잇달아 부르는 확장 속성 호출이 파일을 또 읽지 않게 한다.
     /// 확장 속성이 아닌 시스템 콜이 오면 지운다.
     pub(crate) seen: Option<(String, bool)>,
-    /// 지금 시스템 콜이 푼 경로들. 실패했을 때 어디서 막혔는지 짚어 본다.
-    pub(crate) walked: Vec<String>,
-    /// 실패한 경로의 바로 위가 디렉터리임을 확인한 때. 지우거나 이름을 바꾸면 비운다.
-    pub(crate) passable: HashMap<String, Instant>,
+    /// 지나갈 수 있음을 확인한 디렉터리(링크가 아니다)와 그때. 지우거나 옮기거나 권한이 바뀌면 비운다.
+    pub(crate) plain: HashMap<String, Instant>,
     /// 실행 파일의 경로 (`/proc/self/exe`).
     pub(crate) executable: String,
     /// 방금 알아본 컴퓨터의 상태와 그때 (`/proc`).
@@ -231,8 +229,7 @@ impl Kernel {
             files,
             directory,
             seen: None,
-            walked: Vec::new(),
-            passable: HashMap::new(),
+            plain: HashMap::new(),
             executable: String::new(),
             machine: None,
             heap: (0, 0),
@@ -452,7 +449,7 @@ impl SystemCalls for Shared {
                 // 경로를 받는 시스템 콜은 그 경로도 적는다.
                 let path = match number {
                     2 | 4 | 6 | 21 | 59 | 80 | 89 | 137 => Some(a[0]),
-                    257 | 262 | 267 | 269 | 332 | 439 => Some(a[1]),
+                    257 | 262 | 263 | 267 | 268 | 269 | 332 | 437 | 439 | 452 => Some(a[1]),
                     _ => None,
                 };
                 let path = path
@@ -496,16 +493,18 @@ impl SystemCalls for Shared {
 
 impl Kernel {
     fn dispatch(&mut self, number: u64, a: [u64; 6], thread: &mut dyn Thread) -> Outcome {
-        self.walked.clear();
-        self.answer(number, a, thread)
-            .map_err(|error| self.blamed(error))
-    }
-
-    fn answer(&mut self, number: u64, a: [u64; 6], thread: &mut dyn Thread) -> Outcome {
         /// `AT_FDCWD`: 경로를 현재 디렉터리에서 푼다.
         const HERE: u64 = -100i64 as u64;
         if !(188..=199).contains(&number) {
             self.seen = None;
+        }
+        // 읽고 쓰는 시스템 콜은 자리만 가리키는 번호(`O_PATH`)를 받지 않는다.
+        if matches!(
+            number,
+            0 | 1 | 8 | 16..=20 | 73..=75 | 77 | 91 | 93 | 190 | 193 | 196 | 199 | 217 | 221 | 326
+        ) && self.is_path_only(a[0])
+        {
+            return Err(Errno::EBADF);
         }
         match number {
             0 => self.read(a[0], a[1], a[2]),
@@ -578,7 +577,7 @@ impl Kernel {
             18 => self.write_at(a[0], a[1], a[2], a[3]),
             19 => self.read_vector(a[0], a[1], a[2]),
             20 => self.write_vector(a[0], a[1], a[2]),
-            21 => self.access(HERE, a[0], a[1]),
+            21 => self.access(HERE, a[0], a[1], 0),
             22 => self.pipe(a[0], 0),
             23 => {
                 let limit = self.select_limit(a[4], true)?;
@@ -592,10 +591,11 @@ impl Kernel {
             // sched_yield, madvise, fsync, fdatasync, sync, set_robust_list: 할 일이 없다.
             24 | 28 | 74 | 75 | 162 | 273 => Ok(0),
             // 권한과 소유자는 파일에 적어 둔다.
-            // chmod, fchmod, fchmodat.
-            90 => self.change_mode(HERE, Some(a[0]), a[1]),
-            91 => self.change_mode(a[0], None, a[1]),
-            268 => self.change_mode(a[0], Some(a[1]), a[2]),
+            // chmod, fchmod, fchmodat, fchmodat2.
+            90 => self.change_mode(HERE, Some(a[0]), a[1], 0),
+            91 => self.change_mode(a[0], None, a[1], 0),
+            268 => self.change_mode(a[0], Some(a[1]), a[2], 0),
+            452 => self.change_mode(a[0], Some(a[1]), a[2], a[3]),
             // chown, fchown, lchown, fchownat.
             92 => self.change_owner(HERE, Some(a[0]), a[1], a[2], 0),
             93 => self.change_owner(a[0], None, a[1], a[2], 0),
@@ -626,6 +626,7 @@ impl Kernel {
                 };
                 if effective != u32::MAX && number != 122 {
                     self.user = effective;
+                    self.forget_directories();
                 }
                 Ok(0)
             }
@@ -712,8 +713,7 @@ impl Kernel {
             }
             137 => {
                 let path = self.read_text(a[0])?;
-                let path = self.resolve(HERE, &path)?;
-                self.status_of(&path, true)?;
+                let (path, _) = self.existing(HERE, &path)?;
                 self.file_system(&path, a[1])
             }
             138 => {
@@ -801,15 +801,17 @@ impl Kernel {
             132 => self.set_times(HERE, a[0], a[1], 0, 2),
             235 => self.set_times(HERE, a[0], a[1], 0, 1),
             261 => self.set_times(a[0], a[1], a[2], 0, 1),
-            280 => self.set_times(a[0], a[1], a[2], a[3], 0),
+            280 => self.set_times(a[0], a[1], a[2], a[3] as u32 as u64, 0),
             77 => self.truncate(a[0], a[1]),
             79 => self.current_directory(a[0], a[1]),
+            76 => self.truncate_path(a[0], a[1]),
             80 => self.change_directory(a[0]),
-            82 => self.rename(HERE, a[0], HERE, a[1]),
+            81 => self.change_directory_open(a[0]),
+            82 => self.rename(HERE, a[0], HERE, a[1], 0),
             83 => self.make_directory(HERE, a[0], a[1]),
-            84 => self.remove(HERE, a[0], true),
-            86 => self.hard_link(HERE, a[0], HERE, a[1]),
-            87 => self.remove(HERE, a[0], false),
+            84 => self.remove(HERE, a[0], 0x200),
+            86 => self.hard_link(HERE, a[0], HERE, a[1], 0),
+            87 => self.remove(HERE, a[0], 0),
             88 => self.symbolic_link(a[0], HERE, a[1]),
             89 => self.read_link(HERE, a[0], a[1], a[2]),
             96 => self.time_of_day(a[0]),
@@ -834,13 +836,20 @@ impl Kernel {
             230 => self.clock_sleep(a[0], a[1], a[2]),
             257 => self.open(a[0], a[1], a[2], a[3]),
             258 => self.make_directory(a[0], a[1], a[2]),
-            262 => self.stat(a[0], a[1], a[2], a[3]),
-            263 => self.remove(a[0], a[1], a[2] & 0x200 != 0),
-            264 | 316 => self.rename(a[0], a[1], a[2], a[3]),
-            265 => self.hard_link(a[0], a[1], a[2], a[3]),
+            262 => self.stat(a[0], a[1], a[2], a[3] as u32 as u64),
+            133 => self.make_node(HERE, a[0], a[1]),
+            259 => self.make_node(a[0], a[1], a[2]),
+            221 => self.advise(a[0], a[3]),
+            326 => self.copy_range(a),
+            437 => self.open_how(a[0], a[1], a[2], a[3]),
+            263 => self.remove(a[0], a[1], a[2] as u32 as u64),
+            264 => self.rename(a[0], a[1], a[2], a[3], 0),
+            316 => self.rename(a[0], a[1], a[2], a[3], a[4] as u32 as u64),
+            265 => self.hard_link(a[0], a[1], a[2], a[3], a[4] as u32 as u64),
             266 => self.symbolic_link(a[0], a[1], a[2]),
             267 => self.read_link(a[0], a[1], a[2], a[3]),
-            269 | 439 => self.access(a[0], a[1], a[2]),
+            269 => self.access(a[0], a[1], a[2], 0),
+            439 => self.access(a[0], a[1], a[2], a[3]),
             270 => {
                 let limit = self.select_limit(a[4], false)?;
                 self.select(a[0], [a[1], a[2], a[3]], limit)
@@ -850,7 +859,7 @@ impl Kernel {
             292 => self.duplicate(a[0], Some(a[1]), a[2] & 0x8_0000 != 0),
             302 => self.limit(a[1], a[3]),
             318 => self.random(a[0], a[1]),
-            332 => self.extended_stat(a[0], a[1], a[2], a[4]),
+            332 => self.extended_stat(a[0], a[1], a[2] as u32 as u64, a[3], a[4]),
             206 => self.aio_setup(a[0], a[1]),
             207 => self.aio_destroy(a[0]),
             208 => self.aio_events(a[0], a[1], a[2], a[3]),

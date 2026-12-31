@@ -20,6 +20,9 @@ struct Fields {
     /// 날짜나 시각에 붙은 시간대(UTC와의 차이, 초). 없으면 현지 시각이다.
     offset: Option<i64>,
     extra_seconds: i64,
+    /// 상대 표현이 옮기는 달 수와 날 수 (`tomorrow`, `2 months ago`, `next friday`).
+    shift_months: i64,
+    shift_days: i64,
 }
 
 fn digits(text: &str) -> bool {
@@ -211,17 +214,41 @@ fn local_to_epoch(local_seconds: i64, offset_at: &dyn Fn(i64) -> i32) -> i64 {
     local_seconds - i64::from(offset_at(guess))
 }
 
-fn finish(fields: Fields, offset_at: &dyn Fn(i64) -> i32) -> Moment {
-    // 달이 넘치면 해로 올린다.
-    let months = fields.year * 12 + (fields.month - 1);
-    let (year, month) = (months.div_euclid(12), months.rem_euclid(12) + 1);
-    let days = days_from_civil(year, month as u32, 1) + (fields.day - 1);
-    let local = days * 86_400 + fields.hour * 3600 + fields.minute * 60 + fields.second;
+/// 현지 시각으로 적은 것이 그곳의 시계에 없는 시각이면(일광 절약 시간이 시작할 때 건너뛰는 한 시간)
+/// `None`이다. GNU `date`가 "invalid date"라고 하는 경우다.
+///
+/// GNU처럼 적힌 날짜와 시각만 그렇게 따진다. 상대 표현(`tomorrow`)으로 옮겨 간 곳이 없는 시각이면
+/// 거절하지 않고 시계가 가리키는 시각으로 읽는다.
+fn finish(fields: Fields, offset_at: &dyn Fn(i64) -> i32) -> Option<Moment> {
+    let local_at = |shift_months: i64, shift_days: i64| {
+        // 달이 넘치면 해로 올린다.
+        let months = fields.year * 12 + (fields.month - 1) + shift_months;
+        let (year, month) = (months.div_euclid(12), months.rem_euclid(12) + 1);
+        let days = days_from_civil(year, month as u32, 1) + (fields.day - 1) + shift_days;
+        days * 86_400 + fields.hour * 3600 + fields.minute * 60 + fields.second
+    };
+    let written = local_at(0, 0);
+    if fields.offset.is_none() {
+        // 그 시각을 다시 현지 시각으로 읽어 같아야 있는 시각이다.
+        let epoch = local_to_epoch(written, offset_at);
+        if epoch + i64::from(offset_at(epoch)) != written {
+            return None;
+        }
+    }
+    let local = local_at(fields.shift_months, fields.shift_days);
     let epoch = match fields.offset {
         Some(offset) => local - offset,
-        None => local_to_epoch(local, offset_at),
+        None => {
+            let epoch = local_to_epoch(local, offset_at);
+            if epoch + i64::from(offset_at(epoch)) == local {
+                epoch
+            } else {
+                // 옮겨 간 곳이 없는 시각이다. GNU처럼 건너뛴 만큼 뒤로 민다: 바뀌기 전의 차이로 읽는다.
+                local - i64::from(offset_at(local - 86_400))
+            }
+        }
     };
-    (epoch + fields.extra_seconds, fields.nanos)
+    Some((epoch + fields.extra_seconds, fields.nanos))
 }
 
 /// `text`를 읽는다. `now`는 지금, `offset_at`은 어느 유닉스 시간에서의 현지 시간대(초)다.
@@ -252,6 +279,8 @@ pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<
         nanos: now.1,
         offset: None,
         extra_seconds: 0,
+        shift_months: 0,
+        shift_days: 0,
     };
     let midnight = |fields: &mut Fields| {
         (fields.hour, fields.minute, fields.second, fields.nanos) = (0, 0, 0, 0);
@@ -259,6 +288,8 @@ pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<
     let mut time_given = false;
     // 요일을 적었으면 (요일, 몇 번째). 날짜를 다 읽은 뒤에 맞춘다.
     let mut day_wanted: Option<(i64, i64)> = None;
+    // 날짜를 적었는가. 적었으면 GNU처럼 요일은 보지 않는다 (`2026-03-01 next sunday`는 그날이다).
+    let mut dated = false;
     // 수 앞에 따로 적은 부호 (`now + 30 minutes`).
     let mut sign = 1;
     let words: Vec<&str> = text
@@ -287,6 +318,7 @@ pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<
                 return None;
             }
             (fields.year, fields.month, fields.day) = (year, month, day);
+            dated = true;
             if !time_given {
                 midnight(&mut fields);
             }
@@ -313,6 +345,7 @@ pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<
                 (lower.clone(), day)
             };
             fields.month = month(&name)?;
+            dated = true;
             fields.day = match day {
                 Some(day) => day.parse().ok().filter(|day| (1..=31).contains(day))?,
                 None => 1,
@@ -365,6 +398,7 @@ pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<
         };
         if let Some((year, month, day)) = parse_date(date_part) {
             (fields.year, fields.month, fields.day) = (year, month, day);
+            dated = true;
             if !time_given {
                 midnight(&mut fields);
             }
@@ -387,11 +421,11 @@ pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<
         match lower.as_str() {
             "now" | "today" => continue,
             "yesterday" => {
-                fields.day -= 1;
+                fields.shift_days -= 1;
                 continue;
             }
             "tomorrow" => {
-                fields.day += 1;
+                fields.shift_days += 1;
                 continue;
             }
             "midnight" => {
@@ -443,23 +477,26 @@ pub fn parse(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> Option<
             index += 1;
         }
         let count = if ago { -count } else { count };
-        fields.month += months * count;
+        fields.shift_months += months * count;
         if seconds % 86_400 == 0 {
-            fields.day += seconds / 86_400 * count;
+            fields.shift_days += seconds / 86_400 * count;
         } else {
             fields.extra_seconds += seconds * count;
         }
     }
-    if let Some((wanted, ordinal)) = day_wanted {
+    if let Some((wanted, ordinal)) = day_wanted
+        && !dated
+    {
         // 그 날짜의 요일에서 가장 가까운 다음 그 요일로 간다 (GNU와 같은 셈).
-        let months = fields.year * 12 + (fields.month - 1);
+        let months = fields.year * 12 + (fields.month - 1) + fields.shift_months;
         let days = days_from_civil(months.div_euclid(12), (months.rem_euclid(12) + 1) as u32, 1)
-            + (fields.day - 1);
+            + (fields.day - 1)
+            + fields.shift_days;
         let current = (days + 4).rem_euclid(7);
         let skip = i64::from(ordinal > 0 && current != wanted);
-        fields.day += (wanted - current).rem_euclid(7) + 7 * (ordinal - skip);
+        fields.shift_days += (wanted - current).rem_euclid(7) + 7 * (ordinal - skip);
     }
-    Some(finish(fields, offset_at))
+    finish(fields, offset_at)
 }
 
 /// `touch -t`의 꼴: `[[CC]YY]MMDDhhmm[.ss]`. 현지 시각이다.
@@ -502,7 +539,7 @@ pub fn parse_stamp(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> O
     if second > 61 {
         return None;
     }
-    Some(finish(
+    finish(
         Fields {
             year,
             month,
@@ -513,9 +550,11 @@ pub fn parse_stamp(text: &str, now: Moment, offset_at: &dyn Fn(i64) -> i32) -> O
             nanos: 0,
             offset: None,
             extra_seconds: 0,
+            shift_months: 0,
+            shift_days: 0,
         },
         offset_at,
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -573,12 +612,16 @@ mod tests {
         assert_eq!(read("2024-03-05 14:00 EST"), read("2024-03-05T19:00:00Z"));
         assert_eq!(read("10:30 PM"), read("22:30"));
         assert_eq!(read("12am"), read("00:00"));
-        // 2024-03-05는 화요일이다.
-        assert_eq!(read("2024-03-05 friday"), read("2024-03-08"));
-        assert_eq!(read("2024-03-05 tuesday"), read("2024-03-05"));
-        assert_eq!(read("2024-03-05 next tuesday"), read("2024-03-12"));
-        // GNU의 셈: 지난 일요일은 가장 가까운 지난 일요일이다.
-        assert_eq!(read("2024-03-05 last sunday"), read("2024-03-03"));
+        // 날짜를 적으면 GNU처럼 요일은 보지 않는다 (2024-03-05는 화요일이다).
+        assert_eq!(read("2024-03-05 friday"), read("2024-03-05"));
+        assert_eq!(read("2024-03-05 next tuesday"), read("2024-03-05"));
+        assert_eq!(read("last sunday 2024-03-05"), read("2024-03-05"));
+        assert_eq!(read("Mar 5 2024 friday"), read("2024-03-05"));
+        // 날짜가 없으면 오늘(화요일)에서 센다. GNU의 셈: 지난 일요일은 가장 가까운 지난 일요일이다.
+        assert_eq!(read("friday"), read("2024-03-08"));
+        assert_eq!(read("tuesday"), read("2024-03-05"));
+        assert_eq!(read("next tuesday"), read("2024-03-12"));
+        assert_eq!(read("last sunday"), read("2024-03-03"));
         assert_eq!(read("13pm"), None);
         assert_eq!(read("Foo 5"), None);
         assert_eq!(read("2024-01-31 1 month"), read("2024-03-02"));

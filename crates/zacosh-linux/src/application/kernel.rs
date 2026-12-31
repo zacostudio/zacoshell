@@ -494,9 +494,27 @@ impl Kernel {
             // 오류를 찍고(`lgetxattr`), 지원하지 않는다고 답하면 `tar --xattrs`가 파일마다 경고한다.
             // 읽기(getxattr, lgetxattr, fgetxattr)는 그런 속성이 없다, 목록(listxattr …)은 비었다,
             // 쓰기와 지우기(setxattr …, removexattr …)는 지원하지 않는다.
-            191..=193 => Err(Errno::ENODATA),
-            194..=196 => Ok(0),
-            188..=190 | 197..=199 => Err(Errno::EOPNOTSUPP),
+            // 파일이 없거나 열린 파일이 아니면 그것부터 알린다 (`ENOENT`, `EBADF`).
+            188..=199 => {
+                match number {
+                    // fsetxattr, fgetxattr, flistxattr, fremovexattr: 열린 파일.
+                    190 | 193 | 196 | 199 => {
+                        self.descriptor(a[0])?;
+                    }
+                    // l로 시작하는 것들: 링크를 따라가지 않는다.
+                    189 | 192 | 195 | 198 => {
+                        self.status_at(HERE, a[0], 0x100)?;
+                    }
+                    _ => {
+                        self.status_at(HERE, a[0], 0)?;
+                    }
+                }
+                match number {
+                    191..=193 => Err(Errno::ENODATA),
+                    194..=196 => Ok(0),
+                    _ => Err(Errno::EOPNOTSUPP),
+                }
+            }
             3 => self.close(a[0]),
             4 => self.stat(HERE, a[0], a[1], 0),
             5 => self.fstat(a[0], a[1]),

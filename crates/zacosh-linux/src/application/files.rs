@@ -1087,7 +1087,7 @@ impl Kernel {
     }
 
     /// `flags`: `AT_SYMLINK_NOFOLLOW`(0x100), `AT_EMPTY_PATH`(0x1000).
-    fn status_at(
+    pub(crate) fn status_at(
         &mut self,
         directory: u64,
         path: u64,

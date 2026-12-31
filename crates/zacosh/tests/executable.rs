@@ -1345,3 +1345,63 @@ fn nohup_runs_a_command_that_ignores_hangups() {
          nohup: failed to run command 'work': No such file or directory\n"
     );
 }
+
+/// `date`: 봄에 건너뛰는 한 시간 안의 현지 시각은 GNU처럼 받지 않는다. 상대 표현으로 거기에 닿으면
+/// 건너뛴 만큼 뒤로 민다. 날짜를 적었으면 요일은 보지 않는다.
+#[test]
+fn date_refuses_a_local_time_that_does_not_exist() {
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .env("TZ", "EST5EDT,M3.2.0,M11.1.0")
+        .args([
+            "-c",
+            "date -d '2026-03-08 02:30' '+%F %T %Z'; echo \"rc=$?\"\n\
+             date -d '2026-03-08 01:59:59' '+%F %T %Z'\n\
+             date -d '2026-03-08 03:00' '+%F %T %Z'\n\
+             date -d '2026-03-07 02:30 tomorrow' '+%F %T %Z'\n\
+             date -d '2026-03-08 02:30 tomorrow' '+%F %T %Z'; echo \"rc=$?\"\n\
+             date -d '2026-11-01 01:30' '+%F %T %Z'\n\
+             date -d '2026-03-01 next sunday' '+%F %a'\n\
+             date -d '2026-03-08 02:30 UTC' '+%F %T %Z'",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "rc=1\n\
+         2026-03-08 01:59:59 EST\n\
+         2026-03-08 03:00:00 EDT\n\
+         2026-03-08 03:30:00 EDT\n\
+         rc=1\n\
+         2026-11-01 01:30:00 EDT\n\
+         2026-03-01 Sun\n\
+         2026-03-07 21:30:00 EST\n"
+    );
+    assert_eq!(
+        text(&output.stderr).replace("\r\n", "\n"),
+        "date: invalid date '2026-03-08 02:30'\ndate: invalid date '2026-03-08 02:30 tomorrow'\n"
+    );
+}
+
+/// 도구 폴더 없이 실행 파일만 있어도, 백그라운드의 `nohup`은 SIGHUP에 살아남고 다른 신호에는 끝난다.
+#[test]
+fn nohup_in_the_background_survives_a_hangup_without_a_tools_folder() {
+    let folder = background_folder("nohup");
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .env("ZACOSH_UNDER_TEST", env!("CARGO_BIN_EXE_zacosh"))
+        .args([
+            "-c",
+            "nohup \"$ZACOSH_UNDER_TEST\" -c 'sleep 1.5; echo alive > alive.txt' > /dev/null 2>&1 &\n\
+             sleep 0.5; kill -HUP $!; wait $!; echo \"rc=$?\"; cat alive.txt\n\
+             nohup \"$ZACOSH_UNDER_TEST\" -c 'sleep 20' > /dev/null 2>&1 &\n\
+             sleep 0.5; kill $!; wait $!; echo \"rc=$?\"",
+        ])
+        .current_dir(&folder)
+        .output()
+        .unwrap();
+    assert_eq!(text(&output.stderr), "");
+    assert_eq!(
+        text(&output.stdout).replace("\r\n", "\n"),
+        "rc=0\nalive\nrc=143\n"
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}

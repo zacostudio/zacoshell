@@ -2,6 +2,13 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
+## 0.1.28 (unreleased)
+
+- Fixed: `date` took a local time that does not exist, the hour skipped when daylight saving time starts (`TZ=America/New_York date -d '2026-03-08 02:30'`). It now says "invalid date", as GNU `date` does. Reaching such a time with `tomorrow` or `1 month` moves it forward by the skipped hour, also as in GNU.
+- Fixed: `date -d '2024-03-05 next friday'` moved to the Friday. GNU ignores the weekday when a date is written, and so does ZacoShell now. `date -d 'next friday'` is unchanged.
+- Fixed: Linux programs asking for extended attributes of a file that is not there now get "No such file or directory", and "Bad file descriptor" for a file that is not open. Before, the answer was that the file has no attributes.
+- Fixed: with `zacosh.exe` alone and no tools folder beside it, `nohup command &` was ended by SIGHUP.
+
 ## 0.1.27 (2026-12-31)
 
 - Fixed: a script no longer waits at its end for a group or function it started in the background. `{ a; b; } &`, `( a ) &`, `a && b &`, `a | b &` and `function &` now run in a process of their own, as on Linux: the shell ends at once and the job goes on, `$!` is its real process number, and at the prompt `exit` no longer ends a job that ignores SIGHUP. Starting such a job takes about 6 ms.

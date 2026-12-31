@@ -34,7 +34,7 @@ To use it as your default shell, put `C:\…\build\zacosh.exe -l` as the command
 - There are no execute permission bits. `[ -x file ]` is true if the file has an executable extension or starts with `#!`. `umask` only remembers its value. `ulimit` is always `unlimited`, and requests to change it are accepted and ignored.
 - CR at the end of a line: CRLF line endings in a script are read as LF. `read` and command substitution also drop the CR at the end of a line. So scripts written in a Windows editor and the output of Windows programs work as they are.
 
-- `ln -s` creates a Windows symbolic link. To create one, you must turn on Developer Mode in Windows Settings or run as administrator. Without that privilege, a directory link is still created as a junction, but a file link fails. Hard links (`ln`) need no privilege.
+- `ln -s` needs no setting. With Developer Mode in Windows Settings or as administrator it creates a real Windows symbolic link. Without, the link is kept in a list of ZacoShell: the shell, its tools and Linux programs see it as a link, also when the target is missing, and Windows programs see a junction (folder) or a hard link (file) in its place. Hard links (`ln`) need no privilege.
 - The permissions and link count in `ls -l` are approximations, because Windows does not have this information. They reflect only the read-only attribute and whether the file is executable. The owner is decided by the rules in "Users and permissions" below.
 - In the console, the end of input is Ctrl+D at the start of a line, as on Linux (`cat > file` and so on). The Windows way, Ctrl+Z and Enter, also works. Other programs the shell runs (`python` and so on) read input in their own way, so only Ctrl+Z may work for them.
 

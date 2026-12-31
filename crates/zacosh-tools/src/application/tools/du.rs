@@ -111,21 +111,27 @@ const SPECS: &[Spec] = &[
     Spec::long("time-style").value(),
 ];
 
+/// 어느 시각을 적는가 (`--time=WORD`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stamp {
+    Modified,
+    Accessed,
+    Changed,
+}
+
 /// 크기와 함께 적을 시각 (`--time`).
 struct Times {
-    /// 수정 시각 대신 접근 시각을 적는다.
-    accessed: bool,
+    stamp: Stamp,
     /// `date`의 형식.
     format: String,
 }
 
 impl Times {
-    fn of(&self, metadata: &Metadata) -> SystemTime {
-        if self.accessed {
-            metadata.accessed
-        } else {
-            // Windows에는 상태가 바뀐 시각이 따로 없다. `ctime`도 수정 시각이다.
-            metadata.modified
+    fn of(&self, context: &ToolContext<'_>, path: &str, metadata: &Metadata) -> SystemTime {
+        match self.stamp {
+            Stamp::Accessed => metadata.accessed,
+            Stamp::Changed => unix::changed_of(context, path, metadata),
+            Stamp::Modified => metadata.modified,
         }
     }
 
@@ -344,7 +350,10 @@ impl Job {
                 metadata.blocks() * BLOCK
             },
             files: 1,
-            latest: self.times.as_ref().map(|times| times.of(&metadata)),
+            latest: self
+                .times
+                .as_ref()
+                .map(|times| times.of(context, &path, &metadata)),
         };
         self.total.add(own);
         let mut usage = own;
@@ -427,7 +436,7 @@ fn job(
         }
     };
     let mut depth: Option<usize> = None;
-    let mut accessed = false;
+    let mut stamp = Stamp::Modified;
     let mut usable = true;
     for (name, given) in &parsed.options {
         let value = given.as_deref().unwrap_or("");
@@ -488,10 +497,11 @@ fn job(
                     ("ctime", 1),
                     ("status", 1),
                 ];
-                accessed = match given.as_deref() {
-                    None => false,
+                stamp = match given.as_deref() {
+                    None => Stamp::Modified,
                     Some(word) => match text::choose(word, &words) {
-                        Ok(kind) => kind == 0,
+                        Ok(0) => Stamp::Accessed,
+                        Ok(_) => Stamp::Changed,
                         Err(problem) => {
                             return Ok(Err(context.usage_error(format_args!(
                                 "{problem} argument '{word}' for '--time'\nValid arguments are:\n  - 'atime', 'access', 'use'\n  - 'ctime', 'status'"
@@ -543,7 +553,7 @@ fn job(
     }
     if parsed.has("time") {
         match time_format(context, parsed.value("time-style")) {
-            Ok(format) => job.times = Some(Times { accessed, format }),
+            Ok(format) => job.times = Some(Times { stamp, format }),
             Err(status) => return Ok(Err(status)),
         }
     }
@@ -560,52 +570,25 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         Err(status) => return Ok(status),
     };
     let list = parsed.value("files0-from");
-    let mut names = parsed.operands.clone();
-    if let Some(list) = list {
-        if let Some(extra) = names.first() {
-            return Ok(context.usage_error(format_args!(
-                "extra operand '{extra}'\nfile operands cannot be combined with --files0-from"
-            )));
-        }
-        let bytes = match text::read_all(context, list) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::IsADirectory => {
-                context.error(format_args!("{list}: read error: {}", describe(&error)));
-                return Ok(FAILURE);
-            }
-            Err(error) => {
-                context.error(format_args!(
-                    "cannot open '{list}' for reading: {}",
-                    describe(&error)
-                ));
-                return Ok(FAILURE);
-            }
-        };
-        names = String::from_utf8_lossy(&bytes)
-            .split_terminator('\0')
-            .map(str::to_string)
-            .collect();
-    } else if names.is_empty() {
-        names.push(".".to_string());
-    }
+    let names = match list {
+        Some(list) => match text::listed_names(context, list, &parsed.operands)? {
+            Ok(names) => names,
+            Err(status) => return Ok(status),
+        },
+        None if parsed.operands.is_empty() => vec![".".to_string()],
+        None => parsed.operands.clone(),
+    };
     // 목록에서 읽을 때는 GNU처럼 여럿이라고 본다.
     job.remember_directories = list.is_some() || names.len() > 1 || job.follow == Follow::Always;
     for (index, name) in names.iter().enumerate() {
-        if name.is_empty() {
-            match list {
-                Some(list) => job.complain(
-                    context,
-                    format_args!("{list}:{}: invalid zero-length file name", index + 1),
-                ),
-                None => job.complain(context, format_args!("invalid zero-length file name")),
-            }
-            continue;
-        }
-        if list == Some("-") && name == "-" {
-            job.complain(
-                context,
-                format_args!("when reading file names from stdin, no file name of '-' allowed"),
-            );
+        let problem = match list {
+            Some(list) => text::unusable_name(list, index, name),
+            None => name
+                .is_empty()
+                .then(|| "invalid zero-length file name".to_string()),
+        };
+        if let Some(problem) = problem {
+            job.complain(context, format_args!("{problem}"));
             continue;
         }
         // 끝에 겹쳐 적은 `/`는 하나로 줄인다.

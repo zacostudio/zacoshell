@@ -2,9 +2,12 @@
 
 //! 쉘이 주는 경로는 가상 경로다. 여기서 Windows 경로로 바꾼다.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsHandle;
 
+use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::procfs::{Kind, Node};
 use zacosh_kernel::domain::vpath;
 
@@ -17,7 +20,9 @@ pub struct Win32FileSystem;
 fn real(path: &str) -> String {
     match made(path) {
         Some(Some(Err(target))) => vpath::mounts().to_windows(&target),
-        _ => vpath::mounts().to_windows(path),
+        // 링크는 장부를 따라간다. 도는 링크는 아무것도 가리키지 않는다.
+        _ => links::followed(path)
+            .map_or_else(|_| String::new(), |path| vpath::mounts().to_windows(&path)),
     }
 }
 
@@ -33,6 +38,20 @@ fn virtual_children(path: &str) -> Option<Vec<String>> {
     vpath::mounts().virtual_children(path, &zacosh_win32::io::logical_drives())
 }
 
+/// 종류를 알아보려고 파일을 연다. 여느 읽기와 달리 접근 시각이 바뀌지 않는다.
+fn quietly(native: &str) -> io::Result<File> {
+    /// `FILE_READ_DATA`, `FILE_READ_ATTRIBUTES`, `FILE_WRITE_ATTRIBUTES`.
+    const QUIET: u32 = 0x1 | 0x80 | 0x100;
+    match OpenOptions::new().access_mode(QUIET).open(native) {
+        Ok(file) => {
+            let _ = zacosh_win32::io::keep_access_time(file.as_handle());
+            Ok(file)
+        }
+        // 속성을 고칠 권한이 없는 파일은 그냥 읽는다.
+        Err(_) => File::open(native),
+    }
+}
+
 impl FileSystem for Win32FileSystem {
     fn is_file(&self, path: &str) -> bool {
         if let Some(Some(Ok(node))) = made(path) {
@@ -42,7 +61,7 @@ impl FileSystem for Win32FileSystem {
     }
 
     fn remove(&self, path: &str) -> io::Result<()> {
-        fs::remove_file(real(path))
+        fs::remove_file(vpath::mounts().to_windows(path))
     }
 
     fn is_directory(&self, path: &str) -> bool {
@@ -67,7 +86,7 @@ impl FileSystem for Win32FileSystem {
             return Ok(bytes);
         }
         let mut prefix = Vec::new();
-        File::open(real(path))?
+        quietly(&real(path))?
             .take(limit as u64)
             .read_to_end(&mut prefix)?;
         Ok(prefix)
@@ -79,6 +98,7 @@ impl FileSystem for Win32FileSystem {
                 .into_iter()
                 .map(|(name, kind)| DirectoryEntry {
                     // 링크(`self`, `cwd`)는 디렉터리를 가리킨다. `exe`와 `mounts`만 파일이다.
+                    is_link: kind == Kind::Link,
                     is_directory: kind == Kind::Directory
                         || (kind == Kind::Link && !matches!(name.as_str(), "exe" | "mounts")),
                     name,
@@ -95,7 +115,9 @@ impl FileSystem for Win32FileSystem {
         };
         for entry in listing.into_iter().flatten() {
             let entry = entry?;
+            let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
             entries.push(DirectoryEntry {
+                is_link,
                 name: vpath::shown_name(&entry.file_name().to_string_lossy()),
                 // 링크는 가리키는 대상을 기준으로 본다.
                 is_directory: fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()),
@@ -113,6 +135,7 @@ impl FileSystem for Win32FileSystem {
                 {
                     entries.push(DirectoryEntry {
                         name,
+                        is_link: entry.file_type().is_ok_and(|kind| kind.is_symlink()),
                         is_directory: fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()),
                     });
                 }
@@ -124,14 +147,58 @@ impl FileSystem for Win32FileSystem {
                 .any(|entry| entry.name.eq_ignore_ascii_case(&name))
             {
                 let is_directory = !path.trim_end_matches('/').ends_with("/dev");
-                entries.push(DirectoryEntry { name, is_directory });
+                entries.push(DirectoryEntry {
+                    name,
+                    is_directory,
+                    is_link: false,
+                });
             }
+        }
+        // 가리키는 것이 없는 링크는 장부에만 있다.
+        for name in links::unlisted(path, |name| entries.iter().any(|entry| entry.name == name)) {
+            let is_directory = self.is_directory(&format!("{path}/{name}"));
+            entries.push(DirectoryEntry {
+                name,
+                is_directory,
+                is_link: true,
+            });
         }
         Ok(entries)
     }
 
     fn is_placeholder(&self, path: &str) -> bool {
         zacosh_win32::io::is_store_placeholder(std::path::Path::new(&real(path)))
+    }
+
+    fn is_link(&self, path: &str) -> bool {
+        let path = &*zacosh_kernel::domain::procfs::aliased(path);
+        if zacosh_kernel::domain::procfs::covers(path) {
+            return matches!(
+                zacosh_kernel::domain::procfs::shown_at(path),
+                Some(Node::Link(_))
+            );
+        }
+        links::entry(path).is_some()
+            || fs::symlink_metadata(vpath::mounts().to_windows(path))
+                .is_ok_and(|link| link.is_symlink())
+    }
+
+    fn same_file(&self, left: &str, right: &str) -> bool {
+        let identity = |path: &str| {
+            // 0x0200_0000 (FILE_FLAG_BACKUP_SEMANTICS): 디렉터리도 연다. 내용을 읽을 권한은 묻지 않는다.
+            let file = fs::OpenOptions::new()
+                .access_mode(0)
+                .custom_flags(0x0200_0000)
+                .open(real(path))
+                .ok()?;
+            zacosh_win32::io::file_identity(file.as_handle()).ok()
+        };
+        identity(left).is_some_and(|left| identity(right) == Some(left))
+    }
+
+    fn physical(&self, path: &str) -> Option<String> {
+        let real = fs::canonicalize(real(path)).ok()?;
+        Some(vpath::mounts().to_virtual(&real.to_string_lossy()))
     }
 
     fn modified(&self, path: &str) -> Option<std::time::SystemTime> {
@@ -143,13 +210,8 @@ impl FileSystem for Win32FileSystem {
         if let Some(found) = made(path)
             && !matches!(found, Some(Err(_)))
         {
-            let is_symlink = matches!(
-                zacosh_kernel::domain::procfs::shown_at(path),
-                Some(Node::Link(_))
-            );
             return found.map(|node| FileInfo {
                 is_directory: matches!(node, Ok(Node::Directory(_))),
-                is_symlink,
                 readonly: true,
                 ..FileInfo::default()
             });
@@ -160,33 +222,24 @@ impl FileSystem for Win32FileSystem {
             _ => None,
         };
         let path = outside.as_deref().unwrap_or(path);
-        // 링크는 가리키는 대상의 정보를 주되, 링크인지는 따로 알려 준다.
-        let mut real = real(path);
+        let real = real(path);
         // Linux식으로 확장자 없이 적은 실행 파일(`/usr/bin/ls`)도 있는 것으로 본다.
-        if fs::metadata(&real).is_err()
-            && !real.ends_with('/')
-            && fs::metadata(format!("{real}.exe")).is_ok_and(|metadata| metadata.is_file())
-        {
-            real.push_str(".exe");
-        }
-        let Ok(metadata) = fs::metadata(&real) else {
+        let found = fs::metadata(&real).ok().or_else(|| {
+            let program = (!real.ends_with('/')).then(|| format!("{real}.exe"))?;
+            fs::metadata(program).ok().filter(fs::Metadata::is_file)
+        });
+        let Some(metadata) = found else {
             // 장치(`/dev/tty`)를 가리키는 링크: 파일은 아니지만 있는 것이다.
             if outside.is_some() {
-                return Some(FileInfo {
-                    is_symlink: true,
-                    ..FileInfo::default()
-                });
+                return Some(FileInfo::default());
             }
             return virtual_children(path).map(|_| FileInfo {
                 is_directory: true,
                 ..FileInfo::default()
             });
         };
-        let path = real.as_str();
         Some(FileInfo {
             is_directory: metadata.is_dir(),
-            is_symlink: outside.is_some()
-                || fs::symlink_metadata(path).is_ok_and(|link| link.is_symlink()),
             size: metadata.len(),
             readonly: metadata.permissions().readonly(),
             modified: metadata.modified().ok(),

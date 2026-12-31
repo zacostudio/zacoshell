@@ -2,10 +2,10 @@
 //!
 //! Windows에는 유닉스의 권한과 소유자가 없다. 긴 형식(`-l`)의 그 열들은 가까운 값으로 채운다:
 //! 읽기 전용 속성이 있으면 쓰기 권한이 없고, 실행할 수 있는 확장자면 실행 권한이 있다.
-//! 소유자와 그룹은 지금 사용자 이름이고 링크 수는 1이다.
+//! 적힌 소유자와 권한이 있으면 그것이다.
 
 use std::cmp::Ordering;
-use std::io::{self, Read};
+use std::io;
 use std::time::SystemTime;
 
 use zacosh_kernel::domain::ExitStatus;
@@ -15,6 +15,8 @@ use zacosh_kernel::domain::pattern::Pattern;
 use zacosh_kernel::domain::width::text_width;
 use zacosh_kernel::domain::{account, vpath};
 
+use super::ls_colors::{self, Colors, Subject};
+use super::realpath::{Existence, Links, canonicalize};
 use super::text;
 use super::units::Unit;
 use super::unix::epoch;
@@ -42,6 +44,7 @@ Sort entries alphabetically if none of -cftuvSUX nor --sort is specified.
       --color[=WHEN]         colorize the output; WHEN can be 'always'
                                (default if omitted), 'auto', or 'never'
   -d, --directory            list directories themselves, not their contents
+  -D, --dired                generate output designed for Emacs' dired mode
   -f                         do not sort, enable -aU, disable -ls --color
   -F, --classify             append indicator (one of */@) to entries
       --indicator-style=WORD append indicator with style WORD to entry names:
@@ -59,6 +62,8 @@ Sort entries alphabetically if none of -cftuvSUX nor --sort is specified.
       --si                   likewise, but use powers of 1000 not 1024
       --hide=PATTERN         do not list implied entries matching shell PATTERN
                                (overridden by -a or -A)
+      --hyperlink[=WHEN]     hyperlink file names; WHEN can be 'always'
+                               (default if omitted), 'auto', or 'never'
   -I, --ignore=PATTERN       do not list implied entries matching shell PATTERN
   -H, --dereference-command-line
                              follow symbolic links listed on the command line
@@ -102,6 +107,7 @@ Sort entries alphabetically if none of -cftuvSUX nor --sort is specified.
   -w, --width=COLS           set output width to COLS.  0 means no limit
   -x                         list entries by lines instead of by columns
   -X                         sort alphabetically by entry extension
+  -Z, --context              print any security context of each file
   -1                         list one file per line
       --help                 display this help and exit
       --version              output version information and exit
@@ -123,6 +129,7 @@ const SPECS: &[Spec] = &[
     Spec::short("C"),
     Spec::long("color").optional(),
     Spec::new("d", "directory"),
+    Spec::new("D", "dired"),
     Spec::short("f"),
     Spec::short("F"),
     Spec::long("classify").optional(),
@@ -135,6 +142,7 @@ const SPECS: &[Spec] = &[
     Spec::new("h", "human-readable"),
     Spec::long("si"),
     Spec::long("hide").value(),
+    Spec::long("hyperlink").optional(),
     Spec::new("I", "ignore").value(),
     Spec::new("k", "kibibytes"),
     Spec::short("l"),
@@ -170,6 +178,7 @@ const SPECS: &[Spec] = &[
     Spec::new("w", "width").value(),
     Spec::short("x"),
     Spec::short("X"),
+    Spec::new("Z", "context"),
     Spec::short("1"),
     Spec::long("indicator-style").value(),
 ];
@@ -218,6 +227,7 @@ enum Stamp {
     Modified,
     Accessed,
     Created,
+    Changed,
 }
 
 /// 어느 링크를 따라가는가.
@@ -267,6 +277,12 @@ struct Options {
     tab_size: usize,
     hide_control: bool,
     width: usize,
+    /// 이름마다 `file://` 주소를 단다 (`--hyperlink`).
+    hyperlink: bool,
+    /// Emacs의 dired가 읽을 이름의 자리를 끝에 적는다 (`-D`). 긴 형식에서만 쓴다.
+    dired: bool,
+    /// 보안 문맥 칸을 적는다 (`-Z`). SELinux가 없으므로 늘 `?`다.
+    context: bool,
 }
 
 /// 목록의 한 줄.
@@ -279,18 +295,26 @@ struct Item {
     metadata: Option<Metadata>,
     /// 링크가 가리키는 곳. 긴 형식에서만 읽는다.
     target: Option<String>,
+    /// 링크가 가리키는 것의 `st_mode`. 색이나 종류 표시에 쓸 때만 읽고, 끊어진 링크면 `None`이다.
+    pointed: Option<u32>,
+    /// `st_mode`. 긴 형식이거나 색이나 종류 표시에 쓸 때만 읽는다.
+    mode: u32,
     /// 디스크에서 차지하는 512바이트 블록 수.
     allocated: u64,
     /// 아이노드 번호. `-i`에서만 셈한다.
     inode: u64,
-    /// `#!`로 시작하는 스크립트다. 쉘이 실행 파일로 다루므로 실행 권한이 있는 것으로 보여 준다.
-    script: bool,
+    /// 가리키는 것을 보지 못한 까닭 (`-L`).
+    failed: Option<io::Error>,
+    /// 이름의 수. 긴 형식이나 `mh` 색에서만 읽는다.
+    links: u64,
+    /// 링크를 모두 따라간 절대 경로. `--hyperlink`에서만 찾는다.
+    absolute: Option<String>,
 }
 
-/// 고를 수 있는 값이 정해진 옵션에 다른 값을 주었다. GNU처럼 쓸 수 있는 값들을 보여 준다.
-fn choice(context: &mut ToolContext<'_>, option: &str, word: &str) -> ExitStatus {
-    let valid: &[&[&str]] = match option {
-        "color" => &[
+/// 옵션 `option`에 쓸 수 있는 값들. 뜻이 같은 것끼리 묶었다.
+fn choices(option: &str) -> &'static [&'static [&'static str]] {
+    match option {
+        "color" | "hyperlink" => &[
             &["always", "yes", "force"],
             &["never", "no", "none"],
             &["auto", "tty", "if-tty"],
@@ -327,14 +351,46 @@ fn choice(context: &mut ToolContext<'_>, option: &str, word: &str) -> ExitStatus
             &["locale"],
             &["clocale"],
         ],
+    }
+}
+
+/// 고를 수 있는 값이 정해진 옵션의 값을 읽는다. GNU처럼 줄여 적어도 되고, 같은 뜻의 값들은 첫째 것이 된다.
+/// 고를 수 없는 값이면 쓸 수 있는 값들을 보여 준다.
+fn choose(
+    context: &mut ToolContext<'_>,
+    option: &str,
+    word: &str,
+) -> Result<&'static str, ExitStatus> {
+    let valid = choices(option);
+    let words: Vec<(&str, usize)> = valid
+        .iter()
+        .enumerate()
+        .flat_map(|(index, group)| group.iter().map(move |word| (*word, index)))
+        .collect();
+    let problem = match text::choose(word, &words) {
+        Ok(index) => return Ok(valid[index][0]),
+        Err(problem) => problem,
     };
-    let mut message = format!("invalid argument '{word}' for '--{option}'\nValid arguments are:");
+    let mut message = format!("{problem} argument '{word}' for '--{option}'\nValid arguments are:");
     for group in valid {
         let words: Vec<String> = group.iter().map(|word| format!("'{word}'")).collect();
         message.push_str(&format!("\n  - {}", words.join(", ")));
     }
     context.usage_error(format_args!("{message}"));
-    ExitStatus::new(1)
+    Err(ExitStatus::new(1))
+}
+
+/// `--color`, `--hyperlink`의 값(`always`, `auto`, `never`)이 켜라는 뜻인가.
+fn enabled(
+    context: &mut ToolContext<'_>,
+    option: &str,
+    word: Option<&str>,
+) -> Result<bool, ExitStatus> {
+    Ok(match choose(context, option, word.unwrap_or("always"))? {
+        "always" => true,
+        "never" => false,
+        _ => context.stdout_terminal,
+    })
 }
 
 fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, ExitStatus> {
@@ -372,6 +428,9 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
         tab_size: 8,
         hide_control: context.stdout_terminal,
         width: 0,
+        hyperlink: false,
+        dired: false,
+        context: false,
     };
     let mut width: Option<usize> = None;
     let mut quoting: Option<Quoting> = None;
@@ -387,13 +446,11 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
             "ignore-backups" => options.ignore_backups = true,
             "C" => options.layout = Layout::Columns,
             "color" => {
-                options.color = match value.unwrap_or("always") {
-                    "always" | "yes" | "force" => true,
-                    "auto" | "tty" | "if-tty" => context.stdout_terminal,
-                    "never" | "no" | "none" => false,
-                    word => return Err(choice(context, "color", word)),
-                }
+                options.color = enabled(context, "color", value)?;
             }
+            "hyperlink" => options.hyperlink = enabled(context, "hyperlink", value)?,
+            "dired" => options.dired = true,
+            "context" => options.context = true,
             "directory" => options.directory = true,
             "f" => {
                 options.hidden = Hidden::All;
@@ -411,22 +468,21 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
             "F" | "classify" => options.indicator = Indicator::Classify,
             "file-type" => options.indicator = Indicator::FileType,
             "indicator-style" => {
-                options.indicator = match value.unwrap_or_default() {
-                    "none" => Indicator::None,
-                    "slash" => Indicator::Slash,
-                    "file-type" => Indicator::FileType,
-                    "classify" => Indicator::Classify,
-                    word => return Err(choice(context, "indicator-style", word)),
-                }
+                options.indicator =
+                    match choose(context, "indicator-style", value.unwrap_or_default())? {
+                        "none" => Indicator::None,
+                        "slash" => Indicator::Slash,
+                        "file-type" => Indicator::FileType,
+                        _ => Indicator::Classify,
+                    }
             }
             "format" => {
-                options.layout = match value.unwrap_or_default() {
-                    "across" | "horizontal" => Layout::Across,
+                options.layout = match choose(context, "format", value.unwrap_or_default())? {
+                    "horizontal" => Layout::Across,
                     "commas" => Layout::Commas,
-                    "long" | "verbose" => Layout::Long,
+                    "verbose" => Layout::Long,
                     "single-column" => Layout::Single,
-                    "vertical" => Layout::Columns,
-                    word => return Err(choice(context, "format", word)),
+                    _ => Layout::Columns,
                 }
             }
             "full-time" => {
@@ -475,33 +531,34 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
             "v" => options.sort = Sort::Version,
             "X" => options.sort = Sort::Extension,
             "sort" => {
-                options.sort = match value.unwrap_or_default() {
+                options.sort = match choose(context, "sort", value.unwrap_or_default())? {
                     "none" => Sort::None,
                     "size" => Sort::Size,
                     "time" => Sort::Time,
                     "version" => Sort::Version,
-                    "extension" => Sort::Extension,
-                    "name" => Sort::Name,
-                    word => return Err(choice(context, "sort", word)),
+                    _ => Sort::Extension,
                 }
             }
             "u" => options.stamp = Stamp::Accessed,
             // Windows에는 상태가 바뀐 시각이 따로 없다. `stat`, `find`처럼 수정 시각을 쓴다.
-            "c" => options.stamp = Stamp::Modified,
+            "c" => options.stamp = Stamp::Changed,
             "time" => {
-                options.stamp = match value.unwrap_or_default() {
-                    "atime" | "access" | "use" => Stamp::Accessed,
-                    "birth" | "creation" => Stamp::Created,
-                    "ctime" | "status" => Stamp::Modified,
-                    word => return Err(choice(context, "time", word)),
+                options.stamp = match choose(context, "time", value.unwrap_or_default())? {
+                    "atime" => Stamp::Accessed,
+                    "birth" => Stamp::Created,
+                    "ctime" => Stamp::Changed,
+                    _ => Stamp::Modified,
                 }
             }
             "time-style" => time_style = value,
             "escape" => quoting = Some(Quoting::Escape),
-            "quoting-style" => match Quoting::from_word(value.unwrap_or_default()) {
-                Some(style) => quoting = Some(style),
-                None => return Err(choice(context, "quoting-style", value.unwrap_or_default())),
-            },
+            "quoting-style" => {
+                quoting = Quoting::from_word(choose(
+                    context,
+                    "quoting-style",
+                    value.unwrap_or_default(),
+                )?);
+            }
             "tabsize" => match value.unwrap_or_default().parse() {
                 Ok(size) => tab_size = Some(size),
                 Err(_) => {
@@ -549,6 +606,13 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
             Follow::DirectoryOperands
         },
     );
+    // 시각을 골랐는데 그 시각이 보이지 않으면 (`-c`, `-u`) 차례로 보여 달라는 뜻이다.
+    if options.layout != Layout::Long
+        && options.stamp != Stamp::Modified
+        && options.sort == Sort::Name
+    {
+        options.sort = Sort::Time;
+    }
     if options.layout == Layout::Long {
         (options.recent_time, options.old_time) = time_formats(context, time_style)?;
     }
@@ -564,9 +628,18 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
         } else {
             Quoting::Literal
         });
-    options.align_quotes = context.stdout_terminal
-        && !matches!(options.layout, Layout::Commas | Layout::Single)
-        && matches!(options.quoting, Quoting::Shell | Quoting::ShellEscape);
+    let aligned = match options.layout {
+        Layout::Long => true,
+        Layout::Columns | Layout::Across => width != Some(0),
+        Layout::Commas | Layout::Single => false,
+    };
+    options.align_quotes = aligned
+        && matches!(
+            options.quoting,
+            Quoting::Shell | Quoting::ShellEscape | Quoting::CMaybe
+        );
+    // 주소를 다는 이름의 자리는 셀 수 없다.
+    options.dired &= options.layout == Layout::Long && !options.hyperlink;
     options.tab_size = tab_size
         .or_else(|| {
             context
@@ -581,7 +654,10 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
             .variable("COLUMNS")
             .and_then(|columns| columns.parse().ok())
             .filter(|columns| *columns > 0)
-            .or_else(|| context.terminal.width())
+            .or_else(|| {
+                // 표준 출력이 터미널일 때만 그 너비를 안다.
+                context.stdout_terminal.then(|| context.terminal.width())?
+            })
             .unwrap_or(80),
     };
     Ok(options)
@@ -673,13 +749,15 @@ impl Options {
             || self.indicator != Indicator::None
             || self.color
             || self.blocks
+            || self.inode
             || self.recursive
             || self.directories_first
     }
 
     fn time(&self, metadata: &Metadata) -> SystemTime {
         match self.stamp {
-            Stamp::Modified => metadata.modified,
+            // 상태가 바뀐 시각은 `item`이 수정 시각 자리에 넣어 둔다.
+            Stamp::Modified | Stamp::Changed => metadata.modified,
             Stamp::Accessed => metadata.accessed,
             Stamp::Created => metadata.created,
         }
@@ -736,6 +814,11 @@ enum Quoting {
     ShellEscapeAlways,
     /// `"이름"`. C 문자열처럼 적는다 (`-Q`).
     C,
+    /// 풀어 적을 글자가 있을 때만 `C`처럼 적는다.
+    CMaybe,
+    /// 로케일의 따옴표를 쓴다. 이 쉘의 로케일에서는 작은따옴표다.
+    Locale,
+    CLocale,
     /// 따옴표 없이 백슬래시로 적는다 (`-b`).
     Escape,
 }
@@ -748,10 +831,28 @@ impl Quoting {
             "shell-always" => Self::ShellAlways,
             "shell-escape" => Self::ShellEscape,
             "shell-escape-always" => Self::ShellEscapeAlways,
-            "c" | "c-maybe" | "locale" | "clocale" => Self::C,
+            "c" => Self::C,
+            "c-maybe" => Self::CMaybe,
+            "locale" => Self::Locale,
+            "clocale" => Self::CLocale,
             "escape" => Self::Escape,
             _ => return None,
         })
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Literal => "literal",
+            Self::Shell => "shell",
+            Self::ShellAlways => "shell-always",
+            Self::ShellEscape => "shell-escape",
+            Self::ShellEscapeAlways => "shell-escape-always",
+            Self::C => "c",
+            Self::CMaybe => "c-maybe",
+            Self::Locale => "locale",
+            Self::CLocale => "clocale",
+            Self::Escape => "escape",
+        }
     }
 }
 
@@ -790,24 +891,31 @@ fn quote(name: &str, style: Quoting, hide_control: bool) -> (String, bool) {
             };
             (text, false)
         }
-        Quoting::C | Quoting::Escape => {
-            let quoted = style == Quoting::C;
-            let mut out = String::new();
-            if quoted {
-                out.push('"');
+        Quoting::CMaybe => {
+            if name.contains(|c: char| c == '"' || c.is_control()) {
+                quote(name, Quoting::C, hide_control)
+            } else {
+                (name.to_string(), false)
             }
+        }
+        Quoting::C | Quoting::Locale | Quoting::CLocale | Quoting::Escape => {
+            let mark = match style {
+                Quoting::Escape => None,
+                Quoting::Locale => Some('\''),
+                _ => Some('"'),
+            };
+            let quoted = mark.is_some();
+            let mut out = String::from_iter(mark);
             for character in name.chars() {
                 match character {
                     '\\' => out.push_str("\\\\"),
-                    '"' if quoted => out.push_str("\\\""),
+                    c if mark == Some(c) => out.extend(['\\', c]),
                     ' ' if !quoted => out.push_str("\\ "),
                     c if c.is_control() => escape_control(c, &mut out),
                     c => out.push(c),
                 }
             }
-            if quoted {
-                out.push('"');
-            }
+            out.extend(mark);
             (out, quoted)
         }
         Quoting::Shell
@@ -853,7 +961,7 @@ fn quote(name: &str, style: Quoting, hide_control: bool) -> (String, bool) {
             if !needs {
                 return (name.to_string(), false);
             }
-            if has_single_quote && plain_in_double && !always {
+            if has_single_quote && plain_in_double {
                 return (format!("\"{name}\""), true);
             }
             let mut out = String::from("'");
@@ -885,70 +993,6 @@ fn quote(name: &str, style: Quoting, hide_control: bool) -> (String, bool) {
     }
 }
 
-/// 이름에 입히는 색 (`LS_COLORS`). 값은 `01;34` 같은 SGR 인자다.
-struct Colors {
-    directory: Option<String>,
-    link: Option<String>,
-    /// `ln=target`: 링크를 가리키는 대상의 색으로 칠한다.
-    link_as_target: bool,
-    executable: Option<String>,
-    file: Option<String>,
-    orphan: Option<String>,
-    /// `*.tar=01;31` 같은 것. 뒤에 적은 것이 먼저다.
-    suffixes: Vec<(String, String)>,
-}
-
-impl Colors {
-    fn new(definition: Option<&str>) -> Self {
-        let mut colors = Self {
-            directory: Some("01;34".to_string()),
-            link: Some("01;36".to_string()),
-            link_as_target: false,
-            executable: Some("01;32".to_string()),
-            file: None,
-            orphan: None,
-            suffixes: Vec::new(),
-        };
-        for entry in definition.unwrap_or_default().split(':') {
-            let Some((key, value)) = entry.split_once('=') else {
-                continue;
-            };
-            let code = (!value.is_empty()).then(|| value.to_string());
-            match key {
-                "di" => colors.directory = code,
-                "ln" if value == "target" => colors.link_as_target = true,
-                "ln" => colors.link = code,
-                "ex" => colors.executable = code,
-                "fi" => colors.file = code,
-                "or" => colors.orphan = code,
-                _ => {
-                    if let (Some(suffix), Some(code)) = (key.strip_prefix('*'), code) {
-                        colors.suffixes.insert(0, (suffix.to_string(), code));
-                    }
-                }
-            }
-        }
-        colors
-    }
-
-    fn of(&self, name: &str, directory: bool, link: bool, executable: bool) -> Option<&str> {
-        if link {
-            return self.link.as_deref();
-        }
-        if directory {
-            return self.directory.as_deref();
-        }
-        if executable && self.executable.is_some() {
-            return self.executable.as_deref();
-        }
-        self.suffixes
-            .iter()
-            .find(|(suffix, _)| name.ends_with(suffix.as_str()))
-            .map(|(_, code)| code.as_str())
-            .or(self.file.as_deref())
-    }
-}
-
 struct Printer<'a> {
     options: &'a Options,
     extensions: Vec<String>,
@@ -957,6 +1001,51 @@ struct Printer<'a> {
     colors: Colors,
     /// 색을 한 번이라도 썼는가. 처음 쓸 때 GNU처럼 색을 한 번 되돌려 놓는다.
     used_color: std::cell::Cell<bool>,
+    /// 주소에 적는 이 컴퓨터의 이름. `--hyperlink`에서만 쓴다.
+    host: String,
+    places: Places,
+}
+
+/// 지금까지 적은 바이트 수와 이름들의 자리 (`-D`). GNU처럼 색을 입히는 글자는 세지 않는다.
+#[derive(Default)]
+struct Places {
+    written: std::cell::Cell<usize>,
+    /// 쓰고 있는 줄에서 색을 입히느라 적은 바이트 수.
+    painted: std::cell::Cell<usize>,
+    names: std::cell::RefCell<Vec<usize>>,
+    /// 디렉터리마다 앞에 적는 제목의 자리.
+    headers: std::cell::RefCell<Vec<usize>>,
+}
+
+impl Places {
+    /// 쓰고 있는 줄의 이 자리는 처음부터 몇째 바이트인가.
+    fn at(&self, line: &str) -> usize {
+        self.written.get() + line.len() - self.painted.get()
+    }
+}
+
+/// 이름에 다는 주소에 쓸 수 있게 적는다. `/`는 `path`일 때만 그대로 둔다.
+fn address(text: &str, path: bool) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) || (path && byte == b'/') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02x}"));
+        }
+    }
+    out
+}
+
+/// 링크를 모두 따라간 절대 경로. 끊어진 링크는 가리키는 곳이다.
+fn absolute(context: &ToolContext<'_>, path: &str) -> String {
+    canonicalize(context, path, Existence::None, Links::Resolve)
+        .unwrap_or_else(|_| path.to_string())
+}
+
+/// 오류에 적는 이름: 쉘이 잘못 읽을 이름만 따옴표로 묶는다 (GNU의 `quotef`).
+pub(super) fn quoted(name: &str) -> String {
+    quote(name, Quoting::ShellEscape, false).0
 }
 
 /// 크기를 `1.5K`, `23M`처럼 적는다. GNU처럼 올림한다.
@@ -983,13 +1072,26 @@ pub(crate) fn human(size: u64, base: u64) -> String {
 
 /// 이름 하나를 화면에 적을 꼴.
 struct Label {
+    /// 이름에 다는 주소의 경로.
+    absolute: Option<String>,
+    /// 바깥 따옴표는 주소를 달지 않는다: 줄을 맞추려고 친 따옴표다.
+    bare_quotes: bool,
     /// 블록 수와 맞춤 공백. 색을 입히지 않는다.
     lead: String,
     name: String,
+    /// 이름 앞에 적을, 색을 켜는 글.
     color: Option<String>,
     indicator: &'static str,
     /// 화면에서 차지하는 칸 수.
     width: usize,
+}
+
+/// 적을 이름과 그것을 꾸미는 법.
+struct PaintedName<'a> {
+    text: &'a str,
+    color: Option<&'a str>,
+    absolute: Option<&'a str>,
+    bare_quotes: bool,
 }
 
 /// `from` 칸에서 `to` 칸까지 띄운다. GNU처럼 탭을 쓸 수 있으면 쓴다.
@@ -1006,25 +1108,65 @@ fn indent(line: &mut String, mut from: usize, to: usize, tab: usize) {
 }
 
 impl Printer<'_> {
-    fn kind_marks(&self, item: &Item) -> (bool, bool, bool) {
-        let metadata = item.metadata.as_ref();
-        let directory = metadata.is_some_and(Metadata::is_directory);
-        let link = metadata.is_some_and(Metadata::is_link);
-        let executable = metadata.is_some_and(|m| m.kind == Kind::File)
-            && (item.script || is_executable(&item.name, &self.extensions));
-        (directory, link, executable)
+    /// 이름 뒤에 붙이는 종류 표시. `mode`는 `st_mode`다.
+    fn mark(&self, mode: u32) -> &'static str {
+        match (self.options.indicator, mode & 0o170_000) {
+            (Indicator::None, _) => "",
+            (_, 0o040_000) => "/",
+            (Indicator::Slash, _) => "",
+            (_, 0o120_000) => "@",
+            (_, 0o010_000) => "|",
+            (Indicator::Classify, 0o100_000) if mode & 0o111 != 0 => "*",
+            _ => "",
+        }
     }
 
     fn indicator(&self, item: &Item) -> &'static str {
-        let (directory, link, executable) = self.kind_marks(item);
-        match self.options.indicator {
-            Indicator::None => "",
-            _ if directory => "/",
-            Indicator::Slash => "",
-            _ if link => "@",
-            Indicator::Classify if executable => "*",
-            _ => "",
+        // 긴 형식에서는 링크가 아니라 가리키는 것의 종류를 그 이름 뒤에 적는다.
+        if item.target.is_some() {
+            ""
+        } else {
+            self.mark(item.mode)
         }
+    }
+
+    /// 링크가 가리키는 것을 보아야 하는가: 그것의 색이나 종류를 적을 때다.
+    fn checks_links(&self) -> bool {
+        let long = self.options.layout == Layout::Long;
+        let marks = matches!(
+            self.options.indicator,
+            Indicator::FileType | Indicator::Classify
+        );
+        (self.options.color && self.colors.needs_target(long)) || (long && marks)
+    }
+
+    /// 이름 앞에 적을, 색을 켜는 글.
+    fn color(&self, item: &Item) -> Option<String> {
+        if !self.options.color {
+            return None;
+        }
+        let pointed = item.pointed.filter(|_| self.colors.link_as_target);
+        self.colors.start(Subject {
+            name: &item.name,
+            mode: pointed.unwrap_or(item.mode),
+            shared: item.links > 1,
+            missing: false,
+            resolved: item.pointed.is_some(),
+        })
+    }
+
+    /// 링크가 가리키는 이름(`target`) 앞에 적을 글.
+    fn target_color(&self, item: &Item, target: &str) -> Option<String> {
+        if !self.options.color {
+            return None;
+        }
+        self.colors.start(Subject {
+            name: target,
+            mode: item.pointed.unwrap_or(0),
+            shared: item.links > 1,
+            missing: item.pointed.is_none(),
+            resolved: item.pointed.is_some(),
+        })
     }
 
     fn quoted(&self, name: &str) -> (String, bool) {
@@ -1036,12 +1178,15 @@ impl Printer<'_> {
     }
 
     /// 목록의 이름들을 적을 꼴로 바꾼다. 따옴표 친 이름이 섞여 있으면 치지 않은 이름 앞을 한 칸 띄워 줄을 맞춘다.
-    fn labels(&self, items: &[Item], with_blocks: bool) -> Vec<Label> {
+    fn labels(&self, items: &[Item], beside: &[Item], with_blocks: bool) -> Vec<Label> {
         let names: Vec<(String, bool)> = items.iter().map(|item| self.quoted(&item.name)).collect();
-        let pad = self.options.align_quotes && names.iter().any(|(_, quoted)| *quoted);
+        let pad = self.options.align_quotes
+            && (names.iter().any(|(_, quoted)| *quoted)
+                || beside.iter().any(|item| self.quoted(&item.name).1));
         let block_width = if self.options.blocks && with_blocks {
             items
                 .iter()
+                .chain(beside)
                 .map(|item| self.blocks_text(item.allocated).len())
                 .max()
                 .unwrap_or(0)
@@ -1051,6 +1196,7 @@ impl Printer<'_> {
         let inode_width = if self.options.inode && with_blocks {
             items
                 .iter()
+                .chain(beside)
                 .map(|item| item.inode.to_string().len())
                 .max()
                 .unwrap_or(0)
@@ -1071,20 +1217,18 @@ impl Printer<'_> {
                         self.blocks_text(item.allocated)
                     ));
                 }
+                if self.options.context && with_blocks {
+                    lead.push_str("? ");
+                }
                 if pad && !quoted {
                     lead.push(' ');
                 }
-                let (directory, link, executable) = self.kind_marks(item);
-                let color = if self.options.color {
-                    self.colors
-                        .of(&item.name, directory, link, executable)
-                        .map(str::to_string)
-                } else {
-                    None
-                };
+                let color = self.color(item);
                 let indicator = self.indicator(item);
                 let width = lead.len() + text_width(&name) + indicator.len();
                 Label {
+                    absolute: item.absolute.clone(),
+                    bare_quotes: pad && quoted,
                     lead,
                     name,
                     color,
@@ -1095,55 +1239,154 @@ impl Printer<'_> {
             .collect()
     }
 
-    fn paint(&self, line: &mut String, color: Option<&str>, name: &str) {
-        match color {
-            Some(code) => {
-                if !self.used_color.replace(true) {
-                    line.push_str("\x1b[0m");
-                }
-                line.push_str("\x1b[");
-                line.push_str(code);
-                line.push('m');
-                line.push_str(name);
-                line.push_str("\x1b[0m");
-            }
-            None => line.push_str(name),
+    /// 이름을 적는다. `absolute`가 있으면 주소를 단다.
+    fn write_name(&self, line: &mut String, name: &str, absolute: Option<&str>, bare_quotes: bool) {
+        let Some(absolute) = absolute else {
+            line.push_str(name);
+            return;
+        };
+        // 따옴표는 ASCII 한 글자다.
+        let (before, inner, after) = if bare_quotes && name.len() >= 2 {
+            (
+                &name[..1],
+                &name[1..name.len() - 1],
+                &name[name.len() - 1..],
+            )
+        } else {
+            ("", name, "")
+        };
+        let slash = if absolute.starts_with('/') { "" } else { "/" };
+        line.push_str(&format!(
+            "{before}\x1b]8;;file://{}{slash}{}\x07{inner}\x1b]8;;\x07{after}",
+            address(&self.host, false),
+            address(absolute, true)
+        ));
+    }
+
+    /// 색을 바꾸는 글을 적는다. 처음 쓸 때 GNU처럼 색을 한 번 되돌려 놓는다.
+    fn paint(&self, line: &mut String, code: &str) {
+        let before = line.len();
+        if !self.used_color.replace(true) {
+            line.push_str(&self.colors.reset());
+        }
+        line.push_str(code);
+        // 줄을 다 쓰면 되돌리는데 (`finish`), 이름을 여러 단으로 적을 때는 거기를 거치지 않는다.
+        if self.options.dired {
+            let painted = &self.places.painted;
+            painted.set(painted.get() + line.len() - before);
         }
     }
 
-    fn put(&self, line: &mut String, label: &Label) {
+    /// 이름이 아닌 글의 색을 켠다 (`no`).
+    fn set_normal(&self, line: &mut String) {
+        if self.options.color
+            && let Some(normal) = self.colors.normal()
+        {
+            self.paint(line, &normal);
+        }
+    }
+
+    /// 이름을 색을 입혀 적는다. `column`은 이름이 시작하는 칸이고, `width`는 이름의 칸 수다.
+    fn put_name(
+        &self,
+        line: &mut String,
+        name: &PaintedName<'_>,
+        column: usize,
+        width: usize,
+    ) -> (usize, usize) {
+        if let Some(color) = name.color {
+            self.paint(line, color);
+        }
+        let start = self.places.at(line);
+        self.write_name(line, name.text, name.absolute, name.bare_quotes);
+        let end = self.places.at(line);
+        if name.color.is_some() || (self.options.color && self.colors.has("no")) {
+            self.paint(line, &self.colors.reset());
+            let limit = self.options.width;
+            if limit != usize::MAX && width > 0 && column / limit != (column + width - 1) / limit {
+                self.paint(line, self.colors.clear());
+            }
+        }
+        (start, end)
+    }
+
+    /// `column`은 이 항목이 시작하는 칸이다.
+    fn put(&self, line: &mut String, label: &Label, column: usize) {
         line.push_str(&label.lead);
-        self.paint(line, label.color.as_deref(), &label.name);
+        let name = PaintedName {
+            text: &label.name,
+            color: label.color.as_deref(),
+            absolute: label.absolute.as_deref(),
+            bare_quotes: label.bare_quotes,
+        };
+        let width = text_width(&label.name) + usize::from(label.lead.ends_with("  "));
+        let (start, end) = self.put_name(line, &name, column, width);
+        if self.options.dired {
+            self.places.names.borrow_mut().extend([start, end]);
+        }
         line.push_str(label.indicator);
     }
 
-    fn mode(&self, item: &Item, metadata: &Metadata) -> String {
-        let (directory, link, executable) = self.kind_marks(item);
-        if link {
-            return "lrwxrwxrwx".to_string();
+    /// 긴 형식의 줄 하나를 시작한다. `-D`는 줄마다 두 칸을 띄운다.
+    fn start(&self) -> String {
+        String::from(if self.options.dired { "  " } else { "" })
+    }
+
+    /// 다 만든 줄을 내보낸다.
+    fn finish(&self, context: &mut ToolContext<'_>, line: &str) -> io::Result<()> {
+        self.places.written.set(self.places.at(line));
+        self.places.painted.set(0);
+        context.stdout.write_all(line.as_bytes())
+    }
+
+    /// `-D`의 끝: 이름들과 제목들의 자리.
+    fn tell_places(&self, context: &mut ToolContext<'_>) -> io::Result<()> {
+        if !self.options.dired {
+            return Ok(());
         }
-        if metadata.kind == Kind::Character {
-            return "crw-rw-rw-".to_string();
+        for (title, places) in [
+            ("//DIRED//", &self.places.names),
+            ("//SUBDIRED//", &self.places.headers),
+        ] {
+            let places = places.borrow();
+            if !places.is_empty() {
+                let places: Vec<String> = places.iter().map(|place| format!(" {place}")).collect();
+                writeln!(context.stdout, "{title}{}", places.concat())?;
+            }
         }
-        let kind = if directory { 0o040_000 } else { 0o100_000 };
+        writeln!(
+            context.stdout,
+            "//DIRED-OPTIONS// --quoting-style={}",
+            self.options.quoting.word()
+        )
+    }
+
+    /// `st_mode`. `path`가 링크가 아닌 것이면 이름이나 첫머리로 실행 파일인지도 본다.
+    fn mode(&self, context: &ToolContext<'_>, path: &str, name: &str, metadata: &Metadata) -> u32 {
+        let kind = match metadata.kind {
+            Kind::Link => return 0o120_777,
+            Kind::Character => return 0o020_666,
+            Kind::Directory => 0o040_000,
+            Kind::File => 0o100_000,
+        };
         // 파일에 적힌 권한이 있으면 그것이다.
-        if let Some(facts) = zacosh_kernel::domain::permission::world().facts(&item.path)
+        if let Some(facts) = zacosh_kernel::domain::permission::world().facts(path)
             && facts.exact
         {
-            return super::unix::mode_text_marked(kind | facts.mode);
+            return kind | facts.mode;
         }
-        if let Some(fixed) = account::fixed_mode(vpath::mounts(), &item.path) {
-            return super::unix::mode_text_marked(kind | fixed);
+        if let Some(fixed) = account::fixed_mode(vpath::mounts(), path) {
+            return kind | fixed;
         }
-        let write = !metadata.readonly;
-        let execute = directory || executable;
-        let mut mode = String::from(if directory { "d" } else { "-" });
-        for (index, _) in ["user", "group", "other"].iter().enumerate() {
-            mode.push('r');
-            mode.push(if write && index == 0 { 'w' } else { '-' });
-            mode.push(if execute { 'x' } else { '-' });
-        }
-        mode
+        // `#!`로 시작하는 스크립트는 쉘이 실행 파일로 다루므로 실행 권한이 있는 것으로 보여 준다.
+        let execute = metadata.is_directory()
+            || is_executable(name, &self.extensions)
+            || (metadata.size >= 2 && {
+                let mut start = [0u8; 2];
+                context.files.head(path, &mut start).is_ok() && start == *b"#!"
+            });
+        let write = if metadata.readonly { 0 } else { 0o200 };
+        kind | 0o444 | write | if execute { 0o111 } else { 0 }
     }
 
     fn date(&self, context: &ToolContext<'_>, time: SystemTime) -> String {
@@ -1160,7 +1403,12 @@ impl Printer<'_> {
         moment.format_gnulib(format, nanos)
     }
 
-    fn long(&self, context: &mut ToolContext<'_>, items: &[Item]) -> io::Result<()> {
+    fn long(
+        &self,
+        context: &mut ToolContext<'_>,
+        items: &[Item],
+        beside: &[Item],
+    ) -> io::Result<()> {
         // 장치는 크기 대신 장치 번호(큰 번호, 작은 번호)를 적는다.
         let size_text = |item: &Item, metadata: &Metadata| {
             if metadata.kind == Kind::Character {
@@ -1172,12 +1420,14 @@ impl Printer<'_> {
         };
         let size_width = items
             .iter()
+            .chain(beside)
             .filter_map(|item| Some((item, item.metadata.as_ref()?)))
             .map(|(item, metadata)| size_text(item, metadata).len())
             .max()
             .unwrap_or(1);
         let block_width = items
             .iter()
+            .chain(beside)
             .map(|item| self.blocks_text(item.allocated).len())
             .max()
             .unwrap_or(1);
@@ -1186,6 +1436,7 @@ impl Printer<'_> {
         let world = zacosh_kernel::domain::permission::world();
         let who: Vec<(String, String)> = items
             .iter()
+            .chain(beside)
             .map(|item| {
                 let device = item
                     .metadata
@@ -1219,22 +1470,52 @@ impl Printer<'_> {
         let group_width = who.iter().map(|names| names.1.len()).max().unwrap_or(0);
         let inode_width = items
             .iter()
+            .chain(beside)
             .map(|item| item.inode.to_string().len())
             .max()
             .unwrap_or(1);
-        let labels = self.labels(items, false);
+        let links_width = items
+            .iter()
+            .chain(beside)
+            .map(|item| item.links.to_string().len())
+            .max()
+            .unwrap_or(1);
+        let labels = self.labels(items, beside, false);
+        let any_quoted = labels
+            .iter()
+            .any(|label| label.bare_quotes || label.lead.ends_with(' '));
         for ((item, label), who) in items.iter().zip(&labels).zip(&who) {
             context.check()?;
             let mut line = String::new();
+            self.set_normal(&mut line);
+            line.push_str(&self.start());
+            let lead = line.len();
             let Some(metadata) = &item.metadata else {
                 // 정보를 읽지 못한 것은 GNU처럼 물음표로 채운다.
-                line.push_str(&format!(
-                    "?????????? ? ? ? {:>size_width$}            ? ",
-                    "?"
-                ));
-                self.put(&mut line, label);
+                let kind = if item.failed.is_some() { 'l' } else { '?' };
+                if self.options.inode {
+                    line.push_str(&format!("{:>inode_width$} ", "?"));
+                }
+                if self.options.blocks {
+                    line.push_str(&format!("{:>block_width$} ", "?"));
+                }
+                line.push_str(&format!("{kind}????????? {:>links_width$} ", "?"));
+                if self.options.owner {
+                    line.push_str(&format!("{:<who_width$} ", "?"));
+                }
+                if self.options.group {
+                    line.push_str(&format!("{:<group_width$} ", "?"));
+                }
+                if self.options.author {
+                    line.push_str(&format!("{:<who_width$} ", "?"));
+                }
+                if self.options.context {
+                    line.push_str("? ");
+                }
+                line.push_str(&format!("{:>size_width$} {:>12} ", "?", "?"));
+                self.put(&mut line, label, 0);
                 line.push('\n');
-                context.stdout.write_all(line.as_bytes())?;
+                self.finish(context, &line)?;
                 continue;
             };
             if self.options.inode {
@@ -1246,8 +1527,8 @@ impl Printer<'_> {
                     self.blocks_text(item.allocated)
                 ));
             }
-            line.push_str(&self.mode(item, metadata));
-            line.push_str(" 1 ");
+            line.push_str(&super::unix::mode_text_marked(item.mode));
+            line.push_str(&format!(" {:>links_width$} ", item.links));
             if self.options.owner {
                 line.push_str(&format!("{:<who_width$} ", who.0));
             }
@@ -1257,31 +1538,37 @@ impl Printer<'_> {
             if self.options.author {
                 line.push_str(&format!("{:<who_width$} ", who.0));
             }
+            if self.options.context {
+                line.push_str("? ");
+            }
+            // GNU는 주인을 적으면서 모아 둔 글을 내보내고, 그 뒤부터 칸을 센다.
+            let flushed = self.options.owner
+                || self.options.group
+                || self.options.author
+                || self.options.context;
+            let from = if flushed { line.len() } else { lead };
             line.push_str(&format!("{:>size_width$} ", size_text(item, metadata)));
             line.push_str(&self.date(context, self.options.time(metadata)));
             line.push(' ');
-            self.put(&mut line, label);
+            let column = line.len() - from;
+            self.put(&mut line, label, column);
             if let Some(target) = &item.target {
                 line.push_str(" -> ");
-                let (name, _) = self.quoted(target);
+                let (name, quoted) = self.quoted(target);
                 // 대상은 그것이 무엇인지에 따라 칠한다.
-                let color = if self.options.color {
-                    match context.files.metadata(&item.path) {
-                        Ok(found) => self.colors.of(
-                            target,
-                            found.is_directory(),
-                            false,
-                            found.kind == Kind::File && is_executable(target, &self.extensions),
-                        ),
-                        Err(_) => self.colors.orphan.as_deref(),
-                    }
-                } else {
-                    None
+                let color = self.target_color(item, target);
+                let painted = PaintedName {
+                    text: &name,
+                    color: color.as_deref(),
+                    absolute: label.absolute.as_deref(),
+                    bare_quotes: quoted && self.options.align_quotes && any_quoted,
                 };
-                self.paint(&mut line, color, &name);
+                let column = column + text_width(&label.name) + 4;
+                self.put_name(&mut line, &painted, column, text_width(&name));
+                line.push_str(self.mark(item.pointed.unwrap_or(0)));
             }
             line.push('\n');
-            context.stdout.write_all(line.as_bytes())?;
+            self.finish(context, &line)?;
         }
         Ok(())
     }
@@ -1291,19 +1578,26 @@ impl Printer<'_> {
         &self,
         context: &mut ToolContext<'_>,
         items: &[Item],
+        beside: &[Item],
         across: bool,
     ) -> io::Result<()> {
-        let labels = self.labels(items, true);
+        let labels = self.labels(items, beside, true);
         let count = labels.len();
         if count == 0 {
             return Ok(());
         }
         let limit = self.options.width;
-        let most = if limit == usize::MAX {
-            count
-        } else {
-            count.min(limit / 3).max(1)
-        };
+        // `-w0`: 너비에 끝이 없으면 단을 맞추지 않고 두 칸씩 띄워 한 줄에 적는다.
+        if limit == usize::MAX {
+            let mut line = String::new();
+            for (index, label) in labels.iter().enumerate() {
+                self.set_normal(&mut line);
+                self.put(&mut line, label, 0);
+                line.push_str(if index + 1 < count { "  " } else { "\n" });
+            }
+            return self.finish(context, &line);
+        }
+        let most = count.min(limit / 3).max(1);
         // 단을 많이 쓰는 쪽부터 시도해서 너비에 들어가는 첫 배치를 쓴다.
         let mut chosen = (1, count, vec![0usize]);
         for columns in (1..=most).rev() {
@@ -1347,7 +1641,8 @@ impl Printer<'_> {
                 let Some(label) = labels.get(index) else {
                     break;
                 };
-                self.put(&mut line, label);
+                self.set_normal(&mut line);
+                self.put(&mut line, label, position);
                 let next = if across {
                     index + 1 < count && column + 1 < columns
                 } else {
@@ -1370,8 +1665,13 @@ impl Printer<'_> {
         Ok(())
     }
 
-    fn commas(&self, context: &mut ToolContext<'_>, items: &[Item]) -> io::Result<()> {
-        let labels = self.labels(items, true);
+    fn commas(
+        &self,
+        context: &mut ToolContext<'_>,
+        items: &[Item],
+        beside: &[Item],
+    ) -> io::Result<()> {
+        let labels = self.labels(items, beside, true);
         let limit = self.options.width;
         let mut line = String::new();
         let mut position = 0usize;
@@ -1386,7 +1686,8 @@ impl Printer<'_> {
                     position = 0;
                 }
             }
-            self.put(&mut line, label);
+            self.set_normal(&mut line);
+            self.put(&mut line, label, position);
             position += label.width;
         }
         if !labels.is_empty() {
@@ -1395,21 +1696,28 @@ impl Printer<'_> {
         context.stdout.write_all(line.as_bytes())
     }
 
-    fn print(&self, context: &mut ToolContext<'_>, items: &[Item]) -> io::Result<()> {
+    /// `beside`는 적지 않지만 칸을 맞출 때 함께 세는 것들이다.
+    fn print(
+        &self,
+        context: &mut ToolContext<'_>,
+        items: &[Item],
+        beside: &[Item],
+    ) -> io::Result<()> {
         match self.options.layout {
-            Layout::Long => self.long(context, items),
+            Layout::Long => self.long(context, items, beside),
             Layout::Single => {
-                for label in self.labels(items, true) {
+                for label in self.labels(items, beside, true) {
                     let mut line = String::new();
-                    self.put(&mut line, &label);
+                    self.set_normal(&mut line);
+                    self.put(&mut line, &label, 0);
                     line.push('\n');
                     context.stdout.write_all(line.as_bytes())?;
                 }
                 Ok(())
             }
-            Layout::Columns => self.columns(context, items, false),
-            Layout::Across => self.columns(context, items, true),
-            Layout::Commas => self.commas(context, items),
+            Layout::Columns => self.columns(context, items, beside, false),
+            Layout::Across => self.columns(context, items, beside, true),
+            Layout::Commas => self.commas(context, items, beside),
         }
     }
 }
@@ -1417,53 +1725,76 @@ impl Printer<'_> {
 /// 목록의 한 줄에 쓸 것을 모은다. `follow`면 링크가 가리키는 것을 본다.
 fn item(
     context: &ToolContext<'_>,
-    options: &Options,
+    printer: &Printer<'_>,
     name: &str,
     shown_path: String,
     follow: bool,
+    checks_links: bool,
 ) -> Item {
+    let options = printer.options;
     let path = context.resolve(&shown_path);
-    let metadata = if options.needs_metadata() {
+    let mut failed = None;
+    let mut metadata = if options.needs_metadata() {
         if follow {
-            context
-                .files
-                .metadata(&path)
-                .or_else(|_| context.files.link_metadata(&path))
-                .ok()
+            match context.files.metadata(&path) {
+                Ok(metadata) => Some(metadata),
+                Err(error) => {
+                    failed = Some(error);
+                    None
+                }
+            }
         } else {
             context.files.link_metadata(&path).ok()
         }
     } else {
         None
     };
+    if options.stamp == Stamp::Changed
+        && let Some(metadata) = &mut metadata
+    {
+        metadata.modified = super::unix::changed_of(context, &path, metadata);
+    }
     let target = match &metadata {
         Some(metadata) if metadata.is_link() && options.layout == Layout::Long => {
             context.files.read_link(&path).ok()
         }
         _ => None,
     };
-    // 실행 파일 표시가 쓰일 때만 파일의 첫머리를 읽는다.
-    let marks_executables =
-        options.layout == Layout::Long || options.color || options.indicator == Indicator::Classify;
-    let script = marks_executables
-        && metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata.kind == Kind::File && metadata.size >= 2)
-        && context.files.open(&path).is_ok_and(|mut file| {
-            let mut start = [0u8; 2];
-            file.read_exact(&mut start).is_ok() && start == *b"#!"
-        });
+    let pointed = match &metadata {
+        Some(metadata) if metadata.is_link() && checks_links => {
+            context.files.metadata(&path).ok().map(|found| {
+                let whole = context
+                    .files
+                    .canonical(&path)
+                    .unwrap_or_else(|_| path.clone());
+                let name = whole.rsplit('/').next().unwrap_or(&whole);
+                printer.mode(context, &whole, name, &found)
+            })
+        }
+        _ => None,
+    };
+    // 쓰일 때만 권한을 읽는다.
+    let wants_mode =
+        options.layout == Layout::Long || options.color || options.indicator != Indicator::None;
+    let mode = match &metadata {
+        Some(metadata) if wants_mode => printer.mode(context, &path, name, metadata),
+        // 가리키는 것을 보지 못한 링크.
+        None if failed.is_some() => 0o120_777,
+        _ => 0,
+    };
+    let links = match &metadata {
+        Some(metadata)
+            if options.layout == Layout::Long || (options.color && printer.colors.has("mh")) =>
+        {
+            super::unix::links_of(context, &path, metadata)
+        }
+        _ => 1,
+    };
     let allocated = metadata.as_ref().map_or(0, Metadata::blocks);
-    // Windows에는 아이노드가 없다. `stat`과 같은 규칙으로 경로에서 지어낸다. 같은 곳을 다르게 적어도
-    // (`.`과 절대 경로) 같은 번호가 나오게 경로를 먼저 정리한다.
-    let inode = if options.inode {
-        let whole = context
-            .files
-            .canonical(&path)
-            .unwrap_or_else(|_| path.clone());
-        super::unix::inode(&whole)
-    } else {
-        0
+    let absolute = options.hyperlink.then(|| absolute(context, &path));
+    let inode = match &metadata {
+        Some(metadata) if options.inode => super::unix::inode_of(context, &path, metadata),
+        _ => 0,
     };
     Item {
         name: name.to_string(),
@@ -1471,9 +1802,13 @@ fn item(
         path,
         metadata,
         target,
+        pointed,
         allocated,
         inode,
-        script,
+        absolute,
+        mode,
+        links,
+        failed,
     }
 }
 
@@ -1527,29 +1862,69 @@ fn list_directory(
         }
         !options.ignore.iter().any(|pattern| pattern.matches(name))
     });
+    let checks_links = printer.checks_links();
     let mut items: Vec<Item> = names
         .iter()
         .map(|name| {
             let follow = options.follow == Follow::Always;
-            item(context, options, name, join(shown, name), follow)
+            item(
+                context,
+                printer,
+                name,
+                join(shown, name),
+                follow,
+                checks_links,
+            )
         })
         .collect();
+    let mut complete = true;
+    for item in &items {
+        if let Some(error) = &item.failed {
+            context.error(format_args!(
+                "cannot access '{}': {}",
+                // `.`은 이름 앞에 적지 않는다.
+                if shown == "." {
+                    &item.name
+                } else {
+                    &item.shown_path
+                },
+                describe(error)
+            ));
+            complete = false;
+        }
+    }
     options.sort(&mut items);
 
     if !*first {
-        context.stdout.write_all(b"\n")?;
+        printer.finish(context, "\n")?;
     }
     *first = false;
     if header {
-        writeln!(context.stdout, "{}:", printer.quoted(shown).0)?;
+        let absolute = options.hyperlink.then(|| absolute(context, path));
+        let mut line = printer.start();
+        let start = printer.places.at(&line);
+        let mut title = printer.quoted(shown).0;
+        if options.quoting == Quoting::Escape {
+            // GNU는 파일 이름의 빈칸만 `\ `로 적고 머리글의 빈칸은 그대로 둔다. 이름에 있던 `\`는 `\\`가 되어 있어
+            // 헷갈리지 않는다.
+            title = title.replace("\\ ", " ");
+        }
+        printer.write_name(&mut line, &title, absolute.as_deref(), false);
+        if options.dired {
+            let end = printer.places.at(&line);
+            printer.places.headers.borrow_mut().extend([start, end]);
+        }
+        line.push_str(":\n");
+        printer.finish(context, &line)?;
     }
     if options.layout == Layout::Long || options.blocks {
         let total: u64 = items.iter().map(|item| item.allocated).sum();
-        writeln!(context.stdout, "total {}", printer.blocks_text(total))?;
+        let mut line = printer.start();
+        line.push_str(&format!("total {}\n", printer.blocks_text(total)));
+        printer.finish(context, &line)?;
     }
-    printer.print(context, &items)?;
+    printer.print(context, &items, &[])?;
 
-    let mut complete = true;
     if options.recursive {
         inside.extend(identity);
         for child in &items {
@@ -1583,6 +1958,22 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         Ok(options) => options,
         Err(status) => return Ok(status),
     };
+    let mut options = options;
+    let mut colors = Colors::default();
+    if options.color
+        && let Some(definition) = context.variable("LS_COLORS")
+    {
+        match ls_colors::parse(definition) {
+            Ok(parsed) => colors = parsed,
+            Err(problems) => {
+                for problem in problems {
+                    context.error(format_args!("{problem}"));
+                }
+                options.color = false;
+            }
+        }
+    }
+    let options = options;
     let extensions: Vec<String> = context
         .variable("PATHEXT")
         .unwrap_or(".COM;.EXE;.BAT;.CMD")
@@ -1593,8 +1984,14 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let printer = Printer {
         options: &options,
         extensions,
-        colors: Colors::new(context.variable("LS_COLORS")),
+        colors,
         used_color: std::cell::Cell::new(false),
+        host: if options.hyperlink {
+            context.machine.host_name()
+        } else {
+            String::new()
+        },
+        places: Places::default(),
         user: super::unix::login(context),
         now: context.clock.now(),
     };
@@ -1607,6 +2004,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
 
     let mut status = 0u8;
     let (mut files, mut directories) = (Vec::new(), Vec::new());
+    // 디렉터리도 파일들과 칸을 맞출 때 함께 센다.
+    let mut beside = Vec::new();
+    let checks_links = printer.checks_links();
     for name in operands {
         let path = context.resolve(name);
         let mut follow = matches!(options.follow, Follow::Always | Follow::Operands);
@@ -1628,8 +2028,12 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         match found {
             Ok(metadata) if metadata.is_directory() && !options.directory => {
                 directories.push((name.clone(), path));
+                beside.push(item(context, &printer, name, name.clone(), follow, false));
             }
-            Ok(_) => files.push(item(context, &options, name, name.clone(), follow)),
+            Ok(_) => {
+                let shown = name.clone();
+                files.push(item(context, &printer, name, shown, follow, checks_links));
+            }
             Err(error) => {
                 context.error(format_args!("cannot access '{name}': {}", describe(&error)));
                 status = 2;
@@ -1639,7 +2043,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     options.sort(&mut files);
     let mut first = true;
     if !files.is_empty() {
-        printer.print(context, &files)?;
+        printer.print(context, &files, &beside)?;
         first = false;
     }
     // 디렉터리도 이름순으로 나열한다.
@@ -1668,6 +2072,10 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             });
         }
     }
+    if printer.used_color.get() {
+        context.stdout.write_all(printer.colors.end().as_bytes())?;
+    }
+    printer.tell_places(context)?;
     Ok(ExitStatus::new(status))
 }
 
@@ -1754,15 +2162,5 @@ mod quoting_tests {
         let mut line = String::new();
         indent(&mut line, 5, 9, 0);
         assert_eq!(line, "    ");
-    }
-
-    #[test]
-    fn ls_colors_override_the_defaults() {
-        let colors = Colors::new(Some("di=31:*.tar=01;33:ex=35"));
-        assert_eq!(colors.of("d", true, false, false), Some("31"));
-        assert_eq!(colors.of("a.tar", false, false, false), Some("01;33"));
-        assert_eq!(colors.of("run", false, false, true), Some("35"));
-        assert_eq!(colors.of("l", false, true, false), Some("01;36"));
-        assert_eq!(Colors::new(None).of("plain", false, false, false), None);
     }
 }

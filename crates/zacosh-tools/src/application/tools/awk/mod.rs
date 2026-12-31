@@ -193,8 +193,6 @@ struct Awk<'p, 'a> {
     ranges: Vec<bool>,
     seed: f64,
     random: u64,
-    /// 앞서 `mktime`이 찾은 시간대의 차이. 시계가 겹치는 시각에서 glibc는 그쪽을 먼저 짐작한다.
-    zone_hint: i64,
     exit_code: u8,
     status: ExitStatus,
     newline: Rc<str>,
@@ -1907,7 +1905,6 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> std::io::Result<E
         seed: 1.0,
         place: &place,
         random: 0x2545_f491_4f6c_dd1d,
-        zone_hint: 0,
         exit_code: 0,
         status: ExitStatus::SUCCESS,
         newline: newline.clone(),

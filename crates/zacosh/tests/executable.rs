@@ -381,6 +381,141 @@ cd /usr/bin && echo inst* && ls /usr/bin/inst* /bin/c[a]t*; which installed; ins
 
 /// 쉘과 그 도구도 `/proc`과 `/sys`를 본다: 내용은 Linux 프로그램이 보는 것과 같다.
 /// 장치 파일은 Linux에서 보이는 대로 보인다: 글자 장치이고 `root`의 것이며, 표준 입출력을 가리키는 이름도 있다.
+/// 링크를 만들 권한이 없는 컴퓨터에서도 (장부에만 적힌 것도) 쉘과 도구에게 링크로 보인다. 기대하는 출력은 GNU 도구와
+/// bash의 것이다.
+#[test]
+fn links_look_like_links_to_the_shell_and_its_tools() {
+    let base = home_directory("links");
+    let root = base.join("root");
+    for name in ["etc", "var", "usr/bin", "dev", "home"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let cases = [
+        (
+            r#"mkdir d; echo hi > f; echo x > d/x; ln -s f lf; ln -s d ld; ln -s none lx; ln -s lf ll; ln -s loop loop; ln -s ../"$(basename "$PWD")"/d/x deep
+for l in lf ld lx ll loop deep; do ls -ld $l | cut -d' ' -f1,2; [ -L $l ] && echo link; [ -e $l ] && echo there; done
+stat -c '%n %F %s %h' lf ld lx f; ls -F; ls -1L lf ld; find . -type l | sort; find . -xtype l | sort; find -L . -type l 2>&1 | sort
+cat lx; cat loop; cat ld/x ll; echo new > lx; cat none; rm none; echo changed > lf; cat f; [ lf -ef f ] && echo same; realpath ld/x | sed 's/.*links/links/;s/[0-9]//g'
+"#,
+            r#"lrwxrwxrwx 1
+link
+there
+lrwxrwxrwx 1
+link
+there
+lrwxrwxrwx 1
+link
+lrwxrwxrwx 1
+link
+there
+lrwxrwxrwx 1
+link
+lrwxrwxrwx 1
+link
+there
+lf symbolic link 1 1
+ld symbolic link 1 1
+lx symbolic link 4 1
+f regular file 3 1
+d/
+deep@
+f
+ld@
+lf@
+ll@
+loop@
+lx@
+lf
+
+ld:
+x
+./deep
+./ld
+./lf
+./ll
+./loop
+./lx
+./lx
+./lx
+find: './loop': Too many levels of symbolic links
+x
+hi
+new
+changed
+same
+links/d/x
+"#,
+            r#"find: './loop': Too many levels of symbolic links
+cat: lx: No such file or directory
+cat: loop: Too many levels of symbolic links
+"#,
+        ),
+        (
+            r#"mkdir d o; echo hi > f; echo x > d/x; ln -s f lf; ln -s d ld; ln -s none lx
+cp -a lf ld lx o; cp -r ld o/r; for l in lf ld lx; do stat -c '%N' o/$l; done; cp lf plain; stat -c %F plain
+mv ld moved; stat -c %N moved; cat moved/x; rm moved; ls d; rm -r o; ls d f; ln -sf d lf; stat -c %N lf; ln -sfn o2 lf; stat -c %N lf; ln -s f lx; echo "rc=$?"; rm lx lf; ls -A
+"#,
+            r#"'o/lf' -> 'f'
+'o/ld' -> 'd'
+'o/lx' -> 'none'
+regular file
+'moved' -> 'd'
+x
+x
+f
+
+d:
+x
+'lf' -> 'd'
+'lf' -> 'o2'
+rc=1
+d
+f
+plain
+"#,
+            r#"ln: failed to create symbolic link 'lx': File exists
+"#,
+        ),
+        (
+            r#"mkdir -p d/in; ln -s d l; cd l/in; pwd | sed 's/.*[0-9]//'; pwd -P | sed 's/.*[0-9]//'; cd ..; pwd | sed 's/.*[0-9]//'; cd -P in; pwd | sed 's/.*[0-9]//'; cd ../..
+ln -s none x; echo *; echo **; [[ -h x ]] && echo dangling; [ -e x ] || echo gone; ln -s y y; cd y; echo "rc=$?"
+"#,
+            r#"/l/in
+/d/in
+/l
+/d/in
+d l x
+d l x
+dangling
+gone
+rc=1
+"#,
+            r#"../case.sh: line 2: cd: y: Too many levels of symbolic links
+"#,
+        ),
+    ];
+    for (number, (script, out, errors)) in cases.into_iter().enumerate() {
+        let folder = base.join(format!("links{number}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("../case.sh"), script).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+            .arg("../case.sh")
+            .env("ZACOSH_ROOT", &root)
+            .env_remove("ZACOSH_EUID")
+            .env_remove("LS_COLORS")
+            .current_dir(&folder)
+            .output()
+            .unwrap();
+        assert_eq!(text(&output.stdout).replace("\r\n", "\n"), out, "{script}");
+        assert_eq!(
+            text(&output.stderr).replace("\r\n", "\n"),
+            errors,
+            "{script}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn devices_look_like_linux_devices() {
     let base = home_directory("devices");
@@ -849,7 +984,7 @@ sudo sh -c 'echo "this is wrong" >> /etc/sudoers.d/bob'; sudo -n true; echo "rc=
          wheel:x:10:me,carol\n\
          uid=1001(bob) gid=1001(bob) groups=1001(bob)\n\
          carol : carol wheel\n\
-         total   10\n\
+         total   24\n\
          drwx------ bob bob .\n\
          drwxr-xr-x root root ..\n\
          -rw-r--r-- bob bob .bash_logout\n\

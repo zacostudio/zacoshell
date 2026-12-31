@@ -9,7 +9,7 @@ use zacosh_kernel::domain::io_text::describe;
 use super::{text, unix};
 use crate::application::zone::ZonedClock;
 use crate::application::{FAILURE, Tool, ToolContext};
-use crate::domain::date_text::Moment;
+use crate::domain::date_text::{self, Moment};
 use crate::domain::options::{Mode, Parsed, Spec};
 
 pub(crate) const TOOL: Tool = Tool {
@@ -309,5 +309,10 @@ fn write(
         return Ok(());
     }
     let line = moment.format_gnulib(format, nanos);
+    if date_text::tells_epoch(format) {
+        // C의 `strftime`은 `%s`를 `mktime`으로 셈한다. 다음 줄은 이 시각의 차이로 먼저 짐작한다.
+        let offset = context.clock.zone_at(seconds).offset_seconds;
+        context.zone_guess.set(i64::from(offset));
+    }
     writeln!(context.stdout, "{line}")
 }

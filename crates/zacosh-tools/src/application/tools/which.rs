@@ -86,9 +86,8 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         let mut start = [0u8; 4];
         context
             .files
-            .open(&resolve(context.directory, shown))
-            .and_then(|mut file| file.read_exact(&mut start))
-            .is_ok_and(|()| start == *b"\x7fELF" || start.starts_with(b"#!"))
+            .head(&resolve(context.directory, shown), &mut start)
+            .is_ok_and(|_| start == *b"\x7fELF" || start.starts_with(b"#!"))
     };
     let mut status = ExitStatus::SUCCESS;
     for name in &parsed.operands {

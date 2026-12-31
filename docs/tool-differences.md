@@ -37,13 +37,8 @@ This document collects the places where the tools built into zacosh (`ls`, `cat`
 | Item | GNU (Linux) | zacosh |
 |---|---|---|
 | Permissions in `-l` | The real permission bits | No `w` if read-only. `x` for directories, extensions in `PATHEXT`, and files that start with `#!` |
-| Link count in `-l` | The real count | Always 1 |
 | Owner and group in `-l` | The real names | Both are `USERNAME`. 1000 with `-n` |
-| `total`, block count of `-s` | The value reported by the file system | The size NTFS has allocated. 1 for a very small file, 0 for a directory (same as Git Bash) |
-| `-Z`, `--author`, `--block-size`, `-D`, `--hyperlink` | Present | Absent |
-| `-i` | Inode number | A number made up from the path (same rule as `stat -c %i`). The same file gets the same number |
 | `--sort=width`, `--zero` (coreutils 9) | Present | Absent |
-| Colors | Every kind in `LS_COLORS` | `di` `ln` `ex` `fi` `or` and `*.ext`. There are no colors for pipes, sockets, devices, setuid and so on (there are no such files) |
 | Tabs and newlines in names | Written in quotes | Same. However, Windows has no files with such names |
 
 The column layout when writing to a terminal, the quoting of names (`'sp ace'`, `"it's"`) and the alignment space, the spacing between columns that uses tabs, and the color codes are the same as GNU.
@@ -59,10 +54,8 @@ The column layout when writing to a terminal, the quoting of names (`'sp ace'`, 
 | `rm` | Read-only files | Asks on a terminal, then removes | Same. The read-only attribute is cleared first when removing (Windows cannot remove a file that has that attribute) |
 | `rm` | Open files | Removes them | Fails with `Device or resource busy` (Windows blocks it) |
 | `mv` | Names that differ only in case | They are different files | Renames the file |
-| `ln -s` | Permission | Anyone can create one | Needs developer mode or administrator rights. Without them, a directory is replaced by a junction and an existing file by a hard link (or a copy if that fails). Something made that way does not show as a link in `ls -l`, and it does not follow the target when the target is replaced by a new file |
-| `ln -s` | Missing target | Creates the link | Creates it only with the rights. Without them, `Operation not permitted` |
+| `ln -s` | Without developer mode or administrator rights | Anyone can create one | The link is kept in a list of ZacoShell. The shell, its tools and Linux programs see it as the link it is, with its own text, owner and times, also when the target is missing or replaced. Windows programs see a stand-in: a junction for a folder, a hard link (or a copy) for a file, nothing for a missing target |
 | `mkdir` | `-m` | Sets the permissions | Accepted and ignored |
-| `touch` | `-` (standard output) | Changes the times of the file standard output goes to | Leaves them as they are and succeeds |
 | `ln`, `cp -l` `-s` `-P` `-d` `-a`, `mv` of a link | Links to system folders | Made | Refused with `Operation not permitted` and a line that says why. See "Links to system folders" below |
 | `rm -r`, `chmod -R`, `chown -R`, `chgrp -R` | Folders that are kept from recursion | `/`, and only in `rm` unless `--preserve-root` is given | Also a drive root (`/c`), Windows, Program Files, ProgramData, `/c/Users`, a user's profile, the folder of ZacoShell and its root. `--no-preserve-root` turns it off |
 | `rm -r` | `link/` with a slash at the end | Empties the folder the link points at, then fails with `Not a directory` | Removes the link only |
@@ -88,9 +81,8 @@ ln: '/c/Windows' leads to a system folder or one above it: deleting such a link 
 
 | Tool | Item | GNU (Linux) | zacosh |
 |---|---|---|---|
-| `wc` | Column width of `wc < file` | The number of digits in the file size | 7 columns (the size of standard input is not known in advance). `wc file` and `wc -l < file` are the same |
 | `wc` | `-m`, `-L` | Characters of the locale | Always UTF-8 characters. A Hangul character is two columns |
-| `wc` | `--files0-from`, `--total` | Present | Absent |
+| `wc` | `--total` (coreutils 9) | Present | Absent |
 | `tail` | How `-f` works | Follows the file descriptor (the name with `--follow=name`) | Always follows the name. Checks the size every second |
 | `tail` | The reader ends during `-f` | Notices soon and ends | Notices at the next write |
 | `tail` | `--pid`, `--max-unchanged-stats` | Present | Accepted and ignored / absent |
@@ -150,14 +142,11 @@ The regular expression engine is written from scratch. It knows basic regular ex
 | `grep` | Order of the `-r` walk | The order the directory gives | Same (NTFS gives name order) |
 | `grep` | Patterns with back-references | Searches by backtracking | Same. Without back-references it finishes in time proportional to the input length |
 | `grep` | Extent of subexpressions (unrelated to `-o`; for use by `sed` and `awk`) | POSIX rules (subexpressions are longest too) | The whole match is longest, subexpressions follow backtracking order (Perl style). They differ only in rare cases |
-| `find` | `-inum`, `-printf %i` | The number in the file system | A number made from the path (the same as `ls -i` and `stat` show) |
 | `find` | `-perm`, `-printf %m %M` | Unix permissions | The same approximation as `ls -l` (no write if read-only, execute for an executable extension) |
 | `find` | `-executable` | Execute permission | A directory or an extension in `PATHEXT` |
-| `find` | `-ctime` `-cmin` and the `-newer` family | Status change time | Uses the modification time (Windows has no separate one) |
-| `find` | `-links`, `-printf %n` | Hard link count | Always 1 |
 | `find` | `-fstype` | Looks at the mounted file systems | Every file is on `ntfs` |
+| `find` | `-newerBX`, `-newerXB`, `-printf %B` (birth time) | 4.8 cannot read it: `This system does not provide a way to find the birth time of a file.` | Works, with the creation time Windows keeps |
 | `find` | `-D` | Prints diagnostics | Accepts the names and prints nothing (`-D help` is the same) |
-| `find` | `-xautofs` | Present | Absent |
 | `find` | `-ok` | Reads the answer from the terminal | Reads the answer from standard input |
 | `find` | How much `-exec … {} +` gathers | About 128KiB | 30000 characters (the Windows command line limit) |
 | `find` | Quotation marks in error messages | Some messages have the form `` `-name' `` | Same (follows findutils as it is) |
@@ -223,7 +212,7 @@ These are the places where zacosh looks different from Git Bash because the tool
 | Home and temporary folder | `/c/Users/user`, `/tmp` (under the Git installation folder) | `/home/user` (inside the shell's root folder), `/tmp` (`%TEMP%`) |
 | `/usr/bin`, `/bin` | The tools in the Git installation folder | The zacosh tool folder |
 | `env -i name=value env` | Cannot find `env` | Works |
-| `ln -s` | Without the rights, leaves a copy of the file | Tries a hard link first and copies if that fails. A missing target fails (changed on 2026-12-28: it used to fail, and the install scripts of packages stopped at `ln -s`) |
+| `ln -s` | Without the rights, leaves a copy of the file | Makes a link that the shell, its tools and Linux programs see as a link, also to a missing target |
 | File names containing `"` or a tab | Stored with other characters substituted | Fails, because Windows does not accept the name |
 | Message for an absent option such as `cat -z` | The MSYS message | The glibc message |
 
@@ -250,7 +239,7 @@ The output is the same as GNU od. There are no differences. The old address nota
 
 ### stat, chmod, du, df
 
-Windows has no Unix permissions, owners or inodes, so the following values are made up. They are the same as what `ls -l` shows.
+Windows has no Unix permissions or owners, so the following values are made up or approximated. They are the same as what `ls -l` shows. The inode number, the link count and the times (`Change` included) are the real ones, and Linux programs see the same.
 
 | What | GNU (Linux) | zacosh | Reason |
 |---|---|---|---|
@@ -259,14 +248,11 @@ Windows has no Unix permissions, owners or inodes, so the following values are m
 | `chmod -w` on a directory | Files cannot be created in the directory | Changes nothing | On Windows the read-only attribute of a directory means something else |
 | Owner, group | The account recorded for each file | Decided by the path: your own home and everything under it, what is inside `/tmp`, and the drives (`/c/…`) belong to the user (name `USERNAME`, number 1000). The rest, `/usr`, `/etc`, `/var`, `/opt` and so on, belongs to `root` (0) | See the section "Users and permissions, sudo" below |
 | Fixed permissions | | `/` is `0555`, `/root` is `0550`, `/tmp` and `/var/tmp` are `1777`, your own home is `0700`, `/etc/shadow` is `0000`, `/etc/sudoers` is `0440` | These are the Red Hat values |
-| Inode (`%i`) | The number of the file system | A number computed from the path | The same file gives the same number, but it changes when the file is renamed |
 | Device (`%d`, `%D`) | Device number | A number made from the drive letter (`C:` is `802`) | |
-| Link count (`%h`) | Number of hard links | Always 1 | |
-| `Change` time | The time the status changed | Same as the time the contents changed | The Windows record is not exposed through the standard API |
 | `Birth` time | Shown if the file system gives it | The creation time is always shown | |
 | `IO Block` (`%o`) | The value of the file system | 4096 | |
 | `stat -f` | File system type and inode counts | Type `ntfs`, block size 4096, inode count 0 | |
-| Size in `du`, `ls -s`, `%b` | Blocks the file system gives | The file size rounded up to 512 bytes; a directory is 4096 bytes and a link 0. Holes in a file are counted | |
+| Size in `du`, `ls -s`, `%b` | Blocks the file system gives | The file size rounded up to 4096 bytes, as Linux file systems and Linux programs here count it; a directory is 4096 bytes and a link 0. A sparse file counts only what it takes | |
 | File systems in `df` | The mounted devices | One per drive (`C:` → `/c`) and the shell's root folder (`/`) | `/` shows the size of the drive that folder is on |
 | `df -i` | Inode counts | All `-` | |
 | `df --output` | Selects the columns | Absent | |
@@ -378,7 +364,7 @@ A tool made to resemble procps on Linux. It is not a GNU tool, and it fills in o
 - `rpm -i` checks the signature (GPG) with the keys in `/etc/pki/rpm-gpg`: a wrong signature stops the install, and a missing key only gives a `NOKEY` warning (as rpm does). `--nosignature` skips it. Signatures made with SHA-1 are not accepted. The hash of the whole payload is checked before unpacking, and the hash of each file while unpacking. `-qi` has no `Signature` line, and there is no `--import` or `-K`.
 - Dependencies are matched by name only. Version conditions (`>= 1.2`) are not checked.
 - Packages whose payload is compressed with zstd, xz or gzip are installed. Very old packages compressed with bzip2 or lzma do not work.
-- Without the right to create symbolic links (when Windows developer mode is off), a file link is replaced by a hard link or a copy, and a directory link by a junction.
+- Without the right to create symbolic links (when Windows developer mode is off), the links of a package are kept in the list of ZacoShell. The shell, its tools and Linux programs see them as links; Windows programs see a hard link, a copy or a junction in their place.
 - The owner and permission bits are only recorded and are not applied to the files. Device files are not created.
 - The installation record is not in the rpm database format; the package headers are stored as they are in `/var/lib/rpm/zacosh`. `-qa` lists in name order.
 - `--version` shows `rpm (zacosh) version`.
@@ -463,7 +449,6 @@ Of what systemd does, only starting, stopping and inspecting service units is he
 | How a command is run | systemd calls `execve` itself | The supervisor hands it to the shell. Linux programs, scripts and Windows programs all work. `$NAME` and `${NAME}` are expanded by systemd's rules | The shell tells the kinds of program apart |
 | Timers (`.timer`) | The manager keeps the time | Each timer has a supervisor process that keeps the time. Calendar expressions know weekdays, ranges (`Mon..Fri`), lists, steps (`0/15`), shortcuts such as `daily` and `weekly`, and a trailing `UTC`. Days counted from the end of the month (`~`) and time zone names other than `UTC` are not known, and such a line is ignored. Turns are kept to the second; there is no `AccuracySec=`, `RandomizedDelaySec=` or `WakeSystem=`. `OnBootSec=` counts from when Windows started. A turn that passed while the computer slept runs once on waking only with `Persistent=true` | |
 | When enabled services start | At boot | When that user logs in to Windows (the value "ZacoShell services" under `HKCU\…\Run`). Only services enabled for `multi-user.target` (and `default.target`, `graphical.target`) and timers enabled for `timers.target` are started then; what a package enabled for other targets (`getty@tty1` and the like) is not. The value is removed when nothing is enabled. It is only registered for the default root folder | Nothing of this shell runs before login |
-| What `enable` creates | A symbolic link | The same. On a Windows that cannot create symbolic links, a hard link or a copy | Without developer mode there is no right to create links |
 | Logs (`journalctl`) | The journal (binary), for all units and the kernel | What the service writes to standard output and error is collected as it is in `/var/log/journal/unit.log`. Lines are not time-stamped (only the manager's own lines are), and only `-u`, `-n`, `-f` and `-r` mean something. `--since` and the like are accepted and ignored. As on Red Hat, only `root` and members of `wheel` may read them | There is no journal |
 | Process list in `status` | The processes of the cgroup | The processes of the job without the supervisor. There are no `Memory:` and `CPU:` lines | |
 | Permission | polkit | Only `root` may start, stop, enable, disable, `kill`, `reset-failed` and `daemon-reload`. Anyone may do the rest | There is no polkit |

@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::time::SystemTime;
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
@@ -19,6 +20,9 @@ use crate::domain::port::{
     Clock, CommandRequest, Commands, Files, Limit, Machine, Network, Terminal,
 };
 
+/// 표준 출력이 가리키는 파일의 시각을 바꾸는 통로: 접근 시각과 수정 시각. `None`인 것은 그대로 둔다.
+pub type TouchOutput<'a> = dyn Fn(Option<SystemTime>, Option<SystemTime>) -> io::Result<()> + 'a;
+
 /// 도구를 부르는 쪽이 넘겨주는 표준 입출력.
 pub struct Standard<'a> {
     pub stdin: &'a mut dyn Read,
@@ -26,6 +30,10 @@ pub struct Standard<'a> {
     pub stderr: &'a mut dyn Write,
     pub stdin_terminal: bool,
     pub stdout_terminal: bool,
+    /// 표준 입력이 디스크의 보통 파일이면 그 크기.
+    pub stdin_size: &'a dyn Fn() -> Option<u64>,
+    /// 표준 출력이 가리키는 파일의 접근 시각과 수정 시각을 바꾼다.
+    pub touch_stdout: &'a TouchOutput<'a>,
     /// 그만두라는 요청(Ctrl+C, `kill`)이 왔는가.
     pub interrupted: &'a dyn Fn() -> bool,
     /// 다른 명령을 실행해 주는 통로.
@@ -43,6 +51,10 @@ pub struct ToolContext<'a> {
     pub interrupted: &'a dyn Fn() -> bool,
     pub stdin_terminal: bool,
     pub stdout_terminal: bool,
+    /// 표준 입력이 디스크의 보통 파일이면 그 크기.
+    pub stdin_size: &'a dyn Fn() -> Option<u64>,
+    /// 표준 출력이 가리키는 파일의 접근 시각과 수정 시각을 바꾼다.
+    pub touch_stdout: &'a TouchOutput<'a>,
     /// 파일 시스템. 지금 사용자의 권한으로 본다: `root`가 아니면 남의 것을 고치지 못한다.
     pub files: &'a dyn Files,
     /// 권한을 따지지 않는 파일 시스템. 쉘이 스스로 놓는 파일(기본 설정 등)과 `sudo`가 쓴다.
@@ -57,6 +69,8 @@ pub struct ToolContext<'a> {
     pub commands: &'a dyn Commands,
     /// 표준 출력에 쓰다 실패한 적이 있는가.
     pub(crate) output_failed: &'a Cell<bool>,
+    /// 앞서 읽은 현지 시각의 UTC와의 차이 (`date_text::from_local`의 `guess`). 도구 하나가 도는 동안 이어진다.
+    pub(crate) zone_guess: &'a Cell<i64>,
 }
 
 /// 옵션을 잘못 썼을 때 도움말의 첫 줄(`Usage: …`)도 보여 주는 도구들.
@@ -96,6 +110,8 @@ impl ToolContext<'_> {
             interrupted: self.interrupted,
             stdin_terminal: self.stdin_terminal,
             stdout_terminal: self.stdout_terminal,
+            stdin_size: self.stdin_size,
+            touch_stdout: self.touch_stdout,
             files: self.files,
             all_files: self.all_files,
             clock,
@@ -105,6 +121,7 @@ impl ToolContext<'_> {
             machine: self.machine,
             commands: self.commands,
             output_failed: self.output_failed,
+            zone_guess: self.zone_guess,
         }
     }
 
@@ -119,9 +136,9 @@ impl ToolContext<'_> {
         match date_text::leading_zone(text) {
             Some((tz, rest)) => {
                 let clock = ZonedClock::new(self.system_clock, self.files, Some(&tz));
-                date_text::parse_in(rest, now, &date_text::places(&clock))
+                date_text::parse_in(rest, now, self.zone_guess, &date_text::places(&clock))
             }
-            None => date_text::parse_in(text, now, &date_text::places(self.clock)),
+            None => date_text::parse_in(text, now, self.zone_guess, &date_text::places(self.clock)),
         }
     }
 
@@ -137,13 +154,15 @@ impl ToolContext<'_> {
                 let clock = ZonedClock::new(self.system_clock, self.files, Some(&tz));
                 let mut trace = Trace::on(Some(tz), true);
                 let places = date_text::places(&clock);
-                let moment = date_text::parse_traced(rest, now, &places, &mut trace);
+                let moment =
+                    date_text::parse_traced(rest, now, self.zone_guess, &places, &mut trace);
                 (moment, trace)
             }
             None => {
                 let mut trace = Trace::on(zone, false);
                 let places = date_text::places(self.clock);
-                let moment = date_text::parse_traced(text, now, &places, &mut trace);
+                let moment =
+                    date_text::parse_traced(text, now, self.zone_guess, &places, &mut trace);
                 (moment, trace)
             }
         };
@@ -196,6 +215,12 @@ impl ToolContext<'_> {
                 interrupted: self.interrupted,
                 stdin_terminal: self.stdin_terminal && !null_input,
                 stdout_terminal: self.stdout_terminal,
+                stdin_size: if null_input {
+                    &|| None
+                } else {
+                    self.stdin_size
+                },
+                touch_stdout: self.touch_stdout,
                 files: &guarded,
                 all_files: self.all_files,
                 clock: &clock,
@@ -205,6 +230,7 @@ impl ToolContext<'_> {
                 machine: self.machine,
                 commands: self.commands,
                 output_failed: self.output_failed,
+                zone_guess: &Cell::new(0),
             };
             let result = (tool.run)(&mut nested, &arguments[1..]);
             if result.is_err() {

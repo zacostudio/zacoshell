@@ -337,15 +337,17 @@ impl Rule {
         // 그 시각이 든 해. 한 해의 두 때만 보면 된다: 남반구는 순서가 거꾸로다. glibc는 UTC로 센 해를 쓴다.
         let year = year_of(epoch);
         // glibc는 1970년보다 앞의 해에서도 바뀌는 때를 1970년부터 센다. 그래서 그때는 늘 표준시(남반구는
-        // 늘 일광 절약 시간)다.
-        let early = days_from_civil(year, 1, 1).min(0).saturating_mul(86400);
+        // 늘 일광 절약 시간)다. 뒤의 해의 날수는 32비트로 세어, 넘치는 해(5881581년)부터는 엉뚱한 때가 된다.
+        let days = days_from_civil(year, 1, 1);
+        let counted = i64::from(days.max(0) as i32);
+        let astray = (days - counted).saturating_mul(86400);
         let begins = start
             .moment(year)
-            .saturating_sub(early)
+            .saturating_sub(astray)
             .saturating_sub(i64::from(self.standard.offset));
         let ends = end
             .moment(year)
-            .saturating_sub(early)
+            .saturating_sub(astray)
             .saturating_sub(i64::from(daylight.offset));
         let inside = if begins < ends {
             begins <= epoch && epoch < ends
@@ -672,6 +674,15 @@ mod tests {
             assert_eq!(name("CET-1CEST,M3.5.0,M10.5.0/3", epoch), "CET");
             assert_eq!(name("AEST-10AEDT,M10.1.0,M4.1.0/3", epoch), "AEDT");
         }
+    }
+
+    #[test]
+    fn rules_in_very_far_years_follow_glibc() {
+        let north = ZoneFile::from_posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        let south = ZoneFile::from_posix("AEST-10AEDT,M10.1.0,M4.1.0/3").unwrap();
+        let july = |year| days_from_civil(year, 7, 1) * 86400;
+        assert!(north.daylight_at(july(5_881_579)) && !south.daylight_at(july(5_881_579)));
+        assert!(!north.daylight_at(july(5_881_581)) && south.daylight_at(july(5_881_581)));
     }
 
     #[test]

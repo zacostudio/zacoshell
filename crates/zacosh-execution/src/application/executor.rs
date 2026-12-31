@@ -2957,8 +2957,13 @@ impl<'e> Executor<'e> {
         let stdout_terminal = output.as_ref().is_some_and(|stream| stream.is_terminal());
         let (state, signals) = (&*self.state, self.host.signals);
         let interrupted = || stop_signal(state, signals).is_some();
-        let mut stdin = Reader::interruptible(input, &interrupted);
-        let mut stdout = Writer::strict(output);
+        let stdin_size = || input.as_ref()?.file_size();
+        let touch_stdout = |accessed, modified| match &output {
+            Some(stream) => stream.set_times(accessed, modified),
+            None => Err(io::Error::other("Bad file descriptor")),
+        };
+        let mut stdin = Reader::interruptible(input.clone(), &interrupted);
+        let mut stdout = Writer::strict(output.clone());
         let mut stderr = Writer::new(descriptor(2));
         let (host, name, depth) = (self.host, self.name, self.depth);
         let status = self.host.tools.run(
@@ -2972,6 +2977,8 @@ impl<'e> Executor<'e> {
                 stderr: &mut stderr,
                 stdin_terminal,
                 stdout_terminal,
+                stdin_size: &stdin_size,
+                touch_stdout: &touch_stdout,
                 interrupted: &interrupted,
                 run: &|command| run_for_tool(state, host, name, depth, command),
             },
@@ -3192,7 +3199,9 @@ impl<'e> Executor<'e> {
             }
             Launch::ShellScript => {
                 drop(report);
-                return self.run_shell_script(&file, &arguments[1..], environment, line);
+                // 스크립트의 `$0`은 명령에 적은 그대로다. `PATH`에서 찾았으면 찾은 경로다.
+                let shown = script_name(name, &file);
+                return self.run_shell_script(&file, shown, &arguments[1..], environment, line);
             }
             Launch::Interpreter {
                 name: interpreter,
@@ -3227,7 +3236,7 @@ impl<'e> Executor<'e> {
                         program,
                     ];
                     full.extend(interpreter_arguments);
-                    full.push(file);
+                    full.push(script_name(name, &file).to_string());
                     full.extend_from_slice(&arguments[1..]);
                     request(runner, CommandLine::Arguments(full), true)
                 } else {
@@ -3290,6 +3299,7 @@ impl<'e> Executor<'e> {
     fn run_shell_script(
         &mut self,
         file: &str,
+        shown: &str,
         arguments: &[String],
         environment: Vec<(String, String)>,
         line: usize,
@@ -3303,7 +3313,7 @@ impl<'e> Executor<'e> {
             permission::mask(&environment),
         );
         let mut child = ShellState::new(environment, self.state.directory(), self.state.process_id);
-        child.shell_name = file.to_string();
+        child.shell_name = shown.to_string();
         child.positional = arguments.to_vec();
         child.descriptors = self.state.descriptors.clone();
         child.parent_process_id = self.state.process_id;
@@ -3457,4 +3467,12 @@ fn folder_stamps(
         let _ = write!(stamps, "{modified:x},");
     }
     stamps
+}
+/// 스크립트에 알려 줄 제 이름.
+fn script_name<'a>(name: &'a str, file: &'a str) -> &'a str {
+    if path::has_directory_part(name) {
+        name
+    } else {
+        file
+    }
 }

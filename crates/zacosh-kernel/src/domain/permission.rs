@@ -12,6 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::domain::account::{self, Identity, ROOT, USER};
+use crate::domain::links;
 use crate::domain::vpath::{self, Mounts};
 
 /// `st_mode`에서 파일 종류를 적는 비트들.
@@ -294,11 +295,24 @@ impl World<'_> {
 
     /// 파일의 소유자와 권한. 링크면 가리키는 것을 본다. 없으면 `None`이다.
     pub fn facts(&self, path: &str) -> Option<Facts> {
-        self.look(path, true)
+        self.look(&links::followed(path).ok()?, true)
     }
 
     /// 링크 자신의 소유자와 권한.
     pub fn link_facts(&self, path: &str) -> Option<Facts> {
+        if let Some(link) = links::entry(path) {
+            // 예전에 적은 링크에는 주인이 없다. `root`의 것으로 본다.
+            let (user, group) = links::owner_of(&link.path)
+                .flatten()
+                .unwrap_or((ROOT, ROOT));
+            return Some(Facts {
+                user,
+                group,
+                mode: 0o777,
+                directory: false,
+                exact: true,
+            });
+        }
         self.look(path, false)
     }
 
@@ -362,10 +376,16 @@ impl World<'_> {
     /// 그 파일을 읽거나, 고치거나, 실행(디렉터리면 지나가기)할 수 있는가. 없는 파일이면 된다고 답한다.
     pub fn access(&self, who: &Identity, path: &str, wish: Wish) -> Result<(), Refusal> {
         self.reach(who, path)?;
+        // 링크면 가리키는 곳까지도 갈 수 있어야 한다. 도는 링크는 여는 쪽이 알린다.
+        let target = links::followed(path).unwrap_or(path.into());
+        if *target != *path {
+            self.reach(who, &target)?;
+        }
+        let path = &*target;
         if who.user == ROOT && wish != Wish::Execute {
             return Ok(());
         }
-        match self.facts(path) {
+        match self.look(path, true) {
             Some(facts) if !permits(who, &facts, wish) => Err(Refusal::Denied),
             _ => Ok(()),
         }
@@ -461,6 +481,7 @@ impl World<'_> {
 
     /// 권한 비트를 바꾼다 (`chmod`). 주인은 그대로다.
     pub fn set_mode(&self, path: &str, mode: u32) -> io::Result<()> {
+        let path = &*links::followed(path)?;
         let facts = self
             .facts(path)
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
@@ -484,6 +505,19 @@ impl World<'_> {
         group: Option<u32>,
         follow: bool,
     ) -> io::Result<()> {
+        if !follow && let Some(link) = links::entry(path) {
+            let (old_user, old_group) = links::owner_of(&link.path)
+                .flatten()
+                .unwrap_or((ROOT, ROOT));
+            let owner = (user.unwrap_or(old_user), group.unwrap_or(old_group));
+            links::amend(&link.path, Some(owner), None, None);
+            return Ok(());
+        }
+        let path = &*if follow {
+            links::followed(path)?
+        } else {
+            path.into()
+        };
         let facts = self
             .look(path, follow)
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;

@@ -23,6 +23,7 @@
 //! 예전 버전(0.1.27까지)의 장부는 `/var/lib/zacosh/links`이고 한 줄이 `링크<TAB>가리키는 곳`뿐이다. 처음 볼 때 새 장부로
 //! 옮기고 `links.old`로 이름을 바꿔 둔다 ([`convert`]). 이름이 달라서, 예전 버전으로 되돌려도 새 줄을 잘못 읽지 않는다.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -237,6 +238,8 @@ struct Ledger {
     /// 읽었을 때의 파일 크기와 고친 시각.
     seen: Option<(u64, SystemTime)>,
     checked: Instant,
+    /// 다른 프로세스가 고쳤을 만한 일이 있었다. 다음에 볼 때 파일부터 확인한다.
+    doubted: bool,
 }
 
 static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
@@ -361,6 +364,7 @@ impl Ledger {
             lines,
             seen,
             checked: Instant::now(),
+            doubted: false,
         };
         ledger.index();
         ledger
@@ -543,16 +547,28 @@ fn marked(link: &str, row: Row) -> Row {
     }
 }
 
+/// 기다리던 프로세스가 끝났다. 그것이 장부를 고쳤을 수 있으니 [`RECHECK`]를 기다리지 않고 다음에 볼 때 다시 확인한다:
+/// `ln -s a b; [ -h b ]`에서 `ln`이 다른 프로세스여도 링크가 보여야 한다.
+pub fn doubt() {
+    let mut guard = LEDGER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(ledger) = guard.as_mut() {
+        ledger.doubted = true;
+    }
+}
+
 fn with<T>(action: impl FnOnce(&mut Ledger, &str) -> T) -> Option<T> {
     let path = file()?;
     let mut guard = LEDGER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(ledger) = guard.as_mut()
-        && ledger.checked.elapsed() >= RECHECK
+        && (ledger.doubted || ledger.checked.elapsed() >= RECHECK)
     {
         if ledger.seen == stamp(&path) {
             ledger.checked = Instant::now();
+            ledger.doubted = false;
         } else {
             *guard = None;
         }
@@ -1213,6 +1229,19 @@ pub fn settle_links(which: Which<'_>) {
     }
 }
 
+/// 쉘과 그 도구가 `path`를 만들었다. 그것이나 그 안을 가리키던 링크에 대신할 것을 놓는다. 다른 링크까지 살피지는 않는다:
+/// 쉘과 도구는 놓이지 않은 링크도 [`followed`]로 따라간다.
+pub fn settle_new(path: &str) {
+    // 장치에는 새로 생기는 것이 없다. `> /dev/null`이 가장 흔하다.
+    if path.starts_with("/dev/") {
+        return;
+    }
+    let mut placed = settle(Which::Into(&normalize(path)));
+    while let Some(link) = placed.pop() {
+        placed.extend(settle(Which::Into(&link)));
+    }
+}
+
 /// 옮겨 간 링크들 가운데 상대 경로를 적은 정션은 옛 자리에서 푼 곳을 가리키고 있다. 새 자리에서 다시 놓는다.
 pub fn replace_junctions(arrived: &[String]) {
     let Some(disk) = disk() else {
@@ -1372,6 +1401,184 @@ pub fn inside(
             };
             holds.then(|| (name, row.number(&link)))
         })
+        .collect()
+}
+
+/// 장부에 있고 지금도 맞는 링크.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// 장부에 적힌 이름. 찾은 이름과 다를 수 있다(링크를 지나온 이름, `/tmp` 같은 다른 이름).
+    pub path: String,
+    pub target: String,
+    pub state: State,
+}
+
+/// `path`의 폴더에 이르는 링크를 모두 푼 이름. 장부에는 이런 이름으로 적는다. 폴더가 없으면 정리만 한다.
+pub fn placed_name(path: &str) -> String {
+    let plain = normalize(path);
+    let Some((folder, name)) = plain.rsplit_once('/').filter(|(_, name)| !name.is_empty()) else {
+        return plain;
+    };
+    match directory_name(if folder.is_empty() { "/" } else { folder }) {
+        Some(folder) => format!("{}/{name}", folder.trim_end_matches('/')),
+        None => plain,
+    }
+}
+
+/// 디렉터리 `path`의, 링크를 모두 푼 이름.
+fn directory_name(path: &str) -> Option<String> {
+    Some(vpath::mounts().to_virtual(&disk()?.real(&windows(path))?))
+}
+
+/// `path`에 있는 링크. 링크를 풀지 않은 경로를 주는 쪽(쉘과 그 도구)이 쓴다.
+pub fn entry(path: &str) -> Option<Entry> {
+    let plain = normalize(path);
+    let hint = with(|ledger, _| ledger.hint(&plain))?;
+    known(plain, hint)
+}
+
+/// 장부를 한 번 보고 아는 것. 장부를 볼 때마다 시계를 읽는데 그 값이 싸지 않은 컴퓨터가 있어, 파일마다 부르는 곳에서는
+/// 한 번에 알아본다.
+#[derive(Default)]
+struct Hint {
+    row: Option<Row>,
+    /// 이름이 같은 링크가 다른 폴더에 있다.
+    others: bool,
+}
+
+impl Ledger {
+    fn hint(&mut self, plain: &str) -> Hint {
+        if self.entries.is_empty() {
+            return Hint::default();
+        }
+        let row = self.entries.get(plain).cloned();
+        let others = row.is_none() && self.strays(plain).next().is_some();
+        Hint { row, others }
+    }
+}
+
+fn known(plain: String, Hint { row, others }: Hint) -> Option<Entry> {
+    if let Some(row) = row {
+        let state = state(&plain, &row)?;
+        return Some(Entry {
+            path: plain,
+            target: row.target,
+            state,
+        });
+    }
+    if !others {
+        return None;
+    }
+    // 이름이 같은 링크가 다른 폴더에 있다. 그 폴더를 다른 이름으로 본 것이거나 폴더째 옮겨 온 것일 수 있다.
+    let link = placed_name(&plain);
+    let row = row_of(&link)?;
+    let state = state(&link, &row)?;
+    let path = if with(|ledger, _| ledger.entries.contains_key(&link))? {
+        link
+    } else {
+        // `healed`가 고치지 않은 줄: 적힌 이름이 따로 있다.
+        let parent = identity(above(&link))?;
+        with(|ledger, _| {
+            let strays: Vec<String> = ledger.strays(&link).cloned().collect();
+            strays.into_iter().find(|old| {
+                ledger
+                    .entries
+                    .get(old)
+                    .is_some_and(|row| row.parent == Some(parent))
+            })
+        })??
+    };
+    Some(Entry {
+        path,
+        target: row.target,
+        state,
+    })
+}
+
+/// 링크를 이만큼 따라가도 끝나지 않으면 돌고 도는 것이다 (Linux의 `MAXSYMLINKS`).
+const MOST_LINKS: usize = 40;
+
+/// 장부의 링크를 끝까지 따라간 경로. 링크가 아니면 준 그대로다. 놓인 것이 아니라 가리키는 것을 열어야 한다: 놓은 뒤에 그
+/// 파일이 새것으로 바뀌었을 수 있고, 아직 놓지 못한 것도 있다.
+pub fn followed(path: &str) -> io::Result<Cow<'_, str>> {
+    let mut path = Cow::Borrowed(path);
+    // `파일/`처럼 적은 링크는 디렉터리만 가리킬 수 있다.
+    let mut directory = false;
+    for _ in 0..MOST_LINKS {
+        let plain = normalize(&path);
+        let found = with(|ledger, _| (ledger.hint(&plain), ledger.unplaced(&plain)));
+        let Some((hint, passing)) = found else {
+            return Ok(path);
+        };
+        if let Some(link) = known(plain, hint) {
+            // 예전에 적은 정션은 가리키는 곳이 바뀌었을 수 있다. Windows가 따라가게 둔다.
+            if link.state == State::Placed && trusted(&link.path).is_none() {
+                return Ok(path);
+            }
+            directory |= link.target.ends_with('/');
+            path = Cow::Owned(pointed(&link.path, &link.target));
+            continue;
+        }
+        let Some(fresh) = passing.and_then(|found| through_missing(&path, found)) else {
+            let reached = directory
+                .then(|| disk()?.reaches(&windows(&path)))
+                .flatten();
+            return match reached {
+                Some(false) => Err(io::ErrorKind::NotADirectory.into()),
+                _ => Ok(path),
+            };
+        };
+        path = Cow::Owned(fresh);
+    }
+    // ERROR_CANT_RESOLVE_FILENAME: Windows도 도는 링크를 이렇게 알린다.
+    Err(io::Error::from_raw_os_error(1921))
+}
+
+impl Ledger {
+    /// 지나가는 폴더 가운데 놓지 못했을 수 있는 링크와 그것이 가리키는 곳.
+    fn unplaced(&self, plain: &str) -> Option<(String, String)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        plain.match_indices('/').skip(1).find_map(|(at, _)| {
+            let link = &plain[..at];
+            let row = self.entries.get(link)?;
+            matches!(row.mark, None | Some(Mark::Missing(..)))
+                .then(|| (link.to_string(), row.target.clone()))
+        })
+    }
+}
+
+/// 놓지 못한 링크를 지나가는 경로를 푼 것. 놓인 링크는 Windows가 따라간다.
+fn through_missing(path: &str, (link, target): (String, String)) -> Option<String> {
+    let plain = normalize(path);
+    (found(&link)?.1 == State::Missing)
+        .then(|| format!("{}{}", pointed(&link, &target), &plain[link.len()..]))
+}
+
+/// `path`에 있는 링크를 보여 줄 때 쓰는 것과, 그것이 가리키는 곳.
+pub fn described(path: &str) -> Option<(Shown, String)> {
+    let link = entry(path)?;
+    let seen = match link.state {
+        State::Placed => Some(identity(&link.path)?),
+        State::Missing => None,
+    };
+    Some((shown(&link.path, seen)?, link.target))
+}
+
+/// 디렉터리 `path`에 있지만 Windows의 목록(`listed`)에는 없는 링크들의 이름.
+pub fn unlisted(path: &str, listed: impl Fn(&str) -> bool) -> Vec<String> {
+    if is_empty() {
+        return Vec::new();
+    }
+    let Some(path) = directory_name(path) else {
+        return Vec::new();
+    };
+    let here = identity(&path).map(|(_, index)| index);
+    inside(&path, here, |name| listed(name).then_some(0))
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| !listed(name))
         .collect()
 }
 
@@ -1673,6 +1880,32 @@ mod tests {
         let shown = shown("/c/r/b/m", None).unwrap();
         assert_eq!(shown.owner, Some((3, 4)));
         assert_eq!(shown.times.unwrap().accessed, (5, 6));
+    }
+
+    #[test]
+    fn links_are_followed_to_what_they_name_now() {
+        let (disk, _turn) = fake("w");
+        disk.put("C:/w/f", Shape::File, "one");
+        disk.put("C:/w/d", Shape::Directory, "");
+        for (target, link) in [
+            ("f", "l"),
+            ("l", "ll"),
+            ("none", "m"),
+            ("p", "q"),
+            ("q", "p"),
+        ] {
+            make_link(target, &format!("/c/w/{link}"), None, (0, 0)).unwrap();
+        }
+        let end = |path: &str| followed(path).map(Cow::into_owned).ok();
+        assert_eq!(end("/c/w/ll").as_deref(), Some("/c/w/f"));
+        assert_eq!(end("/c/w/./m").as_deref(), Some("/c/w/none"));
+        // 아직 놓지 못한 링크를 지나가는 이름도 푼다.
+        assert_eq!(end("/c/w/m/x").as_deref(), Some("/c/w/none/x"));
+        assert_eq!(end("/c/w/d/x").as_deref(), Some("/c/w/d/x"));
+        assert_eq!(end("/c/w/p"), None);
+        assert_eq!(entry("/c/w//m").unwrap().state, State::Missing);
+        assert!(entry("/c/w/f").is_none());
+        assert_eq!(unlisted("/c/w", |name| name == "l").len(), 3);
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub(crate) const TOOL: Tool = Tool {
     run,
     help: "\
 Usage: wc [OPTION]... [FILE]...
+  or:  wc [OPTION]... --files0-from=F
 Print newline, word, and byte counts for each FILE, and a total line if
 more than one FILE is specified.  A word is a non-zero-length sequence of
 characters delimited by white space.
@@ -23,6 +24,9 @@ The options below may be used to select which counts are printed, always in
 the following order: newline, word, character, byte, maximum line length.
   -c, --bytes            print the byte counts
   -m, --chars            print the character counts
+      --files0-from=F    read input from the files specified by
+                           NUL-terminated names in file F;
+                           If F is - then read names from standard input
   -l, --lines            print the newline counts
   -L, --max-line-length  print the maximum display width
   -w, --words            print the word counts
@@ -38,6 +42,7 @@ const SPECS: &[Spec] = &[
     Spec::new("l", "lines"),
     Spec::new("L", "max-line-length"),
     Spec::new("w", "words"),
+    Spec::long("files0-from").value(),
 ];
 
 #[derive(Default, Clone, Copy)]
@@ -110,7 +115,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         Err(status) => return Ok(status),
     };
     let chosen = |key: &str| parsed.has(key);
-    let nothing_chosen = parsed.options.is_empty();
+    let nothing_chosen = parsed.options.iter().all(|(key, _)| *key == "files0-from");
     let columns = [
         chosen("lines") || nothing_chosen,
         chosen("words") || nothing_chosen,
@@ -118,9 +123,18 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         chosen("bytes") || nothing_chosen,
         chosen("max-line-length"),
     ];
-    let names = text::inputs(&parsed.operands);
+    let list = parsed.value("files0-from");
+    let names = match list {
+        Some(list) => match text::listed_names(context, list, &parsed.operands)? {
+            Ok(names) => names,
+            Err(status) => return Ok(status),
+        },
+        None => text::inputs(&parsed.operands),
+    };
     let shown = columns.iter().filter(|column| **column).count();
-    let width = if shown == 1 && names.len() == 1 {
+    // 이름을 파이프로 받으면 GNU는 파일이 몇 개인지 모르는 채로 적기 시작한다.
+    let unknown = list == Some("-") && (context.stdin_size)().is_none();
+    let width = if unknown || names.is_empty() || shown == 1 && names.len() == 1 {
         1
     } else {
         column_width(context, &names)
@@ -148,38 +162,54 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     };
     let mut total = Counts::default();
     // 파일 하나를 셀 때마다 적는다. 읽지 못한 파일의 오류가 앞 파일의 줄 뒤에 온다.
-    let status = text::for_each_input(
-        context,
-        &names,
-        Opening::Plain,
-        &mut |name, reader, output| {
-            let counts = count(reader, columns[4])?;
-            total.lines += counts.lines;
-            total.words += counts.words;
-            total.characters += counts.characters;
-            total.bytes += counts.bytes;
-            total.widest = total.widest.max(counts.widest);
-            write(
-                &counts,
-                (!parsed.operands.is_empty()).then_some(name),
-                output,
-            )
-        },
-    )?;
+    let mut count_file = |name: &str, reader: &mut dyn Read, output: &mut dyn Write| {
+        let counts = count(reader, columns[4])?;
+        total.lines += counts.lines;
+        total.words += counts.words;
+        total.characters += counts.characters;
+        total.bytes += counts.bytes;
+        total.widest = total.widest.max(counts.widest);
+        write(
+            &counts,
+            (list.is_some() || !parsed.operands.is_empty()).then_some(name),
+            output,
+        )
+    };
+    let mut status = ExitStatus::SUCCESS;
+    match list {
+        None => status = text::for_each_input(context, &names, Opening::Plain, &mut count_file)?,
+        Some(list) => {
+            for (index, name) in names.iter().enumerate() {
+                if let Some(problem) = text::unusable_name(list, index, name) {
+                    context.error(format_args!("{problem}"));
+                    status = ExitStatus::new(1);
+                    continue;
+                }
+                let one = std::slice::from_ref(name);
+                let result = text::for_each_input(context, one, Opening::Plain, &mut count_file)?;
+                if !result.is_success() {
+                    status = result;
+                }
+            }
+        }
+    }
     if names.len() > 1 {
         write(&total, Some("total"), &mut *context.stdout)?;
     }
     Ok(status)
 }
 
-/// 수를 맞추어 적을 폭. GNU처럼 읽기 전에 정한다: 파일들의 크기를 더한 수의 자릿수이고, 표준 입력이나
+/// 수를 맞추어 적을 폭. GNU처럼 읽기 전에 정한다: 파일들의 크기를 더한 수의 자릿수이고, 파이프나
 /// 디렉터리처럼 크기를 미리 알 수 없는 것이 있으면 적어도 일곱 칸이다.
 fn column_width(context: &ToolContext<'_>, names: &[String]) -> usize {
     let mut least = 1;
     let mut size = 0u64;
     for name in names {
         if crate::domain::path::is_standard_input(name) {
-            least = 7;
+            match (context.stdin_size)() {
+                Some(bytes) => size = size.saturating_add(bytes),
+                None => least = 7,
+            }
             continue;
         }
         match context.files.metadata(&context.resolve(name)) {

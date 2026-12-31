@@ -9,9 +9,9 @@ stat -c '%b %s %n' d d/one d/five; stat --cached=never -c %n d; stat --cached=x 
 cd .. && rm -rf "size-$$"
 --- stdout
 4	d/e
-14	d
+20	d
 4	d/e
-19	d
+28	d
 4096	d/e
 5000	d/five
 0	d/none
@@ -19,33 +19,33 @@ cd .. && rm -rf "size-$$"
 13193	d
 5	d
 4.9K	d/five
-512	d/one
-27	d
-1	d/one
+4096	d/one
+40	d
+4	d/one
 rc=1
-10	d
+16	d
 rc=1
 rc=1
-total 15
+total 24
 4 e
-5 five
-5 hard
+8 five
+8 hard
 0 none
-1 one
-total 29
+4 one
+total 48
  8 e
-10 five
-10 hard
+16 five
+16 hard
  0 none
- 1 one
+ 8 one
 
 4K
 5K
 5K
 rc=2
 8 4096 d
-1 1 d/one
-10 5000 d/five
+8 1 d/one
+16 5000 d/five
 d
 rc=1
 --- stderr
@@ -116,6 +116,8 @@ cd .. && rm -rf "newer-$$"
 ./c
 
 ./a
+./a
+./b
 ./c
 rc=1
 rc=1

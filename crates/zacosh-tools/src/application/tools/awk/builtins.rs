@@ -12,7 +12,7 @@ use super::value::Value;
 use super::{Awk, Run, Stream, fatal};
 use crate::application::ToolContext;
 use crate::domain::awk::syntax::{self, Builtin, Expr};
-use crate::domain::date_text::{from_local, places};
+use crate::domain::date_text::{from_local, places, tells_epoch};
 
 /// 글자 `count`개가 차지하는 바이트 수.
 fn byte_offset(text: &str, count: usize) -> usize {
@@ -501,7 +501,11 @@ impl<'a> Awk<'_, 'a> {
                     None => Rc::from("%a %b %e %H:%M:%S %Z %Y"),
                 };
                 let seconds = match arguments.get(1) {
-                    Some(seconds) => self.number_argument(context, seconds)? as i64,
+                    // 수가 아닌 값(`nan`)은 C에서 가장 작은 수가 된다. 그런 시각은 없으므로 빈 글이다.
+                    Some(seconds) => match self.number_argument(context, seconds)? {
+                        seconds if seconds.is_nan() => i64::MIN,
+                        seconds => seconds as i64,
+                    },
                     None => context
                         .clock
                         .now()
@@ -520,7 +524,16 @@ impl<'a> Awk<'_, 'a> {
                 } else {
                     context.clock.zone_at(seconds)
                 };
-                let moment = DateTime::new(seconds, zone);
+                let mut moment = DateTime::new(seconds, zone);
+                if tells_epoch(&format) && moment.fits() {
+                    // C의 `strftime`은 `%s`를 `mktime`으로 셈한다. 그래서 UTC로 적을 때도 이곳의 시각으로 읽은
+                    // 값이 되고, 다음 `mktime`은 이 차이로 먼저 짐작한다.
+                    let local = seconds + i64::from(moment.zone.offset_seconds);
+                    let daylight = !utc && context.clock.daylight_at(seconds);
+                    let places = places(context.clock);
+                    moment.epoch = from_local(local, Some(daylight), context.zone_guess, &places)
+                        .unwrap_or(-1);
+                }
                 // gawk은 `localtime`이 받지 않는 시각에 빈 글을 준다.
                 Value::Str(Rc::from(
                     if moment.fits() && (utc || context.clock.reaches(seconds)) {
@@ -543,11 +556,8 @@ impl<'a> Awk<'_, 'a> {
                 let seconds = if utc {
                     Some(local)
                 } else {
-                    from_local(local, daylight, self.zone_hint, &places(context.clock))
+                    from_local(local, daylight, context.zone_guess, &places(context.clock))
                 };
-                if let (false, Some(seconds)) = (utc, seconds) {
-                    self.zone_hint = local - seconds;
-                }
                 Value::Num(seconds.map_or(-1.0, |seconds| seconds as f64))
             }
             Builtin::Strtonum => {

@@ -2,12 +2,15 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, FileTimes, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsHandle, BorrowedHandle, OwnedHandle};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+use zacosh_kernel::domain::links;
 
 use crate::domain::port::{Descriptor, OpenMode, Stream, Streams};
 
@@ -195,6 +198,30 @@ impl Stream for Win32Stream {
         self.console.is_some() || self.file.is_terminal()
     }
 
+    fn file_size(&self) -> Option<u64> {
+        let metadata = self.file.metadata().ok()?;
+        // 파이프도 파일이라고 답하지만, 만든 때가 없다.
+        (metadata.is_file() && metadata.creation_time() != 0).then_some(metadata.len())
+    }
+
+    fn set_times(
+        &self,
+        accessed: Option<SystemTime>,
+        modified: Option<SystemTime>,
+    ) -> io::Result<()> {
+        if self.file.metadata().is_err() {
+            return Ok(());
+        }
+        let mut times = FileTimes::new();
+        if let Some(accessed) = accessed {
+            times = times.set_accessed(accessed);
+        }
+        if let Some(modified) = modified {
+            times = times.set_modified(modified);
+        }
+        self.file.set_times(times)
+    }
+
     fn read_before(&self, buffer: &mut [u8], deadline: Instant) -> io::Result<Option<usize>> {
         // 읽기는 다른 스레드에 맡기고, 제때 오지 않으면 그 스레드의 읽기를 그만두게 한다.
         let file = match self.console {
@@ -316,8 +343,14 @@ impl Streams for Win32Streams {
             OpenMode::ReadWrite => options.read(true).write(true).create(true),
         };
         // 쉘이 주는 경로는 가상 경로다.
-        let path = zacosh_kernel::domain::vpath::mounts().to_windows(path);
-        Ok(Win32Stream::from_file(options.open(path)?))
+        let path = links::followed(path)?;
+        let native = zacosh_kernel::domain::vpath::mounts().to_windows(&path);
+        let file = options.open(native)?;
+        if mode != OpenMode::Read {
+            // 방금 만든 것을 가리키던 링크가 있으면 대신할 것을 놓는다.
+            links::settle_new(&path);
+        }
+        Ok(Win32Stream::from_file(file))
     }
 
     fn pipe(&self) -> io::Result<(Descriptor, Descriptor)> {

@@ -30,6 +30,8 @@ impl Win32Process {
     /// 끝난 프로그램이 가상 콘솔에서 돌았으면, 남은 출력을 다 옮기고 터미널을 거둔다.
     fn ended(&self) {
         zacosh_win32::pty::finish(self.0.id());
+        // 그 프로그램이 링크를 만들거나 지웠을 수 있다.
+        zacosh_kernel::domain::links::doubt();
     }
 }
 

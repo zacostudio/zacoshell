@@ -140,6 +140,51 @@ pub(crate) fn read_all(context: &mut ToolContext<'_>, name: &str) -> io::Result<
     Ok(bytes)
 }
 
+/// `--files0-from`의 파일 `list`에 NUL로 나누어 적힌 이름들을 읽는다. `operands`는 함께 적으면 안 되는 이름들이다.
+/// 읽지 못했으면 알리고 종료 상태를 준다.
+pub(crate) fn listed_names(
+    context: &mut ToolContext<'_>,
+    list: &str,
+    operands: &[String],
+) -> io::Result<Result<Vec<String>, ExitStatus>> {
+    if let Some(extra) = operands.first() {
+        return Ok(Err(context.usage_error(format_args!(
+            "extra operand '{extra}'\nfile operands cannot be combined with --files0-from"
+        ))));
+    }
+    let bytes = match read_all(context, list) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            context.check()?;
+            let problem = describe(&error);
+            if error.kind() == io::ErrorKind::IsADirectory {
+                context.error(format_args!("{list}: read error: {problem}"));
+            } else {
+                context.error(format_args!("cannot open '{list}' for reading: {problem}"));
+            }
+            return Ok(Err(FAILURE));
+        }
+    };
+    Ok(Ok(String::from_utf8_lossy(&bytes)
+        .split_terminator('\0')
+        .map(str::to_string)
+        .collect()))
+}
+
+/// `list`의 `index`번째(0부터) 이름을 쓸 수 없는 까닭. 쓸 수 있으면 `None`이다.
+pub(crate) fn unusable_name(list: &str, index: usize, name: &str) -> Option<String> {
+    if name.is_empty() {
+        Some(format!(
+            "{list}:{}: invalid zero-length file name",
+            index + 1
+        ))
+    } else if list == "-" && name == "-" {
+        Some("when reading file names from stdin, no file name of '-' allowed".to_string())
+    } else {
+        None
+    }
+}
+
 /// 입력에서 레코드(줄)를 하나씩 꺼낸다. 읽어 둔 것을 들고 있으므로 한 입력에 하나를 쓴다.
 pub(crate) struct Lines {
     buffer: Vec<u8>,

@@ -1,8 +1,11 @@
 //! 도구 컨텍스트를 쉘에 잇는다.
 
 use std::io::{self, IsTerminal};
+use std::os::windows::io::AsHandle;
 
 use zacosh_execution::application::{ToolCall, ToolCommand, Tools};
+use zacosh_execution::domain::port::Descriptor;
+use zacosh_execution::infrastructure::win32_stream::Win32Stream;
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_tools::infrastructure::SYSTEM;
 use zacosh_tools::interface::multicall::{self, CommandRequest, Commands, Invocation, Standard};
@@ -30,6 +33,8 @@ impl Tools for Bundled {
                     stderr: call.stderr,
                     stdin_terminal: call.stdin_terminal,
                     stdout_terminal: call.stdout_terminal,
+                    stdin_size: call.stdin_size,
+                    touch_stdout: call.touch_stdout,
                     interrupted: call.interrupted,
                     commands: &ShellCommands(call.run),
                 },
@@ -213,6 +218,12 @@ pub fn run_standalone(program: &str, arguments: &[String]) -> Option<ExitStatus>
     run_named(name, arguments, &environment)
 }
 
+/// 이 프로세스의 표준 입력이나 표준 출력이 가리키는 것.
+fn standard_file(standard: &impl AsHandle) -> io::Result<Descriptor> {
+    let handle = standard.as_handle().try_clone_to_owned()?;
+    Ok(Win32Stream::from_file(handle.into()))
+}
+
 /// 이 프로세스의 표준 입출력과 현재 디렉터리로, 주어진 환경에서 도구를 실행한다.
 pub fn run_named(
     name: &str,
@@ -240,6 +251,10 @@ pub fn run_named(
                 stderr: &mut stderr.lock(),
                 stdin_terminal,
                 stdout_terminal,
+                stdin_size: &|| standard_file(&io::stdin()).ok()?.file_size(),
+                touch_stdout: &|accessed, modified| {
+                    standard_file(&io::stdout())?.set_times(accessed, modified)
+                },
                 interrupted: &|| false,
                 commands: &ProcessCommands,
             },

@@ -58,6 +58,18 @@ pub trait Stream: Send + Sync {
     fn is_terminal(&self) -> bool {
         false
     }
+    /// 디스크의 보통 파일이면 그 크기.
+    fn file_size(&self) -> Option<u64> {
+        None
+    }
+    /// 디스크의 파일이면 접근 시각과 수정 시각을 바꾼다. 파이프와 콘솔에는 적어 둘 시각이 없다.
+    fn set_times(
+        &self,
+        _accessed: Option<SystemTime>,
+        _modified: Option<SystemTime>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
     /// `deadline`까지만 기다려 읽는다. 그때까지 아무것도 오지 않으면 `None`이다 (`read -t`).
     fn read_before(&self, buffer: &mut [u8], _deadline: Instant) -> io::Result<Option<usize>> {
         self.read(buffer).map(Some)
@@ -253,6 +265,10 @@ pub struct ToolCall<'a> {
     pub stderr: &'a mut dyn Write,
     pub stdin_terminal: bool,
     pub stdout_terminal: bool,
+    /// 표준 입력이 디스크의 보통 파일이면 그 크기 (`wc`가 칸을 맞출 때).
+    pub stdin_size: &'a dyn Fn() -> Option<u64>,
+    /// 표준 출력이 가리키는 파일의 접근 시각과 수정 시각을 바꾼다 (`touch -`).
+    pub touch_stdout: &'a dyn Fn(Option<SystemTime>, Option<SystemTime>) -> io::Result<()>,
     /// 도구를 그만두게 할 신호가 왔는가.
     pub interrupted: &'a dyn Fn() -> bool,
     /// 도구가 다른 명령을 실행해 달라고 할 때 부른다 (`env`, `xargs`, `find -exec`).
@@ -619,15 +635,15 @@ impl CpuUsage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryEntry {
     pub name: String,
+    /// 링크면 가리키는 것이 디렉터리인가.
     pub is_directory: bool,
+    pub is_link: bool,
 }
 
-/// 파일이나 디렉터리의 정보. `[[ -s 파일 ]]` 같은 검사에 쓴다.
+/// 파일이나 디렉터리의 정보. `[[ -s 파일 ]]` 같은 검사에 쓴다. 링크면 가리키는 것의 정보다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FileInfo {
     pub is_directory: bool,
-    /// 심볼릭 링크나 정션이다. 나머지 값은 링크가 가리키는 대상의 것이다.
-    pub is_symlink: bool,
     pub size: u64,
     /// 읽기 전용 속성이 켜져 있다.
     pub readonly: bool,
@@ -654,6 +670,18 @@ pub trait FileSystem: Sync {
     /// 파일을 지운다 (프로세스 치환의 임시 파일).
     fn remove(&self, _path: &str) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// 그 이름이 링크인가. 가리키는 것이 없어도 링크다.
+    fn is_link(&self, _path: &str) -> bool {
+        false
+    }
+    /// 두 이름이 같은 파일인가 (`-ef`).
+    fn same_file(&self, _left: &str, _right: &str) -> bool {
+        false
+    }
+    /// 링크를 모두 푼 경로 (`cd -P`, `pwd -P`). 없으면 `None`.
+    fn physical(&self, _path: &str) -> Option<String> {
+        None
     }
     /// 파일이나 디렉터리의 정보. 없으면 `None`.
     fn info(&self, path: &str) -> Option<FileInfo> {

@@ -1,15 +1,15 @@
 //! `realpath`: 링크를 모두 따라간 절대 경로를 적는다.
 
+use std::collections::HashSet;
 use std::io;
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
 
+use super::ls::quoted;
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
-use crate::domain::path::{
-    base_name, directory_name, is_root, is_separator, join, normalize, relative,
-};
+use crate::domain::path::relative;
 
 pub(crate) const TOOL: Tool = Tool {
     name: "realpath",
@@ -47,67 +47,114 @@ const SPECS: &[Spec] = &[
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Existence {
+pub(super) enum Existence {
     /// 마지막 요소만 없어도 된다.
     Parent,
     All,
     None,
 }
 
-/// 있는 데까지는 링크를 따라가고, 없는 뒷부분은 그대로 붙인다.
-fn canonical(context: &ToolContext<'_>, absolute: &str) -> String {
-    let mut missing: Vec<String> = Vec::new();
-    let mut current = absolute.to_string();
-    loop {
-        if let Ok(found) = context.files.canonical(&current) {
-            return missing
-                .iter()
-                .rev()
-                .fold(found, |path, name| join(&path, name));
-        }
-        if is_root(&current) || current.is_empty() {
-            return absolute.to_string();
-        }
-        missing.push(base_name(&current));
-        current = directory_name(&current);
-    }
+/// 풀어 가는 자리에서 링크를 어떻게 볼 것인가.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Links {
+    Resolve,
+    /// 링크도 가리키는 것처럼 본다 (`-s`).
+    Keep,
 }
 
-fn resolve(
+/// 이름을 앞에서부터 한 요소씩 푼 절대 경로. GNU의 `canonicalize_filename_mode`와 같은 차례로 본다.
+pub(super) fn canonicalize(
     context: &ToolContext<'_>,
     name: &str,
     existence: Existence,
-    follow: bool,
+    links: Links,
 ) -> io::Result<String> {
     if name.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
     }
-    let absolute = normalize(&context.resolve(name));
-    let must_exist = match existence {
-        Existence::All => Some(absolute.clone()),
-        Existence::Parent if !is_root(&absolute) => Some(directory_name(&absolute)),
-        _ => None,
+    // Windows의 이름(`C:\\폴더`)은 쉘의 이름으로 바꾸고 푼다. 나머지는 `..`을 미리 지우지 않는다.
+    let mut rest = if name.starts_with('/') {
+        name.to_string()
+    } else if name.contains('\\') || name.as_bytes().get(1) == Some(&b':') {
+        context.resolve(name)
+    } else {
+        format!("{}/{name}", context.directory)
     };
-    if let Some(path) = must_exist {
-        let metadata = context.files.metadata(&path)?;
-        if existence == Existence::Parent && !metadata.is_directory() {
+    let mut found = String::new();
+    let mut seen = HashSet::new();
+    loop {
+        let start = rest.len() - rest.trim_start_matches('/').len();
+        rest.drain(..start);
+        if rest.is_empty() {
+            break;
+        }
+        let end = rest.find('/').unwrap_or(rest.len());
+        let part: String = rest.drain(..end).collect();
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            found.truncate(found.rfind('/').unwrap_or(0));
+            continue;
+        }
+        let above = found.len();
+        found.push('/');
+        found.push_str(&part);
+        let look = match links {
+            Links::Resolve => context.files.link_metadata(&found),
+            Links::Keep => context.files.metadata(&found),
+        };
+        let metadata = match look {
+            Ok(metadata) => metadata,
+            Err(_) if existence == Existence::None => continue,
+            Err(error)
+                if existence == Existence::Parent
+                    && error.kind() == io::ErrorKind::NotFound
+                    && rest.trim_start_matches('/').is_empty() =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if metadata.is_link() {
+            if !seen.insert((found.clone(), rest.clone())) {
+                if existence == Existence::None {
+                    continue;
+                }
+                // ERROR_CANT_RESOLVE_FILENAME: 링크가 돌고 돈다.
+                return Err(io::Error::from_raw_os_error(1921));
+            }
+            let target = context.files.read_link(&found)?;
+            found.truncate(if target.starts_with('/') { 0 } else { above });
+            rest = target + &rest;
+        } else if !metadata.is_directory() && !rest.is_empty() && existence != Existence::None {
             return Err(io::ErrorKind::NotADirectory.into());
         }
     }
-    // 끝에 `/`를 붙였으면 디렉터리여야 한다.
-    if name.ends_with(is_separator)
-        && context
-            .files
-            .metadata(&absolute)
-            .is_ok_and(|metadata| !metadata.is_directory())
-    {
-        return Err(io::ErrorKind::NotADirectory.into());
+    if found.is_empty() {
+        found.push('/');
     }
-    Ok(if follow {
-        canonical(context, &absolute)
-    } else {
-        absolute
-    })
+    Ok(found)
+}
+
+/// 명령줄에 적은 옵션대로 푼다.
+#[derive(Clone, Copy)]
+struct How {
+    existence: Existence,
+    links: Links,
+    /// `-L`: `..`을 먼저 지우고 나서 링크를 푼다.
+    twice: bool,
+}
+
+impl How {
+    fn resolve(self, context: &ToolContext<'_>, name: &str) -> io::Result<String> {
+        let path = canonicalize(context, name, self.existence, self.links)?;
+        if self.twice {
+            canonicalize(context, &path, self.existence, Links::Resolve)
+        } else {
+            Ok(path)
+        }
+    }
 }
 
 fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
@@ -118,25 +165,38 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     if parsed.operands.is_empty() {
         return Ok(context.usage_error(format_args!("missing operand")));
     }
-    let mut existence = Existence::Parent;
+    let mut how = How {
+        existence: Existence::Parent,
+        links: Links::Resolve,
+        twice: false,
+    };
     for (key, _) in &parsed.options {
         match *key {
-            "canonicalize-existing" => existence = Existence::All,
-            "canonicalize-missing" => existence = Existence::None,
+            "canonicalize-existing" => how.existence = Existence::All,
+            "canonicalize-missing" => how.existence = Existence::None,
+            "logical" => (how.links, how.twice) = (Links::Keep, true),
+            "physical" => (how.links, how.twice) = (Links::Resolve, false),
+            "strip" | "no-symlinks" => (how.links, how.twice) = (Links::Keep, false),
             _ => {}
         }
     }
-    let follow = !(parsed.has("strip") || parsed.has("no-symlinks"));
     let quiet = parsed.has("quiet");
     let end = if parsed.has("zero") { "\0" } else { "\n" };
     let mut anchor = |key: &str| -> Result<Option<String>, ExitStatus> {
         let Some(directory) = parsed.value(key) else {
             return Ok(None);
         };
-        match resolve(context, directory, existence, follow) {
+        let found = how.resolve(context, directory).and_then(|path| {
+            // `-e`면 디렉터리여야 한다.
+            if how.existence == Existence::All && !context.files.metadata(&path)?.is_directory() {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            Ok(path)
+        });
+        match found {
             Ok(path) => Ok(Some(path)),
             Err(error) => {
-                context.error(format_args!("{directory}: {}", describe(&error)));
+                context.error(format_args!("{}: {}", quoted(directory), describe(&error)));
                 Err(FAILURE)
             }
         }
@@ -155,11 +215,11 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     };
     let mut status = ExitStatus::SUCCESS;
     for name in &parsed.operands {
-        let path = match resolve(context, name, existence, follow) {
+        let path = match how.resolve(context, name) {
             Ok(path) => path,
             Err(error) => {
                 if !quiet {
-                    context.error(format_args!("{name}: {}", describe(&error)));
+                    context.error(format_args!("{}: {}", quoted(name), describe(&error)));
                 }
                 status = FAILURE;
                 continue;

@@ -4,6 +4,8 @@
 //! 보고 길게 읽는 쪽을 고르는 것까지 같으므로, 받는 글과 받지 않는 글, 그 뜻이 GNU `date`와 같다
 //! (`12:00 +1 day`의 `+1`은 시간대다). `Trace`를 켜면 `date --debug`가 적는 설명도 모은다.
 
+use std::cell::Cell;
+
 use zacosh_kernel::domain::calendar::{DateTime, Zone, days_from_civil};
 
 use crate::domain::port::Clock;
@@ -1121,6 +1123,7 @@ impl Reader<'_> {
 }
 
 /// 현지의 시각 하나: 유닉스 시간과 그때의 달력, UTC와의 차이.
+#[derive(Clone, Copy)]
 struct Local {
     epoch: i64,
     civil: Civil,
@@ -1133,10 +1136,10 @@ struct Local {
 fn make(
     civil: &Civil,
     daylight: Option<bool>,
-    hint: i64,
+    guess: &Cell<i64>,
     place_at: &dyn Fn(i64) -> Place,
 ) -> Option<Local> {
-    let epoch = from_local(civil.count()?, daylight, hint, place_at)?;
+    let epoch = from_local(civil.count()?, daylight, guess, place_at)?;
     let place = place_at(epoch);
     let moment = DateTime::new(
         epoch,
@@ -1223,6 +1226,7 @@ fn tell_invalid(trace: &mut Trace, given: &Civil, made: &Civil, zone: Option<i64
 fn finish(
     reader: &mut Reader<'_>,
     here: &Place,
+    guess: &Cell<i64>,
     place_at: &dyn Fn(i64) -> Place,
 ) -> Option<Moment> {
     let seen = reader.seen;
@@ -1306,7 +1310,7 @@ fn finish(
     } else {
         Some(here.daylight)
     };
-    let made = make(&given, daylight, 0, place_at);
+    let made = make(&given, daylight, guess, place_at);
     let mut local = match (made, zone) {
         (Some(local), _) if local.civil == given => local,
         // 이곳의 시계에는 없어도 적힌 시간대에는 있는 시각일 수 있다.
@@ -1315,7 +1319,7 @@ fn finish(
                 offset: offset as i32,
                 ..Place::default()
             };
-            match make(&given, None, offset, &there) {
+            match make(&given, None, guess, &there) {
                 Some(local) if local.civil == given => local,
                 _ => {
                     let made = made.map_or(given, |local| local.civil);
@@ -1334,13 +1338,14 @@ fn finish(
         // 그날의 요일에서 가장 가까운 다음 그 요일로 간다.
         let skip = i64::from(reader.ordinal > 0 && local.weekday != reader.weekday);
         let ahead = (reader.weekday - local.weekday).rem_euclid(7);
-        let moved = (reader.ordinal - skip)
+        let days = (reader.ordinal - skip)
             .checked_mul(7)
-            .and_then(|days| days.checked_add(ahead + local.civil.day))
+            .and_then(|days| days.checked_add(ahead + local.civil.day));
+        let moved = days
             .filter(|day| i32::try_from(*day).is_ok())
             .and_then(|day| {
                 let civil = Civil { day, ..local.civil };
-                make(&civil, None, local.offset, place_at)
+                make(&civil, None, guess, place_at)
             });
         let Some(moved) = moved else {
             trace.say(|| {
@@ -1348,7 +1353,12 @@ fn finish(
                     "error: day '{day_text}' (day ordinal={} number={}) resulted in an invalid date: '{}'",
                     reader.ordinal,
                     reader.weekday,
-                    local.civil.text(zone)
+                    // GNU는 넘친 날을 `int`에 담긴 그대로 적는다.
+                    Civil {
+                        day: days.map_or(local.civil.day, |days| i64::from(days as i32)),
+                        ..local.civil
+                    }
+                    .text(zone)
                 )
             });
             return None;
@@ -1405,14 +1415,14 @@ fn finish(
             day,
             ..given
         };
-        let Some(moved) = make(&wanted, daylight, local.offset, place_at)
-            // GNU는 여기서 -1초(1969-12-31 23:59:59)와 `mktime`의 실패를 가리지 못한다.
-            .filter(|moved| moved.epoch != -1)
-        else {
+        let moved = make(&wanted, daylight, guess, place_at);
+        // GNU는 여기서 -1초(1969-12-31 23:59:59)와 `mktime`의 실패를 가리지 못한다.
+        let Some(moved) = moved.as_ref().filter(|moved| moved.epoch != -1).copied() else {
+            let civil = moved.map_or(wanted, |moved| moved.civil);
             trace.say(|| {
                 format!(
                     "error: adding relative date resulted in an invalid date: '{}'",
-                    wanted.text(zone)
+                    civil.text(zone)
                 )
             });
             return None;
@@ -1506,15 +1516,21 @@ fn local_names(
 /// `text`를 읽는다. `now`는 지금, `place_at`은 어느 유닉스 시간에서의 현지 시간이다.
 ///
 /// 일광 절약 시간 여부와 약어까지 알아야 시계가 바뀌는 곳에서 GNU `date`와 같은 쪽을 고르고,
-/// 현지 약어(`EST`)를 적은 시각을 가려 받는다.
-pub fn parse_in(text: &str, now: Moment, place_at: &dyn Fn(i64) -> Place) -> Option<Moment> {
-    parse_traced(text, now, place_at, &mut Trace::default())
+/// 현지 약어(`EST`)를 적은 시각을 가려 받는다. `guess`는 `from_local`의 것이다.
+pub fn parse_in(
+    text: &str,
+    now: Moment,
+    guess: &Cell<i64>,
+    place_at: &dyn Fn(i64) -> Place,
+) -> Option<Moment> {
+    parse_traced(text, now, guess, place_at, &mut Trace::default())
 }
 
 /// `parse_in`과 같고, 읽은 과정을 `trace`에 적는다.
 pub fn parse_traced(
     text: &str,
     now: Moment,
+    guess: &Cell<i64>,
     place_at: &dyn Fn(i64) -> Place,
     trace: &mut Trace,
 ) -> Option<Moment> {
@@ -1568,7 +1584,7 @@ pub fn parse_traced(
     tell_zone(&mut reader);
     let found = match reader.epoch {
         Some(epoch) => epoch,
-        None => finish(&mut reader, &here, place_at)?,
+        None => finish(&mut reader, &here, guess, place_at)?,
     };
     if trace.on {
         tell_result(trace, found, place_at);
@@ -1663,7 +1679,7 @@ pub fn parse_stamp(text: &str, now: Moment, place_at: &dyn Fn(i64) -> Place) -> 
         minute: number(rest + 6..rest + 8)?,
         second: second - leap,
     };
-    let local = make(&given, None, 0, place_at)?;
+    let local = make(&given, None, &Cell::new(0), place_at)?;
     (local.civil == given).then_some((local.epoch + leap, 0))
 }
 
@@ -1677,6 +1693,20 @@ pub fn places(clock: &dyn Clock) -> impl Fn(i64) -> Place + '_ {
             name: zone.name,
         }
     }
+}
+
+/// 형식에 `%s`(유닉스 시간)가 있는가. `%`와 `s` 사이에는 채우는 방식과 폭이 올 수 있다.
+pub fn tells_epoch(format: &str) -> bool {
+    let mut rest = format;
+    while let Some(at) = rest.find('%') {
+        rest = rest[at + 1..]
+            .trim_start_matches(|c: char| c.is_ascii_digit() || "_-0^#+EO".contains(c));
+        if rest.starts_with('s') {
+            return true;
+        }
+        rest = rest.strip_prefix('%').unwrap_or(rest);
+    }
+    false
 }
 
 /// 날짜 앞에 적은 시간대(`TZ="America/New_York" 2024-07-01 12:00`)를 떼어 (시간대, 나머지)로 나눈다.
@@ -1721,8 +1751,22 @@ fn to_epoch(local: i64, hint: i64, place_at: &dyn Fn(i64) -> Place) -> Option<(i
 
 /// 그곳의 시계로 읽은 값(UTC인 것처럼 센 초)을 C의 `mktime`처럼 유닉스 시간으로 바꾼다.
 /// `daylight`는 `tm_isdst`다: 적은 시각이 그때의 시계와 어긋나면, 가까운 때에 그런 시계가 있으면 그 차이로,
-/// 없으면 한 시간 차이로 센다. `hint`는 앞서 찾은 시간대의 차이다.
+/// 없으면 한 시간 차이로 센다.
+///
+/// `guess`는 앞서 찾은 시각의 UTC와의 차이고, 찾을 때마다 바뀐다. 처음은 0이다. glibc는 이것을 프로세스에 하나
+/// 두고 먼저 짐작해 보므로, 시계가 되돌아가 두 번 있는 시각은 바로 앞에 읽은 시각과 같은 쪽이 된다.
 pub fn from_local(
+    local: i64,
+    daylight: Option<bool>,
+    guess: &Cell<i64>,
+    place_at: &dyn Fn(i64) -> Place,
+) -> Option<i64> {
+    let epoch = search(local, daylight, guess.get(), place_at)?;
+    guess.set(local.checked_sub(epoch)?);
+    Some(epoch)
+}
+
+fn search(
     local: i64,
     daylight: Option<bool>,
     hint: i64,
@@ -1779,7 +1823,7 @@ mod tests {
     }
 
     fn read(text: &str) -> Option<i64> {
-        parse_in(text, NOW, &kst).map(|(seconds, _)| seconds)
+        parse_in(text, NOW, &Cell::new(0), &kst).map(|(seconds, _)| seconds)
     }
 
     #[test]
@@ -1799,7 +1843,13 @@ mod tests {
     #[test]
     fn each_step_can_be_explained() {
         let mut trace = Trace::on(None, false);
-        let read = parse_traced("2024-03-05 12:00 +0900", NOW, &kst, &mut trace);
+        let read = parse_traced(
+            "2024-03-05 12:00 +0900",
+            NOW,
+            &Cell::new(0),
+            &kst,
+            &mut trace,
+        );
         let lines = trace.into_lines();
         assert_eq!(read, Some(NOW));
         assert_eq!(lines[0], "parsed date part: (Y-M-D) 2024-03-05");
@@ -1818,7 +1868,7 @@ mod tests {
         assert_eq!(read("@1700000000"), Some(1_700_000_000));
         assert_eq!(read("13:30"), Some(NOW.0 + 5400));
         // 1970년보다 앞의 소수는 아래로 센다: 나노초는 늘 0 이상이다.
-        let epoch = |text: &str| parse_in(text, NOW, &kst);
+        let epoch = |text: &str| parse_in(text, NOW, &Cell::new(0), &kst);
         assert_eq!(epoch("@5.25"), Some((5, 250_000_000)));
         assert_eq!(epoch("@5,5"), Some((5, 500_000_000)));
         assert_eq!(epoch("@ +5 "), Some((5, 0)));
@@ -1851,7 +1901,7 @@ mod tests {
                 name: String::new(),
             }
         };
-        let read = |local, flag| from_local(local, flag, 0, &place);
+        let read = |local, flag| from_local(local, flag, &Cell::new(0), &place);
         // 2024-07-01 12:00.
         assert_eq!(read(1_719_835_200, Some(true)), Some(1_719_849_600));
         assert_eq!(read(1_719_835_200, Some(false)), Some(1_719_853_200));
@@ -1934,7 +1984,7 @@ mod tests {
 
     fn east(text: &str) -> Option<String> {
         // 지금은 2026-01-15 12:00 EST다.
-        let (epoch, _) = parse_in(text, (1_768_496_400, 0), &eastern)?;
+        let (epoch, _) = parse_in(text, (1_768_496_400, 0), &Cell::new(0), &eastern)?;
         let place = eastern(epoch);
         let zone = Zone {
             offset_seconds: place.offset,

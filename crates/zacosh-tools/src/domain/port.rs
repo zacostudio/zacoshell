@@ -21,6 +21,8 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Metadata {
     pub kind: Kind,
+    /// 디스크에서 차지하는 바이트 수. 구멍이 있는 파일은 크기보다 적다.
+    pub room: u64,
     /// 파일의 바이트 수. 디렉터리는 4096, 링크는 적힌 대상의 길이다 (Linux 층의 `st_size`와 같다).
     pub size: u64,
     pub modified: SystemTime,
@@ -46,7 +48,7 @@ impl Metadata {
     /// 달라져서 쓰지 않는다.
     pub fn blocks(&self) -> u64 {
         match self.kind {
-            Kind::File | Kind::Directory => self.size.div_ceil(BLOCK),
+            Kind::File | Kind::Directory => self.room.div_ceil(4096) * 8,
             Kind::Link | Kind::Character => 0,
         }
     }
@@ -100,6 +102,18 @@ pub trait Files: Sync {
     /// 그 경로의 파일이 누구인가. `follow`면 링크를 따라간다.
     fn identity(&self, _path: &str, _follow: bool) -> io::Result<FileIdentity> {
         Err(io::ErrorKind::Unsupported.into())
+    }
+    /// 내용이나 이름, 속성이 마지막으로 바뀐 때 (유닉스의 `ctime`). `follow`면 링크를 따라간다.
+    fn change_time(&self, _path: &str, _follow: bool) -> io::Result<SystemTime> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    /// 파일의 첫머리를 읽는다. 여느 읽기와 달리 접근 시각을 바꾸지 않는다: 종류를 알아보려고 읽는 것이다.
+    fn head(&self, path: &str, buffer: &mut [u8]) -> io::Result<usize> {
+        self.open(path)?.read(buffer)
+    }
+    /// 그 파일의 이름(하드 링크)이 몇 개인가. `follow`면 링크를 따라간다.
+    fn links(&self, _path: &str, _follow: bool) -> io::Result<u64> {
+        Ok(1)
     }
     /// 그 경로가 있는 파일 시스템의 크기.
     fn space(&self, _path: &str) -> io::Result<Space> {

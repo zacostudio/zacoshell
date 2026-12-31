@@ -200,10 +200,31 @@ pub(crate) fn mode_text_marked(mode: u32) -> String {
     text.into_iter().collect()
 }
 
-/// `ls -i`, `stat`, `find`가 함께 쓰는 아이노드 번호. Windows에는 없어서 정리한 경로에서 지어낸다.
-pub(super) fn inode_of(context: &ToolContext<'_>, name: &str) -> u64 {
-    let path = context.resolve(name);
-    inode(&context.files.canonical(&path).unwrap_or(path))
+/// `ls -i`, `stat`, `find`가 함께 쓰는 아이노드 번호: Linux 프로그램이 보는 것과 같은 파일 번호다. 번호가 없는 것(만들어
+/// 보여 주는 것)은 경로에서 지어낸다. `metadata`가 링크면 링크 자신의 번호다.
+pub(super) fn inode_of(context: &ToolContext<'_>, path: &str, metadata: &Metadata) -> u64 {
+    match context.files.identity(path, !metadata.is_link()) {
+        Ok(found) => found.file,
+        Err(_) => inode(&context.files.canonical(path).unwrap_or(path.to_string())),
+    }
+}
+
+/// 상태가 바뀐 시각. 파일 시스템이 적지 않으면 수정 시각이다. `metadata`가 링크면 링크 자신의 것이다.
+pub(super) fn changed_of(context: &ToolContext<'_>, path: &str, metadata: &Metadata) -> SystemTime {
+    let follow = !metadata.is_link();
+    context
+        .files
+        .change_time(path, follow)
+        .unwrap_or(metadata.modified)
+}
+
+/// 이름(하드 링크)의 수. 파일과 링크만 센다. 디렉터리는 Linux 프로그램에도 하나로 보인다.
+pub(super) fn links_of(context: &ToolContext<'_>, path: &str, metadata: &Metadata) -> u64 {
+    if !matches!(metadata.kind, Kind::File | Kind::Link) {
+        return 1;
+    }
+    let follow = !metadata.is_link();
+    context.files.links(path, follow).unwrap_or(1)
 }
 
 /// 도구가 받은 이름의 정보를 Linux처럼 본다: 끝에 `/`가 붙은 이름은 디렉터리(링크면 따라가서)여야 하고,
@@ -292,6 +313,7 @@ mod tests {
         let mut metadata = Metadata {
             kind: Kind::File,
             size: 0,
+            room: 0,
             modified: SystemTime::UNIX_EPOCH,
             accessed: SystemTime::UNIX_EPOCH,
             created: SystemTime::UNIX_EPOCH,

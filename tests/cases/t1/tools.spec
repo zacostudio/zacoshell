@@ -490,7 +490,7 @@ cd .. && rm -rf "t1-$$"
 -rwxr-xr-x
 drwxr-xr-x
 Dec 31 2019 empty
-total 5
+total 12
 4096 dir
 10 run.sh
 6 b.txt

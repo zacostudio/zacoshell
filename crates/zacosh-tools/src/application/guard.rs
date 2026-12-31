@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::time::SystemTime;
 
 use zacosh_kernel::domain::account::Identity;
+use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::permission::{self, Wish};
 
 use crate::domain::port::{Create, Entry, FileIdentity, Files, Metadata, Space};
@@ -88,6 +89,21 @@ impl Files for Guarded<'_> {
         self.inner.open(path)
     }
 
+    fn head(&self, path: &str, buffer: &mut [u8]) -> io::Result<usize> {
+        self.read(path)?;
+        self.inner.head(path, buffer)
+    }
+
+    fn change_time(&self, path: &str, follow: bool) -> io::Result<SystemTime> {
+        self.reach(path)?;
+        self.inner.change_time(path, follow)
+    }
+
+    fn links(&self, path: &str, follow: bool) -> io::Result<u64> {
+        self.reach(path)?;
+        self.inner.links(path, follow)
+    }
+
     fn identity(&self, path: &str, follow: bool) -> io::Result<FileIdentity> {
         self.reach(path)?;
         self.inner.identity(path, follow)
@@ -111,10 +127,12 @@ impl Files for Guarded<'_> {
     }
 
     fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write>> {
-        let existed = self.write_or_create(path)?;
+        // 링크에 쓰면 가리키는 파일에 쓴다. 없으면 거기에 만든다.
+        let target = links::followed(path)?;
+        let existed = self.write_or_create(&target)?;
         let file = self.inner.create(path, how)?;
         if !existed {
-            self.stamp(path, 0o666, false);
+            self.stamp(&target, 0o666, false);
         }
         Ok(file)
     }
@@ -170,6 +188,7 @@ impl Files for Guarded<'_> {
 
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
         self.read(from)?;
+        let to = &*links::followed(to)?;
         let existed = self.write_or_create(to)?;
         // Windows는 복사하면서 원본에 적힌 주인과 권한도 옮긴다. Linux에서는 새 파일은 만든 사람의 것이고,
         // 있던 파일은 주인과 권한이 그대로다.
@@ -227,7 +246,11 @@ impl Files for Guarded<'_> {
     fn symbolic_link(&self, target: &str, link: &str, directory: bool) -> io::Result<()> {
         self.reach(link)?;
         self.change_entry(link)?;
-        self.inner.symbolic_link(target, link, directory)
+        self.inner.symbolic_link(target, link, directory)?;
+        // 진짜 링크든 장부의 링크든 만든 사람의 것이다.
+        let _ =
+            permission::world().set_owner(link, Some(self.who.user), Some(self.who.group), false);
+        Ok(())
     }
 
     fn link_refused(&self, target: &str, link: &str) -> bool {

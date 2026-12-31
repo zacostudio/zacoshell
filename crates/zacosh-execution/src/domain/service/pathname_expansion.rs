@@ -65,6 +65,10 @@ fn descend(
         let name = format!("{shown}{}", entry.name);
         if entry.is_directory {
             found.push((name.clone(), path.clone()));
+            // bash처럼 링크를 따라 내려가지는 않는다.
+            if entry.is_link {
+                continue;
+            }
             let below = format!("{name}/");
             descend(
                 &below,
@@ -161,8 +165,8 @@ pub fn expand(
             };
             if let Some(name) = pattern.literal_text() {
                 let (shown, real) = join(&name);
-                let exists =
-                    files.is_directory(&real) || (!must_be_directory && files.is_file(&real));
+                let exists = files.is_directory(&real)
+                    || (!must_be_directory && (files.is_file(&real) || files.is_link(&real)));
                 if exists {
                     next.push((shown, real));
                 }
@@ -268,6 +272,7 @@ mod tests {
                 };
                 if !entries.iter().any(|e| e.name == name) {
                     entries.push(DirectoryEntry {
+                        is_link: false,
                         name: name.to_string(),
                         is_directory,
                     });

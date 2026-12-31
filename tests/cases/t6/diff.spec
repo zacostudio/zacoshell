@@ -5,7 +5,7 @@ rm -rf "$SCRATCH/diff-$$"; mkdir "$SCRATCH/diff-$$" && cd "$SCRATCH/diff-$$" || 
 {
 printf 'a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n' > 1; printf 'a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nk2\nl\nm' > 2
 diff 1 2; echo "rc=$?"; diff -u 1 2 | sed 1,2d; diff -c 1 2 | sed 1,2d; diff -e 1 2 2> /dev/null; echo "rc=$?"; diff -n 1 2; echo; diff -q 1 2; diff -s 1 1
-diff -U0 1 2 | sed 1,2d; diff -C 1 1 2 | sed 1,2d; diff -u --label X --label Y 1 2 | head -3; diff -u 1 2 | head -2 | sed 's/[0-9]/N/g'; diff -c 1 2 | head -2 | sed 's/[0-9A-Za-z]/N/g'
+diff -U0 1 2 | sed 1,2d; diff -C 1 1 2 | sed 1,2d; diff -u --label X --label Y 1 2 | head -3; diff -u 1 2 | head -2 | sed 's/[0-9]/N/g'; diff -c 1 2 | head -2 | sed 's/[0-9A-Za-z]/N/g;s/NNN  N /NNN NN /'
 printf '\0\1' > b1; printf '\0\2' > b2; diff b1 b2; echo "rc=$?"; diff -q b1 b2; diff -a b1 b2 | od -c | head -3
 mkdir -p A/sub B/sub A/onlya B/onlyb A/t; cp 1 A/f; cp 2 B/f; cp 1 A/same; cp 1 B/same; echo x > A/x; echo y > B/sub/z; echo t > B/t
 diff -r A B; echo "rc=$?"; diff A B | tail -5; diff -rq A B; diff -ruN A B | grep -v '^[-+][-+][-+] '; diff -rs -x f A B; diff -r -x 'only*' -x t A B | head -1

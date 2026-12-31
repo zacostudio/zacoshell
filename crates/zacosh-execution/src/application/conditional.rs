@@ -135,7 +135,14 @@ fn info(operand: &str, state: &ShellState, files: &dyn FileSystem) -> Option<Fil
     }
     // `/dev/stdin` 같은 이름은 Linux에서처럼 `/proc/self/fd` 안의 것을 가리킨다.
     let operand = zacosh_kernel::domain::procfs::aliased(operand);
-    files.info(&path::resolve(state.directory(), &operand))
+    files
+        .info(&path::resolve(state.directory(), &operand))
+        .filter(|info| info.is_directory || !names_directory(&operand))
+}
+
+/// 끝에 `/`나 `/.`을 붙여 적은 이름은 디렉터리여야 하고, 링크면 가리키는 것이다.
+fn names_directory(operand: &str) -> bool {
+    operand.ends_with(['/', '\\']) || operand.ends_with("/.")
 }
 
 /// 단항 검사. 모르는 연산자면 `None`.
@@ -160,8 +167,13 @@ pub fn unary(op: &str, operand: &str, state: &ShellState, files: &dyn FileSystem
         "-e" | "-a" => is_device(operand) || info().is_some(),
         "-f" => info().is_some_and(|info| !info.is_directory),
         "-d" => info().is_some_and(|info| info.is_directory),
-        "-s" => info().is_some_and(|info| info.size > 0),
-        "-L" | "-h" => info().is_some_and(|info| info.is_symlink),
+        "-s" => info().is_some_and(|info| info.is_directory || info.size > 0),
+        "-L" | "-h" => {
+            !operand.is_empty() && !names_directory(operand) && {
+                let name = zacosh_kernel::domain::procfs::aliased(operand);
+                files.is_link(&path::resolve(state.directory(), &name))
+            }
+        }
         "-r" => is_device(operand) || (info().is_some() && may(Wish::Read)),
         "-w" => is_device(operand) || (info().is_some() && may(Wish::Write)),
         // 권한이 파일에 적혀 있으면 그 비트로 답한다.
@@ -264,10 +276,11 @@ pub fn binary(
             }
         }
         "-ef" => {
-            let resolve = |operand: &str| path::resolve(state.directory(), operand).to_lowercase();
+            let resolve = |operand: &str| path::resolve(state.directory(), operand);
             info(left, state, files).is_some()
                 && info(right, state, files).is_some()
-                && resolve(left) == resolve(right)
+                && (resolve(left) == resolve(right)
+                    || files.same_file(&resolve(left), &resolve(right)))
         }
         _ => {
             return Err(ExpansionError::Message(format!(

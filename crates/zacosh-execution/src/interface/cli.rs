@@ -275,6 +275,7 @@ mod tests {
         }
         fn read_directory(&self, _: &str) -> io::Result<Vec<DirectoryEntry>> {
             Ok(vec![DirectoryEntry {
+                is_link: false,
                 name: "script.sh".to_string(),
                 is_directory: false,
             }])

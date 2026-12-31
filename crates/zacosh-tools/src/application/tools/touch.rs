@@ -164,8 +164,15 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let mut status = ExitStatus::SUCCESS;
     for name in &parsed.operands {
         context.check()?;
-        // 표준 출력을 뜻한다. 어느 파일인지 알 수 없어서 시각은 그대로 둔다.
+        // 표준 출력이 가리키는 파일을 뜻한다.
         if name == "-" {
+            if let Err(error) = (context.touch_stdout)(accessed, modified) {
+                // 닫혀 있다는 오류는 `-c`면 알리지 않는다.
+                if create || error.kind() != io::ErrorKind::Other {
+                    context.error(format_args!("setting times of '-': {}", describe(&error)));
+                    status = FAILURE;
+                }
+            }
             continue;
         }
         let path = context.resolve(name);

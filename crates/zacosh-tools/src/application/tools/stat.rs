@@ -127,7 +127,7 @@ enum Value {
     Hex(u64),
     /// 유닉스 시간: 초와 나노초. 정밀도를 주면 소수 자리도 적는다.
     Time(i64, u32),
-    Unknown(char),
+    Unknown,
 }
 
 /// `%` 뒤의 꾸밈: 깃발, 폭, 정밀도.
@@ -208,10 +208,8 @@ fn render(value: Value, shape: &Shape) -> String {
             },
             true,
         ),
-        Value::Unknown(letter) => (
-            format!("?{letter}").trim_end_matches('\0').to_string(),
-            false,
-        ),
+        // GNU는 모르는 글자를 폭도 보지 않고 `?` 하나로 적는다.
+        Value::Unknown => return "?".to_string(),
     };
     let length = body.chars().count();
     if length < shape.width {
@@ -229,7 +227,13 @@ fn render(value: Value, shape: &Shape) -> String {
 }
 
 /// 형식을 채운다. `value`가 글자마다 값을 준다. `escapes`면 `\n` 같은 것도 푼다 (`--printf`).
-fn fill(format: &str, escapes: bool, value: &dyn Fn(char) -> Value) -> Vec<u8> {
+///
+/// `%`와 `%%` 사이나 뒤에 폭 같은 것이 있으면 오류다. 그 앞까지 채운 것과 잘못 적은 것을 준다.
+fn fill(
+    format: &str,
+    escapes: bool,
+    value: &dyn Fn(char) -> Value,
+) -> Result<Vec<u8>, (Vec<u8>, String)> {
     let bytes = format.as_bytes();
     let mut out = Vec::new();
     let mut at = 0;
@@ -312,22 +316,23 @@ fn fill(format: &str, escapes: bool, value: &dyn Fn(char) -> Value) -> Vec<u8> {
             shape.precision = Some(precision);
         }
         match bytes.get(at) {
-            None => {
-                out.extend_from_slice(&bytes[start - 1..]);
-                break;
+            None | Some(b'%') if at > start => {
+                let end = (at + 1).min(bytes.len());
+                return Err((out, format[start - 1..end].to_string()));
             }
-            Some(b'%') => {
+            None | Some(b'%') => {
                 out.push(b'%');
                 at += 1;
             }
-            Some(_) => {
-                let letter = format[at..].chars().next().unwrap_or('?');
-                at += letter.len_utf8();
+            Some(&byte) => {
+                // GNU는 바이트 하나를 글자로 본다. 여러 바이트 글자의 나머지는 그대로 적힌다.
+                let letter = char::from(byte);
+                at += 1;
                 out.extend(render(value(letter), &shape).into_bytes());
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// 이름을 따옴표로 감싼다 (`%N`).
@@ -354,8 +359,12 @@ struct FileFacts<'a> {
     clock: &'a dyn Clock,
     name: &'a str,
     path: &'a str,
-    /// 정리한 온전한 경로. 아이노드 번호를 여기서 지어내므로 같은 파일을 어떻게 적어도 번호가 같다.
-    whole: &'a str,
+    inode: u64,
+    links: u64,
+    /// 장치 파일의 번호 (큰 번호, 작은 번호).
+    device: (u64, u64),
+    /// 상태가 바뀐 시각.
+    changed: SystemTime,
     metadata: &'a Metadata,
     mode: u32,
     user: &'a str,
@@ -395,8 +404,8 @@ impl FileFacts<'_> {
             'g' => Value::Number(i128::from(self.group_id)),
             'U' => Value::Text(self.user.to_string()),
             'G' => Value::Text(self.group.to_string()),
-            'h' => Value::Number(1),
-            'i' => Value::Number(i128::from(unix::inode(self.whole))),
+            'h' => Value::Number(i128::from(self.links)),
+            'i' => Value::Number(i128::from(self.inode)),
             // 드라이브 아래로 보이는 경로(`/c/…`)면 그 드라이브, 가상 루트 안이면 `/`다.
             'm' => {
                 let bytes = self.path.as_bytes();
@@ -417,14 +426,17 @@ impl FileFacts<'_> {
             }),
             'o' => Value::Number(4096),
             's' => Value::Number(i128::from(metadata.size)),
-            't' | 'T' => Value::Hex(0),
+            't' => Value::Hex(self.device.0),
+            'T' => Value::Hex(self.device.1),
             'w' => Value::Text(time_text(self.clock, metadata.created)),
             'W' => seconds(metadata.created),
             'x' => Value::Text(time_text(self.clock, metadata.accessed)),
             'X' => seconds(metadata.accessed),
-            'y' | 'z' => Value::Text(time_text(self.clock, metadata.modified)),
-            'Y' | 'Z' => seconds(metadata.modified),
-            other => Value::Unknown(other),
+            'y' => Value::Text(time_text(self.clock, metadata.modified)),
+            'Y' => seconds(metadata.modified),
+            'z' => Value::Text(time_text(self.clock, self.changed)),
+            'Z' => seconds(self.changed),
+            _ => Value::Unknown,
         }
     }
 }
@@ -444,7 +456,7 @@ fn system_value(name: &str, space: &Space, letter: char) -> Value {
         // NTFS. Linux가 이 파일 시스템에 붙이는 번호와 이름이다.
         't' => Value::Hex(0x5346_544e),
         'T' => Value::Text("ntfs".to_string()),
-        other => Value::Unknown(other),
+        _ => Value::Unknown,
     }
 }
 
@@ -475,9 +487,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         .rev()
         .find(|(name, _)| matches!(*name, "format" | "printf"))
         .map(|(name, value)| (*name == "printf", value.clone().unwrap_or_default()));
-    let (format, escapes) = match custom {
+    let (format, escapes) = match custom.clone() {
         Some((true, format)) => (format, true),
-        Some((false, format)) => (format + "\n", false),
+        Some((false, format)) => (format, false),
         None => (
             match (system, parsed.has("terse")) {
                 (false, false) => FILE_FORMAT,
@@ -488,6 +500,12 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             .to_string(),
             false,
         ),
+    };
+    // `-c`는 파일마다 줄을 바꾼다. 형식의 끝에 있는 `%`가 그 줄바꿈을 먹지 않게 따로 적는다.
+    let end = if matches!(custom, Some((false, _))) {
+        "\n"
+    } else {
+        ""
     };
     let extensions = unix::extensions(context);
     let mut status = ExitStatus::SUCCESS;
@@ -500,7 +518,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                     let text = fill(&format, escapes, &|letter| {
                         system_value(name, &space, letter)
                     });
-                    context.stdout.write_all(&text)?;
+                    if !print(context, end, text)? {
+                        return Ok(FAILURE);
+                    }
                 }
                 Err(error) => {
                     context.error(format_args!(
@@ -520,10 +540,6 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 continue;
             }
         };
-        let whole = context
-            .files
-            .canonical(&path)
-            .unwrap_or_else(|_| path.clone());
         let seen = unix::seen(&path, &metadata, name, &extensions);
         let owner = seen.user;
         let user = unix::user_name(context, owner);
@@ -532,7 +548,15 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             clock: context.clock,
             name,
             path: &path,
-            whole: &whole,
+            inode: unix::inode_of(context, &path, &metadata),
+            links: unix::links_of(context, &path, &metadata),
+            device: if metadata.kind == Kind::Character {
+                let (major, minor) = unix::device_numbers(&path);
+                (u64::from(major), u64::from(minor))
+            } else {
+                (0, 0)
+            },
+            changed: unix::changed_of(context, &path, &metadata),
             mode: seen.mode,
             owner,
             group_id: seen.group,
@@ -546,9 +570,30 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             metadata: &metadata,
         };
         let text = fill(&format, escapes, &|letter| facts.value(letter));
-        context.stdout.write_all(&text)?;
+        if !print(context, end, text)? {
+            return Ok(FAILURE);
+        }
     }
     Ok(status)
+}
+
+/// 채운 형식을 적는다. 형식이 틀렸으면 거기까지 적고 알린 뒤 거짓을 준다.
+fn print(
+    context: &mut ToolContext<'_>,
+    end: &str,
+    text: Result<Vec<u8>, (Vec<u8>, String)>,
+) -> io::Result<bool> {
+    let (text, wrong) = match text {
+        Ok(text) => (text, None),
+        Err((text, wrong)) => (text, Some(wrong)),
+    };
+    context.stdout.write_all(&text)?;
+    if let Some(wrong) = &wrong {
+        context.error(format_args!("'{wrong}': invalid directive"));
+    } else {
+        context.stdout.write_all(end.as_bytes())?;
+    }
+    Ok(wrong.is_none())
 }
 
 #[cfg(test)]
@@ -562,9 +607,9 @@ mod tests {
             'A' => Value::Text("-rw-r--r--".to_string()),
             'D' => Value::Hex(0x802),
             'X' => Value::Time(1_700_000_000, 123_456_789),
-            other => Value::Unknown(other),
+            _ => Value::Unknown,
         });
-        String::from_utf8(bytes).unwrap()
+        String::from_utf8(bytes.unwrap()).unwrap()
     }
 
     #[test]
@@ -577,7 +622,7 @@ mod tests {
             filled("%D %#D %10.4A| %.3X %X", false),
             "802 0x802       -rw-| 1700000000.123 1700000000"
         );
-        assert_eq!(filled("100%% %q %", false), "100% ?q %");
+        assert_eq!(filled("100%% %q %", false), "100% ? %");
     }
 
     #[test]

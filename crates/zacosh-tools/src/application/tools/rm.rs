@@ -308,6 +308,7 @@ mod tests {
             Ok(Metadata {
                 kind: Kind::Directory,
                 size: 0,
+                room: 0,
                 modified: SystemTime::UNIX_EPOCH,
                 accessed: SystemTime::UNIX_EPOCH,
                 created: SystemTime::UNIX_EPOCH,
@@ -381,6 +382,8 @@ mod tests {
                 stderr: &mut stderr,
                 stdin_terminal: false,
                 stdout_terminal: false,
+                stdin_size: &|| None,
+                touch_stdout: &|_, _| Ok(()),
                 interrupted: &|| false,
                 commands: &Unavailable,
             },

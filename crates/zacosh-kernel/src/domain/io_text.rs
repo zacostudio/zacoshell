@@ -28,6 +28,8 @@ pub fn describe(error: &io::Error) -> String {
         _ if error.raw_os_error() == Some(1314) => "Operation not permitted",
         // ERROR_NOT_SAME_DEVICE
         _ if error.raw_os_error() == Some(17) => "Invalid cross-device link",
+        // ERROR_CANT_RESOLVE_FILENAME: 링크가 돌고 돈다.
+        _ if error.raw_os_error() == Some(1921) => "Too many levels of symbolic links",
         // ERROR_DIRECTORY: 디렉터리가 아닌 것을 디렉터리로 썼다.
         _ if error.raw_os_error() == Some(267) => "Not a directory",
         _ => {

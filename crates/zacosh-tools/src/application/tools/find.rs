@@ -30,7 +30,7 @@ Positional options (always true): -daystart -follow -regextype TYPE
 
 Normal options (always true, specified before other expressions):
       -depth --help -maxdepth LEVELS -mindepth LEVELS -mount -noleaf
-      --version -xdev -ignore_readdir_race -noignore_readdir_race
+      --version -xautofs -xdev -ignore_readdir_race -noignore_readdir_race
 
 Tests (N can be +N or -N or N):
       -amin N -anewer FILE -atime N -cmin N -cnewer FILE -ctime N -mmin N
@@ -148,6 +148,23 @@ impl Window {
         Some(Self {
             compare,
             reference: origin.saturating_sub(back as i128),
+            length: unit,
+        })
+    }
+
+    /// 시각이 아니라 흐른 시간을 재는 것 (`-used`): `+N`은 N보다 길고, `-N`은 짧고, `N`은 N-1 이상이고 N보다 짧다.
+    fn elapsed(text: &str, unit: i128) -> Option<Self> {
+        let window = Self::parse(text, 0, unit)?;
+        let length = -window.reference;
+        let (compare, reference) = match window.compare {
+            Compare::Less => (Compare::Greater, length),
+            Compare::Greater => (Compare::Less, length),
+            // 꼭 N인 것은 다음 칸에 든다.
+            Compare::Equal => (Compare::Equal, length - unit - 1),
+        };
+        Some(Self {
+            compare,
+            reference,
             length: unit,
         })
     }
@@ -504,7 +521,7 @@ impl Parser<'_, '_> {
         };
         self.at += 1;
         let reference = match of {
-            Some(of) => nanoseconds(stamp_of(&self.reference(&given)?, of)),
+            Some(of) => nanoseconds(stamp_of(self.context, &given, &self.reference(&given)?, of)),
             None => {
                 let now = super::unix::epoch(self.now);
                 let (seconds, nanos) =
@@ -526,6 +543,7 @@ impl Parser<'_, '_> {
             | "-mindepth"
             | "-mount"
             | "-xdev"
+            | "-xautofs"
             | "-noleaf"
             | "-ignore_readdir_race"
             | "-noignore_readdir_race" => {
@@ -651,7 +669,7 @@ impl Parser<'_, '_> {
             "-cmin" => self.age(name, Stamp::Changed, 60 * SECOND)?,
             "-used" => {
                 let text = self.argument(name)?;
-                let window = Window::parse(&text, 0, DAY)
+                let window = Window::elapsed(&text, DAY)
                     .ok_or_else(|| format!("invalid argument `{text}' to `{name}'"))?;
                 Expr::Used(window)
             }
@@ -853,7 +871,9 @@ impl Parser<'_, '_> {
                 self.warn = name == "-warn";
                 Expr::Constant(true)
             }
-            "-noleaf" | "-ignore_readdir_race" | "-noignore_readdir_race" => Expr::Constant(true),
+            "-noleaf" | "-xautofs" | "-ignore_readdir_race" | "-noignore_readdir_race" => {
+                Expr::Constant(true)
+            }
             ")" => return Err("you have too many ')'".to_string()),
             other if other.starts_with('-') => {
                 return Err(format!("unknown predicate `{other}'"));
@@ -911,12 +931,27 @@ struct Entry<'e> {
     metadata: &'e Metadata,
 }
 
-fn stamp_of(metadata: &Metadata, stamp: Stamp) -> SystemTime {
+impl Entry<'_> {
+    fn inode(&self, context: &ToolContext<'_>) -> u64 {
+        super::unix::inode_of(context, &context.resolve(self.path), self.metadata)
+    }
+
+    fn links(&self, context: &ToolContext<'_>) -> u64 {
+        super::unix::links_of(context, &context.resolve(self.path), self.metadata)
+    }
+}
+
+fn stamp_of(
+    context: &ToolContext<'_>,
+    path: &str,
+    metadata: &Metadata,
+    stamp: Stamp,
+) -> SystemTime {
     match stamp {
         Stamp::Accessed => metadata.accessed,
         Stamp::Created => metadata.created,
-        // Windows에는 상태가 바뀐 시각이 따로 없다.
-        Stamp::Changed | Stamp::Modified => metadata.modified,
+        Stamp::Changed => super::unix::changed_of(context, &context.resolve(path), metadata),
+        Stamp::Modified => metadata.modified,
     }
 }
 
@@ -1011,10 +1046,18 @@ impl Finder<'_> {
             Expr::Type(kinds) => kinds.contains(&kind_letter(entry.metadata)),
             Expr::XType(kinds) => {
                 let letter = if entry.metadata.is_link() {
-                    context
-                        .files
-                        .metadata(&context.resolve(entry.path))
-                        .map_or('l', |target| kind_letter(&target))
+                    match context.files.metadata(&context.resolve(entry.path)) {
+                        Ok(target) => kind_letter(&target),
+                        // 끊어진 링크는 링크다. 도는 링크 같은 다른 오류는 알린다.
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => 'l',
+                        Err(error) => {
+                            self.complain(
+                                context,
+                                format_args!("'{}': {}", entry.path, describe(&error)),
+                            );
+                            return Ok(false);
+                        }
+                    }
                 } else {
                     kind_letter(entry.metadata)
                 };
@@ -1031,18 +1074,26 @@ impl Finder<'_> {
             Expr::Size(compare, count, unit) => {
                 compare.holds(entry.metadata.size.div_ceil(*unit), *count)
             }
-            Expr::Age(stamp, window) => window.holds(nanoseconds(stamp_of(entry.metadata, *stamp))),
+            Expr::Age(stamp, window) => window.holds(nanoseconds(stamp_of(
+                context,
+                entry.path,
+                entry.metadata,
+                *stamp,
+            ))),
             Expr::Used(window) => {
                 let after = nanoseconds(entry.metadata.accessed)
-                    - nanoseconds(stamp_of(entry.metadata, Stamp::Changed));
+                    - nanoseconds(stamp_of(
+                        context,
+                        entry.path,
+                        entry.metadata,
+                        Stamp::Changed,
+                    ));
                 after >= 0 && window.holds(after)
             }
             Expr::Newer(stamp, reference) => {
-                nanoseconds(stamp_of(entry.metadata, *stamp)) > *reference
+                nanoseconds(stamp_of(context, entry.path, entry.metadata, *stamp)) > *reference
             }
-            Expr::Inode(compare, number) => {
-                compare.holds(super::unix::inode_of(context, entry.path), *number)
-            }
+            Expr::Inode(compare, number) => compare.holds(entry.inode(context), *number),
             Expr::Permission(test, wanted) => {
                 let mode = self.mode(context, entry);
                 match test {
@@ -1054,7 +1105,7 @@ impl Finder<'_> {
             Expr::Readable => true,
             Expr::Writable => !entry.metadata.readonly,
             Expr::Executable => self.executable(entry),
-            Expr::Links(compare, count) => compare.holds(1, *count),
+            Expr::Links(compare, count) => compare.holds(entry.links(context), *count),
             Expr::Owner { group, compare, id } => {
                 let seen = self.seen(context, entry);
                 compare.holds(u64::from(if *group { seen.group } else { seen.user }), *id)
@@ -1187,7 +1238,7 @@ impl Finder<'_> {
 
     /// `-ls`의 한 줄. 아이노드와 블록의 칸은 더 긴 값이 나오면 그때부터 넓어진다.
     fn listing(&mut self, context: &ToolContext<'_>, entry: &Entry<'_>) -> String {
-        let inode = super::unix::inode_of(context, entry.path).to_string();
+        let inode = entry.inode(context).to_string();
         let blocks = entry.metadata.blocks().div_ceil(2).to_string();
         self.list_widths.0 = self.list_widths.0.max(inode.len());
         self.list_widths.1 = self.list_widths.1.max(blocks.len());
@@ -1335,7 +1386,8 @@ impl Finder<'_> {
             };
             at += 1;
             let time = |stamp: Stamp, out: &mut String, at: &mut usize, whole: bool| {
-                let (seconds, nanos) = super::unix::epoch(stamp_of(entry.metadata, stamp));
+                let (seconds, nanos) =
+                    super::unix::epoch(stamp_of(context, entry.path, entry.metadata, stamp));
                 let moment = DateTime::new(seconds, context.clock.zone_at(seconds));
                 let fraction = format!("{nanos:09}0");
                 if whole {
@@ -1396,7 +1448,14 @@ impl Finder<'_> {
                         context
                             .files
                             .metadata(&context.resolve(entry.path))
-                            .map_or('N', |target| kind_letter(&target))
+                            .map_or_else(
+                                |error| match error.raw_os_error() {
+                                    // ERROR_CANT_RESOLVE_FILENAME: 링크가 돌고 돈다.
+                                    Some(1921) => 'L',
+                                    _ => 'N',
+                                },
+                                |target| kind_letter(&target),
+                            )
                     } else {
                         kind_letter(entry.metadata)
                     };
@@ -1437,7 +1496,7 @@ impl Finder<'_> {
                         text.push_str(&target);
                     }
                 }
-                'n' => text.push('1'),
+                'n' => text.push_str(&entry.links(context).to_string()),
                 'F' => text.push_str("ntfs"),
                 'D' => {
                     text.push_str(&super::unix::device(&context.resolve(entry.path)).to_string())
@@ -1449,7 +1508,7 @@ impl Finder<'_> {
                     let ratio = if size == 0.0 { 1.0 } else { taken / size };
                     text.push_str(&shortest(ratio));
                 }
-                'i' => text.push_str(&super::unix::inode_of(context, entry.path).to_string()),
+                'i' => text.push_str(&entry.inode(context).to_string()),
                 'k' => text.push_str(&entry.metadata.blocks().div_ceil(2).to_string()),
                 'b' => text.push_str(&entry.metadata.blocks().to_string()),
                 't' => time(Stamp::Modified, &mut text, &mut at, true),
@@ -1458,6 +1517,7 @@ impl Finder<'_> {
                 'T' => time(Stamp::Modified, &mut text, &mut at, false),
                 'A' => time(Stamp::Accessed, &mut text, &mut at, false),
                 'C' => time(Stamp::Changed, &mut text, &mut at, false),
+                'B' => time(Stamp::Created, &mut text, &mut at, false),
                 other => {
                     text.push('%');
                     text.push_str(&spec);
@@ -1508,8 +1568,11 @@ impl Finder<'_> {
             }
         };
         let metadata = if follow {
-            // 끊어진 링크는 링크 자체를 본다.
-            look(true).or_else(|error| look(false).map_err(|_| error))
+            // 끊어진 링크는 링크 자체를 본다. 도는 링크 같은 다른 오류는 알린다.
+            look(true).or_else(|error| match error.kind() {
+                io::ErrorKind::NotFound => look(false).map_err(|_| error),
+                _ => Err(error),
+            })
         } else {
             look(false)
         };

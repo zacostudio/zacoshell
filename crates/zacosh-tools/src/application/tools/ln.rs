@@ -166,25 +166,8 @@ fn link(
         return Ok(false);
     }
     let result = if options.symbolic {
-        let (exists, directory) = match &target_metadata {
-            Ok(metadata) => (true, metadata.is_directory()),
-            Err(_) => (false, false),
-        };
-        match context.files.symbolic_link(target, &link_path, directory) {
-            // 심볼릭 링크를 만들 권한이 없다 (개발자 모드가 꺼진 Windows). 있는 파일을 가리키는 것이면
-            // 같은 파일을 가리키는 하드 링크를, 그것도 안 되면 복사본을 대신 둔다. 설치 스크립트들이
-            // `ln -s`를 흔히 쓰는데, 실패하는 것보다 이쪽이 스크립트를 살린다.
-            Err(error)
-                if error.kind() == io::ErrorKind::PermissionDenied && exists && !directory =>
-            {
-                context
-                    .files
-                    .hard_link(&target_path, &link_path)
-                    .or_else(|_| context.files.copy_file(&target_path, &link_path).map(drop))
-                    .map_err(|_| error)
-            }
-            result => result,
-        }
+        let directory = target_metadata.is_ok_and(|metadata| metadata.is_directory());
+        context.files.symbolic_link(target, &link_path, directory)
     } else {
         context.files.hard_link(&target_path, &link_path)
     };

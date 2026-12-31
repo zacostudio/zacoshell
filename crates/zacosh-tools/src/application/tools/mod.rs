@@ -33,6 +33,7 @@ pub(crate) mod id;
 pub(crate) mod join;
 pub(crate) mod ln;
 pub(crate) mod ls;
+mod ls_colors;
 pub(crate) mod mkdir;
 pub(crate) mod mktemp;
 pub(crate) mod mv;

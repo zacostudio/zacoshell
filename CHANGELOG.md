@@ -19,6 +19,14 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - New: `rm -r`, `chmod -R`, `chown -R` and `chgrp -R` refuse a drive root or one of those folders. `--no-preserve-root` turns this off.
 - New: `ln -r` makes a relative link. Fixed: `rmdir` removed a link to a folder; it now says "Not a directory". `chown -R` and `chgrp -R` no longer follow a link unless `-H` or `-L` is given, as in GNU.
 - Fixed: the time at the start of the shell follows `TZ`. A time format whose result is 128 bytes or longer gives nothing in `printf '%(...)T'` and `\D{...}`, as in bash.
+- Links now look and behave as links everywhere, also without developer mode. A link made by `ln -s`, by a Linux program or by a package is shown as a link with its own text, owner and times by `ls`, `stat`, `find`, `test -L`, `[[ -h ]]` and `realpath`; a link to a missing file can be made; `rm`, `mv` and `cp -a` handle the link and not what it points at. The bundled tools and the Linux programs give the same answers. Windows programs still see a junction or a hard link in its place.
+- `cd -P`, `pwd -P` and `set -P` follow links to the real folder. `*` lists links whose target is missing, and `**` does not go into links, as in bash.
+- `ls`, `stat` and `find` show the real inode number and the real number of hard links instead of made-up ones, and `stat %z`, `ls -c`, `find -ctime`, `-cmin`, `-cnewer` and `-newercX` use the time the status changed, not the time the contents changed.
+- `du`, `ls -s` and `stat %b` count in units of 4 KiB as Linux file systems do, so a small file takes 4 KiB. A sparse file counts what it really takes.
+- `ls` has all kinds of `LS_COLORS`, `--hyperlink`, `-D` and `-Z`. `ls -c` and `ls -u` without `-l` sort by that time, as in GNU. Fixed: `ls -l` and `[ -x ]` changed the access time of files they looked at.
+- `wc --files0-from`, `touch -` (the file standard output goes to), `find -xautofs` and `find -printf %B` now work. `wc < file` uses as many columns as GNU.
+- Fixed: `find -used` compared the wrong way round. `stat` prints `?` for an unknown letter in a format and reports a width without a letter (`%5`), as in GNU.
+- Fixed: a link made or removed by a Linux program could stay unseen by the shell for up to 0.2 seconds after the program ended.
 
 ## 0.1.27 (2026-12-31)
 

@@ -161,6 +161,8 @@ pub fn run(
         interrupted,
         stdin_terminal: standard.stdin_terminal,
         stdout_terminal: standard.stdout_terminal,
+        stdin_size: standard.stdin_size,
+        touch_stdout: standard.touch_stdout,
         files: &guarded,
         all_files: system.files,
         clock: &clock,
@@ -170,6 +172,7 @@ pub fn run(
         machine: system.machine,
         commands: standard.commands,
         output_failed: &output_failed,
+        zone_guess: &std::cell::Cell::new(0),
     };
     let result = (tool.run)(&mut context, arguments);
     let result = match (result, stdout.finish()) {

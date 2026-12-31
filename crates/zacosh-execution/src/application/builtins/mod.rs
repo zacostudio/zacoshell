@@ -225,8 +225,12 @@ pub fn find(name: &str) -> Option<Builtin> {
     })
 }
 
-/// `-L`, `-P` 같은 옵션을 건너뛴다. 심볼릭 링크를 풀지 않으므로 둘의 동작은 같다.
-fn skip_path_options<'a>(command: &str, arguments: &'a [String]) -> Result<&'a [String], String> {
+/// `-L`과 `-P`를 읽는다. `-P`(또는 `set -P`)면 링크를 풀어서 본다. 뒤에 적은 것이 이긴다.
+fn path_options<'a>(
+    command: &str,
+    arguments: &'a [String],
+    physical: &mut bool,
+) -> Result<&'a [String], String> {
     let mut rest = arguments;
     while let Some(first) = rest.first() {
         match first.as_str() {
@@ -234,6 +238,7 @@ fn skip_path_options<'a>(command: &str, arguments: &'a [String]) -> Result<&'a [
             "-" => break,
             option if option.starts_with('-') => {
                 if option[1..].chars().all(|c| matches!(c, 'L' | 'P')) {
+                    *physical = option.ends_with('P');
                     rest = &rest[1..];
                 } else {
                     return Err(format!(
@@ -248,7 +253,8 @@ fn skip_path_options<'a>(command: &str, arguments: &'a [String]) -> Result<&'a [
 }
 
 fn cd(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
-    let arguments = match skip_path_options("cd", arguments) {
+    let mut physical = context.state.options.enabled("physical");
+    let arguments = match path_options("cd", arguments, &mut physical) {
         Ok(arguments) => arguments,
         Err(message) => {
             context.error("cd", message);
@@ -284,6 +290,8 @@ fn cd(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
                 == Err(zacosh_kernel::domain::permission::Refusal::NotDirectory)
         {
             "Not a directory"
+        } else if zacosh_kernel::domain::links::followed(&resolved).is_err() {
+            "Too many levels of symbolic links"
         } else {
             "No such file or directory"
         };
@@ -302,6 +310,11 @@ fn cd(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
         context.error("cd", format_args!("{target}: Permission denied"));
         return Ok(FAILURE);
     }
+    let resolved = if physical {
+        context.files.physical(&resolved).unwrap_or(resolved)
+    } else {
+        resolved
+    };
     if print {
         let _ = writeln!(context.stdout, "{resolved}");
     }
@@ -310,11 +323,15 @@ fn cd(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
 }
 
 fn pwd(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
-    if let Err(message) = skip_path_options("pwd", arguments) {
+    let mut physical = context.state.options.enabled("physical");
+    if let Err(message) = path_options("pwd", arguments, &mut physical) {
         context.error("pwd", message);
         return Ok(ExitStatus::SHELL_ERROR);
     }
-    let directory = context.state.directory().to_string();
+    let mut directory = context.state.directory().to_string();
+    if physical && let Some(real) = context.files.physical(&directory) {
+        directory = real;
+    }
     match writeln!(context.stdout, "{directory}") {
         Ok(()) => Ok(ExitStatus::SUCCESS),
         Err(error) => {

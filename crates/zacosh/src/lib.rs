@@ -759,6 +759,8 @@ pub fn run_captured(
     directory: String,
     process_id: u32,
 ) -> io::Result<Captured> {
+    // 링크를 만드는 길은 쉘을 어떻게 부르든 같아야 한다.
+    zacosh_linux::infrastructure::machine::install();
     let (output_reader, output_writer) = io::pipe()?;
     let (error_reader, error_writer) = io::pipe()?;
     let stdio = [

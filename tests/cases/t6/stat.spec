@@ -12,19 +12,19 @@ stat missing a -c %n; echo "rc=$?"; stat; echo "rc=$?"; stat -f missing; stat -c
 cd .. && rm -rf "stat-$$"
 --- stdout
   File: a
-  Size: 6         	Blocks: 1          IO Block: 4096   regular file
+  Size: 6         	Blocks: 8          IO Block: 4096   regular file
 Access: (ID)  Uid: (ID)   Gid: (ID)
 Modify: 2024-01-02 03:04:05.000000000
-644 -rw-r--r-- 1 512 81a4 regular file 1000 1 a 'a' 4096 6 0 0 1000
+644 -rw-r--r-- 8 512 81a4 regular file 1000 1 a 'a' 4096 6 0 0 1000
 755 drwxr-xr-x 8 512 41ed directory 1000 1 d 'd' 4096 4096 0 0 1000
 644 -rw-r--r-- 0 512 81a4 regular empty file 1000 1 e 'e' 4096 0 0 0 1000
-755 -rwxr-xr-x 1 512 81ed regular file 1000 1 run.exe 'run.exe' 4096 1 0 0 1000
+755 -rwxr-xr-x 8 512 81ed regular file 1000 1 run.exe 'run.exe' 4096 1 0 0 1000
 2024-01-02 03:04:05.000000000
 1
-a 6 1 81a4 1000 1000
+a 6 8 81a4 1000 1000
 a	6
 %AA
-         6|6         |0000000006|  644|0644|-rw|?q
+         6|6         |0000000006|  644|0644|-rw|?
 . 255 ntfs 4096 4096 5346544e
  File: "."
  ID: 0 Namelen: N Type: ntfs

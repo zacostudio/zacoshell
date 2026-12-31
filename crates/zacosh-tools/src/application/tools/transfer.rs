@@ -339,6 +339,19 @@ pub(crate) fn copy(
         let now = context.clock.now();
         let _ = context.files.set_times(&target_path, Some(now), Some(now));
     }
+    if options.preserve && metadata.is_link() {
+        let world = zacosh_kernel::domain::permission::world();
+        if super::unix::identity(context).is_root()
+            && let Some(from) = world.link_facts(&source_path)
+        {
+            let _ = world.set_owner(&target_path, Some(from.user), Some(from.group), false);
+        }
+        let _ = context.files.set_link_times(
+            &target_path,
+            Some(metadata.accessed),
+            Some(metadata.modified),
+        );
+    }
     if options.preserve && !metadata.is_link() && !options.symbolic_link && !options.hard_link {
         keep_attributes(context, &source_path, &target_path);
     }

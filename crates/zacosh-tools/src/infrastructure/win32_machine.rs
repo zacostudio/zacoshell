@@ -210,8 +210,10 @@ impl Machine for Win32Machine {
 
     fn signal(&self, process_id: u32, signal: u32) -> bool {
         let letter = exit_status::signal_letter(signal, std::process::id());
-        zacosh_win32::mailbox::post_to(process_id, &exit_status::signal_box(process_id), &letter)
-            .is_ok()
+        let post =
+            |name: String| zacosh_win32::mailbox::post_to(process_id, &name, &letter).is_ok();
+        post(exit_status::signal_box(process_id))
+            || (exit_status::shell_takes(signal) && post(exit_status::shell_box(process_id)))
     }
 
     fn terminate(&self, process_id: u32) -> bool {

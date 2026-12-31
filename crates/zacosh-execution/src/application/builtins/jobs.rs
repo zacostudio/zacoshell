@@ -50,6 +50,16 @@ fn wait_for(context: &mut BuiltinContext<'_>, job: &Job) -> Result<Waited, Inter
             return Ok(Waited::Finished(status));
         }
         if let Some(signal) = context.state.job.as_ref().and_then(|own| own.killed()) {
+            // `trap`을 걸어 둔 신호면 기다리기만 그만둔다. 실행기가 다음 명령 앞에서 그것을 실행한다.
+            if signal != 9
+                && context
+                    .state
+                    .traps
+                    .active(u16::from(signal), false)
+                    .is_some()
+            {
+                return Ok(Waited::Signaled(signal));
+            }
             return Err(Interrupt::Exit(ExitStatus::new(128 + signal)));
         }
         // 신호가 오면 기다리기를 그만둔다. 신호의 처리는 실행기가 다음 명령 앞에서 한다.
@@ -213,8 +223,17 @@ fn own_jobs(context: &BuiltinContext<'_>) -> Vec<Job> {
 fn wait_for_any(context: &BuiltinContext<'_>, job: &Job) -> Result<(), Interrupt> {
     let _ = job.wait_for(POLL);
     match context.state.job.as_ref().and_then(|own| own.killed()) {
-        Some(signal) => Err(Interrupt::Exit(ExitStatus::new(128 + signal))),
-        None => Ok(()),
+        Some(signal)
+            if signal == 9
+                || context
+                    .state
+                    .traps
+                    .active(u16::from(signal), false)
+                    .is_none() =>
+        {
+            Err(Interrupt::Exit(ExitStatus::new(128 + signal)))
+        }
+        _ => Ok(()),
     }
     // `wait -n`은 신호가 와도 계속 기다린다. 쉘은 작업이 끝난 뒤에 신호를 처리한다.
 }

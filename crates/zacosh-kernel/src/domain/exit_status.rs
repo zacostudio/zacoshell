@@ -54,6 +54,17 @@ pub fn signal_box(process: u32) -> String {
     format!("zacosh-linux-signal-{process}")
 }
 
+/// 쉘 `process`가 다른 프로세스의 신호를 받는 우편함의 이름. 글의 꼴은 [`signal_box`]와 같다.
+pub fn shell_box(process: u32) -> String {
+    format!("zacosh-shell-signal-{process}")
+}
+
+/// 쉘의 우편함에 넣을 수 있는 신호인가. `SIGKILL`과 멈추고 다시 돌리는 신호는 받는 쪽이 할 수 있는 일이
+/// 아니어서 보내는 쪽이 프로세스를 직접 다룬다.
+pub const fn shell_takes(signal: u32) -> bool {
+    signal >= 1 && signal <= 64 && !matches!(signal, 9 | 17..=22)
+}
+
 /// [`signal_box`]에 넣을 글.
 pub fn signal_letter(signal: u32, sender: u32) -> [u8; 8] {
     let mut letter = [0; 8];

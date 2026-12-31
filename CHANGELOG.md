@@ -2,6 +2,10 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
+## 0.1.22 (unreleased)
+
+- A shell script now runs its `trap` when another program sends it a signal (`kill`, `systemctl stop`, a `kill` typed in zsh). Before, the script was ended at once and the trap never ran. `kill -USR1` and the other signals can now be sent to a script too.
+
 ## 0.1.21 (2026-12-31)
 
 - New start option `--init-command 'line'`: the shell reads your startup files, runs that command line once, and then stays at the prompt. Programs that open a ZacoShell tab to run something can use it.

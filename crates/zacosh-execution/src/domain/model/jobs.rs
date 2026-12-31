@@ -54,6 +54,11 @@ impl JobControl {
         }
     }
 
+    /// 받은 신호를 `trap`이 처리했다. 작업은 이어서 돈다.
+    pub fn acknowledge(&self) {
+        self.signal.store(0, Ordering::SeqCst);
+    }
+
     /// 이 작업을 끝내라고 보낸 신호.
     pub fn killed(&self) -> Option<u8> {
         match self.signal.load(Ordering::SeqCst) {

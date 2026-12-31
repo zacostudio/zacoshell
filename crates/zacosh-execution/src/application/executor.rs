@@ -700,9 +700,7 @@ impl<'e> Executor<'e> {
                 return Ok(status);
             }
             // 이 쉘이 속한 백그라운드 작업을 끝내라는 요청이 왔다.
-            if let Some(signal) = self.state.job.as_ref().and_then(|job| job.killed()) {
-                return Err(Interrupt::Exit(ExitStatus::new(128 + signal)));
-            }
+            self.job_signal()?;
             self.check_signals()?;
             status = if item.background {
                 self.run_background(&item.and_or)?
@@ -711,7 +709,36 @@ impl<'e> Executor<'e> {
             };
             self.state.last_status = status;
         }
+        // 마지막 명령이 도는 동안 온 신호도 여기서 처리한다. 다음 명령이 없으면 `trap`이 돌 기회가 없다
+        // (서브쉘의 `trap`은 서브쉘이 끝나면 사라진다).
+        self.job_signal()?;
+        self.check_signals()?;
         Ok(status)
+    }
+
+    /// 이 쉘이 속한 백그라운드 작업에 `kill`이 왔으면 처리한다. 그 신호에 `trap`을 걸어 두었으면 죽지 않고
+    /// 그것을 실행하고(`SIGKILL`은 못 건다), 아니면 그 신호로 끝낸다.
+    fn job_signal(&mut self) -> Result<(), Interrupt> {
+        let Some(job) = self.state.job.clone() else {
+            return Ok(());
+        };
+        let Some(signal) = job.killed() else {
+            return Ok(());
+        };
+        let trap = self
+            .state
+            .traps
+            .active(u16::from(signal), false)
+            .map(|trap| trap.command.clone())
+            .filter(|_| signal != 9);
+        let Some(command) = trap else {
+            return Err(Interrupt::Exit(ExitStatus::new(128 + signal)));
+        };
+        job.acknowledge();
+        if !command.is_empty() {
+            self.run_trap(&command)?;
+        }
+        Ok(())
     }
 
     /// 새로 온 신호를 처리한다: 트랩이 있으면 실행하고, 없으면 유닉스의 기본 동작처럼 쉘을 끝낸다.
@@ -956,6 +983,11 @@ impl<'e> Executor<'e> {
                 executor.fixed_line = fixed_line;
                 executor.job_report = report;
                 let result = executor.run_and_or(&node);
+                // 마지막 명령이 도는 동안 온 `kill`에 `trap`이 있으면 끝나기 전에 실행한다.
+                let result = match executor.job_signal() {
+                    Ok(()) => result,
+                    Err(interrupt) => Err(interrupt),
+                };
                 let status = executor.conclude(result);
                 finisher.0.finish(match control.killed() {
                     Some(signal) => ExitStatus::new(128 + signal),
@@ -2341,7 +2373,22 @@ impl<'e> Executor<'e> {
         let (pid, stage) = (process.id(), self.state.stage);
         front.enter(pid, stage);
         launcher.set_foreground(Some(pid));
+        let posted = self.host.signals.posted();
         let outcome = loop {
+            // 다른 프로세스가 이 쉘에 보낸 신호(`kill 쉘`)에 `trap`이 없으면 쉘은 그 신호로 죽는다. 앞쪽의
+            // 프로그램이 끝나기를 기다리지 않는다 (bash처럼 그 프로그램은 남는다). `trap`이 있으면 프로그램이
+            // 끝난 뒤에 실행한다.
+            if self.host.signals.posted() != posted
+                && self.state.job.is_none()
+                && !self.is_interactive_top()
+                && let Some(signal) = self.state.pending_signal(self.host.signals)
+                && self.state.traps.active(u16::from(signal), false).is_none()
+                && !ignored_by_default(signal)
+            {
+                let status = ExitStatus::new(128 + signal);
+                front.leave(pid, stage, Some(status));
+                break Ok(Some(exit_status::signaled(u32::from(signal))));
+            }
             match process.try_wait(POLL) {
                 Ok(Some(code)) => {
                     front.leave(pid, stage, Some(exit_status_of(code)));

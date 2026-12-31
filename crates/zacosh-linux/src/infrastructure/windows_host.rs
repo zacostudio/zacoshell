@@ -140,7 +140,10 @@ struct Mailman;
 impl Courier for Mailman {
     fn signal(&self, target: u32, signal: u32) -> bool {
         let letter = exit_status::signal_letter(signal, std::process::id());
-        zacosh_win32::mailbox::post_to(target, &exit_status::signal_box(target), &letter).is_ok()
+        let post = |name: String| zacosh_win32::mailbox::post_to(target, &name, &letter).is_ok();
+        // Linux 프로그램이면 그 우편함으로, 쉘(zacosh)이면 쉘의 우편함으로 간다.
+        post(exit_status::signal_box(target))
+            || (exit_status::shell_takes(signal) && post(exit_status::shell_box(target)))
     }
 
     fn note(&self, target: u32, word: u32, value: u32) -> bool {

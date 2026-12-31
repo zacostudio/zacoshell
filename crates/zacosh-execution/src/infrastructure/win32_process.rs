@@ -99,8 +99,12 @@ impl ProcessLauncher for Win32ProcessLauncher {
 
     fn signal(&self, process_id: u32, signal: u8) -> bool {
         let letter = exit_status::signal_letter(u32::from(signal), std::process::id());
-        zacosh_win32::mailbox::post_to(process_id, &exit_status::signal_box(process_id), &letter)
-            .is_ok()
+        let post =
+            |name: String| zacosh_win32::mailbox::post_to(process_id, &name, &letter).is_ok();
+        // Linux 프로그램이면 그 우편함으로, 쉘이면 쉘의 우편함으로 간다.
+        post(exit_status::signal_box(process_id))
+            || (exit_status::shell_takes(u32::from(signal))
+                && post(exit_status::shell_box(process_id)))
     }
 
     fn parent_id(&self) -> Option<u32> {

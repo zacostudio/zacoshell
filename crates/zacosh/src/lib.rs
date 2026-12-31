@@ -26,6 +26,7 @@ pub use zacosh_execution::infrastructure::win32_stream::standard_streams;
 /// 실패하면(콘솔이 없는 경우 등) 그런 이벤트의 기본 동작이 그대로 남는다.
 pub fn handle_console_events() {
     let _ = win32_signals::install();
+    win32_signals::listen();
 }
 
 /// 콘솔의 코드 페이지를 UTF-8로 바꾼다. 돌려준 값이 사라질 때 원래대로 돌아간다.

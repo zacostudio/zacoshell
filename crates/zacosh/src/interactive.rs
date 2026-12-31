@@ -117,7 +117,17 @@ fn save_history(session: &Session) {
 /// 대화형 세션을 끝까지 돌린다.
 ///
 /// 표준 입력과 표준 오류가 콘솔이면 줄 편집기를 쓰고, 아니면(`zacosh -i < 파일`) 표준 입력에서 줄을 읽는다.
-pub fn run(mut session: Session) -> ExitStatus {
+pub fn run(session: Session) -> ExitStatus {
+    // 이 쉘만 붙어 있는 콘솔은 이 쉘의 창이다: 쉘이 끝나면 창도 닫혀야 한다.
+    let own_window = win32_terminal::owns_window();
+    let status = run_session(session);
+    if own_window {
+        win32_terminal::hang_up();
+    }
+    status
+}
+
+fn run_session(mut session: Session) -> ExitStatus {
     if !(session.is_terminal(0) && session.is_terminal(2)) {
         return session.run_plain();
     }
@@ -157,9 +167,9 @@ pub fn run(mut session: Session) -> ExitStatus {
     // 계정의 로그인 쉘이 다른 쉘이면(`chsh -s /usr/bin/zsh`) 그것을 띄우고, 끝나면 같이 끝난다.
     if let Some(shell) = login_shell(&session) {
         let quoted = shell.replace('\'', "'\\''");
-        if let Fed::Exit(status) = session.feed(&format!("SHELL='{quoted}' '{quoted}' -l; exit")) {
-            return status;
-        }
+        // 그 쉘이 끝나면 무슨 일이 있었든 이 쉘도 끝난다. `; exit`를 이어 붙여 두면, 그 쉘에서 누른 Ctrl+C를
+        // 이 쉘도 받아 두었다가 뒤따르는 `exit`를 건너뛰고 자기 프롬프트를 내놓는다.
+        return session.hand_over(&format!("SHELL='{quoted}' '{quoted}' -l"));
     }
 
     if let Some(limit) = number(&session, "HISTSIZE") {

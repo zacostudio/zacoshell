@@ -2,6 +2,12 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
+## 0.1.24 (unreleased)
+
+- Fixed: a Linux program that asked a question on the terminal got your answer with a stray carriage return at the end. `git pull` showed the user name as `name%0D` and the login failed, because the same stray character was added to the password. Enter now reaches Linux programs as one line feed, as on Linux.
+- Fixed: with zsh as the login shell (`chsh -s /usr/bin/zsh`), `exit` dropped you to the ZacoShell prompt instead of closing the window if you had pressed Ctrl+C in zsh before.
+- Fixed: with oh-my-zsh and powerlevel10k the window stayed open for five seconds after `exit`. The prompt theme leaves a helper behind that waits five seconds, and a Windows console does not close while a program is attached to it. When the shell that owns the window ends, the Linux programs left on it are now told that the terminal is closing (`SIGHUP`), as on Linux. A program that ignores the signal keeps running, and Windows programs are left alone.
+
 ## 0.1.23 (2026-12-31)
 
 - Setup now waits for the earlier version to stop before it replaces the files. If shells, tools or services of the installed ZacoShell are still running, it lists them and waits until they have ended, so nothing keeps running the old version. Press Enter to go on without waiting, or start setup with `--no-wait`. Where no one can press Enter, it goes on after one minute.

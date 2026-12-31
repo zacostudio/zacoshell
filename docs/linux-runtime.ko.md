@@ -189,6 +189,8 @@ Linux 프로그램의 터미널 설정(`tcsetattr`)을 Windows 콘솔의 방식�
 - raw 방식에서 키는 유닉스 터미널처럼 이스케이프 열로 온다.
 - Linux 프로그램에는 출력의 이스케이프 열(색, 커서 이동)을 켠다.
 - 프로그램이 끝나면 콘솔의 방식을 원래대로 돌려놓는다.
+- Enter는 줄바꿈(LF) 하나로 온다. Windows 콘솔은 줄 단위 입력에서 CR LF를, raw 입력에서 CR을 준다. 읽은 것을 프로그램의 입력 설정(`ICRNL`, `IGNCR`, `INLCR`)대로 바꾸므로, 한 줄을 읽는 프로그램(사용자 이름을 묻는 `git`)이 줄 끝에서 CR을 보지 않는다.
+- 콘솔 창을 띄운 쉘이 끝나면, 그 콘솔에 아직 붙어 있는 Linux 프로그램과 쉘이 `SIGHUP`을 받고, 쉘은 그것들이 끝나기를 0.3초까지 기다린다. Windows의 콘솔 창은 붙어 있는 프로세스가 있으면 닫히지 않아서, 남겨진 보조 프로세스(powerlevel10k의 5초짜리 감시 프로세스)가 창을 붙잡았다. `SIGHUP`을 무시하는 프로그램은 계속 돈다.
 - 쉘은 `TERM`과 `COLORTERM`이 정해져 있지 않으면 `TERM=xterm-256color`, `COLORTERM=truecolor`를 내보낸다.
 
 창 크기가 바뀌면 `SIGWINCH`가 온다(0.2초마다 콘솔의 크기를 본다). 터미널 설정은 Linux에서처럼 프로그램이 끝나도 터미널에 남는다: `stty -echo` 뒤에는 `stty echo`를 할 때까지 친 글자가 보이지 않고, `stty -a`는 바꾼 값을 그대로 보여 준다. 설정은 콘솔 창마다 `%LOCALAPPDATA%\zacosh\tty`에 적어 둔다. `/dev/tty`는 표준 입출력을 다른 데로 돌려 두어도 터미널을 연다(`ls | less`가 키를 거기서 읽는다). 터미널에 이어진 파일의 이름은 `/dev/pts/0`이다(`tty`, `ttyname`). 아직 없는 것: 가상 터미널 쌍(`/dev/ptmx`), 작업 제어 신호(`SIGTSTP`, `SIGTTIN`).

@@ -658,6 +658,38 @@ pub(super) fn reading_interrupted() {
     INTERRUPTIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// `termios`의 `c_iflag` 비트: 줄바꿈(LF)을 CR로, CR을 버리기, CR을 줄바꿈으로.
+const INLCR: u32 = 0x40;
+const IGNCR: u32 = 0x80;
+const ICRNL: u32 = 0x100;
+
+/// 콘솔에서 읽은 것을 Linux의 터미널이 주는 꼴로 바꾼다.
+///
+/// Windows의 콘솔은 Enter를 줄 단위 입력에서는 `\r\n`으로, 글자 단위 입력에서는 `\r`로 준다. Linux의
+/// 터미널은 보통(`ICRNL`) Enter를 `\n` 하나로 준다. 바꾸지 않으면 줄을 읽는 프로그램이 줄 끝에 `\r`을
+/// 달고 받는다 (`git`이 묻는 이름이 `이름%0D`가 된다).
+fn translate_input(chunk: &mut Vec<u8>, flags: u32) {
+    if !chunk.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+        return;
+    }
+    let mut out = Vec::with_capacity(chunk.len());
+    let mut bytes = chunk.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            // 줄 단위 입력의 줄 끝: 콘솔이 붙인 한 쌍은 Enter 한 번이다.
+            b'\r' if bytes.peek() == Some(&b'\n') => {
+                bytes.next();
+                out.push(b'\n');
+            }
+            b'\r' if flags & IGNCR != 0 => {}
+            b'\r' if flags & ICRNL != 0 => out.push(b'\n'),
+            b'\n' if flags & INLCR != 0 => out.push(b'\r'),
+            other => out.push(other),
+        }
+    }
+    *chunk = out;
+}
+
 /// 물려받은 표준 입출력(0, 1, 2)이나 이 프로세스의 터미널 자체(`/dev/tty`, [`CONTROLLING`]).
 struct Standard {
     number: u32,
@@ -762,6 +794,17 @@ impl File for Standard {
                 }
                 // 멈추라는 신호가 오면 이 읽기는 그만두게 된다. 오지 않으면(무시하는 프로그램) 계속 읽는다.
             };
+            let mut chunk = chunk;
+            if chunk.iter().any(|byte| matches!(byte, b'\r' | b'\n')) && self.is_terminal() {
+                // 터미널에 적어 둔 설정을 따른다. 그 뒤에 다른 프로그램이 콘솔의 방식을 바꿔 놓아 맞지 않게
+                // 되었으면(편집기가 띄운 Windows 프로그램) 이 프로그램이 마지막으로 알던 설정을 따른다.
+                let known = remembered_terminal()
+                    .or_else(|| (*terminal_memory()).map(|(_, settings)| settings));
+                let flags = known.map_or(ICRNL, |settings| {
+                    u32::from_le_bytes([settings[0], settings[1], settings[2], settings[3]])
+                });
+                translate_input(&mut chunk, flags);
+            }
             // 글자 단위로 받으면서 메아리를 켜 둔 터미널(`stty raw`): 콘솔이 해 주지 않으므로 직접 보여 준다.
             if !chunk.is_empty()
                 && let Some((_, settings)) = *terminal_memory()
@@ -1847,5 +1890,29 @@ impl Host for WindowsHost {
             Err(_) if native.to_ascii_lowercase().ends_with(".exe") => Ok(b"MZ".to_vec()),
             Err(error) => Err(errno(error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod terminal_input_tests {
+    use super::{ICRNL, IGNCR, INLCR, translate_input};
+
+    fn turned(text: &[u8], flags: u32) -> Vec<u8> {
+        let mut chunk = text.to_vec();
+        translate_input(&mut chunk, flags);
+        chunk
+    }
+
+    #[test]
+    fn enter_reaches_a_linux_program_as_a_line_feed() {
+        // 줄 단위 입력: 콘솔이 붙인 `\r\n`은 `\n` 하나다.
+        assert_eq!(turned(b"jinhyoung\r\n", ICRNL), b"jinhyoung\n");
+        assert_eq!(turned(b"a\r\nb\r\n", 0), b"a\nb\n");
+        // 글자 단위 입력: Enter는 `\r`로 오고, 설정에 따라 바뀐다.
+        assert_eq!(turned(b"\r", ICRNL), b"\n");
+        assert_eq!(turned(b"\r", 0), b"\r");
+        assert_eq!(turned(b"x\ry", IGNCR | ICRNL), b"xy");
+        assert_eq!(turned(b"\n", INLCR), b"\r");
+        assert_eq!(turned(b"plain", ICRNL), b"plain");
     }
 }

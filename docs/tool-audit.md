@@ -389,6 +389,16 @@ An independent review read the code. It found nothing of high severity: two ways
 - Speed: every 0.3 seconds the process list is read once, and only processes named like an installed executable are opened to look at their path. When nothing is running, setup takes as long as before (one check).
 - Checked: with the real setup file, waiting for a shell that runs three seconds, `--no-wait`, skipping with Enter, `setup | tee` from the installed shell (done in 1.2 seconds), another program below the folder (not waited for), and the one-minute limit without input (61 seconds). 563 tests pass.
 
+## 0.1.24: line ends of terminal input, `exit` in a login shell, the window that closed late
+
+Three faults found in daily use were fixed, and an independent review read the code. It found nothing that had to be fixed, four things worth fixing and three notes.
+
+- Fixed: after a Ctrl+C the outer shell ended with 130 (Windows Terminal does not close a tab that ends with anything but 0; while the login shell runs the outer shell ignores Ctrl+C and returns the exit status of the login shell as it is). The path where the login shell itself ended the shell skipped the cleanup (it ends the same way now). When another program changed the console mode, an editor in raw mode could get Enter as a line feed (when the recorded settings no longer match, the last settings the program knew are used). The wait for programs left behind went from 0.5 to 0.3 seconds.
+- Known and left: while a program that ignores `SIGHUP` is left, every exit waits 0.3 seconds (the window closes only when that program ends anyway). A CR and LF split over two reads become two line feeds (only for a line that fills 2,048 characters exactly). A terminal in raw mode with echo shows Enter as a line feed. With a blocked mailbox on the receiving side one process can take up to 2 seconds. A Windows tool started with `nohup` cannot ignore `SIGHUP` (as before).
+- Security: the signal goes only to processes attached to this console whose mailbox is owned by that process (not to another process that took the name first, nor to one that got the number again). It is sent only when this shell opened the window alone (not when it was started from `cmd` or another shell).
+- Speed: the console mode is read once per chunk of input, and only when the chunk holds a CR or LF (50 to 100 microseconds). With nothing left behind, ending takes as long as before. The time from the end of the shell to the closing of the window went from 5.0 to 0.01 seconds (zsh with powerlevel10k, measured in a plain console window).
+- Checked: with keys put into a real console, `read`, `/dev/tty`, `getpass`, `input` and `git credential fill` get no CR; `exit` after Ctrl+C closes the window and ends with 0; `exit 3` ends with 3; a program inside zsh gets Ctrl+C; a program that ignores `SIGHUP` and a Windows program stay. Not measured in Windows Terminal. 564 tests pass.
+
 ## Remaining work
 
 - Using the state table for finding the matched span in `grep -o` and `sed`.

@@ -177,6 +177,46 @@ impl Drop for Win32Terminal {
     }
 }
 
+/// 이 콘솔에 이 프로세스만 붙어 있는가. 그렇다면 이 쉘이 띄운 창이다.
+pub fn owns_window() -> bool {
+    zacosh_win32::console::alone()
+}
+
+/// 터미널이 닫힌다고 남은 프로그램들에 알린다 (`SIGHUP`).
+///
+/// Linux에서는 터미널이 닫혀도 떼어 놓은 프로그램(`cmd &!`)이 터미널과 상관없이 마저 돈다. Windows의 콘솔
+/// 창은 붙어 있는 프로세스가 하나라도 남아 있으면 닫히지 않는다. `powerlevel10k`는 `zsh`가 끝나면 5초를
+/// 기다렸다가 뒷정리하는 프로세스를 남기는데, 그 5초 동안 창이 닫히지 않았다.
+///
+/// 신호를 받을 줄 아는 것(Linux 프로그램과 쉘)에만 보낸다. `nohup`으로 띄운 것은 신호를 무시하고 계속 돈다.
+pub fn hang_up() {
+    use zacosh_kernel::domain::exit_status;
+    const SIGHUP: u32 = 1;
+    let me = std::process::id();
+    let letter = exit_status::signal_letter(SIGHUP, me);
+    let told: Vec<u32> = zacosh_win32::system::console_processes()
+        .into_iter()
+        .filter(|process| *process != me)
+        .filter(|process| {
+            let post =
+                |name: String| zacosh_win32::mailbox::post_to(*process, &name, &letter).is_ok();
+            post(exit_status::signal_box(*process)) || post(exit_status::shell_box(*process))
+        })
+        .collect();
+    if told.is_empty() {
+        return;
+    }
+    // 끝나는 것을 잠깐만 기다린다. 신호를 무시하는 것은 기다리지 않는다.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    while std::time::Instant::now() < deadline {
+        let left = zacosh_win32::system::console_processes();
+        if !told.iter().any(|process| left.contains(process)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

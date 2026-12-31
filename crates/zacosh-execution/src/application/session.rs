@@ -219,6 +219,20 @@ impl Session {
         }
     }
 
+    /// 이 쉘을 대신할 명령(계정의 로그인 쉘)을 실행하고, 그것이 끝난 상태로 이 쉘을 끝낸다.
+    ///
+    /// 그 명령 안에서 누른 Ctrl+C는 이 쉘에도 온다. 그것을 이 쉘의 것으로 다루면 종료 상태가 130이 되고
+    /// (터미널이 "오류로 끝났다"며 창을 닫지 않는다), 뒤따르는 명령은 건너뛰게 된다. 그래서 이 쉘은 그동안
+    /// Ctrl+C를 무시한다 (`trap '' INT`). 무시한다는 것은 띄운 프로그램에 물려주지 않는다.
+    pub fn hand_over(mut self, line: &str) -> ExitStatus {
+        const SIGINT: u16 = 2;
+        self.state.traps.set(SIGINT, String::new());
+        let name = self.state.shell_name.clone();
+        let exited = self.execute(line, &name, self.line.saturating_sub(1));
+        let status = exited.unwrap_or(self.state.last_status);
+        self.finish(Some(status))
+    }
+
     /// 입력이 끝났다. 끝나지 않은 명령이 남아 있으면 구문 오류로 알린다.
     pub fn end_of_input(&mut self) {
         if self.is_continuing() {

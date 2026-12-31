@@ -189,6 +189,8 @@ The terminal settings of a Linux program (`tcsetattr`) are translated to Windows
 - In raw mode, keys arrive as escape sequences, as on a Unix terminal.
 - Output escape sequences (colors, cursor movement) are turned on for Linux programs.
 - When the program exits, the console mode is restored.
+- Enter arrives as one line feed. The Windows console gives CR LF in line input and CR in raw input; what is read is translated by the input flags of the program (`ICRNL`, `IGNCR`, `INLCR`), so a program that reads a line (`git` asking for a user name) does not find a CR at its end.
+- When the shell that owns the console window ends, the Linux programs and shells still attached to the console get `SIGHUP`, and the shell waits up to 0.3 seconds for them. A Windows console window does not close while a process is attached, so a helper left behind (the five-second watchdog of powerlevel10k) kept the window open. A program that ignores `SIGHUP` keeps running.
 - When `TERM` and `COLORTERM` are not already set, the shell exports `TERM=xterm-256color` and `COLORTERM=truecolor`.
 
 When the window changes size, `SIGWINCH` arrives (the size of the console is looked at every 0.2 seconds). Terminal settings stay on the terminal after the program ends, as on Linux: after `stty -echo` typed characters are not shown until `stty echo`, and `stty -a` shows the changed values. The settings are kept per console window under `%LOCALAPPDATA%\zacosh\tty`. `/dev/tty` opens the terminal even when the standard streams are redirected (`ls | less` reads its keys there). A file connected to the terminal is named `/dev/pts/0` (`tty`, `ttyname`). Not there yet: pseudo-terminal pairs (`/dev/ptmx`) and the job control signals (`SIGTSTP`, `SIGTTIN`).

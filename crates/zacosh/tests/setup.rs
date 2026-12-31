@@ -209,3 +209,70 @@ fn options_choose_the_folder_and_what_to_leave_out() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout));
     assert!(!home.exists());
 }
+
+#[test]
+fn an_update_waits_for_running_programs_of_the_installed_version() {
+    let rehearsal = Rehearsal::new("waits");
+    let setup = rehearsal.setup_file();
+    let home = rehearsal.folder.join("home");
+    let folder = home.display().to_string();
+    let install = [
+        "--dir",
+        folder.as_str(),
+        "--no-path",
+        "--no-terminal",
+        "--no-shortcut",
+        "-y",
+    ];
+    let output = rehearsal.run(&setup, &install);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout));
+    let shell = home.join("zacosh.exe");
+    let busy = |seconds: &str| {
+        Command::new(&shell)
+            .args(["-c", &format!("sleep {seconds}")])
+            .env("LOCALAPPDATA", rehearsal.folder.join("local"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+
+    // 돌고 있는 것이 끝날 때까지 기다린 다음에 파일을 바꾼다.
+    let mut child = busy("3");
+    let id = child.id().to_string();
+    let started = std::time::Instant::now();
+    let output = rehearsal.run(&setup, &install);
+    let took = started.elapsed();
+    let said = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{said}");
+    assert!(said.contains("still running:"), "{said}");
+    assert!(said.contains(&id), "{said}");
+    assert!(said.contains("ended:"), "{said}");
+    assert!(
+        took >= std::time::Duration::from_secs(2),
+        "{took:?}\n{said}"
+    );
+    assert!(
+        child.try_wait().unwrap().is_some(),
+        "기다린 프로세스는 끝나 있다"
+    );
+    // 비켜 둔 파일이 남지 않는다: 아무도 쓰고 있지 않을 때 바꿨다.
+    assert!(!home.join("zacosh.exe.old0").exists());
+
+    // `--no-wait`이면 기다리지 않고, 쓰이는 파일을 비켜 두고 바꾼다.
+    let mut child = busy("30");
+    let started = std::time::Instant::now();
+    let mut arguments = install.to_vec();
+    arguments.push("--no-wait");
+    let output = rehearsal.run(&setup, &arguments);
+    let took = started.elapsed();
+    let said = text(&output.stdout);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(output.status.code(), Some(0), "{said}");
+    assert!(!said.contains("still running:"), "{said}");
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+
+    let output = rehearsal.run(&shell, &["--uninstall", "-y"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stdout));
+}

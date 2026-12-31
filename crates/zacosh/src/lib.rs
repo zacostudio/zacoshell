@@ -52,7 +52,7 @@ pub fn run_as_setup(program: &str, arguments: &[String]) -> Option<u8> {
         zacosh_tools::infrastructure::win32_authority::stop();
     }
     zacosh_setup::application::run(
-        &mut zacosh_setup::infrastructure::windows::Windows,
+        &mut zacosh_setup::infrastructure::windows::Windows::default(),
         program,
         arguments,
         &tools,

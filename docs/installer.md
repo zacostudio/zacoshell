@@ -47,12 +47,13 @@ Press Enter to install. When it finishes, type `zacosh` in a new terminal, or ch
 | `--no-path` | Do not add to the user's `PATH` |
 | `--no-terminal` | Do not add a profile to Windows Terminal |
 | `--no-shortcut` | Do not create a Start menu shortcut |
+| `--no-wait` | Do not wait for running programs of the installed version to end |
 | `-y`, `--yes` | Install without asking (for use in scripts) |
 | `-h`, `--help` | Help |
 
 A `zacosh.exe` you already have does the same thing: `zacosh --install [options]`.
 
-Running the setup file of a new version again installs over the existing one in place (an upgrade). zacosh may be running: a file that is in use is moved aside as something like `zacosh.exe.old0` and the new file is put in its place, and the file moved aside is deleted at the next install or uninstall. A zacosh that was running keeps running the old version until it exits.
+Running the setup file of a new version again installs over the existing one in place (an upgrade). If programs are running from the install folder (open shells, tools, services), setup lists them and waits until all of them have ended before it replaces the files. Pressing Enter while it waits goes on without waiting, and `--no-wait` does not wait at all. It waits with `--yes` too, so an unattended script should add `--no-wait`. The shell that started the setup file is not waited for, because it cannot end before setup does. When setup goes on without waiting, a file that is in use is moved aside as something like `zacosh.exe.old0` and the new file is put in its place, and the file moved aside is deleted at the next install or uninstall. A zacosh that was running then keeps running the old version until it exits.
 
 If you install again into a different folder, the previously installed folder is left as it is (it is removed from `PATH`). Delete that folder yourself.
 

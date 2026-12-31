@@ -19,6 +19,8 @@ pub struct Options {
     pub shortcut: bool,
     /// 묻지 않고 진행한다.
     pub assume_yes: bool,
+    /// 돌고 있는 이전 판의 프로세스가 끝나기를 기다린다.
+    pub wait: bool,
     pub help: bool,
 }
 
@@ -30,6 +32,7 @@ impl Default for Options {
             terminal: true,
             shortcut: true,
             assume_yes: false,
+            wait: true,
             help: false,
         }
     }
@@ -64,6 +67,7 @@ pub fn parse(mode: Mode, arguments: &[String]) -> Result<Options, String> {
                 }
                 _ => return Err("option '--dir' requires a folder".to_string()),
             },
+            ("--no-wait", Mode::Install) => options.wait = false,
             ("--no-path", Mode::Install) => options.path = false,
             ("--no-terminal", Mode::Install) => options.terminal = false,
             ("--no-shortcut", Mode::Install) => options.shortcut = false,
@@ -121,6 +125,9 @@ mod tests {
         .unwrap();
         assert_eq!(options.directory.as_deref(), Some("E:\\z"));
         assert!(options.path && !options.terminal && !options.shortcut);
+        assert!(options.wait);
+        assert!(!parse(Mode::Install, &words("--no-wait")).unwrap().wait);
+        assert!(parse(Mode::Uninstall, &words("--no-wait")).is_err());
         assert!(parse(Mode::Install, &words("--dir")).is_err());
         assert!(parse(Mode::Install, &words("--wrong")).is_err());
         assert!(parse(Mode::Uninstall, &words("--dir x")).is_err());

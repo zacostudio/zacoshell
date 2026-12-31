@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// 사용자의 설정에 적는 값.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,6 +11,16 @@ pub enum Setting {
     /// `%이름%`을 풀어 쓰는 글. 사용자의 `Path`가 이 꼴이다.
     Expandable(String),
     Number(u32),
+}
+
+/// 설치 폴더의 실행 파일로 돌고 있는 프로세스.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Running {
+    pub id: u32,
+    /// 실행 파일의 이름 (`zacosh.exe`, `ls.exe`).
+    pub name: String,
+    /// 이 설치 프로그램을 띄운 쪽이다 (그 쉘, 그 쉘을 띄운 쉘…). 설치가 끝나기 전에는 끝날 수 없다.
+    pub launcher: bool,
 }
 
 pub trait System {
@@ -44,6 +55,11 @@ pub trait System {
     fn forget(&mut self, key: &str) -> io::Result<()>;
     /// 환경 변수가 바뀌었다고 열려 있는 프로그램들에게 알린다.
     fn announce_environment(&mut self);
+
+    /// `folder` 안의 실행 파일로 돌고 있는 프로세스들. 이 프로그램 자신은 뺀다.
+    fn running(&self, folder: &Path) -> Vec<Running>;
+    /// 그만큼 쉰다. 그사이 사용자가 Enter를 눌렀으면 `true`다.
+    fn pause(&mut self, time: Duration) -> bool;
 
     fn say(&mut self, text: &str);
     /// 화면이 로고를 그릴 수 있는 터미널이면 색을 쓸지(`Some(true)`) 말지를 답한다. 터미널이 아니면 `None`이다.

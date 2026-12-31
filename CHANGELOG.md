@@ -2,6 +2,10 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
+## 0.1.23 (unreleased)
+
+- Setup now waits for the earlier version to stop before it replaces the files. If shells, tools or services of the installed ZacoShell are still running, it lists them and waits until they have ended, so nothing keeps running the old version. Press Enter to go on without waiting, or start setup with `--no-wait`.
+
 ## 0.1.22 (2026-12-31)
 
 - A shell script now runs its `trap` when another program sends it a signal (`kill`, `systemctl stop`, a `kill` typed in zsh). Before, the script was ended at once and the trap never ran. `kill -USR1` and the other signals can now be sent to a script too.

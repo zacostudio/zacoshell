@@ -13,12 +13,16 @@ Usage: zacosh-setup [OPTION]...
 Install zacosh for the current user. Administrator rights are not needed.
 When it is already installed, only its files are updated (unless --dir is
 given): PATH, the Windows Terminal profile and the shortcut are left alone.
+If programs of the installed version are still running, setup waits until
+they have ended; pressing Enter goes on without waiting.
 
       --dir FOLDER     install into FOLDER
                          (default: %LOCALAPPDATA%\\Programs\\zacosh)
       --no-path        do not add the folder to the user's PATH
       --no-terminal    do not add a profile to Windows Terminal
       --no-shortcut    do not add a shortcut to the Start menu
+      --no-wait        do not wait for running programs of the installed
+                         version to end before replacing its files
   -y, --yes            do not ask before installing
   -h, --help           display this help and exit
 

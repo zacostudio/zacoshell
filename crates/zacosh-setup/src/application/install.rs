@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::places::{Places, clear, same_path, sweep};
 use crate::domain::options::Options;
@@ -23,7 +24,14 @@ pub(crate) fn install(
             system.setting(&places.uninstall_key, "InstallLocation")?
         && system.exists(&Path::new(&earlier).join("zacosh.exe"))
     {
-        return update(system, &places, Path::new(&earlier), tools, version);
+        return update(
+            system,
+            options,
+            &places,
+            Path::new(&earlier),
+            tools,
+            version,
+        );
     }
     let folder = match &options.directory {
         Some(folder) => PathBuf::from(folder),
@@ -73,6 +81,7 @@ pub(crate) fn install(
     }
     system.say("");
 
+    wait_for_running(system, options, &folder);
     copy_files(system, &own, &folder, tools)?;
 
     // 전에 다른 폴더에 설치한 것이 있으면 그 폴더는 그대로 두고, 찾는 길에서만 뺀다.
@@ -133,6 +142,74 @@ pub(crate) fn install(
     Ok(true)
 }
 
+/// [`wait_for_running`]이 어떻게 끝났는가.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    /// 돌고 있는 것이 없었다.
+    Nothing,
+    /// 기다린 것들이 모두 끝났다.
+    Ended,
+    /// 아직 돌고 있는 것이 있다 (기다리지 않기로 했거나, 설치를 띄운 쉘이다).
+    Left,
+}
+
+/// 설치 폴더의 실행 파일로 돌고 있는 프로세스(이전 판의 쉘, 도구, 서비스)가 끝날 때까지 기다린다.
+///
+/// 기다리지 않아도 설치는 된다(쓰이는 파일은 옆으로 비켜 둔다). 그래도 그 프로세스들은 이전 판으로 계속
+/// 돌므로, 새 판으로 깨끗이 바뀌게 기다려 준다. 사용자가 Enter를 누르면 그만 기다린다. 이 설치를 띄운
+/// 쉘은 설치가 끝나야 끝날 수 있으므로 기다리지 않는다.
+fn wait_for_running(system: &mut dyn System, options: &Options, folder: &Path) -> Waited {
+    const STEP: Duration = Duration::from_millis(300);
+    let all = system.running(folder);
+    if all.is_empty() {
+        return Waited::Nothing;
+    }
+    let launchers = all.iter().any(|process| process.launcher);
+    let mut waiting: Vec<_> = all
+        .into_iter()
+        .filter(|process| !process.launcher)
+        .collect();
+    if !options.wait || waiting.is_empty() {
+        return Waited::Left;
+    }
+    system.say("Programs of the installed version are still running:");
+    for process in &waiting {
+        system.say(&format!("  {:>7}  {}", process.id, process.name));
+    }
+    system.say("Waiting for them to end. Close them (a service: sudo systemctl stop NAME),");
+    system.say("or press Enter to go on without waiting.");
+    loop {
+        if system.pause(STEP) {
+            system
+                .say("Not waiting any longer; what is still running keeps the earlier version.\n");
+            return Waited::Left;
+        }
+        let now = system.running(folder);
+        // 기다리는 동안 새로 뜬 것도 기다린다.
+        for process in &now {
+            if !process.launcher && !waiting.iter().any(|known| known.id == process.id) {
+                system.say(&format!("  started: {} {}", process.id, process.name));
+                waiting.push(process.clone());
+            }
+        }
+        waiting.retain(|process| {
+            let alive = now.iter().any(|other| other.id == process.id);
+            if !alive {
+                system.say(&format!("  ended:   {} {}", process.id, process.name));
+            }
+            alive
+        });
+        if waiting.is_empty() {
+            system.say("");
+            return if launchers {
+                Waited::Left
+            } else {
+                Waited::Ended
+            };
+        }
+    }
+}
+
 /// 화면 맨 위: 터미널이면 로고와 판 번호, 아니면 한 줄.
 pub(crate) fn heading(system: &mut dyn System, version: &str, note: &str) {
     match system.screen() {
@@ -176,6 +253,7 @@ fn copy_files(
 /// 이미 설치된 것을 새 판으로 바꾼다. 묻지 않는다: 바뀌는 것은 설치 폴더의 파일과 적어 둔 판 번호뿐이다.
 fn update(
     system: &mut dyn System,
+    options: &Options,
     places: &Places,
     folder: &Path,
     tools: &[&str],
@@ -192,10 +270,14 @@ fn update(
     system.say(&format!("  Installed:         {before}"));
     system.say(&format!("  Updating in:       {}", folder.display()));
     system.say("  PATH, Windows Terminal and Start menu are left as they are.\n");
+    let waited = wait_for_running(system, options, &folder);
     copy_files(system, &own, &folder, tools)?;
     register(system, places, &folder, &shell, version)?;
     system.say(&format!("\nZacoShell is updated to {version}."));
-    system.say("Shells that are already open keep running the earlier version; open a new one.");
+    if waited != Waited::Ended {
+        system
+            .say("Shells that are already open keep running the earlier version; open a new one.");
+    }
     Ok(true)
 }
 

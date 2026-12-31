@@ -1310,6 +1310,15 @@ impl Host for WindowsHost {
             return Ok(terminal_status());
         }
         let native = existing(path);
+        // 만들어 보여 주는 시간대 파일: 여는 것과 같은 값으로 답한다. glibc는 시각을 바꿀 때마다 이 파일이
+        // 그대로인지 `stat`으로 본다. 없다고 답하면 그때마다 파일을 다시 읽는다.
+        if path == "/etc/localtime" && fs::symlink_metadata(&native).is_err() {
+            return Made {
+                bytes: local_zone_file(),
+                at: 0,
+            }
+            .status();
+        }
         let metadata = if follow {
             fs::metadata(&native)
         } else {

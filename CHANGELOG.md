@@ -2,9 +2,13 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.26 (unreleased)
+## 0.1.26 (2026-12-31)
 
 - Fixed: `dnf install` could fail with "the server has no such file (status 404)". The package list is kept for two days, and in that time the repository may replace a package by a newer one. `dnf` now gets the new list and starts again by itself when that happens.
+
+- Fixed: Linux programs showed times in UTC. `tar tzvf`, `python3`, `git log` and the rest now use the time zone of Windows, including daylight saving time. `TZ=America/New_York command` still chooses another zone.
+- Fixed: a signal you chose to ignore is now ignored by the programs you start, as on Linux. `nohup command &` and `trap '' HUP; command &` survive `kill -HUP`; before, the command was ended. This holds for Linux programs, scripts and the tools that come with ZacoShell. Programs built for Windows still end on any signal.
+- Fixed: a script no longer waits at its end for a tool it started in the background. `zacosh -c 'sleep 20 & exit'` took 20 seconds and now ends at once, as in bash, and the tool keeps running. `$!` is now the real process number of that tool. A group or function in the background (`{ a; b; } &`) is still waited for.
 
 ## 0.1.25 (2026-12-31)
 

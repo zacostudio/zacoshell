@@ -67,8 +67,14 @@ pub fn run_as_setup(program: &str, arguments: &[String]) -> Option<u8> {
 fn heed_ignored_signals() {
     use zacosh_execution::domain::port::Signals;
     use zacosh_execution::infrastructure::win32_signals::{self, Win32Signals};
-    let environment: Vec<(String, String)> = std::env::vars().collect();
-    let mask = zacosh_kernel::domain::exit_status::ignored(&environment);
+    // 변수 하나만 본다. 환경을 통째로 읽으면 유니코드가 아닌 변수 하나에 도구가 죽는다.
+    let Some(value) = std::env::var_os(zacosh_kernel::domain::exit_status::IGNORED_VARIABLE) else {
+        return;
+    };
+    let mask = zacosh_kernel::domain::exit_status::ignored(&[(
+        zacosh_kernel::domain::exit_status::IGNORED_VARIABLE.to_string(),
+        value.to_string_lossy().into_owned(),
+    )]);
     if mask != 0 {
         Win32Signals.guard(mask);
         win32_signals::listen();

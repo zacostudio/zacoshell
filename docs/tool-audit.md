@@ -403,6 +403,16 @@ Three faults found in daily use were fixed, and an independent review read the c
 
 GNU `tar` could not create a compressed archive; that is fixed. `creat` is `open` with write-only, create and truncate, so it takes the same path (permission check, path resolution). There is no new code path, so security and speed are those of `open`. Checked: `tar czf`, `cjf`, `cJf`, `cf` and `xzf`, `tzvf`, from the shell and from zsh. 564 tests pass.
 
+## 0.1.26: the stale list of `dnf`, the time zone, inherited ignored signals, tools in the background
+
+An independent review read the changes since 0.1.24 (the `creat` of 0.1.25 included). It found nothing that had to be fixed, five things worth fixing and some notes.
+
+- Fixed: a tool read the whole environment at start, so one variable that is not Unicode could end every tool and shell (only that one variable is read). Only opening `/etc/localtime` was answered and `stat` said it was not there, so glibc read the file again at every time conversion (`stat` answers with the same values). A `trap ''` in a subshell inside a background job became that of the whole job and `kill %1` did nothing (only one set at the top of the job counts). When the mirror that gave the stale list stayed the same, the retry of `dnf` ended in the same error (the mirror is chosen again too). `kill -STOP` can no longer be ignored.
+- Known and left: a group or function in the background (`{ a; b; } &`) is still a thread inside the shell, so a script waits for it. A tool that inherited ignored signals ends on a signal that comes in the short gap before it opens its mailbox. Ctrl+C belongs to the console and ends a tool even when `SIGINT` is ignored. Zone abbreviations are the initials of the Windows name (`Central Europe Standard Time` → `CEST`). The daylight saving rules of this year are used for every year. Programs that read the link `/etc/localtime` to learn the zone name (Java and others) get no name. `echo y | dnf install` stops at the question asked again. Tools put in the background in a loop start a process each time.
+- Security: anyone can set `ZACOSH_SIGIGN`, but that equals a `trap ''` before `sudo`, and `SIGKILL` and `SIGSTOP` are taken out. The retry of `dnf` happens once, shows the new plan and asks again.
+- Speed: `sleep 20 & exit` went from 20 seconds to 0.1. The zone file answers `stat`, so glibc reads it once. What a tool pays at start is one look at an environment variable.
+- Checked: `dnf install bat` installed with the new list where the same 404 came. `python3` and `tar tv` show KST, and `TZ=America/New_York` shows EST. Eight ways of `nohup` and `trap '' HUP` survive `kill -HUP`, and what does not ignore, and `kill -TERM`, end. `$!`, `wait`, `kill`, `kill %1` and `kill -9` for a tool in the background. A zone with daylight saving time was checked by unit test only (this machine is on KST). 565 tests pass.
+
 ## Remaining work
 
 - Using the state table for finding the matched span in `grep -o` and `sed`.

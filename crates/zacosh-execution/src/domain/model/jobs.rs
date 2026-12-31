@@ -5,7 +5,7 @@
 //! 홀수인 가짜 번호와 겹치지 않는다.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -26,6 +26,8 @@ pub struct JobControl {
     group: Option<Arc<dyn ProcessGroup>>,
     /// 작업이 무시하기로 한 신호들 (`(trap '' HUP; 명령) &`). 번호 자리의 비트다.
     ignored: AtomicU64,
+    /// 작업의 맨 바깥이 도는 서브쉘 깊이. 그 안의 서브쉘이 건 `trap`은 작업의 것이 아니다.
+    depth: AtomicUsize,
 }
 
 impl fmt::Debug for JobControl {
@@ -42,12 +44,23 @@ impl JobControl {
             signal: AtomicU8::new(0),
             group,
             ignored: AtomicU64::new(0),
+            depth: AtomicUsize::new(usize::MAX),
         }
     }
 
     /// 이 작업이 무시하는 신호들을 정한다.
     pub fn ignore(&self, mask: u64) {
         self.ignored.store(mask, Ordering::SeqCst);
+    }
+
+    /// 백그라운드 작업의 맨 바깥이 도는 서브쉘 깊이를 적어 둔다.
+    pub fn settle(&self, depth: usize) {
+        self.depth.store(depth, Ordering::SeqCst);
+    }
+
+    /// 깊이 `depth`의 쉘이 이 작업의 맨 바깥인가.
+    pub fn is_top(&self, depth: usize) -> bool {
+        self.depth.load(Ordering::SeqCst) == depth
     }
 
     pub fn group(&self) -> Option<&Arc<dyn ProcessGroup>> {
@@ -58,7 +71,10 @@ impl JobControl {
     ///
     /// 작업이 무시하기로 한 신호면 아무 일도 하지 않는다. `SIGKILL`은 무시할 수 없다.
     pub fn kill(&self, signal: u8) {
-        if signal != 9 && signal < 64 && self.ignored.load(Ordering::SeqCst) & 1 << signal != 0 {
+        if !matches!(signal, 9 | 19)
+            && signal < 64
+            && self.ignored.load(Ordering::SeqCst) & 1 << signal != 0
+        {
             return;
         }
         self.signal.store(signal, Ordering::SeqCst);

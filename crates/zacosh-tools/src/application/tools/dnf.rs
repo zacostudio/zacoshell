@@ -1275,6 +1275,12 @@ fn transaction_once(
                     && !parsed.has("cacheonly")
                     && context.files.remove_file(&index).is_ok()
                 {
+                    // 낡은 목록을 준 거울일 수 있다. 다음에는 거울도 다시 고른다.
+                    let _ = context.files.remove_file(&format!(
+                        "{}/{}/mirror",
+                        cache(context),
+                        repository.id
+                    ));
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         Stale {

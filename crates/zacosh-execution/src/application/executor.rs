@@ -965,6 +965,13 @@ impl<'e> Executor<'e> {
         };
         let mut state = self.state.clone();
         state.subshell_depth += 1;
+        // `( … ) &`에서는 그 괄호가 곧 작업이다 (bash는 서브쉘을 하나만 만든다).
+        let wrapped = node.rest.is_empty()
+            && matches!(
+                node.first.commands.as_slice(),
+                [Command::Compound(CompoundCommand::Subshell(_), _, _)]
+            );
+        control.settle(state.subshell_depth + usize::from(wrapped));
         state.traps.enter_subshell();
         state.job = Some(Arc::clone(&control));
         state.foreground = None;
@@ -2202,7 +2209,7 @@ impl<'e> Executor<'e> {
         let name = &arguments[0];
         // 외부 프로그램을 바로 띄우는 경우가 아니면 `$!`를 기다리는 쪽을 놓아 준다.
         if (lookup.functions && self.state.functions.contains_key(name))
-            || (lookup.builtins && self.is_builtin(name))
+            || (lookup.builtins && builtins::is_builtin(name))
         {
             self.job_report = None;
         }
@@ -2245,11 +2252,15 @@ impl<'e> Executor<'e> {
             }
             if self.host.tools.has(name) {
                 // 프롬프트에서 직접 친 도구는 프로세스로 띄운다. 그래야 Ctrl+Z로 멈출 수 있다.
-                if self.typed_at_prompt(arguments)
+                // 백그라운드로 돌리는 도구(`sleep 100 &`)도 그렇게 한다. 쉘 안의 스레드로 돌리면 쉘이
+                // 끝날 때 그 도구가 끝나기를 기다려야 한다. bash는 기다리지 않고 끝나고, 도구는 마저 돈다.
+                if (self.typed_at_prompt(arguments) || self.job_report.is_some())
                     && let Some(program) = self.host.launcher.tool_program(name)
                 {
                     return self.run_tool_process(program, arguments, line);
                 }
+                // 쉘 안에서 돈다: `$!`를 기다리는 쪽을 놓아 준다.
+                self.job_report = None;
                 return self.run_tool(arguments);
             }
         }
@@ -2302,15 +2313,19 @@ impl<'e> Executor<'e> {
 
     /// 쉘에 든 도구를 따로 띄운 프로세스에서 돌린다.
     fn run_tool_process(&mut self, program: String, arguments: &[String], line: usize) -> Exec {
+        // 작업 안에서 띄운 것은 그 작업의 프로세스 묶음에 든다. `kill %1`이 함께 끝낸다.
+        let group = self.state.job.as_ref().and_then(|job| job.group().cloned());
         let request = ProcessRequest {
             program,
             command_line: CommandLine::Arguments(arguments.to_vec()),
             environment: self.state.environment(),
             directory: self.state.directory().to_string(),
-            group: None,
+            group,
             terminal: false,
         };
-        self.launch(request, &arguments.join(" "), None, &arguments[0], line)
+        // 백그라운드 작업의 명령이면 `$!`가 이 프로세스의 번호가 된다.
+        let report = self.job_report.take();
+        self.launch(request, &arguments.join(" "), report, &arguments[0], line)
     }
 
     /// 프로그램을 띄우고 끝나기를 기다린다. 대화형 쉘의 앞쪽이면 Ctrl+Z로 멈출 수 있다.

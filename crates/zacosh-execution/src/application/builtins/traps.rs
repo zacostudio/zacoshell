@@ -98,7 +98,11 @@ pub fn trap(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
         }
     }
     // 어느 신호를 쉘이 다루는지가 달라졌다. 바로 알린다: `trap … && 긴 명령`의 긴 명령이 도는 동안에도 맞아야 한다.
-    if let Some(job) = &context.state.job {
+    // 백그라운드 작업의 맨 바깥에서 건 것만 작업의 것이다. 그 안의 서브쉘(`(trap '' TERM; …)`)이 건 것은
+    // 그 서브쉘과 함께 사라진다.
+    if let Some(job) = &context.state.job
+        && job.is_top(context.state.subshell_depth)
+    {
         job.ignore(context.state.traps.ignored());
     }
     if context.state.subshell_depth == 0 && context.state.job.is_none() {

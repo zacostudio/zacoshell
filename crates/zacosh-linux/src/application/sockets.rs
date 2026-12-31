@@ -674,6 +674,9 @@ impl Kernel {
             return self.transmit_then(socket, waits, bytes, None, 0, advance);
         }
         let target = self.opened(out)?;
+        if Self::is_slow(&target) {
+            return self.write_slow_then(target, bytes, advance);
+        }
         let written = lock(&target).file.write(&bytes)? as u64;
         advance(self, written);
         Ok(written)

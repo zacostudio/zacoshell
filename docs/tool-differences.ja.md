@@ -63,6 +63,26 @@ zacoshに含まれるツール(`ls`、`cat`、`sort`など)が、LinuxのGNUツ�
 | `ln -s` | 存在しないリンク先 | 作る | 権限があるときだけ作る。なければ`Operation not permitted` |
 | `mkdir` | `-m` | 権限を設定する | 受け付けるだけ |
 | `touch` | `-` (標準出力) | 標準出力が指すファイルの時刻を変更する | そのままにして成功で終了する |
+| `ln`、`cp -l` `-s` `-P` `-d` `-a`、リンクの`mv` | システムフォルダーへのリンク | 作成する | `Operation not permitted`で拒否し、理由を1行書く。下の「システムフォルダーへのリンク」を参照 |
+| `rm -r`、`chmod -R`、`chown -R`、`chgrp -R` | 丸ごと扱えないようにするフォルダー | `/`。最初から防ぐのは`rm`だけで、ほかは`--preserve-root`が必要 | ドライブの最上位(`/c`)、Windows、Program Files、ProgramData、`/c/Users`、ユーザーのプロファイル、ZacoShellのフォルダーとルートも防ぐ。`--no-preserve-root`で解除する |
+| `rm -r` | 末尾に`/`を付けたリンク (`link/`) | リンク先のフォルダーを空にしてから`Not a directory`で失敗する | リンクだけを削除する |
+
+### システムフォルダーへのリンク
+
+リンクを含むフォルダーを丸ごと削除するとき、リンクをたどるプログラムがあると本物のファイルが消える。そのためZacoShellは、次の場所へのリンクをシンボリックでもハードでも作成しない。
+
+- ドライブの最上位(`/c`)と、この一覧のフォルダーを含むすべてのフォルダー
+- Windowsフォルダー、Program Files、Program Files (x86)、ProgramDataと、その中のすべて
+- `/c/Users`と各ユーザーのプロファイル(`/c/Users/名前`)。ドキュメントなどプロファイルの中のフォルダーは問題ない
+- ドライブ最上位のSystem Volume Information、`$Recycle.Bin`、Recovery、起動ファイルとページファイル
+- ZacoShellをインストールしたフォルダーと、Linuxのルートがあるフォルダー
+
+`ln -s /c/work/project ~/project`は以前と同じく使える。メッセージは次のとおり。
+
+```
+ln: failed to create symbolic link 'x': Operation not permitted
+ln: '/c/Windows' leads to a system folder or one above it: deleting such a link by mistake could delete the real files
+```
 
 ### cat, tee, head, tail, wc
 

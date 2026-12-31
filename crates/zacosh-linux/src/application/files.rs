@@ -13,6 +13,7 @@ use super::process::Watch;
 use super::procfs::{self, Node};
 use super::signals::{Info, SIGPIPE, Woke};
 use crate::domain::errno::Errno;
+use crate::domain::path::normalize;
 use crate::domain::port::{Entry, File, Kind, Open, Passed, Status, Whence};
 
 /// `AT_FDCWD`.
@@ -33,10 +34,11 @@ const CHUNK: usize = 1 << 20;
 const LOCK_LIMIT: u64 = 1 << 62;
 /// `flock`이 잠그는 자리. `fcntl`의 잠금이 닿지 않는 곳이다.
 const FLOCK_AT: u64 = 1 << 62;
+/// 이름 붙은 파이프의 상대가 갑자기 죽었는지, 신호가 왔는지 다시 보는 사이.
+const FIFO_WAIT: Duration = Duration::from_millis(20);
 /// 잠금이 풀리기를 기다릴 때 다시 해 보는 사이.
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// `.`과 `..`, 겹친 `/`를 정리한 절대 경로.
 /// `termios`의 `c_lflag` 비트: Ctrl+C를 신호로, 줄 단위 입력, 메아리.
 const ISIG: u32 = 0x1;
 const ICANON: u32 = 0x2;
@@ -81,20 +83,6 @@ fn terminal_of(file: &dyn File) -> [u8; 36] {
         bytes[12..16].copy_from_slice(&local.to_le_bytes());
     }
     bytes
-}
-
-pub(crate) fn normalize(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    format!("/{}", parts.join("/"))
 }
 
 /// 경로의 이름 하나가 가질 수 있는 길이 (`NAME_MAX`, 바이트).
@@ -177,6 +165,9 @@ impl Rules {
     const BENEATH: u64 = 0x8;
     const IN_ROOT: u64 = 0x10;
     const CACHED: u64 = 0x20;
+    /// 손님은 줄 수 없는 것: 권한을 보지 않고, 없는 이름은 디렉터리로 친다. 링크를 만들기 전에 그것이 어디에 닿을지
+    /// 미리 따라가 볼 때 쓴다.
+    const LOOSE: u64 = 1 << 40;
 
     fn has(self, bits: u64) -> bool {
         self.0 & bits != 0
@@ -188,6 +179,17 @@ struct Found {
     path: String,
     /// 이미 알아본 것이면 그 상태. 끝 이름이 없으면 오류다.
     status: Option<Result<Status, Errno>>,
+}
+
+/// 잠깐 기억해 둔 디렉터리.
+#[derive(Clone, Copy)]
+pub(crate) struct Known {
+    at: Instant,
+    /// 최상위에서부터 지나갈 권한을 보며 여기까지 왔다.
+    rooted: bool,
+    /// 이 디렉터리를 지나갈 수 있는가.
+    open: Option<bool>,
+    facts: Option<Option<permission::Facts>>,
 }
 
 /// 다른 곳이 붙은 자리인가 (`/tmp`, `/c`, 사용자의 홈): 그 Windows 폴더가 바로 위 폴더 안의 같은 이름이 아니다.
@@ -422,15 +424,19 @@ impl Kernel {
             let base = self.base(directory, path)?;
             let full = normalize(&format!("{base}/{path}"));
             let (above, name) = parted(&full);
-            if self.is_plain(above, Instant::now()) && !overlong(name) && !procfs::covers(&full) {
+            let now = Instant::now();
+            // 상대 경로의 첫 이름이면 그 디렉터리만, 아니면 최상위부터 지나온 것이어야 한다.
+            let short = !path.contains('/');
+            if (short && self.is_plain(above, now) || self.is_rooted(above, now))
+                && !overlong(name)
+                && !procfs::covers(&full)
+            {
+                self.look_into(above, now)?;
                 if !follow {
                     return Ok(Found {
                         path: full,
                         status: None,
                     });
-                }
-                if procfs::covers(&full) {
-                    return self.walk(directory, path, true, Rules::default());
                 }
                 let status = self.status_of(&full);
                 if !status.is_ok_and(|status| status.kind == Kind::Link) {
@@ -447,8 +453,9 @@ impl Kernel {
                         status: None,
                     });
                 };
+                let checked = merged(&full).is_none();
                 let above = parted(&full).0.to_string();
-                return self.walk_from(above, 1, &target, true, Rules::default());
+                return self.walk_from(above, 1, &target, true, Rules::default(), checked);
             }
         }
         self.walk(
@@ -494,13 +501,67 @@ impl Kernel {
         }
     }
 
-    /// 방금 지나가 본 디렉터리인가. 최상위는 빈 글이다.
+    /// 방금 본, 링크가 아닌 디렉터리인가. 최상위는 빈 글이다.
     fn is_plain(&self, path: &str, now: Instant) -> bool {
-        path.is_empty()
-            || self
-                .plain
-                .get(path)
-                .is_some_and(|at| now.duration_since(*at) < REMEMBER)
+        path.is_empty() || self.known(path, now).is_some()
+    }
+
+    /// 방금 최상위에서부터 지나온 디렉터리인가.
+    fn is_rooted(&self, path: &str, now: Instant) -> bool {
+        path.is_empty() || self.known(path, now).is_some_and(|known| known.rooted)
+    }
+
+    fn known(&self, path: &str, now: Instant) -> Option<&Known> {
+        self.plain
+            .get(path)
+            .filter(|known| now.duration_since(known.at) < REMEMBER)
+    }
+
+    /// 디렉터리 `path`(최상위는 빈 글)에 대해 기억할 자리.
+    fn remember(&mut self, path: &str, now: Instant) -> &mut Known {
+        if self.plain.len() >= 4096 {
+            self.plain.clear();
+        }
+        let fresh = Known {
+            at: now,
+            rooted: path.is_empty(),
+            open: None,
+            facts: None,
+        };
+        let known = self.plain.entry(path.to_string()).or_insert(fresh);
+        if now.duration_since(known.at) >= REMEMBER {
+            *known = fresh;
+        }
+        known
+    }
+
+    /// 디렉터리 `path`의 주인과 권한.
+    fn directory_facts(&mut self, path: &str, now: Instant) -> Option<permission::Facts> {
+        if let Some(facts) = self.known(path, now).and_then(|known| known.facts) {
+            return facts;
+        }
+        let facts = permission::world().facts(if path.is_empty() { "/" } else { path });
+        self.remember(path, now).facts = Some(facts);
+        facts
+    }
+
+    /// 디렉터리 `path`에서 이름을 찾아도 되는가. 커널처럼 이름을 찾는 그 디렉터리의 것만 본다: 현재 디렉터리나 열어 둔
+    /// 디렉터리의 위가 닫혀 있어도 그 안은 볼 수 있다.
+    fn look_into(&mut self, path: &str, now: Instant) -> Result<(), Errno> {
+        if self.user == account::ROOT || procfs::covers(path) {
+            return Ok(());
+        }
+        let open = match self.known(path, now).and_then(|known| known.open) {
+            Some(open) => open,
+            None => {
+                let open = self.directory_facts(path, now).is_none_or(|facts| {
+                    permission::permits(&self.who(), &facts, permission::Wish::Execute)
+                });
+                self.remember(path, now).open = Some(open);
+                open
+            }
+        };
+        if open { Ok(()) } else { Err(Errno::EACCES) }
     }
 
     /// 경로를 커널처럼 이름 하나씩 밟아 간다. 디렉터리마다 지나갈 권한을 보고, 링크는 만날 때마다 풀어 그것이
@@ -528,10 +589,28 @@ impl Kernel {
         if path.starts_with('/') && rules.has(Rules::BENEATH) {
             return Err(Errno::EXDEV);
         }
-        self.walk_from(current, links, path, follow, rules)
+        self.walk_from(current, links, path, follow, rules, false)
     }
 
-    /// 이미 지나가 본 디렉터리 `current`에서 `path`를 밟아 간다. `links`는 지금까지 따라간 링크의 수다.
+    /// 따라간 링크들 가운데 가리키는 곳까지 다 온 것이 있으면, 거기가 링크로는 가지 못하게 막은 곳인지 본다.
+    /// `marks`는 링크마다 그것을 다 풀었을 때 남아 있을 이름의 수다.
+    fn landed(&mut self, marks: &mut Vec<usize>, rest: usize, path: &str) -> Result<(), Errno> {
+        let mut any = false;
+        while marks.last().is_some_and(|mark| *mark >= rest) {
+            marks.pop();
+            any = true;
+        }
+        if any && !procfs::covers(path) {
+            let path = if path.is_empty() { "/" } else { path };
+            if self.host.is_guarded(path) {
+                return Err(Errno::EACCES);
+            }
+        }
+        Ok(())
+    }
+
+    /// 이미 지나가 본 디렉터리 `current`에서 `path`를 밟아 간다. `links`는 지금까지 따라간 링크의 수다. `linked`면 `path`가
+    /// 링크에 적힌 글이다.
     fn walk_from(
         &mut self,
         mut current: String,
@@ -539,8 +618,10 @@ impl Kernel {
         path: &str,
         follow: bool,
         rules: Rules,
+        linked: bool,
     ) -> Result<Found, Errno> {
         let now = Instant::now();
+        let loose = rules.has(Rules::LOOSE);
         let scoped = rules.has(Rules::BENEATH | Rules::IN_ROOT);
         let floor = if scoped {
             current.clone()
@@ -550,12 +631,21 @@ impl Kernel {
         if path.starts_with('/') && !scoped {
             current.clear();
         }
+        let mut rooted = !loose && self.is_rooted(&current, now);
+        let mut marks = if linked { vec![0] } else { Vec::new() };
         let last = Last::of(path);
         // `이름/.`은 그 디렉터리 안을 보는 것이라, 끝 이름도 지나가야 한다.
         let inside = last == Last::Here;
         let mut within = follow && last != Last::Name;
         let mut rest: Vec<String> = steps(path).collect();
-        while let Some(name) = rest.pop() {
+        loop {
+            self.landed(&mut marks, rest.len(), &current)?;
+            if !loose && (inside || !rest.is_empty()) {
+                self.look_into(&current, now)?;
+            }
+            let Some(name) = rest.pop() else {
+                break;
+            };
             if name == ".." {
                 if current == floor {
                     if rules.has(Rules::BENEATH) {
@@ -579,6 +669,20 @@ impl Kernel {
                 return Err(Errno::EXDEV);
             }
             let ends = rest.is_empty() && !inside;
+            // 어디에 닿는지만 알면 된다: 링크가 아니면 그것이 무엇이든 거기다.
+            if ends
+                && loose
+                && (procfs::covers(&next)
+                    || merged(&next).is_none()
+                        && Device::at(&next, || 0).is_none()
+                        && self.host.kind(&next) != Ok(Kind::Link))
+            {
+                self.landed(&mut marks, 0, &next)?;
+                return Ok(Found {
+                    path: next,
+                    status: None,
+                });
+            }
             if ends && !follow {
                 return Ok(Found {
                     path: next,
@@ -606,11 +710,12 @@ impl Kernel {
                 let status = self.status_of(&next);
                 match status {
                     Ok(status) if status.kind == Kind::Link => self.link_at(&next)?,
-                    Ok(status) if within && status.kind != Kind::Directory => {
+                    Ok(status) if within && !loose && status.kind != Kind::Directory => {
                         return Err(Errno::ENOTDIR);
                     }
-                    Err(error) if within => return Err(error),
+                    Err(error) if within && !loose => return Err(error),
                     _ => {
+                        self.landed(&mut marks, 0, &next)?;
                         return Ok(Found {
                             path: next,
                             status: Some(status),
@@ -618,12 +723,45 @@ impl Kernel {
                     }
                 }
             } else {
-                self.pass_through(&next, now)?
+                match self.pass_through(&next, now, rooted) {
+                    Err(error) if !loose || error == Errno::EACCES => return Err(error),
+                    passed => passed.unwrap_or(None),
+                }
             };
             let Some(target) = target else {
                 current = next;
                 continue;
             };
+            // 제 프로세스의 현재 디렉터리나 열어 둔 디렉터리(`/proc/self/cwd`, `/proc/self/fd/3`)는 글을 풀지 않고 바로 그리로
+            // 간다: 이미 가 있는 곳이라 그 위를 지나갈 권한은 없어도 된다.
+            if magic
+                && !loose
+                && target.starts_with('/')
+                && next.starts_with(&format!("/proc/{}/", self.process))
+            {
+                links += 1;
+                if links > MOST_LINKS {
+                    return Err(Errno::ELOOP);
+                }
+                if ends {
+                    let status = self.status_of(&target);
+                    if within && !status.is_ok_and(|status| status.kind == Kind::Directory) {
+                        return Err(status.err().unwrap_or(Errno::ENOTDIR));
+                    }
+                    self.landed(&mut marks, 0, &target)?;
+                    return Ok(Found {
+                        path: target,
+                        status: Some(status),
+                    });
+                }
+                current = self.enter_all(&target, &mut links, now)?;
+                rooted = self.is_rooted(&current, now);
+                continue;
+            }
+            // 열어 둔 파일이나 프로세스의 디렉터리를 가리키는 `/proc`의 이름과 `/bin` 같은 이름은 사람이 만든 링크가 아니다.
+            if !procfs::covers(&next) && merged(&next).is_none() {
+                marks.push(rest.len());
+            }
             links += 1;
             if links > MOST_LINKS || rules.has(Rules::NO_LINKS) {
                 return Err(Errno::ELOOP);
@@ -633,6 +771,7 @@ impl Kernel {
                     return Err(Errno::EXDEV);
                 }
                 current.clone_from(&floor);
+                rooted = !loose && self.is_rooted(&current, now);
             } else if procfs::covers(&next) {
                 // 파이프나 소켓(`pipe:[3]`)은 지나갈 수 없다.
                 return Err(Errno::ENOTDIR);
@@ -649,12 +788,14 @@ impl Kernel {
         })
     }
 
-    /// 디렉터리 `path`(절대 경로)까지 지나가, 링크를 모두 푼 그 경로를 준다. 최상위는 빈 글이다.
+    /// 디렉터리 `path`(절대 경로)의, 링크를 모두 푼 경로. 최상위는 빈 글이다. 이미 와 있는 디렉터리를 다시 확인하는
+    /// 것이라 지나갈 권한은 보지 않는다.
     fn enter_all(&mut self, path: &str, links: &mut usize, now: Instant) -> Result<String, Errno> {
         let path = path.trim_end_matches('/');
         if self.is_plain(path, now) {
             return Ok(path.to_string());
         }
+        let before = *links;
         let mut current = String::new();
         let mut rest: Vec<String> = steps(path).collect();
         while let Some(name) = rest.pop() {
@@ -663,7 +804,7 @@ impl Kernel {
                 continue;
             }
             let next = format!("{current}/{name}");
-            let Some(target) = self.pass_through(&next, now)? else {
+            let Some(target) = self.pass_through(&next, now, false)? else {
                 current = next;
                 continue;
             };
@@ -676,13 +817,28 @@ impl Kernel {
             }
             rest.extend(steps(&target));
         }
+        // 들어온 뒤에 디렉터리가 링크로 바뀌었다.
+        if *links > before && self.settled {
+            let place = if current.is_empty() { "/" } else { &current };
+            if !procfs::covers(place) && self.host.is_guarded(place) {
+                return Err(Errno::EACCES);
+            }
+        }
         Ok(current)
     }
 
-    /// `path`를 지나간다. 디렉터리면 지나갈 권한을 보고 `None`을, 링크면 가리키는 곳을 준다. 둘 다 아니면
-    /// `ENOTDIR`이다. `path`가 든 디렉터리는 이미 지나왔다.
-    fn pass_through(&mut self, path: &str, now: Instant) -> Result<Option<String>, Errno> {
-        if self.is_plain(path, now) {
+    /// `path`를 지나간다. 디렉터리면 `None`을, 링크면 가리키는 곳을 준다. 둘 다 아니면 `ENOTDIR`이다. `rooted`면
+    /// `path`가 든 디렉터리까지 최상위에서부터 권한을 보며 왔다.
+    fn pass_through(
+        &mut self,
+        path: &str,
+        now: Instant,
+        rooted: bool,
+    ) -> Result<Option<String>, Errno> {
+        if let Some(known) = self.plain.get_mut(path)
+            && now.duration_since(known.at) < REMEMBER
+        {
+            known.rooted |= rooted;
             return Ok(None);
         }
         if procfs::covers(path) {
@@ -727,13 +883,7 @@ impl Kernel {
         if !matches!(kind, Kind::Directory | Kind::Link) {
             return Err(Errno::ENOTDIR);
         }
-        if !self.reaches(&format!("{path}/_")) {
-            return Err(Errno::EACCES);
-        }
-        if self.plain.len() >= 4096 {
-            self.plain.clear();
-        }
-        self.plain.insert(path.to_string(), now);
+        self.remember(path, now).rooted |= rooted;
         Ok(None)
     }
 
@@ -759,6 +909,9 @@ impl Kernel {
                     .status(&format!("{}/{target}", parted(path).0), true)
                     .is_err();
         if foreign && self.host.status(path, true)?.kind == Kind::Directory {
+            if self.host.is_guarded(path) {
+                return Err(Errno::EACCES);
+            }
             return Ok(None);
         }
         Ok(Some(target))
@@ -776,8 +929,10 @@ impl Kernel {
             .is_terminal();
         let again = path.starts_with('/')
             && !terminal
-            && (matches!(status.kind, Kind::Regular | Kind::Directory | Kind::Link)
-                || Device::at(&path, || 0).is_some());
+            && (matches!(
+                status.kind,
+                Kind::Regular | Kind::Directory | Kind::Link | Kind::Pipe
+            ) || Device::at(&path, || 0).is_some());
         Ok(Found {
             path: if again { path } else { name },
             status: Some(Ok(status)),
@@ -801,6 +956,10 @@ impl Kernel {
     /// 현재 디렉터리의 진짜 경로 (`getcwd`, `/proc/self/cwd`). 쉘이 링크를 지나 들어온 이름을 줄 수도 있다.
     pub(crate) fn real_directory(&mut self) -> Result<String, Errno> {
         let path = self.directory.clone();
+        if !self.settled {
+            let _ = self.base(HERE, ".");
+            return Ok(self.directory.clone());
+        }
         match self.enter_all(&path, &mut 0, Instant::now()) {
             Ok(real) if real.is_empty() => Ok("/".to_string()),
             Ok(real) => Ok(real),
@@ -843,10 +1002,7 @@ impl Kernel {
                 self.fixed()
             });
         }
-        if !self.may(Wish::ChangeEntry, path) {
-            return Err(Errno::EACCES);
-        }
-        Ok(())
+        self.may(Wish::ChangeEntry, path)
     }
 
     /// 만들어 보여 주는 곳(`/proc`)의 이름을 바꾸려 할 때의 오류: 권한이 없거나, `root`여도 할 수 없다.
@@ -858,12 +1014,8 @@ impl Kernel {
         }
     }
 
-    fn reaches(&self, path: &str) -> bool {
-        procfs::covers(path) || permission::world().reach(&self.who(), path).is_ok()
-    }
-
     /// `path`를 풀기 시작할 디렉터리.
-    fn base(&self, directory: u64, path: &str) -> Result<String, Errno> {
+    fn base(&mut self, directory: u64, path: &str) -> Result<String, Errno> {
         if path.starts_with('/') {
             return Ok(String::new());
         }
@@ -871,6 +1023,18 @@ impl Kernel {
             return Err(Errno::ENOENT);
         }
         if directory as i32 == -100 {
+            // 띄운 쪽이 링크를 지나 들어온 이름을 줄 수 있다. 처음 한 번 진짜 디렉터리로 푼다.
+            if !self.settled {
+                let path = self.directory.clone();
+                if let Ok(real) = self.enter_all(&path, &mut 0, Instant::now()) {
+                    self.directory = if real.is_empty() {
+                        "/".to_string()
+                    } else {
+                        real
+                    };
+                }
+                self.settled = true;
+            }
             return Ok(self.directory.clone());
         }
         let opened = self.opened(directory)?;
@@ -1065,16 +1229,20 @@ impl Kernel {
             return Err(Errno::EACCES);
         }
         if device.is_none() && !synthetic {
-            let allowed = if exists {
-                (!options.read || self.may(Wish::Read, &path))
-                    && (!(options.write || options.truncate) || self.may(Wish::Write, &path))
-            } else if options.create {
-                self.may(Wish::ChangeEntry, &path)
+            if !exists && options.create {
+                self.may(Wish::ChangeEntry, &path)?;
             } else {
-                self.may(Wish::Read, &path)
-            };
-            if !allowed {
-                return Err(Errno::EACCES);
+                if options.read || !exists {
+                    self.may(Wish::Read, &path)?;
+                }
+                if exists && (options.write || options.truncate) {
+                    self.may(Wish::Write, &path)?;
+                }
+            }
+            match kind {
+                Some(Kind::Pipe) => return self.open_fifo(path, flags),
+                Some(Kind::Socket) => return Err(Errno::ENXIO),
+                _ => {}
             }
             made = !exists && options.create;
         }
@@ -1095,6 +1263,34 @@ impl Kernel {
             self.stamp(&path, permissions as u32, false);
         }
         self.install_opened(file, path, flags)
+    }
+
+    /// 이름 붙은 파이프를 연다. `O_NONBLOCK`이 아니면 상대 쪽이 열릴 때까지 기다린다.
+    fn open_fifo(&mut self, path: String, flags: u64) -> Outcome {
+        let (read, write) = (flags & 3 != 1, flags & 3 != 0);
+        let waits = flags & NON_BLOCKING == 0;
+        let file = self
+            .host
+            .open_fifo(&path, read, write, !waits && write && !read)?;
+        if !waits || file.is_met() {
+            return self.install_opened(file, path, flags);
+        }
+        let wake = Arc::clone(&self.current);
+        self.block(Box::new(move || {
+            let pause = file.pause();
+            while !file.is_met() && !wake.kicked() {
+                match &pause {
+                    Some(pause) => pause.wait(write, FIFO_WAIT),
+                    None => std::thread::sleep(FIFO_WAIT),
+                }
+            }
+            Box::new(move |kernel: &mut Kernel| {
+                if !file.is_met() {
+                    return Err(Errno::ERESTARTSYS);
+                }
+                kernel.install_opened(file, path, flags)
+            })
+        }))
     }
 
     fn install_opened(&mut self, file: Box<dyn File + Send>, path: String, flags: u64) -> Outcome {
@@ -1462,6 +1658,19 @@ impl Kernel {
             };
         }
         if Self::is_slow(&opened) {
+            // 이름 붙은 파이프는 스스로 기다리지 않는다: 바로 되면 바로 답한다.
+            if let Ok(mut file) = opened.try_lock()
+                && file.file.pause().is_some()
+            {
+                let mut buffer = vec![0; (length as usize).min(CHUNK)];
+                let result = file.file.read(&mut buffer);
+                if result != Err(Errno::EAGAIN) || file.flags & NON_BLOCKING != 0 {
+                    drop(file);
+                    let count = result?;
+                    self.write_bytes(address, &buffer[..count])?;
+                    return Ok(count as u64);
+                }
+            }
             // 기다리지 않기로 한 파일은 읽을 것이 있을 때만 읽는다.
             if let Ok(mut file) = opened.try_lock()
                 && file.flags & NON_BLOCKING != 0
@@ -1508,15 +1717,23 @@ impl Kernel {
                     }
                 }
                 // 신호가 오면 이 읽기를 그만두게 한다. 그러면 읽은 것 없이 끝난다.
-                let result = wake
-                    .io(|| {
-                        opened
+                let result = loop {
+                    let read = wake.io(|| {
+                        let mut opened = opened
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .file
-                            .read(&mut buffer)
-                    })
-                    .unwrap_or(Err(Errno::EINTR));
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let result = opened.file.read(&mut buffer);
+                        let waits =
+                            result == Err(Errno::EAGAIN) && opened.flags & NON_BLOCKING == 0;
+                        (result, waits.then(|| opened.file.pause()).flatten())
+                    });
+                    match read {
+                        None => break Err(Errno::EINTR),
+                        // 파일을 놓고 기다린다. 그동안 다른 스레드가 쓸 수 있다.
+                        Some((_, Some(pause))) => pause.wait(false, FIFO_WAIT),
+                        Some((result, None)) => break result,
+                    }
+                };
                 Box::new(move |kernel: &mut Kernel| {
                     let count = result.map_err(|errno| {
                         if errno == Errno::EINTR {
@@ -1562,36 +1779,71 @@ impl Kernel {
 
     /// 터미널이나 파이프에 쓰기: 받는 쪽이 읽을 때까지 멈춰 있는 동안 다른 스레드를 막지 않는다.
     fn write_slow(&mut self, opened: Arc<Mutex<Opened>>, bytes: Vec<u8>) -> Outcome {
+        self.write_slow_then(opened, bytes, |_, _| {})
+    }
+
+    /// [`Kernel::write_slow`]를 하고, 쓴 만큼을 `then`에 알린다.
+    pub(crate) fn write_slow_then(
+        &mut self,
+        opened: Arc<Mutex<Opened>>,
+        bytes: Vec<u8>,
+        then: impl FnOnce(&mut Kernel, u64) + Send + 'static,
+    ) -> Outcome {
+        let wake = Arc::clone(&self.current);
         self.block(Box::new(move || {
             let mut done = 0;
             let mut failure = None;
-            {
-                let mut opened = opened
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                while done < bytes.len() {
-                    match opened.file.write(&bytes[done..]) {
-                        Ok(0) => break,
-                        Ok(count) => done += count,
-                        Err(errno) => {
-                            failure = Some(errno);
-                            break;
+            while done < bytes.len() && failure.is_none() {
+                let mut pause = None;
+                {
+                    let mut opened = opened
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    while done < bytes.len() {
+                        match opened.file.write(&bytes[done..]) {
+                            Ok(0) => {
+                                failure = Some(Errno::EIO);
+                                break;
+                            }
+                            Ok(count) => done += count,
+                            Err(errno) => {
+                                if errno == Errno::EAGAIN && opened.flags & NON_BLOCKING == 0 {
+                                    pause = opened.file.pause();
+                                }
+                                if pause.is_none() {
+                                    failure = Some(errno);
+                                }
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            Box::new(move |kernel: &mut Kernel| match failure {
-                Some(Errno::EPIPE) if done == 0 => {
-                    kernel.broken_pipe();
-                    Err(Errno::EPIPE)
+                // 이름 붙은 파이프가 찼다. 파일을 놓고 자리가 나기를 기다린다.
+                if let Some(pause) = pause {
+                    if wake.kicked() {
+                        failure = Some(Errno::ERESTARTSYS);
+                    } else {
+                        pause.wait(true, FIFO_WAIT);
+                    }
                 }
-                Some(errno) if done == 0 => Err(errno),
-                _ => Ok(done as u64),
+            }
+            Box::new(move |kernel: &mut Kernel| {
+                if failure == Some(Errno::EPIPE) {
+                    kernel.broken_pipe();
+                }
+                match failure {
+                    // 더 받지 않는 파일이다. 쓴 만큼만 알린다.
+                    Some(Errno::EIO) => {}
+                    Some(errno) if done == 0 => return Err(errno),
+                    _ => {}
+                }
+                then(kernel, done as u64);
+                Ok(done as u64)
             })
         }))
     }
 
-    fn is_slow(opened: &Arc<Mutex<Opened>>) -> bool {
+    pub(crate) fn is_slow(opened: &Arc<Mutex<Opened>>) -> bool {
         // 다른 스레드가 거기서 멈춰 있다면 그것부터가 느린 파일이다.
         opened
             .try_lock()
@@ -1767,25 +2019,127 @@ impl Kernel {
         Identity::of(self.user)
     }
 
-    /// 지금 사용자가 그 경로에 그 일을 할 수 있는가. Linux의 권한 그대로다.
-    fn may(&self, wish: Wish, path: &str) -> bool {
+    /// 지금 사용자가 그 경로에 그 일을 할 수 있는가. Linux의 권한 그대로다. 거기까지 지나갈 수 있는지는 경로를 풀 때
+    /// 이미 보았으므로 그것 자신(이름을 바꾸는 일이면 그것이 든 디렉터리)만 본다.
+    fn may(&mut self, wish: Wish, path: &str) -> Result<(), Errno> {
         // `/proc`은 `root`도 고치지 못한다: 만들기, 지우기, 이름 바꾸기가 진짜 폴더에 닿지 않게 한다.
         if procfs::covers(path) {
-            return matches!(wish, Wish::Read | Wish::Execute);
+            return match wish {
+                Wish::Read | Wish::Execute => Ok(()),
+                Wish::Write | Wish::ChangeEntry => Err(Errno::EACCES),
+            };
         }
         if self.user == account::ROOT && wish != Wish::Execute {
-            return true;
+            return Ok(());
         }
-        let (world, who) = (permission::world(), self.who());
-        match wish {
-            Wish::Read => world.access(&who, path, permission::Wish::Read),
-            Wish::Write => world.access(&who, path, permission::Wish::Write),
-            Wish::Execute => world.access(&who, path, permission::Wish::Execute),
-            Wish::ChangeEntry => world
-                .reach(&who, path)
-                .and_then(|()| world.entry(&who, path)),
+        let who = self.who();
+        let wish = match wish {
+            Wish::Read => permission::Wish::Read,
+            Wish::Write => permission::Wish::Write,
+            Wish::Execute => permission::Wish::Execute,
+            Wish::ChangeEntry => return self.may_change_entry(&who, path),
+        };
+        match self.facts_of(path) {
+            Some(facts) if !permission::permits(&who, &facts, wish) => Err(Errno::EACCES),
+            _ => Ok(()),
         }
-        .is_ok()
+    }
+
+    /// 그 이름을 만들거나 지우거나 바꿀 수 있는가: 든 디렉터리에 쓰고 지나갈 수 있어야 하고, 끈적이 비트가 있는
+    /// 디렉터리(`/tmp`)에서는 제 것이어야 한다.
+    fn may_change_entry(&mut self, who: &Identity, path: &str) -> Result<(), Errno> {
+        let Some(above) = self.directory_facts(parted(path).0, Instant::now()) else {
+            return Ok(());
+        };
+        if !permission::permits(who, &above, permission::Wish::Write)
+            || !permission::permits(who, &above, permission::Wish::Execute)
+        {
+            return Err(Errno::EACCES);
+        }
+        if above.mode & permission::STICKY != 0
+            && above.user != who.user
+            && let Some((owner, _)) = self.own_owner(path)
+            && owner != who.user
+        {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
+    }
+
+    /// 파일의 주인과 권한. 이름 붙은 파이프와 소켓은 따라가서 열 수 없으므로 그 자리에 적힌 것을 본다.
+    fn facts_of(&self, path: &str) -> Option<permission::Facts> {
+        let world = permission::world();
+        match world.facts(path) {
+            Some(facts) if facts.exact || facts.directory => Some(facts),
+            // 따라가 열 수 없는 것이면 적힌 것이 없다고 나온다.
+            facts => world.link_facts(path).or(facts),
+        }
+    }
+
+    /// 그 이름 자신(링크면 링크)의 주인과 그룹. 없는 이름이면 `None`이다.
+    fn own_owner(&mut self, path: &str) -> Option<Owner> {
+        if let Some(owner) = self.host.link_owner(path) {
+            return Some(owner);
+        }
+        let world = permission::world();
+        if let Some(facts) = world.link_facts(path) {
+            return Some((facts.user, facts.group));
+        }
+        // 장부에만 있는 링크.
+        self.status_of(path).ok().map(|_| {
+            let user = account::owner(world.mounts, path);
+            (user, user)
+        })
+    }
+
+    /// 지금 사용자가 `path`에 새로 만드는 것의 주인과 그룹. setgid가 있는 디렉터리 안이면 그 그룹을 물려받는다.
+    fn new_owner(&mut self, path: &str) -> Owner {
+        let who = self.who();
+        let group = self
+            .directory_facts(parted(path).0, Instant::now())
+            .filter(|above| above.mode & permission::SET_GROUP != 0)
+            .map_or(who.group, |above| above.group);
+        (who.user, group)
+    }
+
+    /// 이름 붙은 파이프나 소켓의 주인과 권한을 적는다. 따라가지 않고 그 자리에 적는다.
+    fn mark_node(&self, path: &str, (user, group): Owner, mode: u32) {
+        let world = permission::world();
+        // 적을 수 없는 파일 시스템이면 기본값으로 보일 뿐이다.
+        let _ = world
+            .store
+            .write(&world.mounts.to_windows(path), false, user, group, mode);
+    }
+
+    /// 링크 `link`에 `target`이라고 적으면 막은 폴더에 닿는가. 링크를 따라갈 때와 똑같이 풀되, 권한은 보지 않고 아직
+    /// 없는 이름은 있는 셈 친다.
+    fn leads_to_guarded(&mut self, target: &str, link: &str) -> bool {
+        let above = parted(link).0.to_string();
+        match self.walk_from(above, 0, target, true, Rules(Rules::LOOSE), true) {
+            Ok(found) => !procfs::covers(&found.path) && self.host.is_guarded(&found.path),
+            Err(error) => error == Errno::EACCES,
+        }
+    }
+
+    /// 링크나 링크가 든 디렉터리 `from`을 `to`로 옮기면, 막은 폴더에 닿게 되는 링크가 생기는가.
+    fn moves_to_guarded(&mut self, from: &str, to: &str, kind: Kind) -> bool {
+        let links = match kind {
+            Kind::Link => match self.host.read_link(from) {
+                Ok(target) => vec![(from.to_string(), target)],
+                Err(_) => return false,
+            },
+            Kind::Directory => self.host.links_below(from),
+            _ => return false,
+        };
+        links.into_iter().any(|(link, target)| {
+            // 절대 경로는 자리를 옮겨도 같은 곳이다.
+            if target.starts_with('/') && kind == Kind::Directory {
+                return false;
+            }
+            let moved = format!("{to}{}", &link[from.len()..]);
+            self.leads_to_guarded(&target, &moved)
+                && (kind == Kind::Link || !self.leads_to_guarded(&target, &link))
+        })
     }
 
     /// 방금 만든 파일에 주인과 권한을 적는다.
@@ -1812,8 +2166,13 @@ impl Kernel {
                 .read_link(path)
                 .map_or(0, |target| target.len() as u64);
         }
+        if status.kind == Kind::Link
+            && let Some(owner) = self.host.link_owner(path)
+        {
+            return (status, owner);
+        }
         let world = permission::world();
-        let facts = if status.kind == Kind::Link {
+        let facts = if matches!(status.kind, Kind::Link | Kind::Pipe | Kind::Socket) {
             world.link_facts(path)
         } else {
             world.facts(path)
@@ -1930,6 +2289,8 @@ impl Kernel {
         }
         let now = self.host.real_time();
         let mut wanted = [Some(now), Some(now)];
+        // 둘 다 지금으로 하는 것은 쓸 수 있기만 해도 된다. 때를 정하는 것은 주인만 한다.
+        let mut touch = true;
         if times != 0 {
             for (index, slot) in wanted.iter_mut().enumerate() {
                 let (first, second) = match unit {
@@ -1939,6 +2300,7 @@ impl Kernel {
                         self.read_u64(times + 16 * index as u64 + 8)?,
                     ),
                 };
+                touch &= unit == 0 && second == NOW;
                 *slot = match (unit, second) {
                     (0, NOW) => Some(now),
                     (0, OMIT) => None,
@@ -1949,18 +2311,36 @@ impl Kernel {
                 };
             }
         }
-        // 주인이거나 쓸 수 있어야 한다.
-        if permission::world().owned(&self.who(), &target).is_err()
-            && !self.may(Wish::Write, &target)
-        {
-            return Err(Errno::EACCES);
+        if wanted == [None, None] {
+            return Ok(0);
         }
-        // 링크를 대신해 놓은 것이 가리키는 파일과 같은 파일이면, 링크의 시각을 바꾸다 그 파일의 것이 바뀐다.
-        let link = status.kind == Kind::Link;
-        if !(link && self.host.shares_target(&target)) {
-            self.host.set_times(&target, wanted[0], wanted[1], !link)?;
+        let itself = matches!(status.kind, Kind::Link | Kind::Pipe | Kind::Socket);
+        let who = self.who();
+        if !who.is_root() && self.owner_of(&target, status.kind).0 != who.user {
+            if !touch {
+                return Err(Errno::EPERM);
+            }
+            // 링크의 권한은 언제나 다 열려 있다.
+            if status.kind != Kind::Link {
+                self.may(Wish::Write, &target)?;
+            }
         }
+        self.host
+            .set_times(&target, wanted[0], wanted[1], !itself)?;
         Ok(0)
+    }
+
+    /// 이미 찾은 것의 주인과 그룹. 링크면 링크 자신의 것이다.
+    fn owner_of(&mut self, path: &str, kind: Kind) -> Owner {
+        let owner = if kind == Kind::Link {
+            self.own_owner(path)
+        } else {
+            self.facts_of(path).map(|facts| (facts.user, facts.group))
+        };
+        owner.unwrap_or_else(|| {
+            let user = account::owner(permission::world().mounts, path);
+            (user, user)
+        })
     }
 
     /// `access`, `faccessat`, `faccessat2`: `mode`의 4는 읽기, 2는 쓰기, 1은 실행이다.
@@ -1983,14 +2363,13 @@ impl Kernel {
             };
         }
         // 실행 권한은 파일에 권한이 적혀 있을 때만 따진다. 적히지 않은 파일은 Windows처럼 실행할 수 있다고 본다.
-        let exact = permission::world()
-            .facts(&path)
+        let exact = self
+            .facts_of(&path)
             .is_some_and(|facts| facts.exact || facts.directory);
-        if (mode & 2 != 0 && !self.may(Wish::Write, &path))
-            || (mode & 4 != 0 && !self.may(Wish::Read, &path))
-            || (mode & 1 != 0 && exact && !self.may(Wish::Execute, &path))
-        {
-            return Err(Errno::EACCES);
+        for (bit, wish) in [(2, Wish::Write), (4, Wish::Read), (1, Wish::Execute)] {
+            if mode & bit != 0 && (bit != 1 || exact) {
+                self.may(wish, &path)?;
+            }
         }
         Ok(0)
     }
@@ -2057,12 +2436,17 @@ impl Kernel {
         if status.kind == Kind::Link {
             return Err(Errno::EOPNOTSUPP);
         }
-        let world = permission::world();
-        if world.owned(&self.who(), &path).is_err() {
+        let owner = self.owner_of(&path, status.kind);
+        if self.user != account::ROOT && owner.0 != self.user {
             return Err(Errno::EPERM);
         }
-        // 적을 수 없는 파일 시스템이면 받아만 둔다.
-        let _ = world.set_mode(&path, mode as u32 & 0o7777);
+        let mode = mode as u32 & 0o7777;
+        if matches!(status.kind, Kind::Pipe | Kind::Socket) {
+            self.mark_node(&path, owner, mode | self::mode(&status) & 0o170_000);
+        } else {
+            // 적을 수 없는 파일 시스템이면 받아만 둔다.
+            let _ = permission::world().set_mode(&path, mode);
+        }
         self.forget_directories();
         Ok(0)
     }
@@ -2082,7 +2466,7 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let (path, status) = self.target(directory, path, flags)?;
-        let follow = status.kind != Kind::Link;
+        let follow = !matches!(status.kind, Kind::Link | Kind::Pipe | Kind::Socket);
         let pick = |value: u64| (value as u32 != u32::MAX).then_some(value as u32);
         let (user, group) = (pick(user), pick(group));
         if procfs::covers(&path) {
@@ -2096,19 +2480,7 @@ impl Kernel {
         let world = permission::world();
         let who = self.who();
         if !who.is_root() {
-            let facts = if follow {
-                world.facts(&path)
-            } else {
-                world.link_facts(&path)
-            };
-            // 장부에만 있는 링크에는 적힌 주인이 없다. `lstat`이 답하는 대로다.
-            let (owner, owners) = facts.map_or_else(
-                || {
-                    let owner = account::owner(world.mounts, &path);
-                    (owner, owner)
-                },
-                |facts| (facts.user, facts.group),
-            );
+            let (owner, owners) = self.owner_of(&path, status.kind);
             let allowed = owner == who.user
                 && user.is_none_or(|user| user == owner)
                 && group.is_none_or(|group| group == owners || who.groups.contains(&group));
@@ -2117,8 +2489,13 @@ impl Kernel {
             }
         }
         if user.is_some() || group.is_some() {
-            // 링크를 대신해 놓은 것이 가리키는 파일과 같은 파일이면 그 파일의 주인을 바꾸지 않는다.
-            if follow || !self.host.shares_target(&path) {
+            // 링크를 대신해 놓은 것은 가리키는 파일 자신일 수 있다. 링크의 주인은 장부에 적는다.
+            let listed = status.kind == Kind::Link && {
+                let old = self.owner_of(&path, Kind::Link);
+                let new = (user.unwrap_or(old.0), group.unwrap_or(old.1));
+                self.host.set_link_owner(&path, new)
+            };
+            if !listed {
                 let _ = world.set_owner(&path, user, group, follow);
             }
             self.forget_directories();
@@ -2194,9 +2571,7 @@ impl Kernel {
         if procfs::covers(&path) {
             return Err(self.fixed());
         }
-        if !self.may(Wish::ChangeEntry, &path) {
-            return Err(Errno::EACCES);
-        }
+        self.may(Wish::ChangeEntry, &path)?;
         if merged(&path).is_some() {
             return Err(Errno::EBUSY);
         }
@@ -2283,9 +2658,8 @@ impl Kernel {
         if procfs::covers(&to) && self.status_of(&to).is_err() {
             self.may_make(&to)?;
         }
-        if !self.may(Wish::ChangeEntry, &from) || !self.may(Wish::ChangeEntry, &to) {
-            return Err(Errno::EACCES);
-        }
+        self.may(Wish::ChangeEntry, &from)?;
+        self.may(Wish::ChangeEntry, &to)?;
         if merged(&from).is_some() || merged(&to).is_some() {
             return Err(Errno::EBUSY);
         }
@@ -2319,6 +2693,16 @@ impl Kernel {
                 return Ok(0);
             }
         }
+        // 옮긴 자리에서 막은 폴더에 닿는 링크는 만들 때와 똑같이 거절한다.
+        if self.moves_to_guarded(&from, &to, source) {
+            return Err(Errno::EPERM);
+        }
+        if flags & EXCHANGE != 0 {
+            let other = self.status_of(&to)?.kind;
+            if self.moves_to_guarded(&to, &from, other) {
+                return Err(Errno::EPERM);
+            }
+        }
         let moved = if flags & EXCHANGE != 0 {
             self.exchange(&from, &to)
         } else {
@@ -2328,7 +2712,8 @@ impl Kernel {
         moved.map(|()| 0)
     }
 
-    /// 두 이름을 맞바꾼다. Windows에는 한 번에 하는 길이 없어 빈 이름을 거친다. 도중에 막히면 되돌린다.
+    /// 두 이름을 맞바꾼다. 한 번에 할 수 없는 곳(NTFS가 아닌 볼륨, 장부에만 있는 링크)이면 빈 이름을 거쳐 세 번 옮긴다.
+    /// 도중에 막히면 되돌린다.
     fn exchange(&mut self, from: &str, to: &str) -> Result<(), Errno> {
         let mut seed = [0; 8];
         self.host.random(&mut seed);
@@ -2337,6 +2722,9 @@ impl Kernel {
             parted(from).0,
             u64::from_le_bytes(seed)
         );
+        if self.host.exchange(from, to, &aside) {
+            return Ok(());
+        }
         self.host.rename(from, &aside)?;
         if let Err(error) = self.host.rename(to, from) {
             let _ = self.host.rename(&aside, from);
@@ -2358,7 +2746,13 @@ impl Kernel {
         }
         let link = self.read_text(link)?;
         let link = self.resolve_new(directory, &link)?;
-        self.host.symbolic_link(&target, &link)?;
+        // Linux에는 없는 제한이다. 만들 수 없는 파일 시스템의 오류와 같은 `EPERM`이면 `ln`, `tar`, `rsync`가 그 파일만
+        // 건너뛰고 까닭을 알린다. `EACCES`는 `sudo`로 하면 될 것처럼 읽힌다.
+        if self.host.names_guarded(&target, &link) || self.leads_to_guarded(&target, &link) {
+            return Err(Errno::EPERM);
+        }
+        let owner = self.new_owner(&link);
+        self.host.symbolic_link(&target, &link, owner)?;
         Ok(0)
     }
 
@@ -2392,7 +2786,12 @@ impl Kernel {
         if status.kind == Kind::Directory {
             return Err(Errno::EPERM);
         }
+        self.may_link(&from, &status)?;
         if status.kind == Kind::Link {
+            let target = self.host.read_link(&from)?;
+            if self.leads_to_guarded(&target, &to) {
+                return Err(Errno::EPERM);
+            }
             // 링크 자체에 이름을 더 붙인다.
             self.host.link_again(&from, &to)?;
         } else {
@@ -2401,7 +2800,30 @@ impl Kernel {
         Ok(0)
     }
 
-    /// `mknod`, `mknodat`. 빈 보통 파일만 만든다. 이름 붙은 파이프, 소켓, 장치는 Windows의 파일 시스템에 둘 수
+    /// 그 파일에 이름을 더 붙여도 되는가 (`protected_hardlinks`): 남의 파일이면 읽고 쓸 수 있는 보통 파일이어야 하고,
+    /// 남의 권한으로 도는 프로그램(setuid, setgid)이 아니어야 한다. Windows의 시스템 폴더에 있는 파일은 누구도 안 된다.
+    fn may_link(&mut self, path: &str, status: &Status) -> Result<(), Errno> {
+        if self.host.is_guarded(path) {
+            return Err(Errno::EPERM);
+        }
+        let who = self.who();
+        if who.is_root() || self.owner_of(path, status.kind).0 == who.user {
+            return Ok(());
+        }
+        let mode = self.facts_of(path).map_or(0, |facts| facts.mode);
+        let borrowed = mode & permission::SET_USER != 0
+            || mode & (permission::SET_GROUP | 0o010) == permission::SET_GROUP | 0o010;
+        if status.kind != Kind::Regular
+            || borrowed
+            || self.may(Wish::Read, path).is_err()
+            || self.may(Wish::Write, path).is_err()
+        {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
+    }
+
+    /// `mknod`, `mknodat`. 보통 파일, 이름 붙은 파이프, 소켓의 자리를 만든다. 장치는 Windows의 파일 시스템에 둘 수
     /// 없다: 그런 것을 지원하지 않는 파일 시스템처럼 `EPERM`이다.
     pub(crate) fn make_node(&mut self, directory: u64, path: u64, mode: u64) -> Outcome {
         let kind = mode & 0o170_000;
@@ -2412,8 +2834,18 @@ impl Kernel {
         }
         let path = self.read_text(path)?;
         let path = self.resolve_new(directory, &path)?;
-        if !matches!(kind, 0 | 0o100_000) {
-            return Err(Errno::EPERM);
+        let node = match kind {
+            0 | 0o100_000 => None,
+            0o010_000 => Some(Kind::Pipe),
+            0o140_000 => Some(Kind::Socket),
+            _ => return Err(Errno::EPERM),
+        };
+        if let Some(node) = node {
+            self.host.make_node(&path, node)?;
+            let owner = self.new_owner(&path);
+            let mode = permission::creation_mode("", mode as u32, self.mask as u32, false);
+            self.mark_node(&path, owner, mode | kind as u32);
+            return Ok(0);
         }
         let options = Open {
             write: true,
@@ -2438,9 +2870,7 @@ impl Kernel {
             Kind::Directory => return Err(Errno::EISDIR),
             _ => return Err(Errno::EINVAL),
         }
-        if !self.may(Wish::Write, &path) {
-            return Err(Errno::EACCES);
-        }
+        self.may(Wish::Write, &path)?;
         let options = Open {
             write: true,
             ..Open::default()
@@ -2567,10 +2997,9 @@ impl Kernel {
             return Err(Errno::ENOTDIR);
         }
         // 들어갈 권한이 있어야 한다.
-        if !self.may(Wish::Execute, &path) {
-            return Err(Errno::EACCES);
-        }
+        self.may(Wish::Execute, &path)?;
         self.directory = path;
+        self.settled = true;
         Ok(0)
     }
 
@@ -2836,14 +3265,6 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn paths_are_normalized() {
-        assert_eq!(normalize("/a/b/../c/./d//e"), "/a/c/d/e");
-        assert_eq!(normalize("/../.."), "/");
-        assert_eq!(normalize("/"), "/");
-        assert_eq!(normalize("/a/"), "/a");
-    }
 
     #[test]
     fn names_have_a_longest_length_in_bytes() {

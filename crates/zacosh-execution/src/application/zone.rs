@@ -30,7 +30,8 @@ pub fn local_time(
         }
     };
     let time = DateTime::new(epoch, zone(epoch));
-    if time.fits() {
+    let reaches = (*file).as_ref().is_none_or(|file| file.reaches(epoch));
+    if time.fits() && reaches {
         return time;
     }
     // 해가 C의 `struct tm`에 들어가지 않는 시각을 bash는 0으로 본다.

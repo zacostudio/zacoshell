@@ -8,9 +8,9 @@ use std::io;
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
 
-use super::unix;
+use super::{transfer, unix};
 use crate::application::{FAILURE, Tool, ToolContext};
-use crate::domain::options::{Mode, Spec};
+use crate::domain::options::{Mode, Parsed, Spec};
 use crate::domain::path::join;
 use crate::domain::port::Kind;
 
@@ -27,8 +27,9 @@ With --reference, change the mode of each FILE to that of RFILE.
   -c, --changes          like verbose but report only when a change is made
   -f, --silent, --quiet  suppress most error messages
   -v, --verbose          output a diagnostic for every file processed
-      --no-preserve-root  do not treat '/' specially (the default)
-      --preserve-root    fail to operate recursively on '/'
+      --no-preserve-root  do not treat '/' and system folders specially
+      --preserve-root    fail to operate recursively on '/', a drive root or a
+                           folder of the system such as /c/Windows (default)
       --reference=RFILE  use RFILE's mode instead of MODE values
   -R, --recursive        change files and directories recursively
       --help     display this help and exit
@@ -330,6 +331,20 @@ impl Job<'_> {
     }
 }
 
+/// 지킬 폴더를 통째로 바꾸지 못하게 하는가. GNU와 달리 처음부터 그렇다. 뒤에 적은 옵션이 이긴다.
+pub(crate) fn preserves(parsed: &Parsed) -> bool {
+    parsed
+        .options
+        .iter()
+        .rev()
+        .find_map(|(key, _)| match *key {
+            "preserve-root" => Some(true),
+            "no-preserve-root" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(true)
+}
+
 fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
     // `-x`, `-rw`처럼 `-`로 시작하는 권한은 옵션이 아니다. 먼저 골라낸다.
     let mut arguments = arguments.to_vec();
@@ -410,8 +425,13 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         quiet: parsed.has("silent") || parsed.has("quiet"),
         recursive: parsed.has("recursive"),
     };
+    let preserve = preserves(&parsed);
     let mut status = ExitStatus::SUCCESS;
     for name in files {
+        if job.recursive && preserve && transfer::refuses_whole(context, name) {
+            status = FAILURE;
+            continue;
+        }
         if !job.change(context, name, true)? {
             status = FAILURE;
         }

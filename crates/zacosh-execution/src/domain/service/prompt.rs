@@ -60,6 +60,17 @@ fn tilde(directory: &str, home: Option<&str>) -> String {
     directory.to_string()
 }
 
+/// 사람이 적은 형식대로 시각을 적는다 (`\D{…}`, `printf '%(…)T'`). bash는 128바이트짜리 자리에 적으므로 끝의
+/// 0까지 들어가지 않는 글은 통째로 비운다.
+pub fn time_text(time: &DateTime, format: &str) -> String {
+    let text = time.format(format);
+    if text.len() < 128 {
+        text
+    } else {
+        String::new()
+    }
+}
+
 /// 프롬프트의 백슬래시 표기를 푼다.
 pub fn decode(raw: &str, info: &PromptInfo<'_>) -> String {
     let mut out = String::new();
@@ -120,7 +131,7 @@ pub fn decode(raw: &str, info: &PromptInfo<'_>) -> String {
                     format.push(next);
                 }
                 let format = if format.is_empty() { "%X" } else { &format };
-                protect(&info.time.format(format), &mut out);
+                protect(&time_text(&info.time, format), &mut out);
             }
             '0'..='7' => {
                 // `\nnn`: 팔진수 세 자리까지.
@@ -168,6 +179,16 @@ mod tests {
             // 2021-01-02 03:04:05 UTC
             time: DateTime::new(1_609_556_645, Zone::default()),
         }
+    }
+
+    #[test]
+    fn a_time_of_128_bytes_is_blank() {
+        let time = DateTime::new(0, Zone::default());
+        assert_eq!(time_text(&time, &"a".repeat(127)).len(), 127);
+        assert_eq!(time_text(&time, &"a".repeat(128)), "");
+        // 글자가 아니라 바이트로 센다.
+        assert_eq!(time_text(&time, &"한".repeat(42)).len(), 126);
+        assert_eq!(time_text(&time, &"한".repeat(43)), "");
     }
 
     #[test]

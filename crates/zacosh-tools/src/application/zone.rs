@@ -80,6 +80,10 @@ impl Clock for ZonedClock<'_> {
         }
     }
 
+    fn reaches(&self, epoch_seconds: i64) -> bool {
+        self.zone().is_none_or(|zone| zone.reaches(epoch_seconds))
+    }
+
     fn region(&self) -> Option<String> {
         self.inner.region()
     }

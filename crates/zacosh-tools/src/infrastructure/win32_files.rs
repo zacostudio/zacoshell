@@ -7,9 +7,11 @@ use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsHandle;
 use std::path::Path;
 use std::time::SystemTime;
+use zacosh_kernel::domain::permission::Refusal;
 use zacosh_kernel::domain::procfs::Node;
 use zacosh_kernel::domain::vpath;
 
+use super::win32_protected;
 use crate::domain::port::{
     Create, DIRECTORY_SIZE, Entry, FileIdentity, Files, Kind, Metadata, Space,
 };
@@ -448,6 +450,9 @@ impl Files for Win32Files {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let (original, link) = (&real(original), &real(link));
+        if win32_protected::link_refused(original, link) {
+            return Err(Refusal::NotPermitted.into());
+        }
         fs::hard_link(original, link)
     }
 
@@ -455,9 +460,12 @@ impl Files for Win32Files {
         if zacosh_kernel::domain::procfs::covers(link) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        let (target, link) = (real(target), &real(link));
+        if win32_protected::link_refused(&target, link) {
+            return Err(Refusal::NotPermitted.into());
+        }
         // Windows의 링크는 `\`로 적은 Windows 경로만 따라간다. 상대 경로는 그대로 둔다.
-        let target = real(target).replace('/', "\\");
-        let link = &real(link);
+        let target = target.replace('/', "\\");
         if !directory {
             return std::os::windows::fs::symlink_file(target, link).map_err(|error| {
                 // 권한이 없다는 것을 부르는 쪽이 알아보게 한다.
@@ -476,6 +484,14 @@ impl Files for Win32Files {
             }
             result => result,
         }
+    }
+
+    fn link_refused(&self, target: &str, link: &str) -> bool {
+        win32_protected::link_refused(&real(target), &real(link))
+    }
+
+    fn is_protected(&self, path: &str) -> bool {
+        win32_protected::is_protected(&real(path))
     }
 
     fn read_link(&self, path: &str) -> io::Result<String> {

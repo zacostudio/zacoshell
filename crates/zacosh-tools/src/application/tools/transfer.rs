@@ -47,6 +47,32 @@ pub(crate) fn report(context: &mut ToolContext<'_>, error: OperandError) -> Exit
     }
 }
 
+/// 지킬 폴더에 닿는 링크를 만들지 않았다고 알린다. Linux에는 없는 제한이므로 까닭도 적는다.
+pub(crate) fn report_refused_link(
+    context: &mut ToolContext<'_>,
+    what: std::fmt::Arguments<'_>,
+    target: &str,
+) {
+    context.error(format_args!("{what}: Operation not permitted"));
+    context.error(format_args!(
+        "'{target}' leads to a system folder or one above it: deleting such a link by mistake could delete the real files"
+    ));
+}
+
+/// 통째로 다루면 안 되는 폴더면 알리고 참을 돌려준다.
+pub(crate) fn refuses_whole(context: &mut ToolContext<'_>, name: &str) -> bool {
+    if !context.files.is_protected(&context.resolve(name)) {
+        return false;
+    }
+    context.error(format_args!(
+        "it is dangerous to operate recursively on '{name}'"
+    ));
+    context.error(format_args!(
+        "use --no-preserve-root to override this failsafe"
+    ));
+    true
+}
+
 /// 받은 피연산자를 (원본들, 대상, 대상이 디렉터리인가)로 나눈다.
 ///
 /// `target_directory`는 `-t DIR`, `no_target_directory`는 `-T`다.
@@ -254,6 +280,27 @@ pub(crate) fn copy(
             files.copy_file(&source_path, &target_path).map(|_| ())
         }
     };
+    // 있던 것을 지우기 전에 가린다.
+    let pointed = if metadata.is_link() {
+        files.read_link(&source_path).ok()
+    } else {
+        (options.hard_link || options.symbolic_link).then(|| source_path.clone())
+    };
+    if let Some(pointed) = pointed
+        && files.link_refused(&pointed, &target_path)
+    {
+        let kind = if options.hard_link && !metadata.is_link() {
+            "hard"
+        } else {
+            "symbolic"
+        };
+        report_refused_link(
+            context,
+            format_args!("cannot create {kind} link '{target}'"),
+            &pointed,
+        );
+        return Ok(false);
+    }
     // 링크는 있는 이름 위에 만들 수 없다. 있던 것을 지우고 만든다.
     let replaces = metadata.is_link() || options.hard_link || options.symbolic_link;
     let remove_existing = || match &existing {

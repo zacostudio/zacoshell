@@ -12,6 +12,5 @@ mod procfs;
 mod signals;
 mod sockets;
 
-pub(crate) use files::normalize;
 pub use kernel::{Kernel, LoadError, Shared, Start};
 pub use process::STATE_VARIABLE;

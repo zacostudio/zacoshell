@@ -7,6 +7,7 @@ pub mod attributes;
 pub mod command_line;
 pub mod console;
 pub mod error;
+pub mod fifo;
 #[cfg(target_arch = "x86_64")]
 pub mod guest;
 pub mod http;

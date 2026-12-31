@@ -55,7 +55,18 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             if verbose {
                 writeln!(context.stdout, "rmdir: removing directory, '{name}'")?;
             }
-            if let Err(error) = context.files.remove_directory(&context.resolve(&name)) {
+            // Windows의 폴더 지우기는 폴더를 가리키는 링크도 지운다. Linux에서 링크는 폴더가 아니다.
+            let path = context.resolve(&name);
+            let link = context
+                .files
+                .link_metadata(&path)
+                .is_ok_and(|metadata| metadata.is_link());
+            let removed = if link {
+                Err(io::ErrorKind::NotADirectory.into())
+            } else {
+                context.files.remove_directory(&path)
+            };
+            if let Err(error) = removed {
                 if !(tolerant && error.kind() == io::ErrorKind::DirectoryNotEmpty) {
                     context.error(format_args!(
                         "failed to remove {what}'{name}': {}",

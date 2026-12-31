@@ -136,6 +136,7 @@ pub enum Kind {
     Link,
     /// 터미널과 `/dev/null` 같은 장치.
     Character,
+    /// 파이프. 경로가 있으면 이름 붙은 파이프(FIFO)다.
     Pipe,
     Socket,
 }
@@ -201,6 +202,15 @@ pub enum Passed {
     Directory {
         path: String,
     },
+    /// 이름 붙은 파이프. 핸들은 버퍼, 읽는 쪽, 쓰는 쪽의 것이고 없는 쪽은 0이다.
+    Fifo {
+        section: u64,
+        reader: u64,
+        writer: u64,
+        /// 버퍼의 이름과 그 파일의 Windows 경로.
+        name: String,
+        path: String,
+    },
     /// 번역 계층이 만든 장치 (`/dev/null` 등)와 그 상태.
     Device {
         kind: u8,
@@ -232,15 +242,31 @@ pub enum Passed {
 }
 
 impl Passed {
-    /// 핸들을 `handle`로 바꾼 것. 핸들이 없는 종류는 그대로다.
+    /// 핸들들을 `new`로 바꾼 것. 순서는 [`Passed::handles`]와 같다.
     #[must_use]
-    pub fn with_handle(&self, new: u64) -> Self {
+    pub fn with_handles(&self, new: &[u64]) -> Self {
         let mut passed = self.clone();
+        let mut new = new.iter().copied();
+        let mut put = |slot: &mut u64| {
+            if *slot != 0
+                && let Some(value) = new.next()
+            {
+                *slot = value;
+            }
+        };
         match &mut passed {
             Self::Regular { handle, .. }
             | Self::Pipe { handle, .. }
-            | Self::Socket { handle, .. } => {
-                *handle = new;
+            | Self::Socket { handle, .. } => put(handle),
+            Self::Fifo {
+                section,
+                reader,
+                writer,
+                ..
+            } => {
+                put(section);
+                put(reader);
+                put(writer);
             }
             Self::Standard(_)
             | Self::Directory { .. }
@@ -250,17 +276,24 @@ impl Passed {
         passed
     }
 
-    /// 넘기려고 복제해 둔 핸들.
-    pub fn handle(&self) -> Option<u64> {
-        match self {
+    /// 넘기려고 복제해 둔 핸들들.
+    pub fn handles(&self) -> Vec<u64> {
+        let handles = match self {
             Self::Regular { handle, .. }
             | Self::Pipe { handle, .. }
-            | Self::Socket { handle, .. } => Some(*handle),
+            | Self::Socket { handle, .. } => [*handle, 0, 0],
+            Self::Fifo {
+                section,
+                reader,
+                writer,
+                ..
+            } => [*section, *reader, *writer],
             Self::Standard(_)
             | Self::Directory { .. }
             | Self::Device { .. }
-            | Self::Made { .. } => None,
-        }
+            | Self::Made { .. } => [0; 3],
+        };
+        handles.into_iter().filter(|handle| *handle != 0).collect()
     }
 }
 
@@ -458,6 +491,12 @@ pub struct Entry {
     pub inode: u64,
 }
 
+/// 파일을 잠그지 않고 그 파일에 일이 생기기를 기다리는 손잡이.
+pub trait Pause: Send {
+    /// 읽을 것이 생기거나(`writing`이면 쓸 자리가 나거나) `limit`이 지날 때까지 기다린다. 까닭 없이 깰 수 있다.
+    fn wait(&self, writing: bool, limit: std::time::Duration);
+}
+
 /// 열린 파일 하나.
 pub trait File {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Errno>;
@@ -486,6 +525,18 @@ pub trait File {
     /// 그런 파일은 번역 계층이 기다려 준다.
     fn polls(&self) -> bool {
         false
+    }
+    /// 상대가 없어졌다는 표시: `POLLHUP`(0x10), `POLLERR`(0x8).
+    fn hang_up(&mut self) -> u16 {
+        0
+    }
+    /// 읽기와 쓰기가 기다리지 않고 `EAGAIN`을 주는 파일(FIFO)이면, 기다리는 손잡이.
+    fn pause(&self) -> Option<Box<dyn Pause>> {
+        None
+    }
+    /// 여는 일이 끝났는가. FIFO는 상대 쪽이 열릴 때까지 끝나지 않는다.
+    fn is_met(&self) -> bool {
+        true
     }
     /// 이 파일을 자식 프로세스에게 넘길 때의 모습. 넘길 수 없는 것이면 `EBADF`다.
     fn pass(&self) -> Result<Passed, Errno>;
@@ -552,8 +603,51 @@ pub trait Host {
     fn remove_directory(&mut self, path: &str) -> Result<(), Errno>;
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Errno>;
     /// `link` 자리에 `target`을 가리키는 심볼릭 링크를 만든다. `target`은 프로그램이 적은 그대로다
-    /// (`/`로 시작하지 않으면 링크가 놓인 디렉터리에서 본 상대 경로다).
-    fn symbolic_link(&mut self, target: &str, link: &str) -> Result<(), Errno>;
+    /// (`/`로 시작하지 않으면 링크가 놓인 디렉터리에서 본 상대 경로다). `owner`는 링크의 주인과 그룹이다.
+    fn symbolic_link(&mut self, target: &str, link: &str, owner: (u32, u32)) -> Result<(), Errno>;
+    /// 그 이름이 무엇인가. 링크면 링크다. 상태를 다 알아보는 것보다 싸다: 이름의 수를 세지 않는다.
+    fn kind(&mut self, path: &str) -> Result<Kind, Errno> {
+        self.status(path, false).map(|status| status.kind)
+    }
+    /// 링크를 모두 푼 경로 `path`가, 링크로는 가지 못하게 막은 Windows의 폴더인가.
+    fn is_guarded(&mut self, _path: &str) -> bool {
+        false
+    }
+    /// 링크 `link`에 적을 글 `target`을 Windows가 제 경로로 읽으면 그런 폴더인가.
+    fn names_guarded(&mut self, _target: &str, _link: &str) -> bool {
+        false
+    }
+    /// 디렉터리 `path` 안(아래까지)에 있다고 적힌 링크들과 그것이 가리키는 곳.
+    fn links_below(&mut self, _path: &str) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// 링크 `path` 자신에 적힌 주인과 그룹. 적혀 있지 않으면 `None`이다.
+    fn link_owner(&mut self, _path: &str) -> Option<(u32, u32)> {
+        None
+    }
+    /// 링크 자신의 주인과 그룹을 적는다. 적을 곳이 없으면 `false`다: 그러면 파일에 적는다.
+    fn set_link_owner(&mut self, _path: &str, _owner: (u32, u32)) -> bool {
+        false
+    }
+    /// 이름 붙은 파이프나 소켓이 있는 자리를 만든다.
+    fn make_node(&mut self, _path: &str, _kind: Kind) -> Result<(), Errno> {
+        Err(Errno::EPERM)
+    }
+    /// 이름 붙은 파이프를 연다. 상대를 기다리지는 않는다 ([`File::is_met`]). `needs_reader`면 읽는 쪽이 없을 때
+    /// `ENXIO`다.
+    fn open_fifo(
+        &mut self,
+        _path: &str,
+        _read: bool,
+        _write: bool,
+        _needs_reader: bool,
+    ) -> Result<Box<dyn File + Send>, Errno> {
+        Err(Errno::ENXIO)
+    }
+    /// 두 이름을 한 번에 맞바꾼다. 그럴 수 없으면 `false`이고 아무것도 바뀌지 않았다.
+    fn exchange(&mut self, _one: &str, _two: &str, _aside: &str) -> bool {
+        false
+    }
     /// 디렉터리 `path`에 놓인 것들의 목록(`listed`)을 Linux에서 보일 목록으로 고친다: 링크를 대신해 놓은 것은 링크로,
     /// 아무것도 놓지 못한 링크도 넣고, `/usr/bin`이면 겹쳐 보여 주는 두 폴더의 것을 모은다.
     fn complete(&mut self, _path: &str, listed: Vec<Entry>) -> Vec<Entry> {
@@ -564,15 +658,10 @@ pub trait Host {
     fn drop_doubtful_link(&mut self, _path: &str) -> bool {
         false
     }
-    /// 링크 `path`를 대신해 놓은 것이 가리키는 파일과 같은 파일이거나 아무것도 놓이지 않았는가. 그러면 그 이름에
-    /// 시각이나 주인을 적을 수 없다.
-    fn shares_target(&mut self, _path: &str) -> bool {
-        false
-    }
     /// 링크 `from` 자체에 이름 `to`를 더 붙인다. 가리키는 곳은 보지 않는다.
     fn link_again(&mut self, from: &str, to: &str) -> Result<(), Errno> {
         let target = self.read_link(from)?;
-        self.symbolic_link(&target, to)
+        self.symbolic_link(&target, to, (0, 0))
     }
     /// `from`과 같은 파일을 가리키는 이름 `to`를 만든다.
     fn hard_link(&mut self, from: &str, to: &str) -> Result<(), Errno>;

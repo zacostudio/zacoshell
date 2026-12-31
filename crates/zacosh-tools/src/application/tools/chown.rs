@@ -8,7 +8,7 @@ use std::io;
 use zacosh_kernel::domain::io_text::describe;
 use zacosh_kernel::domain::{ExitStatus, account, permission, vpath};
 
-use super::unix;
+use super::{chmod, transfer, unix};
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
 use crate::domain::path::join;
@@ -29,8 +29,9 @@ With --reference, change the owner and group of each FILE to those of RFILE.
       --dereference      affect the referent of each symbolic link (this is
                          the default), rather than the symbolic link itself
   -h, --no-dereference   affect symbolic links instead of any referenced file
-      --no-preserve-root  do not treat '/' specially (the default)
-      --preserve-root    fail to operate recursively on '/'
+      --no-preserve-root  do not treat '/' and system folders specially
+      --preserve-root    fail to operate recursively on '/', a drive root or a
+                           folder of the system such as /c/Windows (default)
       --reference=RFILE  use RFILE's owner and group rather than specifying
                          OWNER:GROUP values
   -R, --recursive        operate on files and directories recursively
@@ -59,8 +60,9 @@ With --reference, change the group of each FILE to that of RFILE.
       --dereference      affect the referent of each symbolic link (this is
                          the default), rather than the symbolic link itself
   -h, --no-dereference   affect symbolic links instead of any referenced file
-      --no-preserve-root  do not treat '/' specially (the default)
-      --preserve-root    fail to operate recursively on '/'
+      --no-preserve-root  do not treat '/' and system folders specially
+      --preserve-root    fail to operate recursively on '/', a drive root or a
+                           folder of the system such as /c/Windows (default)
       --reference=RFILE  use RFILE's group rather than specifying a
                          GROUP value
   -R, --recursive        operate on files and directories recursively
@@ -341,16 +343,45 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             _ => context.usage_error(format_args!("missing operand")),
         });
     }
+    let recursive = parsed.has("recursive");
+    // `-R`에서 이름을 적은 링크를 따라가는 것은 `-H`와 `-L`뿐이다. 뒤에 적은 것이 이긴다.
+    let walks = parsed
+        .options
+        .iter()
+        .rev()
+        .find(|(key, _)| matches!(*key, "H" | "L" | "P"))
+        .is_some_and(|(key, _)| *key != "P");
+    let dereference = parsed
+        .options
+        .iter()
+        .rev()
+        .find(|(key, _)| matches!(*key, "dereference" | "no-dereference"))
+        .map(|(key, _)| *key == "dereference");
+    if recursive && !walks && dereference == Some(true) {
+        context.error(format_args!("-R --dereference requires either -H or -L"));
+        return Ok(FAILURE);
+    }
+    let preserve = chmod::preserves(&parsed);
     let job = Job {
         wanted,
-        follow: !parsed.has("no-dereference"),
+        follow: dereference != Some(false) && (!recursive || walks),
         verbose: parsed.has("verbose"),
         changes: parsed.has("changes"),
         quiet: parsed.has("silent") || parsed.has("quiet"),
-        recursive: parsed.has("recursive"),
+        recursive,
     };
     let mut status = ExitStatus::SUCCESS;
     for name in files {
+        // 따라가지 않는 링크는 링크만 바꾸므로 어디를 가리키든 괜찮다.
+        let itself = !job.follow
+            && context
+                .files
+                .link_metadata(&context.resolve(name))
+                .is_ok_and(|metadata| metadata.is_link());
+        if recursive && preserve && !itself && transfer::refuses_whole(context, name) {
+            status = FAILURE;
+            continue;
+        }
         if !job.change(context, name, true)? {
             status = FAILURE;
         }

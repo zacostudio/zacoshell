@@ -230,6 +230,14 @@ impl Files for Guarded<'_> {
         self.inner.symbolic_link(target, link, directory)
     }
 
+    fn link_refused(&self, target: &str, link: &str) -> bool {
+        self.inner.link_refused(target, link)
+    }
+
+    fn is_protected(&self, path: &str) -> bool {
+        self.inner.is_protected(path)
+    }
+
     fn read_link(&self, path: &str) -> io::Result<String> {
         self.reach(path)?;
         self.inner.read_link(path)

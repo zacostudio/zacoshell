@@ -108,11 +108,7 @@ fn rename(
                     return Ok(false);
                 }
             }
-            (false, false) => {
-                if existing.readonly {
-                    let _ = context.files.set_readonly(&target_path, false);
-                }
-            }
+            (false, false) => {}
         }
     }
     if metadata.is_directory() && !case_only && transfer::is_within(&source_path, &target_path) {
@@ -120,6 +116,22 @@ fn rename(
             "cannot move '{source}' to a subdirectory of itself, '{target}'"
         ));
         return Ok(false);
+    }
+
+    // 상대 경로를 적은 링크는 옮긴 자리에서 다른 곳을 가리킨다.
+    if metadata.is_link()
+        && let Ok(pointed) = context.files.read_link(&source_path)
+        && context.files.link_refused(&pointed, &target_path)
+    {
+        transfer::report_refused_link(
+            context,
+            format_args!("cannot move '{source}' to '{target}'"),
+            &pointed,
+        );
+        return Ok(false);
+    }
+    if existing.is_some_and(|existing| existing.readonly && !existing.is_directory()) {
+        let _ = context.files.set_readonly(&target_path, false);
     }
 
     let mut result = context.files.rename(&source_path, &target_path);

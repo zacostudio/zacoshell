@@ -296,12 +296,7 @@ fn greet(session: &Session) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64);
-    let zone = {
-        use zacosh_execution::domain::port::Clock;
-        zacosh_execution::infrastructure::win32_clock::Win32Clock.zone_at(now)
-    };
-    let when =
-        zacosh_kernel::domain::calendar::DateTime::new(now, zone).format("%Y-%m-%d %H:%M:%S");
+    let when = session.local_time(now).format("%Y-%m-%d %H:%M:%S");
     let text = zacosh_setup::domain::logo::banner(env!("CARGO_PKG_VERSION"), &when, colour);
     println!("{text}");
     let _ = std::io::Write::flush(&mut std::io::stdout());

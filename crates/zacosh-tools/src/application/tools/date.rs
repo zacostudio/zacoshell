@@ -303,7 +303,7 @@ fn write(
     status: &mut ExitStatus,
 ) -> io::Result<()> {
     let moment = DateTime::new(seconds, context.clock.zone_at(seconds));
-    if !moment.fits() {
+    if !moment.fits() || !context.clock.reaches(seconds) {
         context.error(format_args!("time '{seconds}' is out of range"));
         *status = FAILURE;
         return Ok(());

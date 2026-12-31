@@ -15,7 +15,7 @@ use zacosh_kernel::domain::{exit_status, vpath};
 use zacosh_win32::io::FileFacts;
 use zacosh_win32::process::{self, Child, SpawnRequest};
 
-use super::links;
+use super::{fifo, guarded, links};
 
 use crate::domain::errno::Errno;
 use crate::domain::port::{
@@ -28,6 +28,8 @@ pub struct WindowsHost {
     children: Arc<WindowsChildren>,
     /// 자식을 이 프로세스에 묶어 둔 끈들. 이 프로세스가 끝날 때 함께 닫힌다.
     ties: Vec<zacosh_win32::job::JobObject>,
+    /// 방금 상태를 알아본 링크와 장부에 적힌 그 주인. 바로 이어서 묻는 주인을 장부에서 또 찾지 않는다.
+    last_owner: Option<(String, Option<(u32, u32)>)>,
 }
 
 /// 이 프로세스가 만든 자식들.
@@ -65,6 +67,7 @@ impl Children for WindowsChildren {
                         drop(list);
                         // 가상 콘솔에서 돌았으면 남은 출력을 다 옮기고 터미널을 거둔다.
                         zacosh_win32::pty::finish(child.id());
+                        fifo::finish(child.id());
                         return Ok(Some((child.id(), code as i32)));
                     }
                 }
@@ -291,16 +294,41 @@ fn existing(path: &str) -> String {
     native
 }
 
-fn errno(error: io::Error) -> Errno {
+pub(super) fn errno(error: io::Error) -> Errno {
     Errno::from_io(&error)
 }
 
-fn time(time: io::Result<SystemTime>) -> (i64, u32) {
-    time.ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or((0, 0), |since| {
-            (since.as_secs() as i64, since.subsec_nanos())
-        })
+/// 1970년부터의 초와 나노초. 그 전이면 초가 음수다 (나노초는 언제나 앞으로 센다).
+pub(super) fn time(time: io::Result<SystemTime>) -> (i64, u32) {
+    time.map_or((0, 0), |time| match time.duration_since(UNIX_EPOCH) {
+        Ok(since) => (since.as_secs() as i64, since.subsec_nanos()),
+        Err(before) => {
+            let before = before.duration();
+            match before.subsec_nanos() {
+                0 => (-(before.as_secs() as i64), 0),
+                nanos => (-(before.as_secs() as i64) - 1, 1_000_000_000 - nanos),
+            }
+        }
+    })
+}
+
+/// [`time`]의 반대. NTFS가 적을 수 있는 때(1601년부터 30828년까지)를 벗어나면, Linux의 파일 시스템이 하듯 그 끝으로
+/// 당긴다. 1601년의 첫 순간은 Windows에서 "바꾸지 않는다"는 뜻이라 한 눈금 뒤로 한다.
+fn moment((seconds, nanos): (i64, u32)) -> SystemTime {
+    /// 1601년부터 1970년까지, 100나노초로.
+    const BEFORE: i128 = 116_444_736_000_000_000;
+    let ticks = i128::from(seconds) * 10_000_000 + i128::from(nanos / 100);
+    let ticks = ticks.clamp(1 - BEFORE, i128::from(i64::MAX) - BEFORE);
+    let apart = ticks.unsigned_abs();
+    let apart = Duration::new(
+        (apart / 10_000_000) as u64,
+        (apart % 10_000_000) as u32 * 100,
+    );
+    if ticks < 0 {
+        UNIX_EPOCH - apart
+    } else {
+        UNIX_EPOCH + apart
+    }
 }
 
 /// 글에서 만든 번호(대소문자를 가리지 않는다). 파일 시스템이 번호를 주지 않는 것의 inode로 쓴다.
@@ -325,10 +353,12 @@ fn device_of(volume: u64) -> u64 {
 }
 
 /// 경로를 한 번만 열어 알아낸 것.
-struct Look {
+pub(super) struct Look {
     metadata: fs::Metadata,
     /// 파일 번호와 이름의 수. 열지 못했으면 없다.
     facts: Option<FileFacts>,
+    /// 재분석 지점이면 그 태그.
+    tag: u32,
 }
 
 impl Look {
@@ -356,16 +386,24 @@ impl Look {
                 Ok(Self {
                     metadata,
                     facts: listed_facts(native),
+                    tag: 0,
                 })
             }
             Err(error) => Err(error),
         }
     }
 
-    fn of(file: &fs::File) -> io::Result<Self> {
+    pub(super) fn of(file: &fs::File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        let tag = if metadata.file_attributes() & 0x400 != 0 {
+            zacosh_win32::io::reparse_tag(file.as_handle()).unwrap_or(0)
+        } else {
+            0
+        };
         Ok(Self {
-            metadata: file.metadata()?,
+            metadata,
             facts: zacosh_win32::io::file_facts(file.as_handle()).ok(),
+            tag,
         })
     }
 
@@ -400,6 +438,15 @@ fn open_directory(native: &str) -> io::Result<fs::File> {
         .open(native)
 }
 
+/// 디렉터리도 링크도 아닌 것이 무엇인가. `tag`는 재분석 지점의 태그다.
+fn kind_of(tag: u32) -> Kind {
+    match tag {
+        zacosh_win32::io::FIFO_TAG => Kind::Pipe,
+        zacosh_win32::io::SOCKET_TAG => Kind::Socket,
+        _ => Kind::Regular,
+    }
+}
+
 /// 실행할 수 있는 파일인가. Windows의 파일에는 실행 권한이 없어서 첫머리로 알아본다: Linux 프로그램,
 /// Windows 프로그램, `#!`로 시작하는 스크립트. 파일마다 열어 보면 느리므로, 프로그램의 이름일 법한 것만 본다
 /// (확장자가 없거나 스크립트·프로그램의 확장자).
@@ -425,17 +472,17 @@ fn runs(path: &str, length: u64) -> bool {
     head.starts_with(b"\x7fELF") || head.starts_with(b"MZ") || head.starts_with(b"#!")
 }
 
-fn status(path: &str, look: &Look) -> Status {
+pub(super) fn status(path: &str, look: &Look) -> Status {
     let metadata = &look.metadata;
     let kind = if metadata.file_type().is_symlink() {
         Kind::Link
     } else if metadata.is_dir() {
         Kind::Directory
     } else {
-        Kind::Regular
+        kind_of(look.tag)
     };
     let mut permissions = match kind {
-        Kind::Regular => 0o644,
+        Kind::Regular | Kind::Pipe => 0o644,
         _ => 0o755,
     };
     if kind == Kind::Regular && runs(path, metadata.len()) {
@@ -455,10 +502,10 @@ fn status(path: &str, look: &Look) -> Status {
     Status {
         kind,
         permissions,
-        size: if kind == Kind::Directory {
-            4096
-        } else {
-            metadata.len()
+        size: match kind {
+            Kind::Directory => 4096,
+            Kind::Pipe | Kind::Socket => 0,
+            _ => metadata.len(),
         },
         links,
         inode: look
@@ -470,6 +517,19 @@ fn status(path: &str, look: &Look) -> Status {
         modified: time(metadata.modified()),
         accessed: time(metadata.accessed()),
         changed: time(metadata.modified()),
+    }
+}
+
+/// 장부에 링크 자신의 시각이 적혀 있으면 그것으로 답한다.
+fn with_times(status: Status, times: Option<links::Times>) -> Status {
+    match times {
+        Some(times) => Status {
+            modified: times.modified,
+            accessed: times.accessed,
+            changed: times.changed,
+            ..status
+        },
+        None => status,
     }
 }
 
@@ -579,8 +639,6 @@ impl File for Regular {
 
 /// Windows 폴더 하나의 목록. 번호는 `stat`이 답하는 것과 같다.
 fn entries_of(path: &str) -> Result<Vec<Entry>, Errno> {
-    /// AF_UNIX: 유닉스 소켓이 묶인 자리.
-    const SOCKET: u32 = 0x8000_0023;
     let folder = open_directory(path).map_err(errno)?;
     let own = Look::of(&folder).map_err(errno)?;
     let own = status(path, &own).inode;
@@ -631,12 +689,10 @@ fn entries_of(path: &str) -> Result<Vec<Entry>, Errno> {
             kind: if entry.tag & 0x2000_0000 != 0 {
                 // 다른 이름을 가리키는 재분석 지점: 심볼릭 링크와 정션.
                 Kind::Link
-            } else if entry.tag == SOCKET {
-                Kind::Socket
             } else if entry.attributes & 0x10 != 0 {
                 Kind::Directory
             } else {
-                Kind::Regular
+                kind_of(entry.tag)
             },
             inode: number(&entry.name, entry.index),
             name: vpath::shown_name(&entry.name),
@@ -1318,8 +1374,16 @@ impl File for Made {
     }
 }
 
+/// ERROR_PRIVILEGE_NOT_HELD: 개발자 모드도 관리자 권한도 없다.
+const NOT_PERMITTED: i32 = 1314;
+
 /// 링크 `link`를 대신할 것을 놓는다: 디렉터리를 가리키면 정션, 파일이면 하드 링크(안 되면 복사본).
+///
+/// 링크를 대신할 것은 모두 여기서 놓인다. 지킬 폴더로 가는 것은 어떤 길로 왔든 놓지 않는다.
 fn stand_in(pointed: &std::path::Path, link: &str) -> io::Result<()> {
+    if guarded::refuses(&pointed.to_string_lossy()) {
+        return Err(io::Error::from_raw_os_error(NOT_PERMITTED));
+    }
     if !pointed.is_dir() {
         return fs::hard_link(pointed, link).or_else(|_| fs::copy(pointed, link).map(drop));
     }
@@ -1367,27 +1431,31 @@ fn settle_links(which: links::Which<'_>) {
 }
 
 /// 옮겨 간 링크들 가운데 상대 경로를 적은 정션은 옛 자리에서 푼 곳을 가리키고 있다. 새 자리에서 다시 놓는다.
-fn replace_junctions(arrived: &[String]) {
+pub(super) fn replace_junctions(arrived: &[String]) {
     for link in arrived {
         let native = windows(link);
         if fs::symlink_metadata(&native).is_ok_and(|found| found.file_type().is_symlink_dir())
             && let Some((target, links::State::Placed)) = links::found(link)
             && !target.starts_with('/')
+            && let Some(kept) = links::kept(link)
             && fs::remove_dir(&native).is_ok()
         {
             let pointed = pointed(link, &target);
             if fs::metadata(&pointed).is_ok() {
                 let _ = stand_in(&pointed, &native);
             }
-            links::record(link, &target, links::number_of(link));
+            links::record(link, &target, Some(&kept), None);
         }
     }
 }
 
-/// 링크를 만든다. `number`는 이미 있는 링크에 이름을 더 붙일 때 그 링크의 번호다.
-fn make_link(target: &str, link: &str, number: Option<u64>) -> Result<(), Errno> {
-    /// ERROR_PRIVILEGE_NOT_HELD: 개발자 모드도 관리자 권한도 없다.
-    const PRIVILEGE_NOT_HELD: i32 = 1314;
+/// 링크를 만든다. `like`는 이미 있는 링크에 이름을 더 붙일 때 그 링크다. 아니면 주인이 `owner`인 새 링크다.
+fn make_link(
+    target: &str,
+    link: &str,
+    like: Option<&links::Kept>,
+    owner: (u32, u32),
+) -> Result<(), Errno> {
     let native = windows(link);
     if fs::symlink_metadata(&native).is_ok() {
         return Err(Errno::EEXIST);
@@ -1404,9 +1472,13 @@ fn make_link(target: &str, link: &str, number: Option<u64>) -> Result<(), Errno>
     let found = fs::metadata(&pointed);
     let exists = found.is_ok();
     let directory = found.is_ok_and(|metadata| metadata.is_dir());
-    let refused = REFUSED.load(Ordering::Relaxed);
+    if guarded::names_refused(target, &native) {
+        return Err(Errno::EPERM);
+    }
+    // 적힌 글을 Windows가 지킬 폴더로 읽을 수 있으면 진짜 링크로 적지 않고 장부에만 적는다.
+    let refused = REFUSED.load(Ordering::Relaxed) || !guarded::is_safe_text(&written, &native);
     let made = if refused {
-        Err(io::Error::from_raw_os_error(PRIVILEGE_NOT_HELD))
+        Err(io::Error::from_raw_os_error(NOT_PERMITTED))
     } else if directory {
         std::os::windows::fs::symlink_dir(&written, &native)
     } else {
@@ -1415,10 +1487,12 @@ fn make_link(target: &str, link: &str, number: Option<u64>) -> Result<(), Errno>
     match made {
         // 링크를 만들 권한이 없다. 가리키는 파일이 있으면 같은 파일을 가리키는 하드 링크나
         // 복사본을 대신 둔다 (`rpm`이 패키지의 링크를 놓을 때와 같은 방식이다).
-        Err(error) if error.raw_os_error() == Some(PRIVILEGE_NOT_HELD) => {
+        Err(error) if error.raw_os_error() == Some(NOT_PERMITTED) => {
             // 장부에 적어 둔다: `readlink`와 `lstat`가 링크라고 답하고, 가리키는 것이 아직 없으면
             // 생겼을 때 대신할 것을 놓는다. 장부를 쓸 수 없으면(쉘의 루트가 없다) 전처럼 한다.
-            REFUSED.store(true, Ordering::Relaxed);
+            if !refused {
+                REFUSED.store(true, Ordering::Relaxed);
+            }
             if exists {
                 let mut round = 0;
                 while let Err(error) = stand_in(&pointed, &native) {
@@ -1429,13 +1503,23 @@ fn make_link(target: &str, link: &str, number: Option<u64>) -> Result<(), Errno>
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
-            if !links::record(link, target, number) && !exists {
+            if !links::record(link, target, like, Some(owner)) && !exists {
                 return Err(Errno::EPERM);
             }
             settle_links(links::Which::Into(link));
             Ok(())
         }
-        result => result.map_err(errno),
+        Ok(()) => {
+            // 진짜 링크에는 주인을 링크 파일에 적는다.
+            let _ = zacosh_kernel::domain::permission::world().set_owner(
+                link,
+                Some(owner.0),
+                Some(owner.1),
+                false,
+            );
+            Ok(())
+        }
+        Err(error) => Err(errno(error)),
     }
 }
 
@@ -1596,14 +1680,16 @@ impl Host for WindowsHost {
                 if let Some(facts) = &mut look.facts {
                     facts.links = 1;
                 }
-                Ok(Status {
+                let found = Status {
                     kind: Kind::Link,
                     permissions: 0o777,
                     size: shown.length,
                     links: shown.names,
                     inode: shown.number,
                     ..status(&native, &look)
-                })
+                };
+                self.last_owner = Some((path.to_string(), shown.owner));
+                Ok(with_times(found, shown.times))
             }
             // 정션이나 진짜 링크. 크기는 묻는 쪽이 채운다 (링크를 지나갈 때마다 읽지 않는다).
             Ok(look) if look.metadata.file_type().is_symlink() => Ok(Status {
@@ -1611,20 +1697,6 @@ impl Host for WindowsHost {
                 size: 0,
                 ..status(&native, &look)
             }),
-            // 링크가 아닌 재분석 지점 가운데 열 수 없는 것은 유닉스 소켓이 묶인 자리다.
-            Ok(look)
-                if look.metadata.file_attributes() & 0x400 != 0
-                    && !look.metadata.is_dir()
-                    && Look::at(&native, true)
-                        .is_err_and(|error| error.raw_os_error() == Some(1920)) =>
-            {
-                Ok(Status {
-                    kind: Kind::Socket,
-                    permissions: 0o755,
-                    size: 0,
-                    ..status(&native, &look)
-                })
-            }
             Ok(look) => Ok(status(&native, &look)),
             // 아직 없는 곳을 가리키는 링크는 장부에만 있다.
             Err(error)
@@ -1633,7 +1705,7 @@ impl Host for WindowsHost {
                     && !links::is_empty()
                     && let Some(shown) = links::shown(path, None) =>
             {
-                Ok(Status {
+                let found = Status {
                     kind: Kind::Link,
                     permissions: 0o777,
                     size: shown.length,
@@ -1643,17 +1715,13 @@ impl Host for WindowsHost {
                     modified: (0, 0),
                     accessed: (0, 0),
                     changed: (0, 0),
-                })
+                };
+                self.last_owner = Some((path.to_string(), shown.owner));
+                Ok(with_times(found, shown.times))
             }
-            // ERROR_CANT_ACCESS_FILE: 유닉스 소켓이 묶인 자리다. 열 수는 없고 있는 것만 안다.
+            // ERROR_CANT_ACCESS_FILE: 유닉스 소켓이나 FIFO가 있는 자리다. 따라갈 곳이 없으므로 그 자체를 본다.
             Err(error) if error.raw_os_error() == Some(1920) => {
-                let look = Look::at(&native, false).map_err(errno)?;
-                Ok(Status {
-                    kind: Kind::Socket,
-                    permissions: 0o755,
-                    size: 0,
-                    ..status(&native, &look)
-                })
+                Ok(status(&native, &Look::at(&native, false).map_err(errno)?))
             }
             Err(error) => Err(errno(error)),
         }
@@ -1729,7 +1797,11 @@ impl Host for WindowsHost {
         }
         // 장부에만 있는 링크도 그 안에 든 것이다.
         let native = windows(path);
-        if !links::inside(path, |name| {
+        let here = Look::at(&native, false)
+            .ok()
+            .and_then(|look| look.facts)
+            .map(|facts| facts.index);
+        if !links::inside(path, here, |name| {
             let look = Look::at(&format!("{native}/{name}"), false).ok()?;
             Some(look.identity().map_or(0, |(_, index)| index))
         })
@@ -1783,7 +1855,14 @@ impl Host for WindowsHost {
                 .get(name)
                 .copied()
         };
-        let links = links::inside(path, |name| find(&listed, name).map(|at| listed[at].inode));
+        let here = listed
+            .iter()
+            .take(2)
+            .find(|entry| entry.name == ".")
+            .map(|entry| entry.inode);
+        let links = links::inside(path, here, |name| {
+            find(&listed, name).map(|at| listed[at].inode)
+        });
         for (name, inode) in links {
             let at = find(&listed, &name);
             let link = Entry {
@@ -1803,25 +1882,12 @@ impl Host for WindowsHost {
         !links::is_empty() && links::is_doubtful(path) && links::forget(path)
     }
 
-    fn shares_target(&mut self, path: &str) -> bool {
-        !links::is_empty()
-            && links::found(path).is_some()
-            && !fs::symlink_metadata(windows(path))
-                .is_ok_and(|found| found.file_type().is_symlink())
-    }
-
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Errno> {
         let (source, target) = (windows(from), windows(to));
         // 정션은 디렉터리의 한 가지라, 디렉터리가 아닌 것으로 덮지 못한다. Linux의 링크는 덮인다: 치우고 옮긴다.
         let covered = fs::symlink_metadata(&target)
             .is_ok_and(|found| found.file_type().is_symlink_dir())
-            .then(|| {
-                (
-                    fs::read_link(&target),
-                    links::trusted(to),
-                    links::number_of(to),
-                )
-            });
+            .then(|| (fs::read_link(&target), links::trusted(to), links::kept(to)));
         let carry = || -> io::Result<()> {
             if covered.is_some() {
                 fs::remove_dir(&target)?;
@@ -1830,9 +1896,9 @@ impl Host for WindowsHost {
             if moved.is_err()
                 && let Some((Ok(pointed), ..)) = &covered
                 && stand_in(pointed, &target).is_ok()
-                && let Some((_, Some(text), number)) = &covered
+                && let Some((_, Some(text), kept)) = &covered
             {
-                links::record(to, text, *number);
+                links::record(to, text, kept.as_ref(), None);
             }
             moved
         };
@@ -1861,23 +1927,100 @@ impl Host for WindowsHost {
         Ok(())
     }
 
-    fn symbolic_link(&mut self, target: &str, link: &str) -> Result<(), Errno> {
-        make_link(target, link, None)
+    fn symbolic_link(&mut self, target: &str, link: &str, owner: (u32, u32)) -> Result<(), Errno> {
+        make_link(target, link, None, owner)
+    }
+
+    fn kind(&mut self, path: &str) -> Result<Kind, Errno> {
+        // 디렉터리와, 장부에 없는 보통 파일은 한 번 열어 보면 안다. 나머지(링크, 없는 것)는 상태로 가린다.
+        if let Ok(look) = Look::at(&windows(path), false)
+            && !look.metadata.file_type().is_symlink()
+        {
+            if look.metadata.is_dir() {
+                return Ok(Kind::Directory);
+            }
+            if links::is_empty() || links::found(path).is_none() {
+                return Ok(kind_of(look.tag));
+            }
+            return Ok(Kind::Link);
+        }
+        self.status(path, false).map(|status| status.kind)
+    }
+
+    fn is_guarded(&mut self, path: &str) -> bool {
+        guarded::refuses_walked(path)
+    }
+
+    fn names_guarded(&mut self, target: &str, link: &str) -> bool {
+        guarded::names_refused(target, &windows(link))
+    }
+
+    fn links_below(&mut self, path: &str) -> Vec<(String, String)> {
+        if links::is_empty() {
+            return Vec::new();
+        }
+        links::below(path)
+    }
+
+    fn link_owner(&mut self, path: &str) -> Option<(u32, u32)> {
+        if let Some((link, owner)) = self.last_owner.take()
+            && link == path
+        {
+            return owner;
+        }
+        if links::is_empty() {
+            return None;
+        }
+        links::owner_of(path).flatten()
+    }
+
+    fn set_link_owner(&mut self, path: &str, owner: (u32, u32)) -> bool {
+        !links::is_empty() && links::amend(path, Some(owner), None, None)
+    }
+
+    fn make_node(&mut self, path: &str, kind: Kind) -> Result<(), Errno> {
+        fifo::make(&windows(path), kind)?;
+        if !links::is_empty() {
+            settle_links(links::Which::To(path));
+        }
+        Ok(())
+    }
+
+    fn open_fifo(
+        &mut self,
+        path: &str,
+        read: bool,
+        write: bool,
+        needs_reader: bool,
+    ) -> Result<Box<dyn File + Send>, Errno> {
+        fifo::Named::open(windows(path), read, write, needs_reader)
+            .map(|fifo| Box::new(fifo) as Box<dyn File + Send>)
+    }
+
+    fn exchange(&mut self, one: &str, two: &str, aside: &str) -> bool {
+        let native = |path: &str| PathBuf::from(windows(path));
+        if zacosh_win32::io::exchange(&native(one), &native(two), &native(aside)).is_err() {
+            return false;
+        }
+        if !links::is_empty() {
+            replace_junctions(&links::swapped(one, two));
+            settle_links(links::Which::Into(one));
+            settle_links(links::Which::Into(two));
+        }
+        true
     }
 
     fn link_again(&mut self, from: &str, to: &str) -> Result<(), Errno> {
-        let number = (!links::is_empty())
-            .then(|| links::number_of(from))
-            .flatten();
+        let like = (!links::is_empty()).then(|| links::kept(from)).flatten();
         // 진짜 심볼릭 링크에는 Windows도 이름을 더 붙인다. 디렉터리로 가는 것은 안 된다.
-        if number.is_none()
+        if like.is_none()
             && fs::symlink_metadata(windows(from))
                 .is_ok_and(|found| found.file_type().is_symlink_file())
         {
             return fs::hard_link(windows(from), windows(to)).map_err(errno);
         }
         let target = self.read_link(from)?;
-        make_link(&target, to, number)
+        make_link(&target, to, like.as_ref(), (0, 0))
     }
 
     fn hard_link(&mut self, from: &str, to: &str) -> Result<(), Errno> {
@@ -1899,13 +2042,10 @@ impl Host for WindowsHost {
         modified: Option<(i64, u32)>,
         follow: bool,
     ) -> Result<(), Errno> {
-        let moment = |(seconds, nanos): (i64, u32)| {
-            if seconds >= 0 {
-                UNIX_EPOCH + Duration::new(seconds as u64, nanos)
-            } else {
-                UNIX_EPOCH - Duration::from_secs(seconds.unsigned_abs())
-            }
-        };
+        // 링크를 대신해 놓은 것은 가리키는 파일 자신일 수 있다. 링크의 시각은 장부에 적는다.
+        if !follow && !links::is_empty() && links::amend(path, None, accessed, modified) {
+            return Ok(());
+        }
         let mut times = fs::FileTimes::new();
         if let Some(accessed) = accessed {
             times = times.set_accessed(moment(accessed));
@@ -1999,6 +2139,7 @@ impl Host for WindowsHost {
                 writer: *writer,
             }),
             Passed::Directory { path } => Box::new(Directory { path: path.clone() }),
+            Passed::Fifo { .. } => Box::new(fifo::Named::adopt(passed)?),
             Passed::Device { .. } | Passed::Made { .. } | Passed::Socket { .. } => {
                 return Err(Errno::EBADF);
             }
@@ -2007,8 +2148,10 @@ impl Host for WindowsHost {
 
     fn release(&mut self, passed: &Passed) {
         match passed {
-            Passed::Regular { handle, .. } | Passed::Pipe { handle, .. } => {
-                drop(process::adopt_handle(*handle));
+            Passed::Regular { .. } | Passed::Pipe { .. } | Passed::Fifo { .. } => {
+                for handle in passed.handles() {
+                    drop(process::adopt_handle(handle));
+                }
             }
             Passed::Socket { handle, .. } => super::sockets::release(*handle),
             _ => {}
@@ -2016,12 +2159,19 @@ impl Host for WindowsHost {
     }
 
     fn claim(&mut self, sender: u32, passed: &Passed) -> Result<Passed, Errno> {
-        match passed.handle() {
-            Some(handle) => process::take_handle(sender, handle)
-                .map(|handle| passed.with_handle(handle))
-                .map_err(|_| Errno::EBADF),
-            None => Ok(passed.clone()),
+        let mut taken = Vec::new();
+        for handle in passed.handles() {
+            match process::take_handle(sender, handle) {
+                Ok(handle) => taken.push(handle),
+                Err(_) => {
+                    for handle in taken {
+                        drop(process::adopt_handle(handle));
+                    }
+                    return Err(Errno::EBADF);
+                }
+            }
         }
+        Ok(passed.with_handles(&taken))
     }
 
     fn socket(&mut self, domain: u32, kind: u32, protocol: u32) -> Result<Arc<dyn Socket>, Errno> {
@@ -2102,20 +2252,14 @@ impl Host for WindowsHost {
         }
         let directory = PathBuf::from(windows(request.directory));
         // 넘길 핸들을 잠깐 쥔다. 닫는 것은 `release`가 한다.
-        let value = |passed: &Passed| match passed {
-            Passed::Regular { handle, .. }
-            | Passed::Pipe { handle, .. }
-            | Passed::Socket { handle, .. } => Some(*handle),
-            _ => None,
-        };
         let mut extra: Vec<OwnedHandle> = Vec::new();
         for passed in request.inherit {
-            if let Some(handle) = value(passed).and_then(borrow_passed) {
-                extra.push(handle);
-            }
+            extra.extend(passed.handles().into_iter().filter_map(borrow_passed));
         }
         let mut standard_owned: [Option<OwnedHandle>; 3] = [None, None, None];
         let mut null: [Option<fs::File>; 3] = [None, None, None];
+        // FIFO를 대신하는 파이프들.
+        let mut relayed: [Option<OwnedHandle>; 3] = [None, None, None];
         for (index, passed) in request.standard.iter().enumerate() {
             match passed {
                 Some(Passed::Device { kind: 0, .. }) => {
@@ -2125,7 +2269,13 @@ impl Host for WindowsHost {
                         .open("NUL")
                         .ok();
                 }
-                Some(passed) => standard_owned[index] = value(passed).and_then(borrow_passed),
+                Some(passed @ Passed::Fifo { .. }) => {
+                    relayed[index] = fifo::relay(passed, index == 0);
+                }
+                Some(passed) => {
+                    standard_owned[index] =
+                        passed.handles().first().copied().and_then(borrow_passed);
+                }
                 None => {}
             }
         }
@@ -2133,6 +2283,7 @@ impl Host for WindowsHost {
             match request.standard[index] {
                 Some(Passed::Standard(number)) => standard_handle(*number),
                 Some(Passed::Device { .. }) => null[index].as_ref().map(AsHandle::as_handle),
+                Some(Passed::Fifo { .. }) => relayed[index].as_ref().map(AsHandle::as_handle),
                 Some(_) => standard_owned[index].as_ref().map(AsHandle::as_handle),
                 None => None,
             }
@@ -2195,6 +2346,8 @@ impl Host for WindowsHost {
         drop(inherit);
         lend(extra);
         lend(standard_owned.into_iter().flatten().collect());
+        drop(relayed);
+        fifo::claim(result.as_ref().ok().map(|child| child.id()));
         let child = result.map_err(|error| Errno::from_io(&io::Error::from(error)))?;
         let id = child.id();
         self.children.list().push(Arc::new(child));
@@ -2342,5 +2495,28 @@ mod terminal_input_tests {
         assert_eq!(turned(b"x\ry", IGNCR | ICRNL), b"xy");
         assert_eq!(turned(b"\n", INLCR), b"\r");
         assert_eq!(turned(b"plain", ICRNL), b"plain");
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::{moment, time};
+
+    #[test]
+    fn times_before_1970_go_and_come_back() {
+        for at in [
+            (0, 0),
+            (-86_400, 0),
+            (-1, 999_999_900),
+            (-86_400, 100),
+            (1_800_000_000, 123_456_700),
+            // 1601년의 두 번째 초.
+            (-11_644_473_599, 0),
+        ] {
+            assert_eq!(time(Ok(moment(at))), at);
+        }
+        // 적을 수 없는 때는 끝으로 당긴다.
+        assert_eq!(time(Ok(moment((i64::MIN, 0)))), (-11_644_473_600, 100));
+        assert_eq!(time(Ok(moment((i64::MAX, 0)))).0, 910_692_730_085);
     }
 }

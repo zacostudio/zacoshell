@@ -8,7 +8,7 @@ use zacosh_kernel::domain::io_text::describe;
 use super::transfer;
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
-use crate::domain::path::{directory_name, resolve};
+use crate::domain::path::{directory_name, normalize, relative, resolve};
 
 pub(crate) const TOOL: Tool = Tool {
     name: "ln",
@@ -27,6 +27,7 @@ is on; otherwise it needs an elevated shell.
   -f, --force                 remove existing destination files
   -n, --no-dereference        treat LINK_NAME as a normal file if it is a
                                 symbolic link to a directory
+  -r, --relative              with -s, create links relative to link location
   -s, --symbolic              make symbolic links instead of hard links
   -t, --target-directory=DIRECTORY  create the links in DIRECTORY
   -T, --no-target-directory   treat LINK_NAME as a normal file always
@@ -40,6 +41,7 @@ is on; otherwise it needs an elevated shell.
 const SPECS: &[Spec] = &[
     Spec::new("f", "force"),
     Spec::new("n", "no-dereference"),
+    Spec::new("r", "relative"),
     Spec::new("s", "symbolic"),
     Spec::new("t", "target-directory").value(),
     Spec::new("T", "no-target-directory"),
@@ -48,8 +50,21 @@ const SPECS: &[Spec] = &[
 
 struct Options {
     force: bool,
+    relative: bool,
     symbolic: bool,
     verbose: bool,
+}
+
+/// `-r`: 링크가 놓일 디렉터리에서 본 대상의 상대 경로. 드라이브가 다르면 절대 경로 그대로다.
+fn relative_target(context: &ToolContext<'_>, target: &str, link: &str) -> String {
+    // 아직 없는 것은 글자로만 푼다.
+    let real = |path: &str| {
+        let found = context.files.canonical(path);
+        zacosh_kernel::domain::vpath::mounts()
+            .to_windows(&found.unwrap_or_else(|_| normalize(path)))
+    };
+    let path = context.resolve(target);
+    relative(&real(&directory_name(link)), &real(&path)).unwrap_or(path)
 }
 
 fn link(
@@ -63,6 +78,13 @@ fn link(
         "symbolic link"
     } else {
         "hard link"
+    };
+    let nearer;
+    let target = if options.relative {
+        nearer = relative_target(context, target, &link_path);
+        nearer.as_str()
+    } else {
+        target
     };
     // 심벌릭 링크의 대상은 링크가 있는 디렉터리를 기준으로 읽힌다.
     let target_path = if options.symbolic {
@@ -89,7 +111,24 @@ fn link(
             }
         }
     }
-    if let Ok(existing) = context.files.link_metadata(&link_path) {
+    let existing = context.files.link_metadata(&link_path).ok();
+    if existing.is_none() || options.force {
+        // 있던 것을 지우기 전에 가린다.
+        let pointed = if options.symbolic {
+            target
+        } else {
+            &target_path
+        };
+        if context.files.link_refused(pointed, &link_path) {
+            transfer::report_refused_link(
+                context,
+                format_args!("failed to create {what} '{name}'"),
+                target,
+            );
+            return Ok(false);
+        }
+    }
+    if let Some(existing) = existing {
         if !options.force {
             context.error(format_args!(
                 "failed to create {what} '{name}': File exists"
@@ -177,9 +216,14 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     };
     let options = Options {
         force: parsed.has("force"),
+        relative: parsed.has("relative"),
         symbolic: parsed.has("symbolic"),
         verbose: parsed.has("verbose"),
     };
+    if options.relative && !options.symbolic {
+        context.error(format_args!("cannot do --relative without --symbolic"));
+        return Ok(FAILURE);
+    }
     let here = [".".to_string()];
     // `ln TARGET`: 현재 디렉터리에 같은 이름으로 만든다.
     let operands: Vec<String> = match parsed.operands.as_slice() {

@@ -141,6 +141,15 @@ pub trait Files: Sync {
     /// `target`은 적힌 그대로 링크에 들어간다. `directory`는 디렉터리를 가리키는 링크로 만들라는 뜻이다.
     fn symbolic_link(&self, target: &str, link: &str, directory: bool) -> io::Result<()>;
     fn read_link(&self, path: &str) -> io::Result<String>;
+    /// `link`라는 이름으로 `target`을 가리키는 링크를 만들면 지워져서는 안 되는 폴더(시스템 폴더, 드라이브의
+    /// 최상위 등)에 닿는가. 그런 링크는 `hard_link`와 `symbolic_link`도 거절한다.
+    fn link_refused(&self, _target: &str, _link: &str) -> bool {
+        false
+    }
+    /// 통째로 지우거나 바꾸면 안 되는 폴더인가. 링크는 따라가서 본다.
+    fn is_protected(&self, _path: &str) -> bool {
+        false
+    }
     /// 접근 시각과 수정 시각을 바꾼다. `None`인 쪽은 그대로 둔다.
     fn set_times(
         &self,
@@ -171,6 +180,10 @@ pub trait Clock: Sync {
     /// 그 시각이 일광 절약 시간인가.
     fn daylight_at(&self, _epoch_seconds: i64) -> bool {
         false
+    }
+    /// 그 시각의 현지 시각을 셀 수 있는가. 결과의 해가 들어가는지는 따로 본다 (`DateTime::fits`).
+    fn reaches(&self, _epoch_seconds: i64) -> bool {
+        true
     }
     /// 이 컴퓨터가 있는 곳을 시간대 자료에서 부르는 이름 (`Asia/Seoul`).
     fn region(&self) -> Option<String> {

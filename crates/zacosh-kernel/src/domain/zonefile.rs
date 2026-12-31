@@ -4,7 +4,7 @@
 //! 파일에 적힌 바뀌는 때를 쓰고, 마지막으로 바뀐 때보다 뒤의 시각에는 파일 끝의 POSIX `TZ` 글
 //! (`CET-1CEST,M3.5.0,M10.5.0/3`)의 규칙을 쓴다.
 
-use super::calendar::{Zone, days_from_civil, is_leap};
+use super::calendar::{DateTime, Zone, days_from_civil, is_leap};
 
 /// 시간대 자료가 놓이는 곳.
 pub const ZONES: &str = "/usr/share/zoneinfo";
@@ -75,6 +75,8 @@ pub struct ZoneFile {
     transitions: Vec<(i64, usize)>,
     kinds: Vec<Kind>,
     rule: Option<Rule>,
+    /// 파일이 아니라 `TZ`에 적은 규칙(`KST-9`)에서 왔는가.
+    written: bool,
 }
 
 /// 헤더에 적힌 개수들.
@@ -191,6 +193,7 @@ impl ZoneFile {
             transitions,
             kinds,
             rule,
+            written: false,
         })
     }
 
@@ -201,6 +204,7 @@ impl ZoneFile {
             transitions: Vec::new(),
             kinds: vec![rule.standard.clone()],
             rule: Some(rule),
+            written: true,
         })
     }
 
@@ -221,6 +225,7 @@ impl ZoneFile {
             transitions: Vec::new(),
             kinds: vec![rule.standard.clone()],
             rule: Some(rule),
+            written: true,
         }
     }
 
@@ -278,6 +283,16 @@ impl ZoneFile {
             return None;
         }
         Some(Self::fixed(lenient_rule(tz)))
+    }
+
+    /// 그 시각(UTC 초)의 현지 시각을 셀 수 있는가. glibc는 규칙을 글로 받으면 UTC로 센 해부터 구하므로 그 해도
+    /// C의 `struct tm`에 들어가야 한다. 파일에서 온 시간대는 현지의 해만 들어가면 된다.
+    pub fn reaches(&self, epoch: i64) -> bool {
+        let utc = Zone {
+            offset_seconds: 0,
+            name: String::new(),
+        };
+        !self.written || DateTime::new(epoch, utc).fits()
     }
 
     /// 그 시각(UTC 초)의 시간대.
@@ -811,5 +826,16 @@ mod tests {
             ZoneFile::parse(&file(&[(0, 5)], &[(0, false, "UTC")], "UTC0")),
             None
         );
+    }
+
+    #[test]
+    fn a_written_rule_needs_the_utc_year_too() {
+        // 한국에서는 아직 들어가는 해이지만 UTC로는 앞 해다.
+        let (first, last) = (-67_768_040_609_740_800, 67_768_036_191_676_799);
+        let mut zone = ZoneFile::from_posix("KST-9").unwrap();
+        assert!(zone.reaches(first) && !zone.reaches(first - 1));
+        assert!(zone.reaches(last) && !zone.reaches(last + 1));
+        zone.written = false;
+        assert!(zone.reaches(first - 1) && zone.reaches(last + 1));
     }
 }

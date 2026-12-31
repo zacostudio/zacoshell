@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use zacosh_kernel::domain::account;
 
@@ -101,12 +101,14 @@ pub struct Kernel {
     pub(crate) files: Vec<Option<Descriptor>>,
     /// 현재 디렉터리 (Linux식 절대 경로).
     pub(crate) directory: String,
+    /// `directory`가 링크를 모두 푼 경로인가.
+    pub(crate) settled: bool,
     /// 바로 앞의 시스템 콜들이 있다고 확인한 경로(손님이 준 글 그대로)와, 링크를 따라가서 본 것인지.
     /// `ls -l`이 파일마다 상태를 읽은 뒤 잇달아 부르는 확장 속성 호출이 파일을 또 읽지 않게 한다.
     /// 확장 속성이 아닌 시스템 콜이 오면 지운다.
     pub(crate) seen: Option<(String, bool)>,
     /// 지나갈 수 있음을 확인한 디렉터리(링크가 아니다)와 그때. 지우거나 옮기거나 권한이 바뀌면 비운다.
-    pub(crate) plain: HashMap<String, Instant>,
+    pub(crate) plain: HashMap<String, super::files::Known>,
     /// 실행 파일의 경로 (`/proc/self/exe`).
     pub(crate) executable: String,
     /// 방금 알아본 컴퓨터의 상태와 그때 (`/proc`).
@@ -228,6 +230,7 @@ impl Kernel {
             layout,
             files,
             directory,
+            settled: false,
             seen: None,
             plain: HashMap::new(),
             executable: String::new(),
@@ -275,6 +278,31 @@ impl Kernel {
     /// 다른 스레드를 깨우는 방법을 정한다 (신호를 전할 때 쓴다).
     pub fn set_kicker(&mut self, kicker: Arc<dyn Kicker>) {
         self.kicker = Some(kicker);
+    }
+
+    /// `sysinfo`: 켜진 뒤로 흐른 시간, 부하, 메모리, 프로세스의 수. `/proc`에 보이는 것과 같은 값이다.
+    fn system_information(&mut self, address: u64) -> Outcome {
+        let machine = self.machine();
+        let mut bytes = [0u8; 112];
+        let mut put = |at: usize, value: u64| {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        put(0, machine.up / 100);
+        // 부하는 65536을 1로 친 값이다.
+        for (index, load) in machine.load.iter().enumerate() {
+            put(8 + index * 8, u64::from(*load) * 65_536 / 100);
+        }
+        let cached = machine.memory_cached.min(machine.memory_available);
+        put(32, machine.memory_total);
+        put(40, machine.memory_available - cached);
+        put(64, machine.swap_total);
+        put(72, machine.swap_free);
+        // 메모리의 단위는 1바이트다.
+        bytes[104] = 1;
+        let processes = machine.processes.len().min(usize::from(u16::MAX)) as u16;
+        bytes[80..82].copy_from_slice(&processes.to_le_bytes());
+        self.write_bytes(address, &bytes)?;
+        Ok(0)
     }
 
     /// 이 시스템 콜을 하는 스레드를 적어 둔다.
@@ -711,6 +739,7 @@ impl Kernel {
                 let (seconds, nanos) = self.host.monotonic();
                 Ok(seconds as u64 * 100 + u64::from(nanos) / 10_000_000)
             }
+            99 => self.system_information(a[0]),
             137 => {
                 let path = self.read_text(a[0])?;
                 let (path, _) = self.existing(HERE, &path)?;

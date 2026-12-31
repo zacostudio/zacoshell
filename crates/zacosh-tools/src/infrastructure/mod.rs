@@ -6,6 +6,7 @@ pub mod win32_files;
 pub mod win32_identity;
 pub mod win32_machine;
 pub mod win32_network;
+mod win32_protected;
 pub mod win32_terminal;
 
 use crate::domain::port::System;

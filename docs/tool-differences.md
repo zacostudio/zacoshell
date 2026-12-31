@@ -63,6 +63,26 @@ The column layout when writing to a terminal, the quoting of names (`'sp ace'`, 
 | `ln -s` | Missing target | Creates the link | Creates it only with the rights. Without them, `Operation not permitted` |
 | `mkdir` | `-m` | Sets the permissions | Accepted and ignored |
 | `touch` | `-` (standard output) | Changes the times of the file standard output goes to | Leaves them as they are and succeeds |
+| `ln`, `cp -l` `-s` `-P` `-d` `-a`, `mv` of a link | Links to system folders | Made | Refused with `Operation not permitted` and a line that says why. See "Links to system folders" below |
+| `rm -r`, `chmod -R`, `chown -R`, `chgrp -R` | Folders that are kept from recursion | `/`, and only in `rm` unless `--preserve-root` is given | Also a drive root (`/c`), Windows, Program Files, ProgramData, `/c/Users`, a user's profile, the folder of ZacoShell and its root. `--no-preserve-root` turns it off |
+| `rm -r` | `link/` with a slash at the end | Empties the folder the link points at, then fails with `Not a directory` | Removes the link only |
+
+### Links to system folders
+
+A folder that holds a link can be deleted as a whole, and a program that follows the link then deletes the real files. ZacoShell therefore makes no link, symbolic or hard, that leads to one of these:
+
+- a drive root (`/c`), and every folder above a folder in this list
+- the Windows folder, Program Files, Program Files (x86), ProgramData, and everything inside them
+- `/c/Users` and each user's profile (`/c/Users/name`). Folders inside a profile, such as Documents, are allowed
+- System Volume Information, `$Recycle.Bin`, Recovery, the boot files and page files at the top of a drive
+- the folder ZacoShell is installed in, and the folder that holds its Linux root
+
+`ln -s /c/work/project ~/project` works as before. The message is:
+
+```
+ln: failed to create symbolic link 'x': Operation not permitted
+ln: '/c/Windows' leads to a system folder or one above it: deleting such a link by mistake could delete the real files
+```
 
 ### cat, tee, head, tail, wc
 

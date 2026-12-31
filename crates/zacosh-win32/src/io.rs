@@ -72,6 +72,114 @@ pub fn make_junction(directory: BorrowedHandle<'_>, target: &str) -> Result<(), 
     Ok(())
 }
 
+/// 유닉스 소켓이 묶인 자리의 재분석 태그 (`IO_REPARSE_TAG_AF_UNIX`).
+pub const SOCKET_TAG: u32 = 0x8000_0023;
+/// 이름 붙은 파이프(FIFO)의 재분석 태그 (`IO_REPARSE_TAG_LX_FIFO`). WSL이 Windows 드라이브에 FIFO를 둘 때와 같다.
+pub const FIFO_TAG: u32 = 0x8000_0024;
+
+/// 빈 파일을 `tag`의 재분석 지점으로 만든다: Linux의 FIFO나 소켓이 있는 자리다. 권한이 필요 없다.
+///
+/// `file`은 쓰기로 연 빈 파일이다. 그 뒤로 이 파일은 재분석 지점 자체로만 열린다: Windows 프로그램이 보통 파일로
+/// 잘못 알고 읽거나 쓰지 않는다.
+pub fn make_node(file: BorrowedHandle<'_>, tag: u32) -> Result<(), Win32Error> {
+    // 머리(태그, 길이 0, 예약)뿐이다.
+    let mut buffer = [0u8; 8];
+    buffer[..4].copy_from_slice(&tag.to_le_bytes());
+    let mut returned = 0u32;
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, 입력 버퍼는 적은 길이만큼 유효하다.
+    // 출력 버퍼는 쓰지 않으며 `returned`는 쓰기 가능한 지역 변수다.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            SET_REPARSE_POINT,
+            buffer.as_ptr().cast(),
+            buffer.len() as u32,
+            ptr::null_mut(),
+            0,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
+/// 재분석 지점의 태그. 재분석 지점이 아니면 0이다. `file`은 재분석 지점을 따라가지 않고 연 것이어야 한다.
+pub fn reparse_tag(file: BorrowedHandle<'_>) -> Result<u32, Win32Error> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `file`은 유효한 핸들이고, `info`는 적은 크기만큼 쓸 수 있는 지역 변수다.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(if info.FileAttributes & 0x400 != 0 {
+        info.ReparseTag
+    } else {
+        0
+    })
+}
+
+/// 두 이름을 한꺼번에 맞바꾼다. `aside`는 그 볼륨의, 아직 없는 이름이다.
+///
+/// NTFS의 트랜잭션으로 한다: 다른 프로세스는 바꾸기 전이나 바꾼 뒤만 보고, 도중에 꺼져도 둘 중 하나로 남는다. 트랜잭션을
+/// 쓸 수 없는 파일 시스템이면 오류이고 아무것도 바뀌지 않는다.
+pub fn exchange(
+    one: &std::path::Path,
+    two: &std::path::Path,
+    aside: &std::path::Path,
+) -> Result<(), Win32Error> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CommitTransaction, CreateTransaction, MoveFileTransactedW,
+    };
+    let wide = |path: &std::path::Path| -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    };
+    let (one, two, aside) = (wide(one), wide(two), wide(aside));
+    // SAFETY: 보안 속성, 번호, 설명은 모두 "없음"이고 나머지는 0(기본값, 시간 제한 없음)이다.
+    let raw =
+        unsafe { CreateTransaction(ptr::null_mut(), ptr::null_mut(), 0, 0, 0, 0, ptr::null()) };
+    if raw.is_null() || raw as isize == -1 {
+        return Err(Win32Error::last());
+    }
+    // SAFETY: 방금 만든, 우리만 가진 핸들이다. 확정하지 않고 닫으면 트랜잭션은 물러진다.
+    let transaction = unsafe { OwnedHandle::from_raw_handle(raw) };
+    for (from, to) in [(&one, &aside), (&two, &one), (&aside, &two)] {
+        // SAFETY: 두 이름은 0으로 끝나는 UTF-16이고 이 호출 동안 살아 있다. 진행을 알리는 함수는 없다.
+        let ok = unsafe {
+            MoveFileTransactedW(
+                from.as_ptr(),
+                to.as_ptr(),
+                None,
+                ptr::null(),
+                0,
+                transaction.as_raw_handle(),
+            )
+        };
+        if ok == 0 {
+            return Err(Win32Error::last());
+        }
+    }
+    // SAFETY: 살아 있는 트랜잭션 핸들이다.
+    if unsafe { CommitTransaction(transaction.as_raw_handle()) } == 0 {
+        return Err(Win32Error::last());
+    }
+    Ok(())
+}
+
 /// 앱 실행 별칭(`…\Microsoft\WindowsApps\python3.exe` 같은 것)이 가리키는 실행 파일. 별칭이 아니면 `None`.
 pub fn alias_target(path: &std::path::Path) -> Option<String> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -602,6 +710,35 @@ mod tests {
             .custom_flags(0x0220_0000)
             .open(path)
             .unwrap()
+    }
+
+    #[test]
+    fn a_node_is_known_by_its_tag_and_does_not_open_as_a_file() {
+        let folder = std::env::temp_dir().join(format!("zacosh-win32-node-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("fifo");
+        let file = std::fs::File::create(&path).unwrap();
+        assert_eq!(reparse_tag(file.as_handle()).unwrap(), 0);
+        make_node(file.as_handle(), FIFO_TAG).unwrap();
+        drop(file);
+        assert_eq!(reparse_tag(open(&path, 0).as_handle()).unwrap(), FIFO_TAG);
+        assert_eq!(std::fs::read(&path).unwrap_err().raw_os_error(), Some(1920));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn two_names_change_places_at_once() {
+        let folder = std::env::temp_dir().join(format!("zacosh-win32-swap-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("dir/in")).unwrap();
+        std::fs::write(folder.join("file"), "f").unwrap();
+        let at = |name: &str| folder.join(name);
+        exchange(&at("file"), &at("dir"), &at("aside")).unwrap();
+        assert!(at("file/in").is_dir() && at("dir").is_file() && !at("aside").exists());
+        // 하나라도 안 되면 아무것도 바뀌지 않는다.
+        assert!(exchange(&at("file"), &at("missing"), &at("aside")).is_err());
+        assert!(at("file/in").is_dir() && !at("aside").exists());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

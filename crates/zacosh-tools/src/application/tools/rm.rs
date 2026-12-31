@@ -5,6 +5,7 @@ use std::io;
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
 
+use super::transfer;
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Parsed, Spec};
 use crate::domain::path::{base_name, is_root, join, normalize};
@@ -24,7 +25,8 @@ Remove (unlink) the FILE(s).
       --interactive[=WHEN]  prompt according to WHEN: never, once (-I), or
                           always (-i); without WHEN, prompt always
       --no-preserve-root  do not treat '/' specially
-      --preserve-root   do not remove '/' or a drive root (default)
+      --preserve-root   do not remove '/', a drive root or a folder of the system
+                          such as /c/Windows or /c/Users (default)
   -r, -R, --recursive   remove directories and their contents recursively
   -d, --dir             remove empty directories
   -v, --verbose         explain what is being done
@@ -245,8 +247,21 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             status = FAILURE;
             continue;
         }
-        if options.recursive && options.preserve_root && is_root(&normalize(&context.resolve(name)))
+        let path = context.resolve(name);
+        // 링크는 링크만 지우므로 어디를 가리키든 괜찮다.
+        let itself = !context
+            .files
+            .link_metadata(&path)
+            .is_ok_and(|metadata| metadata.is_link());
+        if options.recursive
+            && options.preserve_root
+            && itself
+            && transfer::refuses_whole(context, name)
         {
+            status = FAILURE;
+            continue;
+        }
+        if options.recursive && options.preserve_root && is_root(&normalize(&path)) {
             context.error(format_args!(
                 "it is dangerous to operate recursively on '{name}'"
             ));

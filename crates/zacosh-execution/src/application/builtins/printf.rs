@@ -8,6 +8,7 @@ use super::{BuiltinContext, BuiltinResult, FAILURE};
 use crate::application::zone;
 use crate::domain::model::is_variable_name;
 use crate::domain::service::calendar::DateTime;
+use crate::domain::service::prompt;
 use crate::domain::service::quoting;
 
 pub fn printf(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
@@ -578,7 +579,7 @@ impl Formatter<'_> {
                     // 빈 형식은 `%X`다.
                     let layout = if layout.is_empty() { "%X" } else { &layout };
                     let time = (self.local_time)(epoch);
-                    let mut text = time.format(layout);
+                    let mut text = prompt::time_text(&time, layout);
                     if let Some(precision) = spec.precision {
                         text = text.chars().take(precision).collect();
                     }

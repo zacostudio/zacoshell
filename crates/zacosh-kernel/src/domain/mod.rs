@@ -10,6 +10,7 @@ pub mod pack;
 pub mod pattern;
 pub mod permission;
 pub mod procfs;
+pub mod protected;
 pub mod regex;
 pub mod terminal;
 pub mod vpath;

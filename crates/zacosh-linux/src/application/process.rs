@@ -46,6 +46,9 @@ pub(crate) type Judge = Box<dyn Fn(&[u16]) -> Vec<u16> + Send>;
 const POLL_IN: u16 = 0x1;
 const POLL_OUT: u16 = 0x4;
 const POLL_INVALID: u16 = 0x20;
+/// 묻지 않아도 알리는 것들: `POLLERR`, `POLLHUP`.
+const POLL_ERROR: u16 = 0x8;
+const POLL_HUNG_UP: u16 = 0x10;
 
 fn check(watches: &[Watch]) -> Vec<u16> {
     watches
@@ -70,7 +73,7 @@ fn check(watches: &[Watch]) -> Vec<u16> {
                 return 0;
             };
             let ready = opened.file.ready();
-            let mut found = 0;
+            let mut found = opened.file.hang_up();
             if ready.read {
                 found |= watch.events & (POLL_IN | 0x40);
             }
@@ -314,13 +317,32 @@ impl Kernel {
             numbers.push(number);
             watches.push(watch);
         }
-        self.watch(
+        // 상대가 없어진 것은 읽을 수 있는 것으로, 오류는 읽고 쓸 수 있는 것으로 알린다. 묻지 않은 쪽은 알리지 않는다.
+        let judge = {
+            let wanted: Vec<u16> = watches.iter().map(|watch| watch.events).collect();
+            move |found: &[u16]| -> Vec<u16> {
+                let judged = found.iter().zip(&wanted).map(|(found, wanted)| {
+                    let mut events = 0;
+                    if found & (POLL_IN | POLL_HUNG_UP | POLL_ERROR) != 0 {
+                        events |= POLL_IN;
+                    }
+                    if found & (POLL_OUT | POLL_ERROR) != 0 {
+                        events |= POLL_OUT;
+                    }
+                    events & wanted
+                });
+                judged.collect()
+            }
+        };
+        self.watch_judged(
             watches,
             limit,
+            Some(Box::new(judge.clone())),
             Box::new(move |kernel, found| {
+                let found = judge(found);
                 let mut out: [Vec<u64>; 3] = [vec![0; words], vec![0; words], vec![0; words]];
                 let mut ready = 0;
-                for (number, events) in numbers.iter().zip(found) {
+                for (number, events) in numbers.iter().zip(&found) {
                     for (set, bit) in [(0, POLL_IN), (1, POLL_OUT)] {
                         if events & bit != 0 {
                             out[set][number / 64] |= 1 << (number % 64);
@@ -761,7 +783,7 @@ impl Kernel {
         }) {
             return Err(Errno::EACCES);
         }
-        let named = super::files::normalize(&format!(
+        let named = crate::domain::path::normalize(&format!(
             "{}/{path}",
             if path.starts_with('/') {
                 ""

@@ -13,8 +13,10 @@ use crate::application::context::{Host, Interrupt, print_error};
 use crate::application::executor::Executor;
 use crate::application::hang_up_background;
 use crate::application::run_source::{self, Frame};
+use crate::application::zone;
 use crate::domain::model::{CallFrame, ShellState};
 use crate::domain::port::write_all;
+use crate::domain::service::calendar::DateTime;
 use crate::domain::service::path;
 use crate::domain::service::prompt::{INVISIBLE_END, INVISIBLE_START};
 
@@ -112,6 +114,11 @@ impl Session {
     /// 변수의 값. 조립 루트가 `HISTFILE`, `HISTSIZE` 등을 읽는다.
     pub fn variable(&self, name: &str) -> Option<String> {
         self.state.value(name)
+    }
+
+    /// 그 시각(UTC 초)의 현지 시각. 프롬프트처럼 `TZ`를 따른다.
+    pub fn local_time(&self, epoch: i64) -> DateTime {
+        zone::local_time(&self.state, self.host.files, self.host.clock, epoch)
     }
 
     /// 변수에 값을 넣는다 (`HISTFILE`의 기본값 등). 읽기 전용이면 그대로 둔다.

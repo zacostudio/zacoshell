@@ -522,11 +522,13 @@ impl<'a> Awk<'_, 'a> {
                 };
                 let moment = DateTime::new(seconds, zone);
                 // gawk은 `localtime`이 받지 않는 시각에 빈 글을 준다.
-                Value::Str(Rc::from(if moment.fits() {
-                    moment.format(&format)
-                } else {
-                    String::new()
-                }))
+                Value::Str(Rc::from(
+                    if moment.fits() && (utc || context.clock.reaches(seconds)) {
+                        moment.format(&format)
+                    } else {
+                        String::new()
+                    },
+                ))
             }
             Builtin::Mktime => {
                 let text = self.text_argument(context, &arguments[0])?;

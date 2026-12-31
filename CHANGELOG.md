@@ -15,6 +15,10 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - `date -d` and `touch -d` read dates by the same rules as GNU. Words GNU does not know (`noon`, `midnight`) are now an error, and `12:00 +1 day` takes `+1` as a time zone, as GNU does.
 - Fixed: when a tool writes its output and its errors to the same place (`2>&1`), the errors come after the output before them, as with the GNU tools. The errors of `printf` too, as in bash.
 - Fixed: a path that goes through a file (`cat file/x`, `echo x > file/x`, `cd file/x`) says "Not a directory" instead of "Permission denied" or "No such file or directory".
+- New: links to system folders are no longer made (`ln`, `cp`, `mv`): a drive root, Windows, Program Files, ProgramData, `/c/Users`, a user's profile, the folders of ZacoShell. Deleting a folder that holds such a link could delete the real files. Links to your own folders (`ln -s /c/work/project ~/project`) work as before.
+- New: `rm -r`, `chmod -R`, `chown -R` and `chgrp -R` refuse a drive root or one of those folders. `--no-preserve-root` turns this off.
+- New: `ln -r` makes a relative link. Fixed: `rmdir` removed a link to a folder; it now says "Not a directory". `chown -R` and `chgrp -R` no longer follow a link unless `-H` or `-L` is given, as in GNU.
+- Fixed: the time at the start of the shell follows `TZ`. A time format whose result is 128 bytes or longer gives nothing in `printf '%(...)T'` and `\D{...}`, as in bash.
 
 ## 0.1.27 (2026-12-31)
 

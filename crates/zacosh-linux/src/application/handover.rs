@@ -121,6 +121,20 @@ fn put_file(out: &mut Writer, file: &PassedFile) {
             out.number(3);
             out.text(path);
         }
+        Passed::Fifo {
+            section,
+            reader,
+            writer,
+            name,
+            path,
+        } => {
+            out.number(7);
+            out.number(*section);
+            out.number(*reader);
+            out.number(*writer);
+            out.text(name);
+            out.text(path);
+        }
         Passed::Device { kind, state } => {
             out.number(4);
             out.number(u64::from(*kind));
@@ -177,6 +191,13 @@ fn take_file(input: &mut Reader<'_>) -> Option<PassedFile> {
         4 => Passed::Device {
             kind: input.number()? as u8,
             state: input.number()?,
+        },
+        7 => Passed::Fifo {
+            section: input.number()?,
+            reader: input.number()?,
+            writer: input.number()?,
+            name: input.text()?,
+            path: input.text()?,
         },
         6 => Passed::Made {
             path: input.text()?,

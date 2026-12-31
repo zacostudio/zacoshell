@@ -2,7 +2,9 @@
 
 pub mod elf;
 pub mod errno;
+pub mod guard;
 pub mod layout;
 pub mod netlink;
+pub mod path;
 pub mod port;
 pub mod x86;

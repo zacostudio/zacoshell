@@ -63,6 +63,26 @@ zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르�
 | `ln -s` | 없는 대상 | 만든다 | 권한이 있을 때만 만든다. 없으면 `Operation not permitted` |
 | `mkdir` | `-m` | 권한을 정한다 | 받기만 한다 |
 | `touch` | `-` (표준 출력) | 표준 출력이 가리키는 파일의 시각을 바꾼다 | 그대로 두고 성공으로 끝난다 |
+| `ln`, `cp -l` `-s` `-P` `-d` `-a`, 링크의 `mv` | 시스템 폴더로 가는 링크 | 만든다 | `Operation not permitted`로 거절하고 까닭을 한 줄 적는다. 아래 "시스템 폴더로 가는 링크" 참고 |
+| `rm -r`, `chmod -R`, `chown -R`, `chgrp -R` | 통째로 다루지 못하게 막는 폴더 | `/`. `rm`만 처음부터 막고 나머지는 `--preserve-root`를 적어야 막는다 | 드라이브의 최상위(`/c`), Windows, Program Files, ProgramData, `/c/Users`, 사용자 프로필, ZacoShell의 폴더와 루트도 막는다. `--no-preserve-root`로 끈다 |
+| `rm -r` | 끝에 `/`를 붙인 링크 (`link/`) | 링크가 가리키는 폴더를 비운 뒤 `Not a directory`로 실패한다 | 링크만 지운다 |
+
+### 시스템 폴더로 가는 링크
+
+링크가 든 폴더를 통째로 지울 때 링크를 따라가는 프로그램이 있으면 진짜 파일이 지워진다. 그래서 ZacoShell은 다음으로 가는 링크를 심볼릭이든 하드든 만들지 않는다.
+
+- 드라이브의 최상위(`/c`)와, 이 목록의 폴더를 품은 모든 폴더
+- Windows 폴더, Program Files, Program Files (x86), ProgramData와 그 안의 모든 것
+- `/c/Users`와 각 사용자의 프로필(`/c/Users/이름`). 문서처럼 프로필 안에 있는 폴더는 괜찮다
+- 드라이브 최상위의 System Volume Information, `$Recycle.Bin`, Recovery, 시동 파일과 페이지 파일
+- ZacoShell을 설치한 폴더와 Linux 루트가 든 폴더
+
+`ln -s /c/work/project ~/project`는 전처럼 된다. 메시지는 이렇다.
+
+```
+ln: failed to create symbolic link 'x': Operation not permitted
+ln: '/c/Windows' leads to a system folder or one above it: deleting such a link by mistake could delete the real files
+```
 
 ### cat, tee, head, tail, wc
 

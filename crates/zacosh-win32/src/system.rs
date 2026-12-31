@@ -280,6 +280,180 @@ pub fn memory_use() -> MemoryUse {
     }
 }
 
+/// Windows가 쓰는 폴더들. 환경 변수는 누구나 바꿀 수 있으므로 보지 않고 Windows에 직접 묻는다.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemFolders {
+    pub windows: Vec<String>,
+    /// `Program Files`들 (64비트와 32비트).
+    pub programs: Vec<String>,
+    pub program_data: Vec<String>,
+    /// 사용자 프로필들이 든 폴더.
+    pub profiles: Vec<String>,
+    /// 이 컴퓨터의 사용자 프로필들과 공용 프로필. 프로필들의 폴더 밖에 있을 수도 있다.
+    pub own_profiles: Vec<String>,
+}
+
+/// 레지스트리의 컴퓨터 쪽(관리자만 고친다)에서 읽는다. 하나라도 모르면 [`known_folders`]에게 묻는다: 그쪽은 다른
+/// 프로그램이 시작할 때마다 부르기에는 느리다 (4ms).
+pub fn system_folders() -> SystemFolders {
+    registered_folders().unwrap_or_else(known_folders)
+}
+
+const CURRENT: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
+const PROFILES: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
+
+fn registered_folders() -> Option<SystemFolders> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    let mut buffer = [0u16; 1024];
+    // SAFETY: `buffer`는 적은 길이만큼 쓸 수 있는 지역 배열이다.
+    let length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    let windows = String::from_utf16_lossy(buffer.get(..length as usize)?);
+    let drive = windows.get(..2)?.to_string();
+    let read = |key: &str, name: &str| -> Option<String> {
+        let text = machine_text(key, name)?;
+        // 변수를 Windows에게 풀게 하면 이 프로세스의 환경 변수를 쓴다. 누구나 바꿀 수 있으므로 직접 푼다.
+        let lower = text.to_lowercase();
+        let path = [
+            ("%systemdrive%", drive.as_str()),
+            ("%systemroot%", windows.as_str()),
+            ("%windir%", windows.as_str()),
+        ]
+        .into_iter()
+        .find(|(name, _)| lower.starts_with(name))
+        .map_or_else(
+            || text.clone(),
+            |(name, value)| format!("{value}{}", text.get(name.len()..).unwrap_or_default()),
+        );
+        (!path.is_empty() && !path.contains('%')).then_some(path)
+    };
+    let mut programs = vec![read(CURRENT, "ProgramFilesDir")?];
+    programs.extend(read(CURRENT, "ProgramW6432Dir"));
+    programs.extend(read(CURRENT, "ProgramFilesDir (x86)"));
+    programs.dedup();
+    let mut own_profiles = vec![read(PROFILES, "Public")?];
+    for user in machine_keys(PROFILES) {
+        own_profiles.extend(read(&format!("{PROFILES}\\{user}"), "ProfileImagePath"));
+    }
+    Some(SystemFolders {
+        programs,
+        program_data: vec![read(PROFILES, "ProgramData")?],
+        profiles: vec![read(PROFILES, "ProfilesDirectory")?],
+        own_profiles,
+        windows: vec![windows],
+    })
+}
+
+/// `HKEY_LOCAL_MACHINE`의 글 값. 안에 든 변수는 풀지 않는다.
+fn machine_text(key: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    let (key, name) = (wide(key), wide(name));
+    let mut buffer = [0u16; 1024];
+    let mut size = size_of_val(&buffer) as u32;
+    // SAFETY: 두 이름은 0으로 끝나는 UTF-16이고, `buffer`는 `size`바이트만큼 쓸 수 있는 지역 배열이다.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let units = buffer.get(..size as usize / 2)?;
+    let end = units.iter().position(|unit| *unit == 0)?;
+    Some(String::from_utf16_lossy(&units[..end]))
+}
+
+/// `HKEY_LOCAL_MACHINE`의 키 바로 아래 키들의 이름.
+fn machine_keys(key: &str) -> Vec<String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+    };
+    let key: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    let mut opened = std::ptr::null_mut();
+    // SAFETY: 이름은 0으로 끝나는 UTF-16이고 `opened`는 쓰기 가능한 지역 변수다.
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, KEY_READ, &mut opened) } != 0 {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for index in 0.. {
+        let mut name = [0u16; 256];
+        let mut length = name.len() as u32;
+        // SAFETY: `opened`는 위에서 연 키이고, `name`은 `length`글자만큼 쓸 수 있는 지역 배열이다. 나머지는 "필요 없다"다.
+        let status = unsafe {
+            RegEnumKeyExW(
+                opened,
+                index,
+                name.as_mut_ptr(),
+                &mut length,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        let Some(name) = name.get(..length as usize).filter(|_| status == 0) else {
+            break;
+        };
+        names.push(String::from_utf16_lossy(name));
+    }
+    // SAFETY: 위에서 연 키를 한 번만 닫는다.
+    unsafe { RegCloseKey(opened) };
+    names
+}
+
+fn known_folders() -> SystemFolders {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64,
+        FOLDERID_ProgramFilesX86, FOLDERID_Public, FOLDERID_UserProfiles, FOLDERID_Windows,
+        SHGetKnownFolderPath,
+    };
+    let find = |id: &windows_sys::core::GUID| -> Option<String> {
+        let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+        // SAFETY: `id`는 정해진 상수이고 `text`는 쓰기 가능한 지역 변수다. 토큰이 없으면 지금 사용자의 것을 준다.
+        let found = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut text) };
+        let path = (found >= 0 && !text.is_null()).then(|| {
+            // SAFETY: 성공하면 `text`는 0으로 끝나는 UTF-16이다. 끝을 찾을 때까지만 읽는다.
+            let units = unsafe {
+                let mut length = 0;
+                while *text.add(length) != 0 {
+                    length += 1;
+                }
+                std::slice::from_raw_parts(text, length)
+            };
+            String::from_utf16_lossy(units)
+        });
+        // SAFETY: 실패했어도 풀어야 한다고 문서에 적혀 있다. 빈 주소도 받는다.
+        unsafe { CoTaskMemFree(text.cast()) };
+        path.filter(|path| !path.is_empty())
+    };
+    let all = |ids: &[windows_sys::core::GUID]| {
+        let mut found: Vec<String> = ids.iter().filter_map(find).collect();
+        found.dedup();
+        found
+    };
+    SystemFolders {
+        windows: all(&[FOLDERID_Windows]),
+        programs: all(&[
+            FOLDERID_ProgramFiles,
+            FOLDERID_ProgramFilesX64,
+            FOLDERID_ProgramFilesX86,
+        ]),
+        program_data: all(&[FOLDERID_ProgramData]),
+        profiles: all(&[FOLDERID_UserProfiles]),
+        own_profiles: all(&[FOLDERID_Profile, FOLDERID_Public]),
+    }
+}
+
 /// 컴퓨터가 켜진 뒤로 흐른 시간 (밀리초).
 pub fn up_time() -> u64 {
     // SAFETY: 인자가 없고 실패하지 않는다.
@@ -484,6 +658,20 @@ pub fn os_version() -> (u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folders_of_windows_are_known() {
+        let (read, asked) = (registered_folders().unwrap(), known_folders());
+        let lower = |list: &[String]| -> std::collections::BTreeSet<String> {
+            list.iter().map(|path| path.to_lowercase()).collect()
+        };
+        assert_eq!(lower(&read.windows), lower(&asked.windows));
+        assert_eq!(lower(&read.programs), lower(&asked.programs));
+        assert_eq!(lower(&read.program_data), lower(&asked.program_data));
+        assert_eq!(lower(&read.profiles), lower(&asked.profiles));
+        assert!(!asked.own_profiles.is_empty());
+        assert!(lower(&read.own_profiles).is_superset(&lower(&asked.own_profiles)));
+    }
 
     #[test]
     fn this_process_is_listed_with_details() {

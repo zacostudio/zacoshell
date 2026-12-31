@@ -96,7 +96,7 @@ sudo visudo                # /etc/sudoers를 고친다 (문법을 검사한다)
 - 외부 프로그램 하나를 `&`로 띄우면 `$!`는 그 프로세스의 ID다. 쉘 명령(함수, 복합 명령)을 `&`로 띄우면 `$!`는 쉘이 지어낸 번호(100001부터의 홀수)이고 `wait`와 `kill`에 쓸 수 있다.
 - 쉘은 끝날 때 쉘 안에서 도는 백그라운드 작업이 끝나기를 기다린다(bash는 먼저 끝난다). 외부 프로그램은 기다리지 않는다.
 - 작업 제어: 실행 중인 명령에서 Ctrl+Z를 누르면 그 명령이 멈추고 작업이 된다(`[1]+  Stopped`). `jobs`로 보고, `fg`로 다시 앞에서, `bg`로 뒤에서 이어 간다. `kill -STOP`과 `kill -CONT`도 된다. zsh 같은 Linux 쉘 안에서도 같다. 다만 루프나 함수처럼 쉘 안에서 도는 코드가 낀 파이프라인은 멈추지 않고, Windows 콘솔 프로그램(`cmd`, `powershell`, Windows용 편집기)도 멈춘다: 쉘이 만든 가상 콘솔 안에서 돌기 때문이다. 그 방식이 맞지 않는 프로그램은 `export ZACOSH_NO_PTY=이름`(여럿이면 빈칸으로 구분, `1`이면 전부)으로 예전처럼 콘솔을 직접 쓰게 한다. `suspend`와 `set -m`은 없다.
-- `kill`은 작업의 프로세스 트리 전체를 끝낸다. Windows에는 신호가 없어서, 다른 프로세스에는 어떤 신호를 보내든 강제 종료가 된다. 쉘 자신에게 보낸 신호(`kill -USR1 $$`)는 `trap`이 받는다.
+- `kill`은 작업의 프로세스 트리 전체를 끝낸다. Windows에는 신호가 없어서, Windows 프로그램에는 어떤 신호를 보내든 강제 종료가 된다. 다른 zacosh 쉘(스크립트)과 Linux 프로그램은 신호를 그대로 받는다: 스크립트는 `trap`을 걸어 두었으면 그것을 돌리고, 아니면 Linux에서처럼 끝난다(종료 상태 128+신호). `trap`은 돌고 있던 명령이 끝난 다음에 돈다. 쉘 자신에게 보낸 신호(`kill -USR1 $$`)도 `trap`이 받는다.
 - 신호는 콘솔 이벤트를 옮긴 것이다: Ctrl+C는 `INT`, Ctrl+Break는 `TERM`, 창 닫기는 `HUP`이다. 신호 번호는 Linux의 것을 쓴다.
 - `.bat`과 `.cmd`는 `cmd.exe`가 실행한다. `#!` 줄이 `sh`, `bash`, `zacosh`를 가리키는 스크립트는 zacosh가 직접 실행한다. 그 밖의 `#!`(예: `#!/usr/bin/env python`)는 `PATH`에서 그 프로그램을 찾아 실행한다.
 - `exec 명령`은 프로세스를 바꿔치기하지 못한다. 명령을 실행하고 그 종료 상태로 쉘을 끝낸다.
@@ -180,7 +180,7 @@ journalctl -u nginx -f           # 서비스가 쓴 것을 따라가며 본다
 - 직접 만든 서비스는 `/etc/systemd/system/이름.service`에 둔다. `ExecStart=`에는 Linux 프로그램, 쉘 스크립트, Windows 프로그램을 모두 쓸 수 있다.
 - 띄우고 멈추고 켜는 것은 `root`만 한다(`sudo`). 상태는 누구나 본다.
 - 서비스는 터미널을 닫아도 계속 돈다. 켜 둔(`enable`) 서비스는 컴퓨터가 켜질 때가 아니라 Windows에 로그인할 때 뜬다.
-- 되는 것은 서비스 유닛뿐이다. 소켓, 타이머, 타깃 유닛과 `After=` 같은 순서 지정은 없다. 자세한 것은 `docs/tool-differences.md`의 "systemctl, service, journalctl" 절에 있다.
+- 서비스 말고도 타이머(`이름.timer`, 정해진 때에 서비스를 띄운다)와 타깃(`이름.target`, 여러 유닛을 묶는다)이 된다. `systemctl list-timers`가 다음 차례를 보여 준다. `Requires=`·`After=` 같은 의존과 순서, 덧붙임 파일(`이름.service.d/*.conf`)도 따른다. 소켓과 마운트 유닛은 없다. 자세한 것은 `docs/tool-differences.md`의 "systemctl, service, journalctl" 절에 있다.
 
 ## 문제가 생기면
 

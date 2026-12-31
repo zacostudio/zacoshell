@@ -421,20 +421,20 @@ systemd가 하는 일 가운데 서비스 유닛을 띄우고 멈추고 살피�
 
 | 항목 | Red Hat | zacosh | 이유 |
 |---|---|---|---|
-| 유닛의 종류 | 서비스, 소켓, 타이머, 타깃, 마운트 등 | `.service`만. 다른 종류를 띄우려 하면 그렇다고 알린다 | 서비스를 돌리는 데 필요한 것만 만들었다 |
-| 유닛 파일의 자리 | `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system` | 같다 (`/usr/local/lib/systemd/system`도). 덧붙이는 파일(`이름.service.d/*.conf`)은 읽지 않는다 | |
-| 읽는 항목 | 수백 가지 | `Description`, `Type`(`simple`·`forking`·`oneshot`. `notify` 등은 `simple`로 본다), `ExecStartPre`·`ExecStart`·`ExecStartPost`·`ExecReload`·`ExecStop`·`ExecStopPost`, `Restart`, `RestartSec`, `TimeoutStopSec`, `RemainAfterExit`, `PIDFile`, `User`, `WorkingDirectory`, `Environment`, `EnvironmentFile`, `KillSignal`, `WantedBy`, `Alias`. 나머지는 무시한다 | 샌드박스, cgroup 한도, 권한 줄이기는 Windows에 맞는 것이 없다 |
-| 순서와 의존 (`After=`, `Requires=`, `Wants=`) | 지킨다 | 무시한다. 유닛 하나만 띄운다 | 타깃과 의존 그래프가 없다 |
+| 유닛의 종류 | 서비스, 소켓, 타이머, 타깃, 마운트 등 | `.service`, `.timer`, `.target`. 다른 종류를 띄우려 하면 그렇다고 알리고, 다른 유닛이 `Wants=`·`Requires=`로 가리킨 것(소켓, 마운트, 장치)은 이미 있는 것으로 치고 넘어간다 | 소켓을 대신 열어 주거나 디스크를 붙이는 일은 Windows가 한다 |
+| 유닛 파일의 자리 | `/etc/systemd/system`, `/run/systemd/system`, `/usr/lib/systemd/system` | 같다 (`/usr/local/lib/systemd/system`도). 덧붙이는 파일(`이름.service.d/*.conf`)도 읽는다. 종류 전체에 덧붙이는 것(`service.d`)과 이름의 앞부분에 덧붙이는 것(`foo-.service.d`)은 읽지 않는다 | |
+| 읽는 항목 | 수백 가지 | `Description`, `Type`(`simple`·`forking`·`oneshot`. `notify` 등은 `simple`로 본다), `ExecStartPre`·`ExecStart`·`ExecStartPost`·`ExecReload`·`ExecStop`·`ExecStopPost`, `Restart`, `RestartSec`, `TimeoutStopSec`, `RemainAfterExit`, `PIDFile`, `User`, `WorkingDirectory`, `Environment`, `EnvironmentFile`, `KillSignal`, `WantedBy`, `Alias`, `Requires`·`BindsTo`·`Wants`·`After`·`PartOf`, 타이머의 `OnCalendar`·`OnBootSec`·`OnStartupSec`·`OnActiveSec`·`OnUnitActiveSec`·`OnUnitInactiveSec`·`Persistent`·`Unit`. 나머지는 무시한다 | 샌드박스, cgroup 한도, 권한 줄이기는 Windows에 맞는 것이 없다 |
+| 순서와 의존 (`After=`, `Requires=`, `Wants=`) | 모든 유닛의 그래프를 풀어 한꺼번에 차례를 정한다 | 띄울 때 그 유닛에 딸린 것을 먼저 띄운다. `Requires=`·`BindsTo=`와 `After=`에 든 것은 다 뜰 때까지 기다리고, 나머지 `Wants=`는 띄우기만 한다. `Requires=`한 것이 없거나 뜨지 못하면 `dependency`로 실패한다. 멈추거나 다시 띄우면 거기에 `Requires=`·`BindsTo=`·`PartOf=`로 묶인 것도 그렇게 한다. `Before=`, `Conflicts=`, `Requisite=`, `Condition…=`은 없고, `network.target`·`multi-user.target` 같은 표준 타깃은 이미 이른 것으로 친다(관리자가 `/etc`에서 거기에 켜 둔 것만 띄운다). `BindsTo=`한 유닛이 스스로 죽어도 따라 멈추지 않는다 | 늘 떠 있는 관리자가 없어 유닛마다 감독이 제 일을 한다. Windows가 켜지고 로그인했으면 부팅 단계는 다 지난 것이다 |
 | 서비스의 프로세스 묶음 | cgroup | 이름 붙은 Job Object. `stop`은 `KillSignal`을 주 프로세스에 보내고 `TimeoutStopSec`(최대 90초) 뒤에 묶음을 통째로 끝낸다 | cgroup이 없다 |
 | 다시 띄우기 | `Restart=`, `StartLimitBurst=` 등 | `Restart=`를 따른다. 10초 안에 5번 뜨면 그만둔다(`start-limit-hit`). 한도는 바꿀 수 없다 | |
 | 명령이 실행되는 방식 | systemd가 직접 `execve` | 감독이 쉘에게 시킨다. Linux 프로그램, 스크립트, Windows 프로그램을 쓸 수 있다. `$변수`와 `${변수}`는 systemd의 규칙으로 푼다 | 쉘이 프로그램의 종류를 가려 띄운다 |
-| 쉘 스크립트 서비스가 받는 `SIGTERM` | `trap`이 돈다 | 스크립트는 `trap`을 돌리지 않고 끝난다. Linux 프로그램은 신호를 받는다 | 쉘이 다른 프로세스가 보낸 신호를 아직 `trap`으로 넘기지 않는다 |
-| 켜 둔 서비스가 뜨는 때 | 부팅할 때 | 그 사용자가 Windows에 로그인할 때 (`HKCU\…\Run`의 "ZacoShell services"). 그때 띄우는 것은 `multi-user.target`(과 `default.target`, `graphical.target`)에 켜 둔 서비스뿐이고, 패키지가 다른 목표에 켜 둔 것(`getty@tty1` 등)은 띄우지 않는다. 켜 둔 것이 없으면 그 값을 지운다. 기본 루트 폴더에서만 등록한다 | 로그인 전에는 이 쉘의 것이 돌지 않는다 |
+| 타이머 (`.timer`) | 관리자가 시각을 지킨다 | 타이머마다 감독 프로세스가 시각을 지킨다. 달력 표현은 요일, 범위(`Mon..Fri`), 목록, 걸음(`0/15`), `daily`·`weekly` 같은 줄임말, 끝의 `UTC`를 안다. 달의 끝에서 세는 날(`~`)과 `UTC` 말고의 시간대 이름은 모르고, 그런 줄은 무시한다. 차례는 1초 단위로 맞고 `AccuracySec=`, `RandomizedDelaySec=`, `WakeSystem=`은 없다. `OnBootSec=`은 Windows를 켠 때부터 센다. 컴퓨터가 자는 동안의 차례는 `Persistent=true`일 때만 깨어나서 한 번 한다 | |
+| 켜 둔 서비스가 뜨는 때 | 부팅할 때 | 그 사용자가 Windows에 로그인할 때 (`HKCU\…\Run`의 "ZacoShell services"). 그때 띄우는 것은 `multi-user.target`(과 `default.target`, `graphical.target`)에 켜 둔 서비스와 `timers.target`에 켜 둔 타이머뿐이고, 패키지가 다른 목표에 켜 둔 것(`getty@tty1` 등)은 띄우지 않는다. 켜 둔 것이 없으면 그 값을 지운다. 기본 루트 폴더에서만 등록한다 | 로그인 전에는 이 쉘의 것이 돌지 않는다 |
 | `enable`이 만드는 것 | 심볼릭 링크 | 같다. 심볼릭 링크를 만들 수 없는 Windows에서는 하드 링크나 복사본 | 개발자 모드가 꺼져 있으면 링크 권한이 없다 |
 | 기록 (`journalctl`) | 저널(이진), 모든 유닛과 커널 | 서비스가 표준 출력과 오류에 쓴 것을 `/var/log/journal/유닛.log`에 그대로 모은다. 줄마다 시각을 붙이지 않고(관리자의 말만 붙는다), `-u`, `-n`, `-f`, `-r`만 뜻이 있다. `--since` 등은 받기만 한다. Red Hat처럼 `root`와 `wheel`에 든 사람만 본다 | 저널이 없다 |
 | `status`의 프로세스 목록 | cgroup의 프로세스 | 묶음의 프로세스에서 감독을 뺀 것. `Memory:`, `CPU:` 줄은 없다 | |
 | 권한 | polkit | 띄우기·멈추기·켜기·끄기·`kill`·`reset-failed`·`daemon-reload`는 `root`만. 나머지는 누구나 | polkit이 없다 |
 | `daemon-reload` | 유닛 파일을 다시 읽는다 | 할 일이 없다(쓸 때마다 읽는다). 돌고 있는 서비스는 다시 띄울 때 새 파일을 본다 | |
 | `service` | `/etc/init.d` 스크립트도 돌린다 | `systemctl`로 넘기기만 한다 | init 스크립트가 없다 |
-| `--user`, `mask`, `edit`, `isolate`, `list-dependencies`, `list-timers` 등 | 있다 | 없다 | |
+| `--user`, `mask`, `edit`, `isolate`, `list-dependencies`, `set-default` 등 | 있다 | 없다 | |
 | 패키지에 든 `systemctl` | | `systemd` 패키지를 깔아도 쉘에 든 것을 쓴다 | 그 프로그램은 PID 1의 systemd와 이야기해야 한다 |

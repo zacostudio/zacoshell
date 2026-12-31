@@ -96,7 +96,7 @@ sudo visudo                # edits /etc/sudoers (checks the syntax)
 - When you start a single external program with `&`, `$!` is the ID of that process. When you start a shell command (a function or a compound command) with `&`, `$!` is a number made up by the shell (odd numbers from 100001), and you can use it with `wait` and `kill`.
 - When the shell exits, it waits for the background jobs running inside the shell to finish (bash exits first). It does not wait for external programs.
 - Job control: pressing Ctrl+Z while a command runs stops it and makes it a job (`[1]+  Stopped`). `jobs` lists the jobs, `fg` continues one in the foreground and `bg` in the background. `kill -STOP` and `kill -CONT` work too. It is the same inside a Linux shell such as zsh. A pipeline that has a stage of shell code (a loop or a function) does not stop, and Windows console programs (`cmd`, `powershell`, editors built for Windows) stop too, because they run inside a virtual console the shell makes. For a program that does not get along with that, `export ZACOSH_NO_PTY=name` (several names separated by spaces, or `1` for all) lets it use the console directly as before. There is no `suspend` and no `set -m`.
-- `kill` ends the whole process tree of a job. Windows has no signals, so any signal sent to another process is a forced termination. A signal sent to the shell itself (`kill -USR1 $$`) is received by `trap`.
+- `kill` ends the whole process tree of a job. Windows has no signals, so any signal sent to a Windows program is a forced termination. Another zacosh shell (a script) and a Linux program receive the signal as it is: a script runs its `trap` if it set one, and otherwise ends as on Linux (exit status 128 + signal). The `trap` runs after the command that was running has finished. A signal sent to the shell itself (`kill -USR1 $$`) is received by `trap` too.
 - Signals are translated console events: Ctrl+C is `INT`, Ctrl+Break is `TERM`, and closing the window is `HUP`. Signal numbers are those of Linux.
 - `.bat` and `.cmd` files are run by `cmd.exe`. A script whose `#!` line points to `sh`, `bash` or `zacosh` is run directly by zacosh. For any other `#!` (for example `#!/usr/bin/env python`), the shell finds that program in `PATH` and runs it.
 - `exec command` cannot replace the process. It runs the command and ends the shell with its exit status.
@@ -180,7 +180,7 @@ journalctl -u nginx -f           # follow what the service writes
 - Put your own service in `/etc/systemd/system/name.service`. `ExecStart=` can name a Linux program, a shell script or a Windows program.
 - Only `root` starts, stops and enables services (`sudo`). Anyone can look at their state.
 - A service keeps running after you close the terminal. An enabled service starts when you log in to Windows, not when the computer boots.
-- Only service units work. There are no socket, timer or target units and no ordering such as `After=`. Details are in the "systemctl, service, journalctl" section of `docs/tool-differences.md`.
+- Besides services there are timers (`name.timer`, which start a service at set times) and targets (`name.target`, which group units). `systemctl list-timers` shows what runs next. Dependencies and ordering such as `Requires=` and `After=` are followed, and so are drop-in files (`name.service.d/*.conf`). There are no socket or mount units. Details are in the "systemctl, service, journalctl" section of `docs/tool-differences.md`.
 
 ## If something goes wrong
 

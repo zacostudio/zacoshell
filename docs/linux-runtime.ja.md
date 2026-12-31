@@ -168,7 +168,7 @@ Linux のソケットのシステムコールを WinSock に置き換える(`soc
 
 確認したもの: Python の TCP 送受信(3MB、スレッド 2 つ)、UDP、IPv6、UNIX ソケット、`socketpair`、`select`・`poll`、拒否された接続、シグナルで目を覚ます `accept`、`fork` した子の `accept`、`execve` を越えるソケット、`http.server` と `urllib`、外部サイトの DNS 解決と HTTP ダウンロード。
 
-まだないもの: パスのない(名前だけがある)UNIX ソケット、ファイル記述子を添えて送ること(`SCM_RIGHTS`)、raw ソケットと ping、`MSG_WAITALL`、107 バイトを超える Windows パスの UNIX ソケット。HTTPS は、証明書バンドルを作るパッケージのインストールスクリプトが必要だ(T9.7)。netlink は経路ファミリー(`NETLINK_ROUTE`)の読み取りだけに答える: デバイスの一覧と 1 つのデバイス(`RTM_GETLINK`)、アドレスの一覧(`RTM_GETADDR`)、IPv4 の経路の一覧(`RTM_GETROUTE`)。そのため `getifaddrs`、`if_nametoindex`、`ip addr`、`ip link`、`ip route` が動く。デバイスや経路の変更と、変化の通知の購読はない。ソケットへの問い合わせ `SIOCGIFCONF`、`SIOCGIFFLAGS`、`SIOCGIFADDR`、`SIOCGIFNETMASK`、`SIOCGIFHWADDR`、`SIOCGIFMTU`、`SIOCGIFINDEX`、`SIOCGIFNAME` も動く。UNIX データグラムソケットは作れるだけで、どこにも届かない(`/dev/log` に送ったものは捨てられる)。
+開いたファイルを添えて送ること(`SCM_RIGHTS`)は、`socketpair` で作った対でできる(nginx の親プロセスとワーカーはこうして話す)。送る側がファイルの一覧を名前付きの共有メモリに書き、受ける側がその位置のデータを読むときに Windows ハンドルを自分のものへ移す。パスでつないだ UNIX ソケットではできず、`sendmmsg` では送れない。非同期ファイル入出力(`io_setup` `io_submit` `io_getevents` `io_cancel` `io_destroy`)は、読み・書き・`fsync` を受け付けた場でただちに行い、結果を列に並べる(`eventfd` で知らせることもできる)。`io_uring` はない。まだないもの: パスのない(名前だけがある)UNIX ソケット、raw ソケットと ping、`MSG_WAITALL`、107 バイトを超える Windows パスの UNIX ソケット。HTTPS は、証明書バンドルを作るパッケージのインストールスクリプトが必要だ(T9.7)。netlink は経路ファミリー(`NETLINK_ROUTE`)の読み取りだけに答える: デバイスの一覧と 1 つのデバイス(`RTM_GETLINK`)、アドレスの一覧(`RTM_GETADDR`)、IPv4 の経路の一覧(`RTM_GETROUTE`)。そのため `getifaddrs`、`if_nametoindex`、`ip addr`、`ip link`、`ip route` が動く。デバイスや経路の変更と、変化の通知の購読はない。ソケットへの問い合わせ `SIOCGIFCONF`、`SIOCGIFFLAGS`、`SIOCGIFADDR`、`SIOCGIFNETMASK`、`SIOCGIFHWADDR`、`SIOCGIFMTU`、`SIOCGIFINDEX`、`SIOCGIFNAME` も動く。UNIX データグラムソケットは作れるだけで、どこにも届かない(`/dev/log` に送ったものは捨てられる)。
 
 ### 2.9 `epoll` と `eventfd`
 

@@ -421,20 +421,20 @@ systemd の仕事のうち、サービスユニットを起動し、停止し、
 
 | 項目 | Red Hat | zacosh | 理由 |
 |---|---|---|---|
-| ユニットの種類 | サービス、ソケット、タイマー、ターゲット、マウントなど | `.service` だけ。ほかの種類を起動しようとすると、そう知らせる | サービスを動かすのに要るものだけを作った |
-| ユニットファイルの場所 | `/etc/systemd/system`、`/run/systemd/system`、`/usr/lib/systemd/system` | 同じ(`/usr/local/lib/systemd/system` も)。追加ファイル(`名前.service.d/*.conf`)は読まない | |
-| 読む項目 | 数百 | `Description`、`Type`(`simple`・`forking`・`oneshot`。`notify` などは `simple` として扱う)、`ExecStartPre`・`ExecStart`・`ExecStartPost`・`ExecReload`・`ExecStop`・`ExecStopPost`、`Restart`、`RestartSec`、`TimeoutStopSec`、`RemainAfterExit`、`PIDFile`、`User`、`WorkingDirectory`、`Environment`、`EnvironmentFile`、`KillSignal`、`WantedBy`、`Alias`。ほかは無視する | サンドボックス、cgroup の上限、権限の削減は Windows に対応するものがない |
-| 順序と依存(`After=`、`Requires=`、`Wants=`) | 守る | 無視する。指定したユニットだけを起動する | ターゲットも依存グラフもない |
+| ユニットの種類 | サービス、ソケット、タイマー、ターゲット、マウントなど | `.service`、`.timer`、`.target`。ほかの種類を起動しようとすると、そう知らせる。ほかのユニットが `Wants=`・`Requires=` で指したもの(ソケット、マウント、デバイス)は、すでにあるものとして飛ばす | サービスの代わりにソケットを開くことやディスクをつなぐことは Windows がする |
+| ユニットファイルの場所 | `/etc/systemd/system`、`/run/systemd/system`、`/usr/lib/systemd/system` | 同じ(`/usr/local/lib/systemd/system` も)。追加ファイル(`名前.service.d/*.conf`)も読む。種類全体への追加(`service.d`)と名前の前半への追加(`foo-.service.d`)は読まない | |
+| 読む項目 | 数百 | `Description`、`Type`(`simple`・`forking`・`oneshot`。`notify` などは `simple` として扱う)、`ExecStartPre`・`ExecStart`・`ExecStartPost`・`ExecReload`・`ExecStop`・`ExecStopPost`、`Restart`、`RestartSec`、`TimeoutStopSec`、`RemainAfterExit`、`PIDFile`、`User`、`WorkingDirectory`、`Environment`、`EnvironmentFile`、`KillSignal`、`WantedBy`、`Alias`、`Requires`・`BindsTo`・`Wants`・`After`・`PartOf`、タイマーの `OnCalendar`・`OnBootSec`・`OnStartupSec`・`OnActiveSec`・`OnUnitActiveSec`・`OnUnitInactiveSec`・`Persistent`・`Unit`。ほかは無視する | サンドボックス、cgroup の上限、権限の削減は Windows に対応するものがない |
+| 順序と依存(`After=`、`Requires=`、`Wants=`) | すべてのユニットのグラフを一度に解く | 起動するとき、そのユニットが頼るものを先に起動する。`Requires=`・`BindsTo=` と `After=` にあるものは起動し終わるまで待ち、ほかの `Wants=` は起動するだけである。`Requires=` したものがないか起動できなければ `dependency` で失敗する。停止や再起動をすると、そこに `Requires=`・`BindsTo=`・`PartOf=` で結ばれたものも同じようにする。`Before=`、`Conflicts=`、`Requisite=`、`Condition…=` はなく、`network.target`・`multi-user.target` のような標準のターゲットはすでに達したものとする(管理者が `/etc` でそこに有効にしたものだけを起動する)。`BindsTo=` したユニットが自分で死んでも、つられて止まりはしない | 常に動いているマネージャがなく、ユニットごとの監督が自分の分をする。Windows が起動してログインしたなら、ブートの段階はすべて過ぎている |
 | サービスのプロセスのまとまり | cgroup | 名前付きの Job Object。`stop` は `KillSignal` を主プロセスに送り、`TimeoutStopSec`(最大 90 秒)の後でまとまりごと終わらせる | cgroup がない |
 | 再起動 | `Restart=`、`StartLimitBurst=` など | `Restart=` に従う。10 秒以内に 5 回起動するとやめる(`start-limit-hit`)。上限は変えられない | |
 | コマンドの実行方法 | systemd が自分で `execve` する | 監督がシェルに任せる。Linux プログラム、スクリプト、Windows プログラムが使える。`$変数` と `${変数}` は systemd の規則で展開する | シェルがプログラムの種類を見分けて起動する |
-| シェルスクリプトのサービスが受ける `SIGTERM` | `trap` が動く | スクリプトは `trap` を動かさずに終わる。Linux プログラムはシグナルを受け取る | シェルは、ほかのプロセスが送ったシグナルをまだ `trap` に渡さない |
-| 有効にしたサービスが起動する時 | ブート時 | そのユーザーが Windows にログインした時(`HKCU\…\Run` の「ZacoShell services」)。そのとき起動するのは `multi-user.target`(と `default.target`、`graphical.target`)に有効にしたサービスだけで、パッケージがほかのターゲットに有効にしたもの(`getty@tty1` など)は起動しない。有効なものがなければその値を消す。既定のルートフォルダでだけ登録する | ログイン前にはこのシェルのものは動かない |
+| タイマー(`.timer`) | マネージャが時刻を守る | タイマーごとの監督プロセスが時刻を守る。カレンダー表現は、曜日、範囲(`Mon..Fri`)、並び、刻み(`0/15`)、`daily`・`weekly` のような略語、末尾の `UTC` がわかる。月の終わりから数える日(`~`)と `UTC` 以外のタイムゾーン名はわからず、そういう行は無視する。回は 1 秒単位で合い、`AccuracySec=`、`RandomizedDelaySec=`、`WakeSystem=` はない。`OnBootSec=` は Windows を起動した時から数える。コンピュータが眠っていた間の回は、`Persistent=true` のときだけ、目覚めてから一度行う | |
+| 有効にしたサービスが起動する時 | ブート時 | そのユーザーが Windows にログインした時(`HKCU\…\Run` の「ZacoShell services」)。そのとき起動するのは `multi-user.target`(と `default.target`、`graphical.target`)に有効にしたサービスと、`timers.target` に有効にしたタイマーだけで、パッケージがほかのターゲットに有効にしたもの(`getty@tty1` など)は起動しない。有効なものがなければその値を消す。既定のルートフォルダでだけ登録する | ログイン前にはこのシェルのものは動かない |
 | `enable` が作るもの | シンボリックリンク | 同じ。シンボリックリンクを作れない Windows ではハードリンクかコピー | 開発者モードが切れているとリンクを作る権限がない |
 | 記録(`journalctl`) | ジャーナル(バイナリ)、すべてのユニットとカーネル | サービスが標準出力とエラーに書いたものを `/var/log/journal/ユニット.log` にそのまま集める。行ごとの時刻は付かず(マネージャの行にだけ付く)、意味があるのは `-u`、`-n`、`-f`、`-r` だけである。`--since` などは受け取るだけ。Red Hat と同じく、見られるのは `root` と `wheel` のメンバーだけ | ジャーナルがない |
 | `status` のプロセス一覧 | cgroup のプロセス | まとまりのプロセスから監督を除いたもの。`Memory:` と `CPU:` の行はない | |
 | 権限 | polkit | 起動・停止・有効化・無効化・`kill`・`reset-failed`・`daemon-reload` は `root` だけ。ほかは誰でも | polkit がない |
 | `daemon-reload` | ユニットファイルを読み直す | することがない(使うたびに読む)。動いているサービスは次の起動で新しいファイルを見る | |
 | `service` | `/etc/init.d` のスクリプトも動かす | `systemctl` に渡すだけ | init スクリプトがない |
-| `--user`、`mask`、`edit`、`isolate`、`list-dependencies`、`list-timers` など | ある | ない | |
+| `--user`、`mask`、`edit`、`isolate`、`list-dependencies`、`set-default` など | ある | ない | |
 | パッケージに入っている `systemctl` | | `systemd` パッケージを入れても、シェルに入っているものを使う | そのプログラムは PID 1 の systemd と話す必要がある |

@@ -291,12 +291,19 @@ fn now(context: &ToolContext<'_>) -> i64 {
 
 /// 유닛에 덧붙이는 파일들: 유닛 폴더마다의 `이름.d/*.conf`. 파일 이름 순서로 읽고, 같은 이름은 앞 자리
 /// 폴더의 것만 읽는다. 인스턴스 유닛은 틀의 것(`이름@.service.d`)도 읽는다.
-fn drop_ins(context: &ToolContext<'_>, name: &str) -> Vec<String> {
+///
+/// `known`은 유닛 폴더들에 있는 `.d` 폴더의 이름들이다: 유닛을 수백 개 읽는 목록 명령이 없는 폴더를
+/// 유닛마다 여덟 번씩 열어 보지 않게 한다.
+fn drop_ins(context: &ToolContext<'_>, name: &str, known: Option<&[String]>) -> Vec<String> {
     let mut found: Vec<(String, String)> = Vec::new();
     let units = [Some(name.to_string()), unit::template_of(name)];
     for unit in units.iter().flatten() {
+        let folder_name = format!("{unit}.d");
+        if known.is_some_and(|known| !known.contains(&folder_name)) {
+            continue;
+        }
         for folder in UNIT_PATHS {
-            let directory = format!("{folder}/{unit}.d");
+            let directory = format!("{folder}/{folder_name}");
             for entry in context.files.read_directory(&directory).unwrap_or_default() {
                 if entry.name.ends_with(".conf")
                     && !found.iter().any(|(other, _)| *other == entry.name)
@@ -349,6 +356,24 @@ fn reached(name: &str) -> bool {
 
 /// 유닛 파일을 찾아 읽는다. 인스턴스 유닛(`이름@값.service`)은 틀 파일(`이름@.service`)을 읽는다.
 fn load(context: &ToolContext<'_>, name: &str) -> Option<Loaded> {
+    load_among(context, name, None)
+}
+
+/// 유닛 폴더들에 있는 덧붙임 폴더(`이름.d`)의 이름들.
+fn drop_in_folders(context: &ToolContext<'_>) -> Vec<String> {
+    let mut found = Vec::new();
+    for folder in UNIT_PATHS {
+        for entry in context.files.read_directory(folder).unwrap_or_default() {
+            if entry.name.ends_with(".d") && !found.contains(&entry.name) {
+                found.push(entry.name);
+            }
+        }
+    }
+    found
+}
+
+/// [`load`]와 같되, 덧붙임 폴더가 어디에 있는지를 이미 알 때 쓴다 ([`drop_in_folders`]).
+fn load_among(context: &ToolContext<'_>, name: &str, known: Option<&[String]>) -> Option<Loaded> {
     if !valid_name(name) {
         return None;
     }
@@ -358,7 +383,7 @@ fn load(context: &ToolContext<'_>, name: &str) -> Option<Loaded> {
             let path = format!("{folder}/{file}");
             if let Some(text) = accounts::read(context.files, &path) {
                 let mut unit = unit::parse(name, &text);
-                let drop_ins = drop_ins(context, name);
+                let drop_ins = drop_ins(context, name, known);
                 for file in &drop_ins {
                     if let Some(text) = accounts::read(context.files, file) {
                         unit::parse_into(&mut unit, name, &text);
@@ -2181,9 +2206,24 @@ fn unit_files(context: &ToolContext<'_>) -> Vec<(String, String)> {
     found
 }
 
-fn list_units(context: &mut ToolContext<'_>, all: bool, legend: bool) -> io::Result<ExitStatus> {
+/// `--type=`으로 고른 종류의 유닛 파일들. 고르지 않았으면 모두.
+fn files_of(context: &ToolContext<'_>, kinds: &[&str]) -> Vec<(String, String)> {
+    let mut files = unit_files(context);
+    if !kinds.is_empty() {
+        files.retain(|(name, _)| kinds.contains(&kind_of(name)));
+    }
+    files
+}
+
+fn list_units(
+    context: &mut ToolContext<'_>,
+    kinds: &[&str],
+    all: bool,
+    legend: bool,
+) -> io::Result<ExitStatus> {
     let mut rows: Vec<(String, State, String)> = Vec::new();
-    for (name, _) in unit_files(context) {
+    let folders = drop_in_folders(context);
+    for (name, _) in files_of(context, kinds) {
         // 틀 파일은 유닛이 아니다.
         if name.contains("@.") {
             continue;
@@ -2192,8 +2232,8 @@ fn list_units(context: &mut ToolContext<'_>, all: bool, legend: bool) -> io::Res
         if !all && state.active == "inactive" {
             continue;
         }
-        let description =
-            load(context, &name).map_or_else(String::new, |loaded| loaded.unit.description);
+        let description = load_among(context, &name, Some(&folders))
+            .map_or_else(String::new, |loaded| loaded.unit.description);
         rows.push((name, state, description));
     }
     let width = rows
@@ -2240,8 +2280,13 @@ fn list_units(context: &mut ToolContext<'_>, all: bool, legend: bool) -> io::Res
     Ok(ExitStatus::SUCCESS)
 }
 
-fn list_unit_files(context: &mut ToolContext<'_>, legend: bool) -> io::Result<ExitStatus> {
-    let files = unit_files(context);
+fn list_unit_files(
+    context: &mut ToolContext<'_>,
+    kinds: &[&str],
+    legend: bool,
+) -> io::Result<ExitStatus> {
+    let files = files_of(context, kinds);
+    let folders = drop_in_folders(context);
     let width = files
         .iter()
         .map(|(name, _)| name.len())
@@ -2252,7 +2297,8 @@ fn list_unit_files(context: &mut ToolContext<'_>, legend: bool) -> io::Result<Ex
         writeln!(context.stdout, "{:<width$} STATE    PRESET", "UNIT FILE")?;
     }
     for (name, _) in &files {
-        let state = load(context, name).map_or("static", |loaded| enabled_state(context, &loaded));
+        let state = load_among(context, name, Some(&folders))
+            .map_or("static", |loaded| enabled_state(context, &loaded));
         writeln!(context.stdout, "{name:<width$} {state:<8} disabled")?;
     }
     if legend {
@@ -2377,6 +2423,11 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let quiet = parsed.has("quiet");
     let legend = !parsed.has("no-legend");
     let all = parsed.has("all");
+    // `--type=service,timer`
+    let kinds: Vec<&str> = parsed
+        .value("type")
+        .map(|kinds| kinds.split(',').filter(|kind| !kind.is_empty()).collect())
+        .unwrap_or_default();
     let (command, units) = match parsed.operands.split_first() {
         Some((command, units)) => (command.as_str(), units),
         None => ("list-units", &[][..]),
@@ -2455,7 +2506,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         }
         "status" => {
             if names.is_empty() {
-                return list_units(context, all, legend);
+                return list_units(context, &kinds, all, legend);
             }
             for (index, name) in names.iter().enumerate() {
                 if index > 0 {
@@ -2535,7 +2586,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 }
             }
         }
-        "list-units" => return list_units(context, all, legend),
+        "list-units" => return list_units(context, &kinds, all, legend),
         "list-timers" => return list_timers(context, all, legend),
         "get-default" => {
             // `default.target`을 다른 목표로 걸어 두었으면 그것, 아니면 Red Hat 서버의 기본값.
@@ -2551,7 +2602,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 chosen.as_deref().unwrap_or("multi-user.target")
             )?;
         }
-        "list-unit-files" => return list_unit_files(context, legend),
+        "list-unit-files" => return list_unit_files(context, &kinds, legend),
         "cat" => {
             if !need_unit(context) {
                 return Ok(FAILURE);

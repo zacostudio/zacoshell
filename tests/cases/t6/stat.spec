@@ -16,7 +16,7 @@ cd .. && rm -rf "stat-$$"
 Access: (ID)  Uid: (ID)   Gid: (ID)
 Modify: 2024-01-02 03:04:05.000000000
 644 -rw-r--r-- 1 512 81a4 regular file 1000 1 a 'a' 4096 6 0 0 1000
-755 drwxr-xr-x 0 512 41ed directory 1000 1 d 'd' 4096 0 0 0 1000
+755 drwxr-xr-x 8 512 41ed directory 1000 1 d 'd' 4096 4096 0 0 1000
 644 -rw-r--r-- 0 512 81a4 regular empty file 1000 1 e 'e' 4096 0 0 0 1000
 755 -rwxr-xr-x 1 512 81ed regular file 1000 1 run.exe 'run.exe' 4096 1 0 0 1000
 2024-01-02 03:04:05.000000000
@@ -38,12 +38,11 @@ rc=1
 rc=1
 "it's"
 --- stderr
-stat: cannot stat 'missing': No such file or directory
+stat: cannot statx 'missing': No such file or directory
 stat: missing operand
 Try 'stat --help' for more information.
 stat: cannot read file system information for 'missing': No such file or directory
-stat: cannot stat 'it's': No such file or directory
-
+stat: cannot statx 'it's': No such file or directory
 
 === ls -i and stat agree on a made-up inode number
 --- script

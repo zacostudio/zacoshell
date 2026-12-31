@@ -197,7 +197,7 @@ fn is_root(context: &mut ToolContext<'_>) -> bool {
 }
 
 fn fail(context: &mut ToolContext<'_>, message: std::fmt::Arguments<'_>) {
-    let _ = writeln!(context.stderr, "Error: {message}");
+    context.notice(format_args!("Error: {message}"));
 }
 
 /// 저장소의 공개 키들을 읽는다. 받아 온 키는 캐시에 둔다.
@@ -328,7 +328,7 @@ fn signatures_hold(
         }
     }
     for problem in &problems {
-        let _ = writeln!(context.stderr, "{problem}");
+        context.notice(format_args!("{problem}"));
     }
     Ok(problems.is_empty())
 }
@@ -840,11 +840,10 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         "makecache" => makecache(context, &parsed),
         "clean" => clean(context, &parsed),
         other => {
-            let _ = writeln!(
-                context.stderr,
+            context.notice(format_args!(
                 "No such command: {other}. Please use {} --help",
                 context.tool.name
-            );
+            ));
             Ok(FAILURE)
         }
     };
@@ -1109,7 +1108,7 @@ fn transaction_once(
                 };
                 let picked = pick_groups(known, &[spec.to_string()], true);
                 if picked.is_empty() {
-                    let _ = writeln!(context.stderr, "Module or Group '{spec}' is not available.");
+                    context.notice(format_args!("Module or Group '{spec}' is not available."));
                     missing_groups = true;
                     continue;
                 }
@@ -1178,16 +1177,16 @@ fn transaction_once(
                 .collect();
             if !missing.is_empty() {
                 for name in &missing {
-                    let _ = writeln!(context.stderr, "No match for argument: {name}");
+                    context.notice(format_args!("No match for argument: {name}"));
                 }
                 fail(
                     context,
                     format_args!("Unable to find a match: {}", missing.join(" ")),
                 );
             } else {
-                let _ = writeln!(context.stderr, "Error: ");
+                context.notice(format_args!("Error: "));
                 for problem in problems {
-                    let _ = writeln!(context.stderr, " Problem: {problem}");
+                    context.notice(format_args!(" Problem: {problem}"));
                 }
             }
             return Ok(FAILURE);
@@ -1532,11 +1531,11 @@ fn remove(
             }
         }
         if doomed.len() == before {
-            let _ = writeln!(context.stderr, "No match for argument: {name}");
+            context.notice(format_args!("No match for argument: {name}"));
         }
     }
     if doomed.is_empty() {
-        let _ = writeln!(context.stderr, "No packages marked for removal.");
+        context.notice(format_args!("No packages marked for removal."));
         writeln!(
             context.stdout,
             "Dependencies resolved.\nNothing to do.\nComplete!"
@@ -2182,7 +2181,7 @@ fn group_show(
         }
         if !shown {
             for pattern in &patterns {
-                let _ = writeln!(context.stderr, "Warning: Group '{pattern}' does not exist.");
+                context.notice(format_args!("Warning: Group '{pattern}' does not exist."));
             }
             fail(context, format_args!("No group matched."));
             return Ok(FAILURE);
@@ -2280,7 +2279,7 @@ fn group_remove(
             .filter(|id| marked.iter().any(|(have, _)| have == id))
             .collect();
         if picked.is_empty() {
-            let _ = writeln!(context.stderr, "Warning: Group '{spec}' is not installed.");
+            context.notice(format_args!("Warning: Group '{spec}' is not installed."));
         }
         for id in picked {
             if !doomed_groups.contains(&id) {

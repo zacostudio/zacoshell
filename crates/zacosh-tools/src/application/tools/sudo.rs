@@ -255,7 +255,10 @@ fn authenticate(
         return Ok(false);
     }
     if accounts::first_time(context, check.name) {
-        context.stderr.write_all(LECTURE.as_bytes())?;
+        context.notice(format_args!(
+            "{}",
+            LECTURE.strip_suffix('\n').unwrap_or(LECTURE)
+        ));
     }
     let unset = accounts::shadow(context)
         .iter()
@@ -330,7 +333,7 @@ fn authenticate(
         }
         failed += 1;
         if failed < tries {
-            writeln!(context.stderr, "Sorry, try again.")?;
+            context.notice(format_args!("Sorry, try again."));
         }
     }
     match failed {
@@ -426,7 +429,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     };
     if operands.is_empty() && !shell && !list && !validate {
         let usage: Vec<&str> = HELP.lines().skip(2).take(4).collect();
-        let _ = writeln!(context.stderr, "{}", usage.join("\n"));
+        context.notice(format_args!("{}", usage.join("\n")));
         return Ok(FAILURE);
     }
     let host = match context.variable("HOSTNAME") {
@@ -436,10 +439,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
 
     let (sudoers, problems) = accounts::sudoers(context);
     if let Some((file, line)) = problems.first() {
-        writeln!(
-            context.stderr,
+        context.notice(format_args!(
             ">>> {file}: syntax error near line {line} <<<"
-        )?;
+        ));
         context.error(format_args!("parse error in {file} near line {line}"));
         context.error(format_args!("no valid sudoers sources found, quitting"));
         context.error(format_args!(
@@ -537,7 +539,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                     "{caller_shown} is not in the sudoers file.  This incident will be reported."
                 )
             };
-            writeln!(context.stderr, "{line}")?;
+            context.notice(format_args!("{line}"));
             return Ok(FAILURE);
         }
         Verdict::Refused => {
@@ -547,7 +549,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 ),
                 _ => format!("Sorry, user {caller_shown} may not run sudo on {host}."),
             };
-            writeln!(context.stderr, "{line}")?;
+            context.notice(format_args!("{line}"));
             return Ok(FAILURE);
         }
     }

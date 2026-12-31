@@ -54,31 +54,27 @@ struct Side<'a> {
     file: Option<Guarded<'a>>,
     lines: Lines,
     current: Option<Vec<u8>>,
-    previous: Option<Vec<u8>>,
-    disordered: bool,
+    /// 앞의 두 줄: 바로 앞의 것과 그 앞의 것.
+    previous: [Option<Vec<u8>>; 2],
 }
 
 impl Side<'_> {
-    fn advance(&mut self, stdin: &mut dyn Read, end: u8) -> io::Result<()> {
+    /// 다음 줄을 읽는다. 방금 읽은 줄이 앞줄보다 작으면(차례가 틀렸으면) `true`다.
+    fn advance(&mut self, stdin: &mut dyn Read, end: u8) -> io::Result<bool> {
         let mut line = Vec::new();
         let reader: &mut dyn Read = match &mut self.file {
             Some(file) => file,
             None => stdin,
         };
         let got = self.lines.next(reader, end, &mut line)?;
-        self.previous = self.current.take();
+        self.previous.swap(0, 1);
+        self.previous[0] = self.current.take();
         if got {
-            let body = text::chop(&line, end).to_vec();
-            if self
-                .previous
-                .as_ref()
-                .is_some_and(|previous| *previous > body)
-            {
-                self.disordered = true;
-            }
-            self.current = Some(body);
+            self.current = Some(text::chop(&line, end).to_vec());
+            return Ok(self.previous[0] > self.current && self.previous[0].is_some());
         }
-        Ok(())
+        // 다 읽었다. 짝 없는 줄이 있는 줄 모르고 지나친 앞의 두 줄을 다시 본다.
+        Ok(self.previous[1].is_some() && self.previous[1] > self.previous[0])
     }
 }
 
@@ -98,7 +94,15 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         }
     }
     let show = [!parsed.has("1"), !parsed.has("2"), !parsed.has("3")];
-    let check = !parsed.has("nocheck-order");
+    // 뒤에 적은 것이 이긴다. 따로 적지 않으면 짝 없는 줄이 나온 뒤부터만 차례를 본다.
+    let order_option = parsed
+        .options
+        .iter()
+        .rev()
+        .find(|(name, _)| matches!(*name, "check-order" | "nocheck-order"))
+        .map(|(name, _)| *name);
+    let check = order_option != Some("nocheck-order");
+    let strict = order_option == Some("check-order");
     let delimiter = parsed
         .value("output-delimiter")
         .unwrap_or("\t")
@@ -127,13 +131,13 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             file,
             lines: Lines::new(),
             current: None,
-            previous: None,
-            disordered: false,
+            previous: [None, None],
         });
     }
     let mut totals = [0u64; 3];
     let mut reported = [false; 2];
     let mut out = Vec::new();
+    let mut unpaired = false;
     let result = (|| -> io::Result<()> {
         for side in &mut sides {
             side.advance(&mut *context.stdin, end)?;
@@ -150,6 +154,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 Ordering::Greater => 1,
                 Ordering::Equal => 2,
             };
+            unpaired |= order != Ordering::Equal;
             totals[column] += 1;
             if show[column] {
                 out.clear();
@@ -167,20 +172,26 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                     Ordering::Greater => index == 1,
                     Ordering::Equal => true,
                 };
-                if moves {
-                    side.advance(&mut *context.stdin, end)?;
+                if moves
+                    && side.advance(&mut *context.stdin, end)?
+                    && check
+                    && (strict || unpaired)
+                    && !reported[index]
+                {
+                    reported[index] = true;
+                    context.error(format_args!("file {} is not in sorted order", index + 1));
+                    if strict {
+                        return Ok(());
+                    }
                 }
             }
         }
         Ok(())
     })();
-    for (index, side) in sides.iter().enumerate() {
-        if check && side.disordered && !reported[index] {
-            reported[index] = true;
-            context.error(format_args!("file {} is not in sorted order", index + 1));
-        }
-    }
     if !context.settle("read error", result)? {
+        return Ok(FAILURE);
+    }
+    if strict && reported.contains(&true) {
         return Ok(FAILURE);
     }
     if parsed.has("total") {

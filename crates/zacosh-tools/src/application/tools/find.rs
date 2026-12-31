@@ -1,7 +1,7 @@
 //! `find`: 디렉터리를 내려가며 조건에 맞는 파일을 찾는다.
 
 use std::io;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::calendar::DateTime;
@@ -11,13 +11,13 @@ use zacosh_kernel::domain::regex::{Regex, Syntax};
 
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::path::{base_name, directory_name, join};
-use crate::domain::port::{Kind, Metadata};
+use crate::domain::port::{BLOCK, Create, FileIdentity, Kind, Metadata};
 
 pub(crate) const TOOL: Tool = Tool {
     name: "find",
     run,
     help: "\
-Usage: find [-H] [-L] [-P] [path...] [expression]
+Usage: find [-H] [-L] [-P] [-Olevel] [-D debugopts] [path...] [expression]
 
 Default path is the current directory; default expression is -print.
 Expression may consist of: operators, options, tests, and actions.
@@ -26,18 +26,24 @@ Operators (decreasing precedence; -and is implicit where no others are given):
       ( EXPR )   ! EXPR   -not EXPR   EXPR1 -a EXPR2   EXPR1 -and EXPR2
       EXPR1 -o EXPR2   EXPR1 -or EXPR2   EXPR1 , EXPR2
 
-Options (always true): -depth -maxdepth LEVELS -mindepth LEVELS -mount -xdev
-      -follow -noleaf -daystart -regextype TYPE
+Positional options (always true): -daystart -follow -regextype TYPE
+
+Normal options (always true, specified before other expressions):
+      -depth --help -maxdepth LEVELS -mindepth LEVELS -mount -noleaf
+      --version -xdev -ignore_readdir_race -noignore_readdir_race
 
 Tests (N can be +N or -N or N):
-      -amin N -atime N -cmin N -ctime N -mmin N -mtime N -newer FILE
+      -amin N -anewer FILE -atime N -cmin N -cnewer FILE -ctime N -mmin N
+      -mtime N -newer FILE -newerXY FILE -used N -uid N -gid N -inum N
       -empty -false -true -name PATTERN -iname PATTERN -path PATTERN
       -ipath PATTERN -wholename PATTERN -iwholename PATTERN -regex PATTERN
       -iregex PATTERN -lname PATTERN -ilname PATTERN -links N -perm [-/]MODE
       -readable -writable -executable -samefile FILE -size N[bcwkMG]
       -type [dfl] -xtype [dfl] -user NAME -group NAME -nouser -nogroup
+      -fstype TYPE
 
-Actions: -delete -print0 -printf FORMAT -print -prune -quit
+Actions: -delete -print0 -printf FORMAT -fprintf FILE FORMAT -print
+      -fprint0 FILE -fprint FILE -ls -fls FILE -prune -quit
       -exec COMMAND ; -exec COMMAND {} + -ok COMMAND ;
       -execdir COMMAND ; -execdir COMMAND {} + -okdir COMMAND ;
 
@@ -46,6 +52,30 @@ Actions: -delete -print0 -printf FORMAT -print -prune -quit
 ",
     usage_status: 1,
 };
+
+/// `-D help`가 보여 주는 것. 이 구현은 이름만 받고 진단은 적지 않는다.
+const DEBUG_HELP: &str = "\
+Valid arguments for -D:
+exec       Show diagnostic information relating to -exec, -execdir, -ok and -okdir
+opt        Show diagnostic information relating to optimisation
+rates      Indicate how often each predicate succeeded
+search     Navigate the directory tree verbosely
+stat       Trace calls to stat(2) and lstat(2)
+time       Show diagnostic information relating to time-of-day and timestamp comparisons
+tree       Display the expression tree
+all        Set all of the debug flags (but help)
+help       Explain the various -D options
+";
+
+/// 하루와 1초를 나노초로 센 것. 시각의 비교는 모두 나노초로 한다.
+const DAY: i128 = 86_400 * SECOND;
+const SECOND: i128 = 1_000_000_000;
+
+/// 1970년부터의 나노초.
+fn nanoseconds(time: SystemTime) -> i128 {
+    let (seconds, nanos) = super::unix::epoch(time);
+    i128::from(seconds) * SECOND + i128::from(nanos)
+}
 
 /// 한 번에 실행하는 명령줄의 길이 한도. Windows의 명령줄은 32767자를 넘지 못한다.
 const COMMAND_LIMIT: usize = 30_000;
@@ -83,8 +113,53 @@ impl Compare {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stamp {
     Accessed,
+    /// 만들어진 시각 (`-newerBY`, `-newerXB`).
+    Created,
     Changed,
     Modified,
+}
+
+/// 시각이 들어야 하는 범위: `reference`보다 앞(`Less`)이거나 뒤(`Greater`)이거나, 그 뒤 `length` 안이다.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    compare: Compare,
+    reference: i128,
+    length: i128,
+}
+
+impl Window {
+    /// `origin`에서 `text`(`+N`, `-N`, `N`. 소수도 된다)에 `unit`을 곱한 만큼 앞을 기준으로 삼는다.
+    fn parse(text: &str, origin: i128, unit: i128) -> Option<Self> {
+        // `+N`은 N보다 오래된 것이므로 시각으로는 더 앞이다.
+        let (compare, digits) = match text.as_bytes().first()? {
+            b'+' => (Compare::Less, &text[1..]),
+            b'-' => (Compare::Greater, &text[1..]),
+            _ => (Compare::Equal, text),
+        };
+        let number = digits.as_bytes();
+        if !number.iter().any(u8::is_ascii_digit)
+            || !number
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || *byte == b'.')
+        {
+            return None;
+        }
+        let back = digits.parse::<f64>().ok()? * unit as f64;
+        Some(Self {
+            compare,
+            reference: origin.saturating_sub(back as i128),
+            length: unit,
+        })
+    }
+
+    fn holds(self, time: i128) -> bool {
+        let after = time.saturating_sub(self.reference);
+        match self.compare {
+            Compare::Less => after < 0,
+            Compare::Greater => after > 0,
+            Compare::Equal => after > 0 && after <= self.length,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,13 +193,12 @@ enum Expr {
     XType(Vec<char>),
     Empty,
     Size(Compare, u64, u64),
-    Age {
-        stamp: Stamp,
-        compare: Compare,
-        count: u64,
-        unit: u64,
-    },
-    Newer(SystemTime),
+    Age(Stamp, Window),
+    /// 접근 시각이 상태가 바뀐 시각보다 얼마나 뒤인가 (`-used`).
+    Used(Window),
+    /// 이 시각이 기준보다 뒤인가.
+    Newer(Stamp, i128),
+    Inode(Compare, u64),
     Permission(PermissionTest, u32),
     Readable,
     Writable,
@@ -133,8 +207,10 @@ enum Expr {
     SameFile(String),
     Prune,
     Quit,
-    Print(u8),
-    Printf(String),
+    Print(Out, u8),
+    Printf(Out, String),
+    /// `ls -dils`의 꼴로 적는다 (`-ls`, `-fls`).
+    List(Out),
     Delete,
     Exec {
         words: Vec<String>,
@@ -143,6 +219,21 @@ enum Expr {
         in_directory: bool,
         ask: bool,
     },
+}
+
+/// 동작이 적는 곳.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Out {
+    Stdout,
+    Stderr,
+    /// `-fprint` 따위가 연 파일의 번호.
+    File(usize),
+}
+
+/// `-fprint` 따위가 적는 파일. 같은 이름은 한 번만 연다.
+struct Target {
+    name: String,
+    file: io::BufWriter<Box<dyn io::Write>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +249,8 @@ struct Settings {
     min_depth: usize,
     /// 디렉터리의 내용을 디렉터리보다 먼저 본다 (`-depth`, `-delete`).
     contents_first: bool,
+    /// 시작점과 다른 장치의 디렉터리로는 들어가지 않는다 (`-xdev`, `-mount`).
+    one_device: bool,
 }
 
 /// `-exec … {} +`가 모아 둔 인자들.
@@ -173,8 +266,19 @@ struct Parser<'a, 'c> {
     context: &'a ToolContext<'c>,
     settings: Settings,
     batches: Vec<Batch>,
+    targets: Vec<Target>,
     has_action: bool,
     syntax: Regextype,
+    now: SystemTime,
+    /// `-mtime` 따위가 세기 시작하는 시각: 하루 전이고, `-daystart` 뒤에는 오늘 0시다.
+    day_start: i128,
+    /// `-daystart`를 보았다.
+    full_days: bool,
+    /// 자리를 잘못 잡은 옵션을 알린다 (`-warn`).
+    warn: bool,
+    warnings: Vec<String>,
+    /// 옵션이 아닌 첫 술어.
+    first_test: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,19 +438,116 @@ impl Parser<'_, '_> {
         })
     }
 
-    fn age(&mut self, name: &str, stamp: Stamp, unit: u64) -> Parsed<Expr> {
-        let (compare, count) = self.number(name)?;
-        Ok(Expr::Age {
-            stamp,
-            compare,
-            count,
-            unit,
-        })
+    /// `-fprint` 따위의 첫 인자가 가리키는 파일을 비우고 연다. 맞는 것이 없어도 파일은 생긴다.
+    fn target(&mut self, name: &str) -> Parsed<Out> {
+        let file = self.argument(name)?;
+        match file.as_str() {
+            "/dev/stdout" => return Ok(Out::Stdout),
+            "/dev/stderr" => return Ok(Out::Stderr),
+            _ => {}
+        }
+        if let Some(at) = self.targets.iter().position(|target| target.name == file) {
+            return Ok(Out::File(at));
+        }
+        let opened = self
+            .context
+            .files
+            .create(&self.context.resolve(&file), Create::Truncate)
+            .map_err(|error| format!("'{file}': {}", describe(&error)))?;
+        self.targets.push(Target {
+            name: file,
+            file: io::BufWriter::new(opened),
+        });
+        Ok(Out::File(self.targets.len() - 1))
+    }
+
+    fn age(&mut self, name: &str, stamp: Stamp, unit: i128) -> Parsed<Expr> {
+        let text = self.argument(name)?;
+        let origin = if unit != DAY {
+            self.day_start + DAY
+        } else if text.starts_with('-') {
+            self.day_start + DAY - SECOND
+        } else {
+            self.day_start
+        };
+        let window = Window::parse(&text, origin, unit)
+            .ok_or_else(|| format!("invalid argument `{text}' to `{name}'"))?;
+        Ok(Expr::Age(stamp, window))
+    }
+
+    /// 파일의 정보. `-L`이나 `-H`가 아니면 링크 자체를 본다.
+    fn reference(&self, file: &str) -> Parsed<Metadata> {
+        let follow = self.settings.follow != Follow::Never;
+        super::unix::look(self.context, file, follow)
+            .map_err(|error| format!("'{file}': {}", describe(&error)))
+    }
+
+    /// `-newerXY`: 파일의 X 시각이 기준의 Y 시각보다 뒤인가. X와 Y는 접근(`a`), 생성(`B`), 상태(`c`),
+    /// 수정(`m`)이고, Y가 `t`면 인자를 시각으로 읽는다.
+    fn newer_of(&mut self, name: &str) -> Parsed<Expr> {
+        let stamp = |letter: u8| match letter {
+            b'a' => Some(Stamp::Accessed),
+            b'B' => Some(Stamp::Created),
+            b'c' => Some(Stamp::Changed),
+            b'm' => Some(Stamp::Modified),
+            _ => None,
+        };
+        let letters = &name.as_bytes()["-newer".len()..];
+        let (Some(tested), of) = (stamp(letters[0]), stamp(letters[1])) else {
+            return Err(format!("invalid predicate `{name}'"));
+        };
+        if of.is_none() && letters[1] != b't' {
+            return Err(format!("invalid predicate `{name}'"));
+        }
+        let Some(given) = self.words.get(self.at).cloned() else {
+            return Err(format!("The '{name}' test needs an argument"));
+        };
+        self.at += 1;
+        let reference = match of {
+            Some(of) => nanoseconds(stamp_of(&self.reference(&given)?, of)),
+            None => {
+                let now = super::unix::epoch(self.now);
+                let (seconds, nanos) =
+                    self.context.read_date_from(&given, now).ok_or_else(|| {
+                        format!("I cannot figure out how to interpret '{given}' as a date or time")
+                    })?;
+                i128::from(seconds) * SECOND + i128::from(nanos)
+            }
+        };
+        Ok(Expr::Newer(tested, reference))
+    }
+
+    /// 전역 옵션이 술어 뒤에 왔으면 알린다. 그래도 옵션은 앞에 적은 것처럼 듣는다.
+    fn note_position(&mut self, name: &str) {
+        match name {
+            "-depth"
+            | "-d"
+            | "-maxdepth"
+            | "-mindepth"
+            | "-mount"
+            | "-xdev"
+            | "-noleaf"
+            | "-ignore_readdir_race"
+            | "-noignore_readdir_race" => {
+                if self.warn
+                    && let Some(first) = &self.first_test
+                {
+                    self.warnings.push(format!(
+                        "warning: you have specified the global option {name} after the argument {first}, but global options are not positional, i.e., {name} affects tests specified before it as well as those specified after it.  Please specify global options before other arguments."
+                    ));
+                }
+            }
+            "-daystart" | "-follow" | "-regextype" | "-warn" | "-nowarn" => {}
+            _ => {
+                self.first_test.get_or_insert_with(|| name.to_string());
+            }
+        }
     }
 
     fn primary(&mut self) -> Parsed<Expr> {
         let name = self.argument("")?;
         let name = name.as_str();
+        self.note_position(name);
         Ok(match name {
             "-true" => Expr::Constant(true),
             "-false" => Expr::Constant(false),
@@ -442,25 +643,35 @@ impl Parser<'_, '_> {
                 let (compare, count) = Compare::parse(number).ok_or_else(invalid)?;
                 Expr::Size(compare, count, unit)
             }
-            "-mtime" => self.age(name, Stamp::Modified, 86400)?,
-            "-atime" => self.age(name, Stamp::Accessed, 86400)?,
-            "-ctime" => self.age(name, Stamp::Changed, 86400)?,
-            "-mmin" => self.age(name, Stamp::Modified, 60)?,
-            "-amin" => self.age(name, Stamp::Accessed, 60)?,
-            "-cmin" => self.age(name, Stamp::Changed, 60)?,
-            "-newer" | "-samefile" => {
+            "-mtime" => self.age(name, Stamp::Modified, DAY)?,
+            "-atime" => self.age(name, Stamp::Accessed, DAY)?,
+            "-ctime" => self.age(name, Stamp::Changed, DAY)?,
+            "-mmin" => self.age(name, Stamp::Modified, 60 * SECOND)?,
+            "-amin" => self.age(name, Stamp::Accessed, 60 * SECOND)?,
+            "-cmin" => self.age(name, Stamp::Changed, 60 * SECOND)?,
+            "-used" => {
+                let text = self.argument(name)?;
+                let window = Window::parse(&text, 0, DAY)
+                    .ok_or_else(|| format!("invalid argument `{text}' to `{name}'"))?;
+                Expr::Used(window)
+            }
+            "-newer" | "-anewer" | "-cnewer" => {
                 let file = self.argument(name)?;
-                let path = self.context.resolve(&file);
-                let metadata = self
-                    .context
-                    .files
-                    .metadata(&path)
-                    .map_err(|error| format!("'{file}': {}", describe(&error)))?;
-                if name == "-newer" {
-                    Expr::Newer(metadata.modified)
-                } else {
-                    Expr::SameFile(path)
-                }
+                let stamp = match name {
+                    "-anewer" => Stamp::Accessed,
+                    "-cnewer" => Stamp::Changed,
+                    _ => Stamp::Modified,
+                };
+                // 어느 것이든 기준은 그 파일의 수정 시각이다.
+                Expr::Newer(stamp, nanoseconds(self.reference(&file)?.modified))
+            }
+            other if other.len() == "-newerXY".len() && other.starts_with("-newer") => {
+                self.newer_of(other)?
+            }
+            "-samefile" => {
+                let file = self.argument(name)?;
+                self.reference(&file)?;
+                Expr::SameFile(self.context.resolve(&file))
             }
             "-perm" => {
                 let text = self.argument(name)?;
@@ -516,25 +727,48 @@ impl Parser<'_, '_> {
                 }
             }
             "-inum" => {
-                self.number(name)?;
-                Expr::Constant(false)
+                let (compare, number) = self.number(name)?;
+                Expr::Inode(compare, number)
             }
             "-prune" => Expr::Prune,
             "-quit" => {
                 self.has_action = true;
                 Expr::Quit
             }
-            "-print" => {
+            "-print" | "-print0" | "-fprint" | "-fprint0" => {
                 self.has_action = true;
-                Expr::Print(b'\n')
-            }
-            "-print0" => {
-                self.has_action = true;
-                Expr::Print(0)
+                let out = if name.starts_with("-f") {
+                    self.target(name)?
+                } else {
+                    Out::Stdout
+                };
+                Expr::Print(out, if name.ends_with('0') { 0 } else { b'\n' })
             }
             "-printf" => {
                 self.has_action = true;
-                Expr::Printf(self.argument(name)?)
+                Expr::Printf(Out::Stdout, self.argument(name)?)
+            }
+            "-fprintf" => {
+                self.has_action = true;
+                // GNU는 형식이 빠졌으면 파일을 만들지 않고 이렇게 알린다.
+                if let (Some(file), None) = (self.words.get(self.at), self.words.get(self.at + 1)) {
+                    return Err(format!("invalid argument `{file}' to `{name}'"));
+                }
+                let out = self.target(name)?;
+                Expr::Printf(out, self.argument(name)?)
+            }
+            "-ls" => {
+                self.has_action = true;
+                Expr::List(Out::Stdout)
+            }
+            "-fls" => {
+                self.has_action = true;
+                Expr::List(self.target(name)?)
+            }
+            // 파일 시스템은 모두 NTFS다.
+            "-fstype" => Expr::Constant(self.argument(name)? == "ntfs"),
+            "-context" => {
+                return Err("invalid predicate -context: SELinux is not enabled.".to_string());
             }
             "-delete" => {
                 self.has_action = true;
@@ -597,14 +831,29 @@ impl Parser<'_, '_> {
                 self.settings.follow = Follow::Always;
                 Expr::Constant(true)
             }
-            "-mount"
-            | "-xdev"
-            | "-noleaf"
-            | "-daystart"
-            | "-ignore_readdir_race"
-            | "-noignore_readdir_race"
-            | "-nowarn"
-            | "-warn" => Expr::Constant(true),
+            "-mount" | "-xdev" => {
+                self.settings.one_device = true;
+                Expr::Constant(true)
+            }
+            "-daystart" => {
+                if !self.full_days {
+                    let (seconds, _) = super::unix::epoch(self.now);
+                    let today = DateTime::new(seconds, self.context.clock.zone_at(seconds));
+                    let clock = [("%H", 3600), ("%M", 60), ("%S", 1)];
+                    let passed: i64 = clock
+                        .iter()
+                        .map(|(part, unit)| today.format(part).parse().unwrap_or(0) * unit)
+                        .sum();
+                    self.day_start = i128::from(seconds - passed) * SECOND;
+                    self.full_days = true;
+                }
+                Expr::Constant(true)
+            }
+            "-warn" | "-nowarn" => {
+                self.warn = name == "-warn";
+                Expr::Constant(true)
+            }
+            "-noleaf" | "-ignore_readdir_race" | "-noignore_readdir_race" => Expr::Constant(true),
             ")" => return Err("you have too many ')'".to_string()),
             other if other.starts_with('-') => {
                 return Err(format!("unknown predicate `{other}'"));
@@ -614,6 +863,45 @@ impl Parser<'_, '_> {
     }
 }
 
+/// C의 `%g`: 유효 숫자 여섯 자리로 적고 끝의 0을 뗀다.
+fn shortest(value: f64) -> String {
+    let scientific = format!("{value:.5e}");
+    let (digits, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let trim = |text: &str| {
+        if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            text.to_string()
+        }
+    };
+    if (-4..6).contains(&exponent) {
+        return trim(&format!("{value:.*}", (5 - exponent) as usize));
+    }
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{}e{sign}{:02}", trim(digits), exponent.abs())
+}
+
+/// `-ls`가 이름을 적는 꼴: 빈칸과 따옴표, 제어 문자 앞에 역슬래시를 붙인다.
+fn escaped(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\x08' => out.push_str("\\b"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0c' => out.push_str("\\f"),
+            ' ' => out.push_str("\\ "),
+            '"' => out.push_str("\\\""),
+            c if c.is_ascii_control() => out.push_str(&format!("\\{:03o}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// 살펴보는 파일 하나.
 struct Entry<'e> {
     /// 보여 주는 경로: 시작점에 이름들을 이어 붙인 것.
@@ -621,6 +909,15 @@ struct Entry<'e> {
     start: &'e str,
     depth: usize,
     metadata: &'e Metadata,
+}
+
+fn stamp_of(metadata: &Metadata, stamp: Stamp) -> SystemTime {
+    match stamp {
+        Stamp::Accessed => metadata.accessed,
+        Stamp::Created => metadata.created,
+        // Windows에는 상태가 바뀐 시각이 따로 없다.
+        Stamp::Changed | Stamp::Modified => metadata.modified,
+    }
 }
 
 fn kind_letter(metadata: &Metadata) -> char {
@@ -635,7 +932,14 @@ fn kind_letter(metadata: &Metadata) -> char {
 struct Finder<'a> {
     settings: Settings,
     batches: Vec<Batch>,
+    targets: Vec<Target>,
     now: SystemTime,
+    /// `-ls`의 아이노드와 블록 칸의 폭.
+    list_widths: (usize, usize),
+    /// 시작점의 장치. `-xdev`에서만 쓴다.
+    device: Option<u64>,
+    /// 링크를 따라 내려온 디렉터리들. `-L`에서 자기를 담은 곳으로 돌아왔는지 본다.
+    above: Vec<(FileIdentity, String)>,
     /// `PATHEXT`의 확장자들 (소문자). 실행 파일인지 볼 때 쓴다.
     extensions: Vec<String>,
     status: ExitStatus,
@@ -673,14 +977,6 @@ impl Finder<'_> {
 
     fn mode(&self, context: &ToolContext<'_>, entry: &Entry<'_>) -> u32 {
         self.seen(context, entry).mode & 0o7777
-    }
-
-    fn stamp(entry: &Entry<'_>, stamp: Stamp) -> SystemTime {
-        match stamp {
-            Stamp::Accessed => entry.metadata.accessed,
-            // Windows에는 상태가 바뀐 시각이 따로 없다.
-            Stamp::Changed | Stamp::Modified => entry.metadata.modified,
-        }
     }
 
     fn test(
@@ -735,20 +1031,18 @@ impl Finder<'_> {
             Expr::Size(compare, count, unit) => {
                 compare.holds(entry.metadata.size.div_ceil(*unit), *count)
             }
-            Expr::Age {
-                stamp,
-                compare,
-                count,
-                unit,
-            } => {
-                let age = self
-                    .now
-                    .duration_since(Self::stamp(entry, *stamp))
-                    .unwrap_or(Duration::ZERO)
-                    .as_secs();
-                compare.holds(age / unit, *count)
+            Expr::Age(stamp, window) => window.holds(nanoseconds(stamp_of(entry.metadata, *stamp))),
+            Expr::Used(window) => {
+                let after = nanoseconds(entry.metadata.accessed)
+                    - nanoseconds(stamp_of(entry.metadata, Stamp::Changed));
+                after >= 0 && window.holds(after)
             }
-            Expr::Newer(reference) => entry.metadata.modified > *reference,
+            Expr::Newer(stamp, reference) => {
+                nanoseconds(stamp_of(entry.metadata, *stamp)) > *reference
+            }
+            Expr::Inode(compare, number) => {
+                compare.holds(super::unix::inode_of(context, entry.path), *number)
+            }
             Expr::Permission(test, wanted) => {
                 let mode = self.mode(context, entry);
                 match test {
@@ -783,14 +1077,20 @@ impl Finder<'_> {
                 self.quit = true;
                 true
             }
-            Expr::Print(end) => {
-                context.stdout.write_all(entry.path.as_bytes())?;
-                context.stdout.write_all(&[*end])?;
+            Expr::Print(out, end) => {
+                let mut line = entry.path.as_bytes().to_vec();
+                line.push(*end);
+                self.put(context, *out, &line)?;
                 true
             }
-            Expr::Printf(format) => {
+            Expr::Printf(out, format) => {
                 let text = self.format(context, format, entry);
-                context.stdout.write_all(&text)?;
+                self.put(context, *out, &text)?;
+                true
+            }
+            Expr::List(out) => {
+                let line = self.listing(context, entry);
+                self.put(context, *out, line.as_bytes())?;
                 true
             }
             Expr::Delete => {
@@ -852,7 +1152,9 @@ impl Finder<'_> {
                     words.iter().map(|word| word.replace("{}", &name)).collect();
                 if *ask {
                     context.stdout.flush()?;
-                    write!(context.stderr, "< {} > ? ", arguments.join(" "))?;
+                    // GNU는 명령의 이름과 지금 보는 파일만 적는다.
+                    let program = arguments.first().map_or("", String::as_str);
+                    write!(context.stderr, "< {program} ... {} > ? ", entry.path)?;
                     context.stderr.flush()?;
                     let mut answer = Vec::new();
                     let mut byte = [0u8; 1];
@@ -866,6 +1168,51 @@ impl Finder<'_> {
                 self.execute(context, &arguments, &directory)? == Some(true)
             }
         })
+    }
+
+    fn put(&mut self, context: &mut ToolContext<'_>, out: Out, bytes: &[u8]) -> io::Result<()> {
+        match out {
+            Out::Stdout => context.stdout.write_all(bytes),
+            Out::Stderr => context.stderr.write_all(bytes),
+            Out::File(at) => {
+                let result = io::Write::write_all(&mut self.targets[at].file, bytes);
+                let name = self.targets[at].name.clone();
+                if !context.settle(&format!("'{name}'"), result)? {
+                    self.status = FAILURE;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `-ls`의 한 줄. 아이노드와 블록의 칸은 더 긴 값이 나오면 그때부터 넓어진다.
+    fn listing(&mut self, context: &ToolContext<'_>, entry: &Entry<'_>) -> String {
+        let inode = super::unix::inode_of(context, entry.path).to_string();
+        let blocks = entry.metadata.blocks().div_ceil(2).to_string();
+        self.list_widths.0 = self.list_widths.0.max(inode.len());
+        self.list_widths.1 = self.list_widths.1.max(blocks.len());
+        let (seconds, _) = super::unix::epoch(entry.metadata.modified);
+        let moment = DateTime::new(seconds, context.clock.zone_at(seconds));
+        let (now, _) = super::unix::epoch(self.now);
+        let recent = now - 6 * 30 * 86400 < seconds && seconds <= now + 3600;
+        let date = moment.format(if recent { "%b %e %H:%M" } else { "%b %e  %Y" });
+        let columns = self.format(context, "%M   %n %-8u %-8g ", entry);
+        let mut line = format!(
+            "{inode:>inode_width$} {blocks:>block_width$} {}{:>8} {date} {}",
+            String::from_utf8_lossy(&columns),
+            entry.metadata.size,
+            escaped(entry.path),
+            inode_width = self.list_widths.0,
+            block_width = self.list_widths.1,
+        );
+        if entry.metadata.is_link()
+            && let Ok(target) = context.files.read_link(&context.resolve(entry.path))
+        {
+            line.push_str(" -> ");
+            line.push_str(&escaped(&target));
+        }
+        line.push('\n');
+        line
     }
 
     /// 명령을 실행한다. 성공했으면 `Some(true)`, 명령이 없으면 `None`이다.
@@ -988,7 +1335,7 @@ impl Finder<'_> {
             };
             at += 1;
             let time = |stamp: Stamp, out: &mut String, at: &mut usize, whole: bool| {
-                let (seconds, nanos) = super::unix::epoch(Self::stamp(entry, stamp));
+                let (seconds, nanos) = super::unix::epoch(stamp_of(entry.metadata, stamp));
                 let moment = DateTime::new(seconds, context.clock.zone_at(seconds));
                 let fraction = format!("{nanos:09}0");
                 if whole {
@@ -1091,9 +1438,20 @@ impl Finder<'_> {
                     }
                 }
                 'n' => text.push('1'),
-                'i' => text.push('0'),
-                'k' => text.push_str(&entry.metadata.size.div_ceil(1024).to_string()),
-                'b' => text.push_str(&entry.metadata.size.div_ceil(512).to_string()),
+                'F' => text.push_str("ntfs"),
+                'D' => {
+                    text.push_str(&super::unix::device(&context.resolve(entry.path)).to_string())
+                }
+                // 차지한 자리를 크기로 나눈 값. 빈 파일은 1이다.
+                'S' => {
+                    let size = entry.metadata.size as f64;
+                    let taken = (entry.metadata.blocks() * BLOCK) as f64;
+                    let ratio = if size == 0.0 { 1.0 } else { taken / size };
+                    text.push_str(&shortest(ratio));
+                }
+                'i' => text.push_str(&super::unix::inode_of(context, entry.path).to_string()),
+                'k' => text.push_str(&entry.metadata.blocks().div_ceil(2).to_string()),
+                'b' => text.push_str(&entry.metadata.blocks().to_string()),
                 't' => time(Stamp::Modified, &mut text, &mut at, true),
                 'a' => time(Stamp::Accessed, &mut text, &mut at, true),
                 'c' => time(Stamp::Changed, &mut text, &mut at, true),
@@ -1139,14 +1497,21 @@ impl Finder<'_> {
             Follow::CommandLine => depth == 0,
             Follow::Never => false,
         };
+        let look = |follow| {
+            if depth == 0 {
+                // 시작점은 사용자가 적은 이름이라 끝에 `/`가 붙을 수 있다.
+                super::unix::look(context, path, follow)
+            } else if follow {
+                context.files.metadata(&resolved)
+            } else {
+                context.files.link_metadata(&resolved)
+            }
+        };
         let metadata = if follow {
             // 끊어진 링크는 링크 자체를 본다.
-            context
-                .files
-                .metadata(&resolved)
-                .or_else(|_| context.files.link_metadata(&resolved))
+            look(true).or_else(|error| look(false).map_err(|_| error))
         } else {
-            context.files.link_metadata(&resolved)
+            look(false)
         };
         let metadata = match metadata {
             Ok(metadata) => metadata,
@@ -1161,6 +1526,31 @@ impl Finder<'_> {
             depth,
             metadata: &metadata,
         };
+        // `-L`로 링크를 따라가다 자기를 담은 디렉터리로 돌아왔으면 알리고 지나간다. `-xdev`는 장치를 본다.
+        let looping = self.settings.follow == Follow::Always;
+        let identity = if metadata.is_directory() && (looping || self.settings.one_device) {
+            context.files.identity(&resolved, true).ok()
+        } else {
+            None
+        };
+        if depth == 0 {
+            self.device = identity.map(|identity| identity.device);
+        }
+        if looping
+            && let Some(identity) = identity
+            && let Some((_, above)) = self.above.iter().find(|(above, _)| *above == identity)
+        {
+            let above = above.clone();
+            self.complain(
+                context,
+                format_args!(
+                    "File system loop detected; '{path}' is part of the same file system loop as '{above}'."
+                ),
+            );
+            return Ok(());
+        }
+        let elsewhere = self.settings.one_device
+            && identity.is_some_and(|identity| Some(identity.device) != self.device);
         let expression = self.expression;
         let evaluate = depth >= self.settings.min_depth;
         self.prune = false;
@@ -1169,9 +1559,13 @@ impl Finder<'_> {
         }
         let descend = metadata.is_directory()
             && depth < self.settings.max_depth
+            && !elsewhere
             && !(self.prune && !self.settings.contents_first)
             && !self.quit;
         if descend {
+            let entered = identity.filter(|_| looping);
+            self.above
+                .extend(entered.map(|identity| (identity, path.to_string())));
             match context.files.read_directory(&resolved) {
                 Ok(entries) => {
                     for child in entries {
@@ -1185,6 +1579,9 @@ impl Finder<'_> {
                     self.complain(context, format_args!("'{path}': {}", describe(&error)));
                 }
             }
+        }
+        if descend && looping && identity.is_some() {
+            self.above.pop();
         }
         if evaluate && self.settings.contents_first && !self.quit {
             self.test(context, expression, &entry)?;
@@ -1201,7 +1598,25 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             "-P" => follow = Follow::Never,
             "-H" => follow = Follow::CommandLine,
             "-L" => follow = Follow::Always,
-            "-D" => at += 1,
+            "-D" => {
+                let Some(flags) = arguments.get(at + 1) else {
+                    context.error(format_args!("Missing argument after the -D option."));
+                    return Ok(context.try_help());
+                };
+                for flag in flags.split(',') {
+                    match flag {
+                        "help" => {
+                            context.stdout.write_all(DEBUG_HELP.as_bytes())?;
+                            return Ok(ExitStatus::SUCCESS);
+                        }
+                        "exec" | "opt" | "rates" | "search" | "stat" | "time" | "tree" | "all" => {}
+                        _ => {
+                            context.error(format_args!("Ignoring unrecognised debug flag '{flag}'"))
+                        }
+                    }
+                }
+                at += 1;
+            }
             "--help" => {
                 context.stdout.write_all(TOOL.help.as_bytes())?;
                 return Ok(ExitStatus::SUCCESS);
@@ -1214,7 +1629,20 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 )?;
                 return Ok(ExitStatus::SUCCESS);
             }
-            option if option.starts_with("-O") && option.len() > 2 => {}
+            "-O" => {
+                context.error(format_args!(
+                    "The -O option must be immediately followed by a decimal integer"
+                ));
+                return Ok(FAILURE);
+            }
+            option if option.starts_with("-O") => {
+                if !option.as_bytes()[2].is_ascii_digit() {
+                    context.error(format_args!(
+                        "Please specify a decimal number immediately after -O"
+                    ));
+                    return Ok(FAILURE);
+                }
+            }
             "--" => {
                 at += 1;
                 break;
@@ -1232,6 +1660,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         })
         .unwrap_or(rest.len());
     let (starts, words) = rest.split_at(expression_start);
+    let now = context.clock.now();
     let mut parser = Parser {
         words,
         at: 0,
@@ -1241,10 +1670,19 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             max_depth: usize::MAX,
             min_depth: 0,
             contents_first: false,
+            one_device: false,
         },
         batches: Vec::new(),
+        targets: Vec::new(),
         has_action: false,
         syntax: Regextype::Emacs,
+        now,
+        day_start: nanoseconds(now) - DAY,
+        full_days: false,
+        // GNU는 표준 입력이 터미널일 때 알린다.
+        warn: context.stdin_terminal,
+        warnings: Vec::new(),
+        first_test: None,
     };
     let parsed = if words.is_empty() {
         Ok(Expr::Constant(true))
@@ -1255,7 +1693,12 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             Some(other) => Err(format!("paths must precede expression: `{other}'")),
         })
     };
+    let warnings = parser.warnings;
+    let targets = parser.targets;
     let (settings, batches, has_action) = (parser.settings, parser.batches, parser.has_action);
+    for warning in warnings {
+        context.error(format_args!("{warning}"));
+    }
     let expression = match parsed {
         Ok(expression) => expression,
         Err(message) => {
@@ -1267,7 +1710,10 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let expression = if has_action {
         expression
     } else {
-        Expr::And(Box::new(expression), Box::new(Expr::Print(b'\n')))
+        Expr::And(
+            Box::new(expression),
+            Box::new(Expr::Print(Out::Stdout, b'\n')),
+        )
     };
     let extensions = context
         .variable("PATHEXT")
@@ -1279,7 +1725,11 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let mut finder = Finder {
         settings,
         batches,
-        now: context.clock.now(),
+        targets,
+        now,
+        list_widths: (9, 6),
+        device: None,
+        above: Vec::new(),
         extensions,
         status: ExitStatus::SUCCESS,
         quit: false,
@@ -1301,6 +1751,12 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let directory = context.directory.to_string();
     for index in 0..finder.batches.len() {
         finder.flush_batch(context, index, &directory)?;
+    }
+    for mut target in finder.targets {
+        let result = io::Write::flush(&mut target.file);
+        if !context.settle(&format!("'{}'", target.name), result)? {
+            finder.status = FAILURE;
+        }
     }
     Ok(finder.status)
 }

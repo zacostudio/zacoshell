@@ -10,7 +10,7 @@ use zacosh_kernel::domain::io_text::describe;
 use super::unix;
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
-use crate::domain::port::{Clock, Kind, Metadata, Space};
+use crate::domain::port::{BLOCK, Clock, Kind, Metadata, Space};
 
 pub(crate) const TOOL: Tool = Tool {
     name: "stat",
@@ -30,7 +30,6 @@ Mandatory arguments to long options are mandatory for short options too.
                           and do not output a mandatory trailing newline;
                           if you want a newline, include \\n in FORMAT
   -t, --terse           print the information in terse form
-      --append-exe      append .exe if cygwin magic was needed
       --help     display this help and exit
       --version  output version information and exit
 
@@ -105,6 +104,7 @@ const SPECS: &[Spec] = &[
     Spec::new("c", "format").value(),
     Spec::long("printf").value(),
     Spec::new("t", "terse"),
+    Spec::long("cached").value(),
 ];
 
 /// `%\u{1}`은 따옴표 없는 이름(링크면 `이름 -> 대상`)이다. 기본 출력만 쓴다.
@@ -358,7 +358,6 @@ struct FileFacts<'a> {
     whole: &'a str,
     metadata: &'a Metadata,
     mode: u32,
-    allocated: u64,
     user: &'a str,
     group: &'a str,
     /// 소유자와 그룹의 번호.
@@ -377,8 +376,8 @@ impl FileFacts<'_> {
         match letter {
             'a' => Value::Octal(u64::from(self.mode & 0o7777)),
             'A' => Value::Text(unix::mode_text_marked(self.mode)),
-            'b' => Value::Number(i128::from(self.allocated.div_ceil(512))),
-            'B' => Value::Number(512),
+            'b' => Value::Number(i128::from(metadata.blocks())),
+            'B' => Value::Number(i128::from(BLOCK)),
             'd' => Value::Number(i128::from(unix::device(self.path))),
             'D' => Value::Hex(unix::device(self.path)),
             'f' => Value::Hex(u64::from(self.mode)),
@@ -454,6 +453,16 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         Ok(parsed) => parsed,
         Err(status) => return Ok(status),
     };
+    // 이 파일 시스템에는 따로 담아 둔 정보가 없어서 어느 값이든 언제나 새로 읽는다. 값이 맞는지만 본다.
+    for (_, value) in parsed.options.iter().filter(|(name, _)| *name == "cached") {
+        let word = value.as_deref().unwrap_or("");
+        let words = [("default", 0), ("never", 1), ("always", 2)];
+        if let Err(problem) = super::text::choose(word, &words) {
+            return Ok(context.usage_error(format_args!(
+                "{problem} argument '{word}' for '--cached'\nValid arguments are:\n  - 'default'\n  - 'never'\n  - 'always'"
+            )));
+        }
+    }
     if parsed.operands.is_empty() {
         return Ok(context.usage_error(format_args!("missing operand")));
     }
@@ -503,15 +512,10 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             }
             continue;
         }
-        let found = if follow {
-            context.files.metadata(&path)
-        } else {
-            context.files.link_metadata(&path)
-        };
-        let metadata = match found {
+        let metadata = match unix::look(context, name, follow) {
             Ok(metadata) => metadata,
             Err(error) => {
-                context.error(format_args!("cannot stat '{name}': {}", describe(&error)));
+                context.error(format_args!("cannot statx '{name}': {}", describe(&error)));
                 status = FAILURE;
                 continue;
             }
@@ -533,11 +537,6 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             owner,
             group_id: seen.group,
             group: &group,
-            allocated: if metadata.kind == Kind::File {
-                context.files.allocated(&path).unwrap_or(metadata.size)
-            } else {
-                0
-            },
             user: &user,
             target: if metadata.kind == Kind::Link {
                 context.files.read_link(&path).ok()

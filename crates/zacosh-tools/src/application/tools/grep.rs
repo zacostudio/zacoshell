@@ -908,10 +908,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 pattern.split('\n').map(str::to_string).collect()
             }
             None => {
-                writeln!(
-                    context.stderr,
-                    "Usage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information."
-                )?;
+                context.notice(format_args!("Usage: grep [OPTION]... PATTERNS [FILE]...\nTry 'grep --help' for more information."));
                 return Ok(TROUBLE);
             }
         },

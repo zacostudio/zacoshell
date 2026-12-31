@@ -112,6 +112,8 @@ pub enum Wish {
 pub enum Refusal {
     /// `EACCES`, "Permission denied".
     Denied,
+    /// `ENOTDIR`, "Not a directory": 디렉터리가 아닌 것을 지나가는 경로다.
+    NotDirectory,
     /// `EPERM`, "Operation not permitted": 주인이나 `root`만 하는 일이다.
     NotPermitted,
 }
@@ -120,6 +122,7 @@ impl From<Refusal> for io::Error {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Denied => io::ErrorKind::PermissionDenied.into(),
+            Refusal::NotDirectory => io::ErrorKind::NotADirectory.into(),
             // Windows의 `ERROR_PRIVILEGE_NOT_HELD`. 도구들이 "Operation not permitted"로 적는다.
             Refusal::NotPermitted => io::Error::from_raw_os_error(1314),
         }
@@ -320,21 +323,37 @@ impl World<'_> {
         facts
     }
 
+    /// 디렉터리가 아닌 것이 틀림없는가. 기억해 둔 것은 그 사이에 바뀌었을 수 있어 다시 읽는다.
+    fn is_file(&self, path: &str) -> bool {
+        let windows = self.mounts.to_windows(path);
+        let found = self.store.read(&windows, true);
+        matches!(
+            found,
+            Lookup::Found {
+                directory: false,
+                ..
+            }
+        )
+    }
+
     /// 그 경로까지 갈 수 있는가: 위의 디렉터리마다 지나갈 권한이 있어야 한다.
+    /// 파일을 지나가는 경로는 `root`에게도 없는 길이다.
     pub fn reach(&self, who: &Identity, path: &str) -> Result<(), Refusal> {
-        if who.user == ROOT {
-            return Ok(());
-        }
         let Some(parts) = normal(self.mounts, path) else {
             return Ok(());
         };
         let now = Instant::now();
         for depth in 0..parts.len() {
             // 없는 디렉터리는 그냥 지난다. 하려던 일이 "그런 파일이 없다"로 실패할 것이다.
-            if let Some(facts) = self.directory(&joined(&parts[..depth]), now)
-                && !permits(who, &facts, Wish::Execute)
-            {
-                return Err(Refusal::Denied);
+            let above = joined(&parts[..depth]);
+            if let Some(facts) = self.directory(&above, now) {
+                // 커널은 실행 권한보다 이것을 먼저 본다.
+                if !facts.directory && self.is_file(&above) {
+                    return Err(Refusal::NotDirectory);
+                }
+                if !permits(who, &facts, Wish::Execute) {
+                    return Err(Refusal::Denied);
+                }
             }
         }
         Ok(())
@@ -342,10 +361,10 @@ impl World<'_> {
 
     /// 그 파일을 읽거나, 고치거나, 실행(디렉터리면 지나가기)할 수 있는가. 없는 파일이면 된다고 답한다.
     pub fn access(&self, who: &Identity, path: &str, wish: Wish) -> Result<(), Refusal> {
+        self.reach(who, path)?;
         if who.user == ROOT && wish != Wish::Execute {
             return Ok(());
         }
-        self.reach(who, path)?;
         match self.facts(path) {
             Some(facts) if !permits(who, &facts, wish) => Err(Refusal::Denied),
             _ => Ok(()),
@@ -356,7 +375,7 @@ impl World<'_> {
     /// 끈적이 비트(`/tmp`)가 있는 디렉터리에서는 남의 것을 지우지 못한다.
     pub fn entry(&self, who: &Identity, path: &str) -> Result<(), Refusal> {
         if who.user == ROOT {
-            return Ok(());
+            return self.reach(who, path);
         }
         let Some(mut parts) = normal(self.mounts, path) else {
             return Ok(());
@@ -571,6 +590,24 @@ mod tests {
             user,
             group: user,
             groups: groups.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_path_through_a_file_is_not_a_directory() {
+        let (store, mounts) = (files(), mounts());
+        let world = World {
+            store: &store,
+            mounts: &mounts,
+            cached: false,
+        };
+        for who in [identity(ME, &[]), identity(ROOT, &[])] {
+            let refused = Err(Refusal::NotDirectory);
+            assert_eq!(world.reach(&who, "/etc/hosts/x"), refused);
+            assert_eq!(world.access(&who, "/etc/hosts/x", Wish::Read), refused);
+            assert_eq!(world.entry(&who, "/etc/hosts/x/y"), refused);
+            assert_eq!(world.reach(&who, "/etc/hosts"), Ok(()));
+            assert_eq!(world.reach(&who, "/etc/none/x"), Ok(()));
         }
     }
 

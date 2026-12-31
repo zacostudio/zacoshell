@@ -1,12 +1,13 @@
 //! `wc`: 줄, 낱말, 글자, 바이트를 센다.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 use zacosh_kernel::domain::ExitStatus;
 
 use super::text::{self, Opening};
 use crate::application::{Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
+use crate::domain::port::Kind;
 
 pub(crate) const TOOL: Tool = Tool {
     name: "wc",
@@ -118,39 +119,13 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         chosen("max-line-length"),
     ];
     let names = text::inputs(&parsed.operands);
-    let mut rows: Vec<(Counts, Option<String>)> = Vec::new();
-    let status = text::for_each_input(context, &names, Opening::Plain, &mut |name, reader, _| {
-        let counts = count(reader, columns[4])?;
-        let label = (!parsed.operands.is_empty()).then(|| name.to_string());
-        rows.push((counts, label));
-        Ok(())
-    })?;
-
-    let mut total = Counts::default();
-    for (counts, _) in &rows {
-        total.lines += counts.lines;
-        total.words += counts.words;
-        total.characters += counts.characters;
-        total.bytes += counts.bytes;
-        total.widest = total.widest.max(counts.widest);
-    }
-    // 폭은 GNU처럼 정한다: 수 하나만 적으면 맞추지 않고, 아니면 전체 바이트 수의 자릿수에 맞춘다.
-    // 표준 입력처럼 크기를 미리 알 수 없는 것이 있으면 적어도 일곱 칸이다.
     let shown = columns.iter().filter(|column| **column).count();
     let width = if shown == 1 && names.len() == 1 {
         1
     } else {
-        let digits = total.bytes.to_string().len();
-        if names.iter().any(|name| name == "-") {
-            digits.max(7)
-        } else {
-            digits
-        }
+        column_width(context, &names)
     };
-    if names.len() > 1 {
-        rows.push((total, Some("total".to_string())));
-    }
-    for (counts, label) in &rows {
+    let write = |counts: &Counts, label: Option<&str>, output: &mut dyn Write| {
         let values = [
             counts.lines,
             counts.words,
@@ -169,7 +144,51 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             line.push(' ');
             line.push_str(label);
         }
-        writeln!(context.stdout, "{line}")?;
+        writeln!(output, "{line}")
+    };
+    let mut total = Counts::default();
+    // 파일 하나를 셀 때마다 적는다. 읽지 못한 파일의 오류가 앞 파일의 줄 뒤에 온다.
+    let status = text::for_each_input(
+        context,
+        &names,
+        Opening::Plain,
+        &mut |name, reader, output| {
+            let counts = count(reader, columns[4])?;
+            total.lines += counts.lines;
+            total.words += counts.words;
+            total.characters += counts.characters;
+            total.bytes += counts.bytes;
+            total.widest = total.widest.max(counts.widest);
+            write(
+                &counts,
+                (!parsed.operands.is_empty()).then_some(name),
+                output,
+            )
+        },
+    )?;
+    if names.len() > 1 {
+        write(&total, Some("total"), &mut *context.stdout)?;
     }
     Ok(status)
+}
+
+/// 수를 맞추어 적을 폭. GNU처럼 읽기 전에 정한다: 파일들의 크기를 더한 수의 자릿수이고, 표준 입력이나
+/// 디렉터리처럼 크기를 미리 알 수 없는 것이 있으면 적어도 일곱 칸이다.
+fn column_width(context: &ToolContext<'_>, names: &[String]) -> usize {
+    let mut least = 1;
+    let mut size = 0u64;
+    for name in names {
+        if crate::domain::path::is_standard_input(name) {
+            least = 7;
+            continue;
+        }
+        match context.files.metadata(&context.resolve(name)) {
+            Ok(metadata) if metadata.kind == Kind::File => {
+                size = size.saturating_add(metadata.size);
+            }
+            Ok(_) => least = 7,
+            Err(_) => {}
+        }
+    }
+    size.to_string().len().max(least)
 }

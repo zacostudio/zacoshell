@@ -45,10 +45,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     };
     let Some((database, keys)) = parsed.operands.split_first() else {
         context.error(format_args!("wrong number of arguments"));
-        let _ = writeln!(
-            context.stderr,
+        context.notice(format_args!(
             "Try `getent --help' or `getent --usage' for more information."
-        );
+        ));
         return Ok(FAILURE);
     };
     let book = accounts::book(context);
@@ -108,11 +107,10 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             rows
         }
         other => {
-            let _ = writeln!(context.stderr, "Unknown database: {other}");
-            let _ = writeln!(
-                context.stderr,
+            context.notice(format_args!("Unknown database: {other}"));
+            context.notice(format_args!(
                 "Try `getent --help' or `getent --usage' for more information."
-            );
+            ));
             return Ok(FAILURE);
         }
     };

@@ -112,7 +112,7 @@ fn one<'a>(
     match operands {
         [name] => Ok(name),
         _ => {
-            let _ = context.stderr.write_all(tool.help.as_bytes());
+            context.notice(format_args!("{}", tool.help.trim_end_matches('\n')));
             Err(ExitStatus::new(2))
         }
     }
@@ -304,7 +304,7 @@ fn members(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<Ex
         }
         book.groups[at].members = wanted;
     } else {
-        let _ = context.stderr.write_all(MEMBERS_TOOL.help.as_bytes());
+        context.notice(format_args!("{}", MEMBERS_TOOL.help.trim_end_matches('\n')));
         return status(2);
     }
     accounts::save_book(context, &book)?;

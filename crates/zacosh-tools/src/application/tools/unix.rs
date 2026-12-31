@@ -200,6 +200,49 @@ pub(crate) fn mode_text_marked(mode: u32) -> String {
     text.into_iter().collect()
 }
 
+/// `ls -i`, `stat`, `find`가 함께 쓰는 아이노드 번호. Windows에는 없어서 정리한 경로에서 지어낸다.
+pub(super) fn inode_of(context: &ToolContext<'_>, name: &str) -> u64 {
+    let path = context.resolve(name);
+    inode(&context.files.canonical(&path).unwrap_or(path))
+}
+
+/// 도구가 받은 이름의 정보를 Linux처럼 본다: 끝에 `/`가 붙은 이름은 디렉터리(링크면 따라가서)여야 하고,
+/// 파일을 디렉터리처럼 적은 이름(`파일/x`)의 오류는 "없다"가 아니라 "디렉터리가 아니다"다.
+pub(crate) fn look(
+    context: &ToolContext<'_>,
+    name: &str,
+    follow: bool,
+) -> std::io::Result<Metadata> {
+    let path = context.resolve(name);
+    let slash = name.len() > 1 && name.ends_with('/');
+    let found = if follow || slash {
+        context.files.metadata(&path)
+    } else {
+        context.files.link_metadata(&path)
+    };
+    match found {
+        Ok(metadata) if slash && !metadata.is_directory() => {
+            Err(std::io::ErrorKind::NotADirectory.into())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut parent = path.as_str();
+            while let Some((above, _)) = parent.rsplit_once('/')
+                && !above.is_empty()
+            {
+                if let Ok(metadata) = context.files.metadata(above) {
+                    if metadata.is_directory() {
+                        break;
+                    }
+                    return Err(std::io::ErrorKind::NotADirectory.into());
+                }
+                parent = above;
+            }
+            Err(error)
+        }
+        found => found,
+    }
+}
+
 /// 경로에서 지어낸 아이노드 번호. 같은 파일이면 같은 번호다 (대소문자를 가리지 않는다).
 pub(crate) fn inode(path: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;

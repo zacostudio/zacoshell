@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 
 use zacosh_kernel::domain::ExitStatus;
 
+use super::text;
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
 
@@ -171,7 +172,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         let mut file = if crate::domain::path::is_standard_input(name) {
             None
         } else {
-            match context.files.open(&context.resolve(name)) {
+            match text::open(context, name) {
                 Ok(file) => Some(file),
                 Err(error) => {
                     context.settle(name, Err(error))?;
@@ -181,7 +182,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             }
         };
         let reader: &mut dyn Read = match &mut file {
-            Some(file) => file.as_mut(),
+            Some(file) => file,
             None => &mut *context.stdin,
         };
         let result = if style.is_plain() {

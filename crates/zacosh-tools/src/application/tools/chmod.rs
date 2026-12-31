@@ -251,6 +251,13 @@ impl Job<'_> {
                 if !self.quiet {
                     context.error(format_args!("cannot access '{name}': {}", describe(&error)));
                 }
+                if self.verbose {
+                    let none = shown(0);
+                    writeln!(
+                        context.stdout,
+                        "failed to change mode of '{name}' from {none} to {none}"
+                    )?;
+                }
                 return Ok(false);
             }
         };

@@ -2460,9 +2460,11 @@ impl<'e> Executor<'e> {
                     .reach(&who, &path)
                     .and_then(|()| world.entry(&who, &path)),
             };
-            if allowed.is_err() {
+            if let Err(refusal) = allowed {
                 return Err(failure(if self.host.files.is_directory(&path) {
                     "Is a directory".to_string()
+                } else if refusal == permission::Refusal::NotDirectory {
+                    "Not a directory".to_string()
                 } else {
                     "Permission denied".to_string()
                 }));

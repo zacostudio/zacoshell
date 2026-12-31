@@ -30,7 +30,7 @@ mode of 't' changed from 0755 (rwxr-xr-x) to 0555 (r-xr-xr-x)
 mode of 't/big' changed from 0644 (rw-r--r--) to 0444 (r--r--r--)
 mode of 't/sub' changed from 0755 (rwxr-xr-x) to 0555 (r-xr-xr-x)
 mode of 't/sub/s' changed from 0644 (rw-r--r--) to 0444 (r--r--r--)
-total 0
+total 4
 -r--r--r--
 drwxr-xr-x
 mode of 'a' changed from 0644 (rw-r--r--) to 0444 (r--r--r--)
@@ -51,4 +51,3 @@ chmod: missing operand after '644'
 Try 'chmod --help' for more information.
 chmod: cannot access 'nofile': No such file or directory
 chmod: failed to get attributes of 'nofile': No such file or directory
-

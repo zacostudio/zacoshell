@@ -329,52 +329,81 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         first = usize::from(!fields[0].is_empty());
         second = usize::from(!fields[1].is_empty());
     }
-    // 순서가 어긋난 첫 줄을 파일마다 하나씩 알린다.
-    let check = !parsed.has("nocheck-order");
-    let mut disorder: [Option<usize>; 2] = [None, None];
-    let note = |file: usize, index: usize, start: usize, disorder: &mut [Option<usize>; 2]| {
-        if check
-            && disorder[file].is_none()
-            && index > start
-            && keys[file][index] < keys[file][index - 1]
-        {
-            disorder[file] = Some(index);
-        }
+    // 순서가 어긋난 첫 줄을 파일마다 하나씩, 그 줄을 읽었을 때 알린다. 따로 적지 않으면 짝 없는 줄이
+    // 나온 뒤부터만 본다. 뒤에 적은 옵션이 이긴다.
+    let order_option = parsed
+        .options
+        .iter()
+        .rev()
+        .find(|(name, _)| matches!(*name, "check-order" | "nocheck-order"))
+        .map(|(name, _)| *name);
+    let check = order_option != Some("nocheck-order");
+    let strict = order_option == Some("check-order");
+    let mut order = Order {
+        starts: [first, second],
+        reported: [!check; 2],
+        always: strict,
+        unpaired_seen: false,
     };
-    let (start_first, start_second) = (first, second);
+    let mut disordered = false;
+    // `file`의 `index`번째 줄을 읽는다. 순서가 어긋났으면 지금까지의 출력 뒤에 알린다. `--check-order`면
+    // 거기서 끝난다.
+    macro_rules! read {
+        ($file:expr, $index:expr) => {
+            if order.breaks($file, $index, &keys[$file]) {
+                context.stdout.write_all(&out)?;
+                out.clear();
+                context.error(format_args!(
+                    "{}:{}: is not sorted: {}",
+                    parsed.operands[$file],
+                    $index + 1,
+                    String::from_utf8_lossy(&lines[$file][$index])
+                ));
+                if strict {
+                    return Ok(FAILURE);
+                }
+                disordered = true;
+            }
+        };
+    }
     while first < keys[0].len() && second < keys[1].len() {
-        note(0, first, start_first, &mut disorder);
-        note(1, second, start_second, &mut disorder);
         match keys[0][first].cmp(&keys[1][second]) {
             Ordering::Less => {
                 if unpaired[0] {
                     emit([Some(&fields[0][first]), None], &mut out);
                 }
                 first += 1;
+                read!(0, first);
+                order.unpaired_seen = true;
             }
             Ordering::Greater => {
                 if unpaired[1] {
                     emit([None, Some(&fields[1][second])], &mut out);
                 }
                 second += 1;
+                read!(1, second);
+                order.unpaired_seen = true;
             }
             Ordering::Equal => {
                 let key = &keys[0][first];
-                let first_end = (first..keys[0].len())
-                    .find(|index| keys[0][*index] != *key)
-                    .unwrap_or(keys[0].len());
-                let second_end = (second..keys[1].len())
-                    .find(|index| keys[1][*index] != *key)
-                    .unwrap_or(keys[1].len());
+                let mut ends = [first, second];
+                for file in 0..2 {
+                    loop {
+                        ends[file] += 1;
+                        read!(file, ends[file]);
+                        if keys[file].get(ends[file]) != Some(key) {
+                            break;
+                        }
+                    }
+                }
                 if paired {
-                    for left in first..first_end {
-                        for right in second..second_end {
+                    for left in first..ends[0] {
+                        for right in second..ends[1] {
                             emit([Some(&fields[0][left]), Some(&fields[1][right])], &mut out);
                         }
                     }
                 }
-                first = first_end;
-                second = second_end;
+                [first, second] = ends;
             }
         }
         if out.len() >= 64 * 1024 {
@@ -382,33 +411,49 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             out.clear();
         }
     }
-    for (index, line) in fields[0].iter().enumerate().skip(first) {
-        note(0, index, start_first, &mut disorder);
-        if unpaired[0] {
-            emit([Some(line), None], &mut out);
-        }
-    }
-    for (index, line) in fields[1].iter().enumerate().skip(second) {
-        note(1, index, start_second, &mut disorder);
-        if unpaired[1] {
-            emit([None, Some(line)], &mut out);
+    // 한쪽이 끝났다. 남은 줄은 모두 짝이 없다.
+    for (file, start) in [first, second].into_iter().enumerate() {
+        for (index, line) in fields[file].iter().enumerate().skip(start) {
+            if index > start {
+                read!(file, index);
+            }
+            if unpaired[file] {
+                let sides = if file == 0 {
+                    [Some(line.as_slice()), None]
+                } else {
+                    [None, Some(line.as_slice())]
+                };
+                emit(sides, &mut out);
+            }
         }
     }
     context.stdout.write_all(&out)?;
-    let mut status = ExitStatus::SUCCESS;
-    for (file, found) in disorder.iter().enumerate() {
-        if let Some(index) = found {
-            context.error(format_args!(
-                "{}:{}: is not sorted: {}",
-                parsed.operands[file],
-                index + 1,
-                String::from_utf8_lossy(&lines[file][*index])
-            ));
-            status = FAILURE;
-        }
-    }
-    if status != ExitStatus::SUCCESS {
+    if disordered {
         context.error(format_args!("input is not in sorted order"));
+        return Ok(FAILURE);
     }
-    Ok(status)
+    Ok(ExitStatus::SUCCESS)
+}
+
+/// 두 입력이 키의 차례대로인지 보는 자리.
+struct Order {
+    /// 처음 볼 줄. 제목 줄은 견주지 않는다.
+    starts: [usize; 2],
+    /// 이미 알렸거나 볼 필요가 없다.
+    reported: [bool; 2],
+    /// 짝 없는 줄이 나오기 전에도 본다 (`--check-order`).
+    always: bool,
+    unpaired_seen: bool,
+}
+
+impl Order {
+    /// 이 줄이 앞줄보다 작은가. 파일마다 한 번만 그렇다고 한다.
+    fn breaks(&mut self, file: usize, index: usize, keys: &[Vec<u8>]) -> bool {
+        let broken = !self.reported[file]
+            && (self.always || self.unpaired_seen)
+            && index > self.starts[file]
+            && keys.get(index).is_some_and(|key| *key < keys[index - 1]);
+        self.reported[file] |= broken;
+        broken
+    }
 }

@@ -211,7 +211,7 @@ fn add(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         return status(0);
     }
     let [name] = parsed.operands.as_slice() else {
-        let _ = context.stderr.write_all(TOOL.help.as_bytes());
+        context.notice(format_args!("{}", TOOL.help.trim_end_matches('\n')));
         return status(2);
     };
     if unix::current(context) != account::ROOT {
@@ -366,17 +366,17 @@ fn modify(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<Exi
         return status(0);
     }
     let [name] = parsed.operands.as_slice() else {
-        let _ = context.stderr.write_all(MODIFY_TOOL.help.as_bytes());
+        context.notice(format_args!("{}", MODIFY_TOOL.help.trim_end_matches('\n')));
         return status(2);
     };
     if parsed.has("append") && parsed.value("groups").is_none() {
         context.error(format_args!("-a flag is ONLY allowed with the -G flag"));
-        let _ = context.stderr.write_all(MODIFY_TOOL.help.as_bytes());
+        context.notice(format_args!("{}", MODIFY_TOOL.help.trim_end_matches('\n')));
         return status(2);
     }
     if parsed.has("move-home") && parsed.value("home").is_none() {
         context.error(format_args!("-m flag is ONLY allowed with the -d flag"));
-        let _ = context.stderr.write_all(MODIFY_TOOL.help.as_bytes());
+        context.notice(format_args!("{}", MODIFY_TOOL.help.trim_end_matches('\n')));
         return status(2);
     }
     if unix::current(context) != account::ROOT {
@@ -546,7 +546,7 @@ fn delete(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<Exi
         return status(0);
     }
     let [name] = parsed.operands.as_slice() else {
-        let _ = context.stderr.write_all(DELETE_TOOL.help.as_bytes());
+        context.notice(format_args!("{}", DELETE_TOOL.help.trim_end_matches('\n')));
         return status(2);
     };
     if unix::current(context) != account::ROOT {

@@ -42,7 +42,11 @@ fn print_stack(context: &mut BuiltinContext<'_>) {
 fn change(context: &mut BuiltinContext<'_>, command: &str, target: &str) -> bool {
     let resolved = path::resolve(context.state.directory(), target);
     if !context.files.is_directory(&resolved) {
-        let reason = if context.files.is_file(&resolved) {
+        let reason = if context.files.is_file(&resolved)
+            || zacosh_kernel::domain::permission::world()
+                .reach(&context.state.identity(), &resolved)
+                == Err(zacosh_kernel::domain::permission::Refusal::NotDirectory)
+        {
             "Not a directory"
         } else {
             "No such file or directory"

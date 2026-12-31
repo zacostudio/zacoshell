@@ -302,7 +302,8 @@ fn check(
     context.stdout.flush()?;
     if proper == 0 {
         context.error(format_args!(
-            "{list_name}: no properly formatted checksum lines found"
+            "{list_name}: no properly formatted {} checksum lines found",
+            algorithm.name()
         ));
         return Ok(false);
     }

@@ -111,6 +111,9 @@ fn reverse(
     Ok(())
 }
 
+/// GNU `tac`이 출력을 모으는 버퍼의 크기.
+const OWN_BUFFER: usize = 8192;
+
 fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
     let parsed = match context.parse(SPECS, arguments, Mode::DEFAULT)? {
         Ok(parsed) => parsed,
@@ -135,9 +138,16 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     };
     let before = parsed.has("before");
     let mut status = ExitStatus::SUCCESS;
+    // GNU는 출력을 자기 버퍼에 모아서, 파일을 열지 못한 오류가 앞 파일의 출력보다 먼저 나온다.
+    let mut pending: Vec<u8> = Vec::new();
     for name in text::inputs(&parsed.operands) {
         match text::read_all(context, &name) {
-            Ok(bytes) => reverse(&bytes, &separator, before, &mut *context.stdout)?,
+            Ok(bytes) => {
+                reverse(&bytes, &separator, before, &mut pending)?;
+                let whole = pending.len() / OWN_BUFFER * OWN_BUFFER;
+                context.stdout.write_all(&pending[..whole])?;
+                pending.drain(..whole);
+            }
             Err(error) => {
                 context.error(format_args!(
                     "failed to open '{name}' for reading: {}",
@@ -147,6 +157,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             }
         }
     }
+    context.stdout.write_all(&pending)?;
     Ok(status)
 }
 

@@ -1,34 +1,18 @@
-//! 사람이 적은 날짜를 읽는다 (`touch -d`, `touch -t`).
+//! 사람이 적은 날짜를 읽는다 (`date -d`, `touch -d`, `find -newermt`, `touch -t`).
 //!
-//! GNU 도구가 받는 꼴 가운데 흔한 것을 받는다:
-//! `2024-03-05`, `2024-03-05 14:30:00`, `2024-03-05T14:30:00Z`, `14:30`, `@1700000000`,
-//! `now`, `today`, `yesterday`, `tomorrow`, `3 days ago`, `+2 hours`, `next week`, `last month`.
+//! GNU 도구들이 함께 쓰는 gnulib `parse_datetime`의 문법과 셈을 그대로 옮긴 것이다. 낱말 하나를 미리
+//! 보고 길게 읽는 쪽을 고르는 것까지 같으므로, 받는 글과 받지 않는 글, 그 뜻이 GNU `date`와 같다
+//! (`12:00 +1 day`의 `+1`은 시간대다). `Trace`를 켜면 `date --debug`가 적는 설명도 모은다.
 
-use zacosh_kernel::domain::calendar::{DateTime, Zone, days_from_civil, is_leap};
+use zacosh_kernel::domain::calendar::{DateTime, Zone, days_from_civil};
 
 use crate::domain::port::Clock;
 
 /// 읽은 시각: 유닉스 시간의 초와 나노초.
 pub type Moment = (i64, u32);
 
-struct Fields {
-    year: i64,
-    month: i64,
-    day: i64,
-    hour: i64,
-    minute: i64,
-    second: i64,
-    nanos: u32,
-    /// 날짜나 시각에 붙은 시간대(UTC와의 차이, 초). 없으면 현지 시각이다.
-    offset: Option<i64>,
-    /// 그 시간대를 현지의 약어로 적었으면(`EST`) 그것이 일광 절약 시간인가. 적은 시각이 그때 그 약어를
-    /// 쓰지 않으면 GNU처럼 받지 않는다.
-    local_named: Option<bool>,
-    extra_seconds: i64,
-    /// 상대 표현이 옮기는 달 수와 날 수 (`tomorrow`, `2 months ago`).
-    shift_months: i64,
-    shift_days: i64,
-}
+const HOUR: i64 = 3600;
+const BILLION: i64 = 1_000_000_000;
 
 /// 어느 시각의 현지 시간: UTC와의 차이(초), 일광 절약 시간인가, 약어.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,329 +22,1649 @@ pub struct Place {
     pub name: String,
 }
 
-/// 글에 무엇이 적혀 있었는가.
+/// 읽으면서 알아낸 것을 적어 두는 곳 (`date --debug`). 꺼 두면 아무것도 적지 않는다.
 #[derive(Default)]
-struct Seen {
-    dated: bool,
-    timed: bool,
-    /// 요일을 적었으면 (요일, 몇 번째).
-    weekday: Option<(i64, i64)>,
+pub struct Trace {
+    on: bool,
+    /// 쓰는 시간대의 이름. 정한 것이 없으면 `None`이다.
+    zone: Option<String>,
+    /// 그 시간대를 날짜 앞에 적었는가 (`TZ="…" 날짜`).
+    zone_in_text: bool,
+    lines: Vec<String>,
 }
 
-fn digits(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+impl Trace {
+    pub fn on(zone: Option<String>, zone_in_text: bool) -> Self {
+        Self {
+            on: true,
+            zone,
+            zone_in_text,
+            lines: Vec::new(),
+        }
+    }
+
+    pub fn into_lines(self) -> Vec<String> {
+        self.lines
+    }
+
+    fn say(&mut self, line: impl FnOnce() -> String) {
+        if self.on {
+            let line = line();
+            self.lines.push(line);
+        }
+    }
 }
 
-/// `YYYY-MM-DD` 또는 `YYYY/MM/DD`.
-fn parse_date(text: &str) -> Option<(i64, i64, i64)> {
-    let parts: Vec<&str> = text.split(['-', '/']).collect();
-    let [year, month, day] = parts.as_slice() else {
-        return None;
-    };
-    if year.len() < 4 || !digits(year) || !digits(month) || !digits(day) {
-        return None;
-    }
-    let (month, day): (i64, i64) = (month.parse().ok()?, day.parse().ok()?);
-    ((1..=12).contains(&month) && (1..=31).contains(&day)).then_some((
-        year.parse().ok()?,
-        month,
-        day,
-    ))
+/// 글에 적힌 정수. 자릿수에 따라 뜻이 달라진다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Integer {
+    value: i64,
+    digits: usize,
 }
 
-/// `+09:00`, `-0530`, `+9`, `Z`, `UTC`.
-fn parse_zone(text: &str) -> Option<i64> {
-    // 널리 쓰는 시간대 약자. Windows에는 시간대 이름의 목록이 없어서 여기 적은 것만 안다.
-    let named = match text.to_ascii_uppercase().as_str() {
-        "Z" | "UTC" | "GMT" | "UT" => Some(0),
-        "EST" => Some(-5 * 60),
-        "EDT" => Some(-4 * 60),
-        "CST" => Some(-6 * 60),
-        "CDT" => Some(-5 * 60),
-        "MST" => Some(-7 * 60),
-        "MDT" => Some(-6 * 60),
-        "PST" => Some(-8 * 60),
-        "PDT" => Some(-7 * 60),
-        "KST" | "JST" => Some(9 * 60),
-        "CET" => Some(60),
-        "CEST" => Some(120),
-        "BST" => Some(60),
-        "IST" => Some(5 * 60 + 30),
-        _ => None,
-    };
-    if let Some(minutes) = named {
-        return Some(minutes * 60);
-    }
-    let sign = match text.as_bytes().first()? {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return None,
-    };
-    let body = text[1..].replace(':', "");
-    if !digits(&body) {
-        return None;
-    }
-    let (hours, minutes): (i64, i64) = match body.len() {
-        1 | 2 => (body.parse().ok()?, 0),
-        4 => (body[..2].parse().ok()?, body[2..].parse().ok()?),
-        _ => return None,
-    };
-    (hours <= 14 && minutes < 60).then_some(sign * (hours * 3600 + minutes * 60))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    Year,
+    Month,
+    /// 며칠인가.
+    Days(i64),
+    Hour,
+    Minute,
+    Second,
 }
 
-/// `HH:MM[:SS[.frac]]`에 시간대가 붙어 있을 수 있다.
-fn parse_time(text: &str) -> Option<(i64, i64, i64, u32, Option<i64>)> {
-    let zone_at = text
-        .char_indices()
-        .find(|(_, c)| matches!(c, '+' | '-' | 'Z' | 'z'))
-        .map(|(at, _)| at);
-    let (clock, zone) = match zone_at {
-        Some(at) => (&text[..at], Some(parse_zone(&text[at..])?)),
-        None => (text, None),
-    };
-    let mut parts = clock.split(':');
-    let (hour, minute) = (parts.next()?, parts.next()?);
-    let second = parts.next().unwrap_or("0");
-    if parts.next().is_some() || !digits(hour) || !digits(minute) {
-        return None;
-    }
-    let (second, fraction) = second.split_once(['.', ',']).unwrap_or((second, ""));
-    if !digits(second) || !(fraction.is_empty() || digits(fraction)) {
-        return None;
-    }
-    let nanos: u32 = format!("{fraction:0<9}")[..9].parse().ok()?;
-    let (hour, minute, second): (i64, i64, i64) = (
-        hour.parse().ok()?,
-        minute.parse().ok()?,
-        second.parse().ok()?,
-    );
-    (hour < 24 && minute < 60 && second < 60).then_some((hour, minute, second, nanos, zone))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Token {
+    End,
+    /// 모르는 낱말이나 너무 큰 수. 문법의 어디에도 맞지 않으므로 여기까지 오면 읽지 못한 것이다.
+    Unknown,
+    Number(Integer),
+    /// 부호가 붙은 정수. `true`면 `-`다.
+    Signed(Integer, bool),
+    Decimal(i64, u32),
+    SignedDecimal(i64, u32),
+    /// 오전이면 `false`, 오후면 `true`.
+    Meridian(bool),
+    Month(i64),
+    Day(i64),
+    /// 현지의 약어. 일광 절약 시간의 것인지 가릴 수 없으면 `None`이다.
+    LocalZone(Option<bool>),
+    Zone(i64),
+    /// 일광 절약 시간의 약어. 값은 한 시간을 더하기 전의 것이다.
+    DaylightZone(i64),
+    Daylight,
+    /// `T`: 날짜와 시각 사이에 적거나, 군용 시간대다.
+    LetterT,
+    Unit(Unit),
+    DayShift(i64),
+    Ordinal(i64),
+    Ago(i64),
+    Mark(u8),
 }
 
-/// 단위 이름을 (달 수, 초 수)로 바꾼다.
-fn unit(word: &str) -> Option<(i64, i64)> {
-    let word = word.to_ascii_lowercase();
-    let word = word.strip_suffix('s').unwrap_or(&word);
-    Some(match word {
-        "sec" | "second" => (0, 1),
-        "min" | "minute" => (0, 60),
-        "hour" => (0, 3600),
-        "day" => (0, 86_400),
-        "week" => (0, 7 * 86_400),
-        "fortnight" => (0, 14 * 86_400),
-        "month" => (1, 0),
-        "year" => (12, 0),
+const MONTHS_AND_DAYS: &[(&str, Token)] = &[
+    ("JANUARY", Token::Month(1)),
+    ("FEBRUARY", Token::Month(2)),
+    ("MARCH", Token::Month(3)),
+    ("APRIL", Token::Month(4)),
+    ("MAY", Token::Month(5)),
+    ("JUNE", Token::Month(6)),
+    ("JULY", Token::Month(7)),
+    ("AUGUST", Token::Month(8)),
+    ("SEPTEMBER", Token::Month(9)),
+    ("SEPT", Token::Month(9)),
+    ("OCTOBER", Token::Month(10)),
+    ("NOVEMBER", Token::Month(11)),
+    ("DECEMBER", Token::Month(12)),
+    ("SUNDAY", Token::Day(0)),
+    ("MONDAY", Token::Day(1)),
+    ("TUESDAY", Token::Day(2)),
+    ("TUES", Token::Day(2)),
+    ("WEDNESDAY", Token::Day(3)),
+    ("WEDNES", Token::Day(3)),
+    ("THURSDAY", Token::Day(4)),
+    ("THUR", Token::Day(4)),
+    ("THURS", Token::Day(4)),
+    ("FRIDAY", Token::Day(5)),
+    ("SATURDAY", Token::Day(6)),
+];
+
+const UNIVERSAL_ZONES: &[&str] = &["GMT", "UT", "UTC"];
+
+/// gnulib이 아는 시간대 약어. 뜻이 여럿인 약어도 이 표의 것으로 읽는다.
+const ZONES: &[(&str, Token)] = &[
+    ("WET", Token::Zone(0)),
+    ("WEST", Token::DaylightZone(0)),
+    ("BST", Token::DaylightZone(0)),
+    ("ART", Token::Zone(-3 * HOUR)),
+    ("BRT", Token::Zone(-3 * HOUR)),
+    ("BRST", Token::DaylightZone(-3 * HOUR)),
+    ("NST", Token::Zone(-3 * HOUR - 1800)),
+    ("NDT", Token::DaylightZone(-3 * HOUR - 1800)),
+    ("AST", Token::Zone(-4 * HOUR)),
+    ("ADT", Token::DaylightZone(-4 * HOUR)),
+    ("CLT", Token::Zone(-4 * HOUR)),
+    ("CLST", Token::DaylightZone(-4 * HOUR)),
+    ("EST", Token::Zone(-5 * HOUR)),
+    ("EDT", Token::DaylightZone(-5 * HOUR)),
+    ("CST", Token::Zone(-6 * HOUR)),
+    ("CDT", Token::DaylightZone(-6 * HOUR)),
+    ("MST", Token::Zone(-7 * HOUR)),
+    ("MDT", Token::DaylightZone(-7 * HOUR)),
+    ("PST", Token::Zone(-8 * HOUR)),
+    ("PDT", Token::DaylightZone(-8 * HOUR)),
+    ("AKST", Token::Zone(-9 * HOUR)),
+    ("AKDT", Token::DaylightZone(-9 * HOUR)),
+    ("HST", Token::Zone(-10 * HOUR)),
+    ("HAST", Token::Zone(-10 * HOUR)),
+    ("HADT", Token::DaylightZone(-10 * HOUR)),
+    ("SST", Token::Zone(-12 * HOUR)),
+    ("WAT", Token::Zone(HOUR)),
+    ("CET", Token::Zone(HOUR)),
+    ("CEST", Token::DaylightZone(HOUR)),
+    ("MET", Token::Zone(HOUR)),
+    ("MEZ", Token::Zone(HOUR)),
+    ("MEST", Token::DaylightZone(HOUR)),
+    ("MESZ", Token::DaylightZone(HOUR)),
+    ("EET", Token::Zone(2 * HOUR)),
+    ("EEST", Token::DaylightZone(2 * HOUR)),
+    ("CAT", Token::Zone(2 * HOUR)),
+    ("SAST", Token::Zone(2 * HOUR)),
+    ("EAT", Token::Zone(3 * HOUR)),
+    ("MSK", Token::Zone(3 * HOUR)),
+    ("MSD", Token::DaylightZone(3 * HOUR)),
+    ("IST", Token::Zone(5 * HOUR + 1800)),
+    ("SGT", Token::Zone(8 * HOUR)),
+    ("KST", Token::Zone(9 * HOUR)),
+    ("JST", Token::Zone(9 * HOUR)),
+    ("GST", Token::Zone(10 * HOUR)),
+    ("NZST", Token::Zone(12 * HOUR)),
+    ("NZDT", Token::DaylightZone(12 * HOUR)),
+];
+
+const UNITS: &[(&str, Unit)] = &[
+    ("YEAR", Unit::Year),
+    ("MONTH", Unit::Month),
+    ("FORTNIGHT", Unit::Days(14)),
+    ("WEEK", Unit::Days(7)),
+    ("DAY", Unit::Days(1)),
+    ("HOUR", Unit::Hour),
+    ("MINUTE", Unit::Minute),
+    ("MIN", Unit::Minute),
+    ("SECOND", Unit::Second),
+    ("SEC", Unit::Second),
+];
+
+/// `SECOND`는 단위라서 차례를 나타내는 말에 없다.
+const RELATIVE_WORDS: &[(&str, Token)] = &[
+    ("TOMORROW", Token::DayShift(1)),
+    ("YESTERDAY", Token::DayShift(-1)),
+    ("TODAY", Token::DayShift(0)),
+    ("NOW", Token::DayShift(0)),
+    ("LAST", Token::Ordinal(-1)),
+    ("THIS", Token::Ordinal(0)),
+    ("NEXT", Token::Ordinal(1)),
+    ("FIRST", Token::Ordinal(1)),
+    ("THIRD", Token::Ordinal(3)),
+    ("FOURTH", Token::Ordinal(4)),
+    ("FIFTH", Token::Ordinal(5)),
+    ("SIXTH", Token::Ordinal(6)),
+    ("SEVENTH", Token::Ordinal(7)),
+    ("EIGHTH", Token::Ordinal(8)),
+    ("NINTH", Token::Ordinal(9)),
+    ("TENTH", Token::Ordinal(10)),
+    ("ELEVENTH", Token::Ordinal(11)),
+    ("TWELFTH", Token::Ordinal(12)),
+    ("AGO", Token::Ago(-1)),
+    ("HENCE", Token::Ago(1)),
+];
+
+/// 한 글자로 적는 군용 시간대.
+fn military(letter: u8) -> Option<Token> {
+    Some(match letter {
+        b'A'..=b'I' => Token::Zone(i64::from(letter - b'A' + 1) * HOUR),
+        b'K'..=b'M' => Token::Zone(i64::from(letter - b'K' + 10) * HOUR),
+        b'N'..=b'S' | b'U'..=b'Y' => Token::Zone(-i64::from(letter - b'N' + 1) * HOUR),
+        b'T' => Token::LetterT,
+        b'Z' => Token::Zone(0),
         _ => return None,
     })
 }
 
-/// 달 이름(`Mar`, `March`)을 번호로 바꾼다.
-fn month(word: &str) -> Option<i64> {
-    const NAMES: [&str; 12] = [
-        "january",
-        "february",
-        "march",
-        "april",
-        "may",
-        "june",
-        "july",
-        "august",
-        "september",
-        "october",
-        "november",
-        "december",
-    ];
-    let word = word.trim_end_matches('.');
-    if word.len() < 3 {
-        return None;
-    }
-    if word == "sept" {
-        return Some(9);
-    }
-    let found = NAMES
-        .iter()
-        .position(|name| *name == word || (word.len() == 3 && name.starts_with(word)))?;
-    Some(found as i64 + 1)
+/// 상대 표현을 모은 것 (`2 months ago`, `+3 hours`).
+#[derive(Debug, Clone, Copy, Default)]
+struct Shift {
+    years: i64,
+    months: i64,
+    days: i64,
+    hours: i64,
+    minutes: i64,
+    seconds: i64,
+    nanos: i64,
 }
 
-/// 요일 이름(`Mon`, `Monday`)을 번호로 바꾼다. 일요일이 0이다.
-fn weekday(word: &str) -> Option<i64> {
-    const NAMES: [&str; 7] = [
-        "sunday",
-        "monday",
-        "tuesday",
-        "wednesday",
-        "thursday",
-        "friday",
-        "saturday",
-    ];
-    let word = word.trim_end_matches('.');
-    if word.len() < 3 {
-        return None;
-    }
-    let short = matches!(word, "tues" | "wednes" | "thur" | "thurs");
-    NAMES
-        .iter()
-        .position(|name| *name == word || ((word.len() == 3 || short) && name.starts_with(word)))
-        .map(|at| at as i64)
-}
-
-/// `10pm`, `10:30am`에서 (시, 분, 초)를 읽는다.
-fn parse_meridian(word: &str) -> Option<(i64, i64, i64)> {
-    let (clock, afternoon) = match word
-        .strip_suffix("pm")
-        .or_else(|| word.strip_suffix("p.m."))
-    {
-        Some(clock) => (clock, true),
-        None => (
-            word.strip_suffix("am")
-                .or_else(|| word.strip_suffix("a.m."))?,
-            false,
-        ),
-    };
-    let (hour, minute, second) = if digits(clock) {
-        (clock.parse().ok()?, 0, 0)
-    } else {
-        let (hour, minute, second, _, _) = parse_time(clock)?;
-        (hour, minute, second)
-    };
-    if !(1..=12).contains(&hour) {
-        return None;
-    }
-    Some((hour % 12 + if afternoon { 12 } else { 0 }, minute, second))
-}
-
-/// 현지 시각(그곳의 시계로 읽은 값을 UTC인 것처럼 센 초)을 유닉스 시간으로 바꾼다. 시계에 꼭 한 번
-/// 있는 시각이 아닐 때 고르는 방식은 glibc `mktime`과 같다: `hint`(앞서 찾은 시간대의 차이)로 먼저
-/// 짐작하고, 없는 시각이면 두 후보 가운데 일광 절약 시간 쪽을, 둘이 같으면 먼저 짐작한 쪽을 고른다.
-/// 돌려주는 값의 둘째는 그 시각이 시계에 있는가다.
-fn to_epoch(local: i64, hint: i64, place_at: &dyn Fn(i64) -> Place) -> Option<(i64, bool)> {
-    let mut t = local.checked_sub(hint)?;
-    let (mut t1, mut t2, mut daylight2) = (t, t, false);
-    for _ in 0..6 {
-        let place = place_at(t);
-        let next = local.checked_sub(i64::from(place.offset))?;
-        if next == t {
-            return Some((t, true));
+impl Shift {
+    fn new(unit: Unit, count: i64) -> Option<Self> {
+        let mut shift = Self::default();
+        match unit {
+            Unit::Year => shift.years = count,
+            Unit::Month => shift.months = count,
+            Unit::Days(days) => shift.days = count.checked_mul(days)?,
+            Unit::Hour => shift.hours = count,
+            Unit::Minute => shift.minutes = count,
+            Unit::Second => shift.seconds = count,
         }
-        if t == t1 && t != t2 && daylight2 <= place.daylight {
-            return Some((t, false));
+        Some(shift)
+    }
+
+    fn add(&mut self, other: Self, factor: i64) -> Option<()> {
+        let sum = |mine: &mut i64, theirs: i64| -> Option<()> {
+            *mine = mine.checked_add(theirs.checked_mul(factor)?)?;
+            Some(())
+        };
+        sum(&mut self.years, other.years)?;
+        sum(&mut self.months, other.months)?;
+        sum(&mut self.days, other.days)?;
+        sum(&mut self.hours, other.hours)?;
+        sum(&mut self.minutes, other.minutes)?;
+        sum(&mut self.seconds, other.seconds)?;
+        sum(&mut self.nanos, other.nanos)
+    }
+
+    fn text(&self) -> String {
+        let parts: Vec<String> = [
+            (self.years, "year(s)"),
+            (self.months, "month(s)"),
+            (self.days, "day(s)"),
+            (self.hours, "hour(s)"),
+            (self.minutes, "minutes"),
+            (self.seconds, "seconds"),
+            (self.nanos, "nanoseconds"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count != 0)
+        .map(|(count, name)| format!("{count:+} {name}"))
+        .collect();
+        if parts.is_empty() {
+            "today/this/now".to_string()
+        } else {
+            parts.join(" ")
         }
-        (t1, t2, t, daylight2) = (t2, t, next, place.daylight);
-    }
-    None
-}
-
-fn month_length(year: i64, month: i64) -> i64 {
-    match month {
-        2 if is_leap(year) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
     }
 }
 
-/// 읽은 것을 GNU `date`와 같은 순서로 셈한다: 적힌 날짜와 시각 → 요일 → 상대 달·날 → 상대 시·분·초.
-///
-/// 적힌 날짜와 시각이 없는 날(`2024-02-30`)이거나 그곳의 시계에 없는 시각(일광 절약 시간이 시작할 때
-/// 건너뛰는 한 시간)이면 `None`이다. 상대 표현으로 옮겨 간 곳이 그런 시각이면 거절하지 않는다.
+/// 어떤 부분을 몇 번 적었는가. 두 번 적으면 받지 않는다.
+#[derive(Default, Clone, Copy)]
+struct Seen {
+    dates: u32,
+    days: u32,
+    local_zones: u32,
+    daylight: u32,
+    times: u32,
+    zones: u32,
+    year: bool,
+    shift: bool,
+    ordinal: bool,
+}
+
+/// 사람의 달력으로 적은 시각. 적힌 그대로라서 없는 날이나 없는 시각일 수 있다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Civil {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+}
+
+impl Civil {
+    fn of(moment: &DateTime) -> Self {
+        Self {
+            year: moment.year,
+            month: i64::from(moment.month),
+            day: i64::from(moment.day),
+            hour: i64::from(moment.hour),
+            minute: i64::from(moment.minute),
+            second: i64::from(moment.second),
+        }
+    }
+
+    /// UTC의 시각인 것처럼 센 초. 넘치는 달과 날은 다음으로 올린다.
+    fn count(&self) -> Option<i64> {
+        let year = year_fits(
+            self.year
+                .checked_add(self.month.checked_sub(1)?.div_euclid(12))?,
+        )?;
+        let month = (self.month - 1).rem_euclid(12) as u32 + 1;
+        days_from_civil(year, month, 1)
+            .checked_add(self.day.checked_sub(1)?)?
+            .checked_mul(86_400)?
+            .checked_add(self.hour * HOUR + self.minute * 60 + self.second)
+    }
+
+    fn date_text(&self) -> String {
+        format!("(Y-M-D) {}", self.date_only())
+    }
+
+    fn date_only(&self) -> String {
+        format!("{}-{:02}-{:02}", year_text(self.year), self.month, self.day)
+    }
+
+    fn time_text(&self) -> String {
+        format!("{:02}:{:02}:{:02}", self.hour, self.minute, self.second)
+    }
+
+    /// 날짜와 시각. 시간대를 적은 글이면 그것도 붙인다.
+    fn text(&self, zone: Option<i64>) -> String {
+        let mut text = format!("{} {}", self.date_text(), self.time_text());
+        if let Some(zone) = zone {
+            text.push_str(&format!(" TZ={}", zone_text(zone)));
+        }
+        text
+    }
+}
+
+/// C의 `struct tm`에 들어가는 해면 그대로 돌려준다.
+fn year_fits(year: i64) -> Option<i64> {
+    i32::try_from(year.checked_sub(1900)?).ok().map(|_| year)
+}
+
+fn year_text(year: i64) -> String {
+    let sign = if year < 0 { "-" } else { "" };
+    format!("{sign}{:04}", year.unsigned_abs())
+}
+
+/// UTC와의 차이를 `+09`나 `+05:30`으로 적는다.
+fn zone_text(offset: i64) -> String {
+    let sign = if offset < 0 { '-' } else { '+' };
+    let size = offset.abs();
+    let mut text = format!("{sign}{:02}", size / HOUR);
+    if size % HOUR != 0 {
+        text.push_str(&format!(":{:02}", size % HOUR / 60));
+        if size % 60 != 0 {
+            text.push_str(&format!(":{:02}", size % 60));
+        }
+    }
+    text
+}
+
+struct Reader<'t> {
+    text: &'t [u8],
+    at: usize,
+    ahead: Option<Token>,
+    /// 현지에서 쓰는 약어와 그것이 일광 절약 시간의 것인가.
+    local_names: Vec<(String, Option<bool>)>,
+    trace: &'t mut Trace,
+    seen: Seen,
+    /// 이미 설명에 적은 것들.
+    told: Seen,
+    year: Integer,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    nanos: u32,
+    /// 오전이면 `Some(false)`, 오후면 `Some(true)`.
+    meridian: Option<bool>,
+    zone: i64,
+    local_daylight: Option<bool>,
+    ordinal: i64,
+    weekday: i64,
+    shift: Shift,
+    epoch: Option<Moment>,
+}
+
+impl Reader<'_> {
+    fn byte(&self, at: usize) -> u8 {
+        self.text.get(at).copied().unwrap_or(0)
+    }
+
+    fn peek(&mut self) -> Option<Token> {
+        if self.ahead.is_none() {
+            self.ahead = Some(self.lex().unwrap_or(Token::Unknown));
+        }
+        self.ahead
+    }
+
+    fn take(&mut self) -> Option<Token> {
+        let token = self.peek();
+        self.ahead = None;
+        token
+    }
+
+    /// 다음 낱말. 모르는 낱말이나 너무 큰 수면 `None`이다.
+    fn lex(&mut self) -> Option<Token> {
+        let space = |byte: u8| byte.is_ascii_whitespace() || byte == 0x0b;
+        loop {
+            while space(self.byte(self.at)) {
+                self.at += 1;
+            }
+            let first = self.byte(self.at);
+            if first.is_ascii_digit() || matches!(first, b'-' | b'+') {
+                let sign = match first {
+                    b'-' => Some(true),
+                    b'+' => Some(false),
+                    _ => None,
+                };
+                if sign.is_some() {
+                    self.at += 1;
+                    while space(self.byte(self.at)) {
+                        self.at += 1;
+                    }
+                    if !self.byte(self.at).is_ascii_digit() {
+                        // 수가 따르지 않는 부호는 건너뛴다.
+                        continue;
+                    }
+                }
+                return self.number(sign);
+            }
+            if first.is_ascii_alphabetic() {
+                let mut word = Vec::new();
+                while self.byte(self.at).is_ascii_alphabetic() || self.byte(self.at) == b'.' {
+                    // gnulib은 앞의 열아홉 글자만 본다.
+                    if word.len() < 19 {
+                        word.push(self.byte(self.at).to_ascii_uppercase());
+                    }
+                    self.at += 1;
+                }
+                let word = String::from_utf8_lossy(&word).into_owned();
+                let found = self.lookup(&word);
+                if found.is_none() {
+                    self.trace.say(|| format!("error: unknown word '{word}'"));
+                }
+                return found;
+            }
+            if first != b'(' {
+                self.at += 1;
+                return Some(if self.at > self.text.len() {
+                    Token::End
+                } else {
+                    Token::Mark(first)
+                });
+            }
+            // 괄호 안은 주석이다.
+            let mut depth = 0;
+            loop {
+                if self.at >= self.text.len() {
+                    self.at += 1;
+                    return Some(Token::End);
+                }
+                match self.byte(self.at) {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                self.at += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// 수 하나. `sign`은 부호가 있을 때 그것이 `-`인가다.
+    fn number(&mut self, sign: Option<bool>) -> Option<Token> {
+        let negative = sign == Some(true);
+        let start = self.at;
+        let mut at = start;
+        let mut value = 0i64;
+        while self.byte(at).is_ascii_digit() {
+            let digit = i64::from(self.byte(at) - b'0');
+            value = value
+                .checked_mul(10)?
+                .checked_add(if negative { -digit } else { digit })?;
+            at += 1;
+        }
+        if !(matches!(self.byte(at), b'.' | b',') && self.byte(at + 1).is_ascii_digit()) {
+            self.at = at;
+            let integer = Integer {
+                value,
+                digits: at - start,
+            };
+            return Some(match sign {
+                Some(negative) => Token::Signed(integer, negative),
+                None => Token::Number(integer),
+            });
+        }
+        at += 1;
+        let mut nanos = 0u32;
+        for _ in 0..9 {
+            nanos *= 10;
+            if self.byte(at).is_ascii_digit() {
+                nanos += u32::from(self.byte(at) - b'0');
+                at += 1;
+            }
+        }
+        // 나노초보다 작은 것은 아래로 버린다. 음수면 0에서 먼 쪽이다.
+        let mut rest = false;
+        while self.byte(at).is_ascii_digit() {
+            rest |= self.byte(at) != b'0';
+            at += 1;
+        }
+        if negative {
+            nanos += u32::from(rest);
+            if nanos != 0 {
+                // -1.5초는 -2초에서 0.5초 뒤다.
+                value = value.checked_sub(1)?;
+                nanos = BILLION as u32 - nanos;
+            }
+        }
+        self.at = at;
+        Some(if sign.is_some() {
+            Token::SignedDecimal(value, nanos)
+        } else {
+            Token::Decimal(value, nanos)
+        })
+    }
+
+    /// 대문자로 바꾼 낱말의 뜻.
+    fn lookup(&self, word: &str) -> Option<Token> {
+        match word {
+            "AM" | "A.M." => return Some(Token::Meridian(false)),
+            "PM" | "P.M." => return Some(Token::Meridian(true)),
+            _ => {}
+        }
+        let short = word.len() == 3 || word.len() == 4 && word.ends_with('.');
+        if let Some((_, token)) = MONTHS_AND_DAYS.iter().find(|(name, _)| {
+            if short {
+                name[..3] == word[..3]
+            } else {
+                *name == word
+            }
+        }) {
+            return Some(*token);
+        }
+        if let Some(token) = self.lookup_zone(word) {
+            return Some(token);
+        }
+        if word == "DST" {
+            return Some(Token::Daylight);
+        }
+        let singular = word.strip_suffix('S').unwrap_or(word);
+        if let Some((_, unit)) = UNITS
+            .iter()
+            .find(|(name, _)| *name == word || *name == singular)
+        {
+            return Some(Token::Unit(*unit));
+        }
+        if let Some((_, token)) = RELATIVE_WORDS.iter().find(|(name, _)| *name == word) {
+            return Some(*token);
+        }
+        if let [letter] = word.as_bytes() {
+            return military(*letter);
+        }
+        if word.contains('.') {
+            return self.lookup_zone(&word.replace('.', ""));
+        }
+        None
+    }
+
+    fn lookup_zone(&self, word: &str) -> Option<Token> {
+        if UNIVERSAL_ZONES.contains(&word) {
+            return Some(Token::Zone(0));
+        }
+        if let Some((_, daylight)) = self.local_names.iter().find(|(name, _)| name == word) {
+            return Some(Token::LocalZone(*daylight));
+        }
+        ZONES
+            .iter()
+            .find(|(name, _)| *name == word)
+            .map(|(_, token)| *token)
+    }
+
+    /// `parsed … part:` 줄: 이번에 새로 알게 된 것들.
+    fn tell(&mut self, what: &str) {
+        if !self.trace.on {
+            return;
+        }
+        let mut parts = Vec::new();
+        if self.seen.dates > 0 && self.told.dates == 0 {
+            self.told.dates = 1;
+            parts.push(format!(
+                "(Y-M-D) {}-{:02}-{:02}",
+                year_text(self.year.value),
+                self.month,
+                self.day
+            ));
+        }
+        if self.seen.year != self.told.year {
+            self.told.year = self.seen.year;
+            parts.push(format!("year: {}", year_text(self.year.value)));
+        }
+        if self.seen.times > 0 && self.told.times == 0 {
+            self.told.times = 1;
+            let mut time = format!("{:02}:{:02}:{:02}", self.hour, self.minute, self.second);
+            if self.nanos != 0 {
+                time.push_str(&format!(".{:09}", self.nanos));
+            }
+            if self.meridian == Some(true) {
+                time.push_str("pm");
+            }
+            parts.push(time);
+        }
+        if self.seen.days > 0 && self.told.days == 0 {
+            self.told.days = 1;
+            parts.push(format!(
+                "{} (day ordinal={} number={})",
+                self.day_text(),
+                self.ordinal,
+                self.weekday
+            ));
+        }
+        if self.seen.local_zones > 0 && self.told.local_zones == 0 {
+            self.told.local_zones = 1;
+            parts.push(format!(
+                "isdst={}{}",
+                self.local_daylight.map_or(-1, i32::from),
+                if self.seen.daylight > 0 { " DST" } else { "" }
+            ));
+        }
+        if self.seen.zones > 0 && self.told.zones == 0 {
+            self.told.zones = 1;
+            parts.push(format!("UTC{}", zone_text(self.zone)));
+        }
+        if let Some((seconds, _)) = self.epoch {
+            parts.push(format!("number of seconds: {seconds}"));
+        }
+        let parts = parts.join(" ");
+        self.trace.say(|| format!("parsed {what} part: {parts}"));
+    }
+
+    fn tell_shift(&mut self, what: &str) {
+        let shift = self.shift;
+        self.trace
+            .say(|| format!("parsed {what} part: {}", shift.text()));
+    }
+
+    /// 적힌 요일 (`next/first Fri`).
+    fn day_text(&self) -> String {
+        const ORDINALS: [&str; 14] = [
+            "last",
+            "this",
+            "next/first",
+            "(SECOND)",
+            "third",
+            "fourth",
+            "fifth",
+            "sixth",
+            "seventh",
+            "eight",
+            "ninth",
+            "tenth",
+            "eleventh",
+            "twelfth",
+        ];
+        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let day = DAYS[self.weekday as usize % 7];
+        if !self.seen.ordinal {
+            return day.to_string();
+        }
+        match usize::try_from(self.ordinal + 1)
+            .ok()
+            .and_then(|at| ORDINALS.get(at))
+        {
+            Some(word) => format!("{word} {day}"),
+            None => format!("{} {day}", self.ordinal),
+        }
+    }
+
+    /// 글 전체를 읽는다.
+    fn read(&mut self) -> Option<()> {
+        if self.peek()? == Token::Mark(b'@') {
+            self.take();
+            self.epoch = Some(match self.take()? {
+                Token::Number(whole) | Token::Signed(whole, _) => (whole.value, 0),
+                Token::Decimal(seconds, nanos) | Token::SignedDecimal(seconds, nanos) => {
+                    (seconds, nanos)
+                }
+                _ => return None,
+            });
+            self.tell("number of seconds");
+            return (self.take()? == Token::End).then_some(());
+        }
+        loop {
+            match self.take()? {
+                Token::End => return Some(()),
+                Token::Number(number) => self.after_number(number)?,
+                Token::Signed(count, _) => {
+                    let unit = self.unit()?;
+                    self.relative(Shift::new(unit, count.value)?)?;
+                }
+                Token::Decimal(seconds, nanos) | Token::SignedDecimal(seconds, nanos) => {
+                    if self.unit()? != Unit::Second {
+                        return None;
+                    }
+                    self.relative(Shift {
+                        seconds,
+                        nanos: i64::from(nanos),
+                        ..Shift::default()
+                    })?;
+                }
+                Token::Ordinal(ordinal) => match self.take()? {
+                    Token::Day(day) => self.weekday(day, Some(ordinal)),
+                    Token::Unit(unit) => self.relative(Shift::new(unit, ordinal)?)?,
+                    _ => return None,
+                },
+                Token::Unit(unit) => self.relative(Shift::new(unit, 1)?)?,
+                Token::DayShift(days) => {
+                    self.shift_by(Shift::new(Unit::Days(1), days)?, 1)?;
+                    self.tell_shift("relative");
+                }
+                Token::Month(month) => self.after_month(month)?,
+                Token::Day(day) => {
+                    if self.peek() == Some(Token::Mark(b',')) {
+                        self.take();
+                    }
+                    self.weekday(day, None);
+                }
+                Token::LocalZone(daylight) => {
+                    self.local_daylight = daylight;
+                    if self.peek() == Some(Token::Daylight) {
+                        self.take();
+                        self.local_daylight = Some(true);
+                        self.seen.daylight += 1;
+                    }
+                    self.seen.local_zones += 1;
+                    self.tell("local_zone");
+                }
+                Token::DaylightZone(offset) => {
+                    self.zone = offset + HOUR;
+                    self.zone_done();
+                }
+                Token::Zone(offset) => self.after_zone(offset)?,
+                Token::LetterT => {
+                    self.zone = -7 * HOUR;
+                    if let Some(Token::Signed(count, _)) = self.peek() {
+                        self.take();
+                        self.relative_zone(count)?;
+                    }
+                    self.zone_done();
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn unit(&mut self) -> Option<Unit> {
+        match self.take()? {
+            Token::Unit(unit) => Some(unit),
+            _ => None,
+        }
+    }
+
+    fn plain_number(&mut self) -> Option<Integer> {
+        match self.take()? {
+            Token::Number(number) => Some(number),
+            _ => None,
+        }
+    }
+
+    fn shift_by(&mut self, shift: Shift, factor: i64) -> Option<()> {
+        self.shift.add(shift, factor)?;
+        self.seen.shift = true;
+        Some(())
+    }
+
+    /// 단위까지 읽은 상대 표현. 뒤에 `ago`가 올 수 있다.
+    fn relative(&mut self, shift: Shift) -> Option<()> {
+        let factor = match self.peek() {
+            Some(Token::Ago(factor)) => {
+                self.take();
+                factor
+            }
+            _ => 1,
+        };
+        self.shift_by(shift, factor)?;
+        self.tell_shift("relative");
+        Some(())
+    }
+
+    /// 시간대 바로 뒤에 적은 상대 표현 (`UTC +1 day`).
+    fn relative_zone(&mut self, count: Integer) -> Option<()> {
+        let unit = self.unit()?;
+        self.shift_by(Shift::new(unit, count.value)?, 1)?;
+        self.tell_shift("relative");
+        Some(())
+    }
+
+    fn zone_done(&mut self) {
+        self.seen.zones += 1;
+        self.tell("zone");
+    }
+
+    fn after_zone(&mut self, offset: i64) -> Option<()> {
+        self.zone = offset;
+        match self.peek() {
+            Some(Token::Daylight) => {
+                self.take();
+                self.zone += HOUR;
+            }
+            Some(Token::Signed(count, negative)) => {
+                self.take();
+                if matches!(self.peek(), Some(Token::Unit(_))) {
+                    self.relative_zone(count)?;
+                } else {
+                    self.zone = self.hours_and_minutes(count, negative)? + offset;
+                }
+            }
+            _ => {}
+        }
+        self.zone_done();
+        Some(())
+    }
+
+    /// 부호가 붙은 시간대의 값(초): `+9`, `+0530`, `+05:30`. 하루를 넘으면 받지 않는다.
+    fn hours_and_minutes(&mut self, hours: Integer, negative: bool) -> Option<i64> {
+        let minutes = if self.peek() == Some(Token::Mark(b':')) {
+            self.take();
+            let minutes = self.plain_number()?.value;
+            let whole = hours.value.checked_mul(60)?;
+            if negative {
+                whole.checked_sub(minutes)?
+            } else {
+                whole.checked_add(minutes)?
+            }
+        } else {
+            let value = if hours.digits <= 2 {
+                hours.value * 100
+            } else {
+                hours.value
+            };
+            value / 100 * 60 + value % 100
+        };
+        (-24 * 60..=24 * 60)
+            .contains(&minutes)
+            .then_some(minutes * 60)
+    }
+
+    /// 시각 뒤에 붙은 시간대. 부호가 있는 수가 오면 언제나 시간대로 읽는다.
+    fn zone_after_time(&mut self) -> Option<()> {
+        if let Some(Token::Signed(hours, negative)) = self.peek() {
+            self.take();
+            self.zone = self.hours_and_minutes(hours, negative)?;
+            self.seen.zones += 1;
+        }
+        Some(())
+    }
+
+    fn set_time(&mut self, hour: i64, minute: i64, second: i64, nanos: u32) {
+        (self.hour, self.minute, self.second, self.nanos) = (hour, minute, second, nanos);
+        self.meridian = None;
+    }
+
+    /// `시` 다음의 `:`부터 읽는다. `twelve`면 뒤에 오전, 오후가 올 수 있다.
+    fn clock(&mut self, hour: Integer, twelve: bool) -> Option<()> {
+        self.take();
+        let minute = self.plain_number()?.value;
+        let (mut second, mut nanos) = (0, 0);
+        if self.peek() == Some(Token::Mark(b':')) {
+            self.take();
+            (second, nanos) = match self.take()? {
+                Token::Number(whole) => (whole.value, 0),
+                Token::Decimal(whole, nanos) => (whole, nanos),
+                _ => return None,
+            };
+        }
+        match self.peek() {
+            Some(Token::Meridian(afternoon)) if twelve => {
+                self.take();
+                self.set_time(hour.value, minute, second, nanos);
+                self.meridian = Some(afternoon);
+            }
+            _ => {
+                self.zone_after_time()?;
+                self.set_time(hour.value, minute, second, nanos);
+            }
+        }
+        Some(())
+    }
+
+    fn weekday(&mut self, day: i64, ordinal: Option<i64>) {
+        self.weekday = day;
+        self.ordinal = ordinal.unwrap_or(0);
+        self.seen.ordinal |= ordinal.is_some();
+        self.seen.days += 1;
+        self.tell("day");
+    }
+
+    fn date_done(&mut self, month: i64, day: i64) {
+        (self.month, self.day) = (month, day);
+        self.seen.dates += 1;
+        self.tell("date");
+    }
+
+    fn after_month(&mut self, month: i64) -> Option<()> {
+        let day = match self.take()? {
+            // `jan-17-1992`
+            Token::Signed(day, _) => {
+                let Token::Signed(year, _) = self.take()? else {
+                    return None;
+                };
+                self.set_year(year, true)?;
+                day.value.checked_neg()?
+            }
+            Token::Number(day) => {
+                if self.peek() == Some(Token::Mark(b',')) {
+                    self.take();
+                    let year = self.plain_number()?;
+                    self.set_year(year, false)?;
+                }
+                day.value
+            }
+            _ => return None,
+        };
+        self.date_done(month, day);
+        Some(())
+    }
+
+    /// `turned`면 수 앞의 `-`가 부호가 아니라 잇는 줄이다.
+    fn set_year(&mut self, year: Integer, turned: bool) -> Option<()> {
+        self.year = Integer {
+            value: if turned {
+                year.value.checked_neg()?
+            } else {
+                year.value
+            },
+            digits: year.digits,
+        };
+        Some(())
+    }
+
+    fn after_number(&mut self, number: Integer) -> Option<()> {
+        match self.peek() {
+            Some(Token::Meridian(afternoon)) => {
+                self.take();
+                self.set_time(number.value, 0, 0, 0);
+                self.meridian = Some(afternoon);
+                self.seen.times += 1;
+                self.tell("time");
+            }
+            Some(Token::Mark(b':')) => {
+                self.clock(number, true)?;
+                self.seen.times += 1;
+                self.tell("time");
+            }
+            Some(Token::Mark(b'/')) => {
+                self.take();
+                let second = self.plain_number()?;
+                if self.peek() != Some(Token::Mark(b'/')) {
+                    self.date_done(number.value, second.value);
+                    return Some(());
+                }
+                self.take();
+                let third = self.plain_number()?;
+                if number.digits >= 4 {
+                    self.trace.say(|| {
+                        format!(
+                            "warning: value {} has {} digits. Assuming YYYY/MM/DD",
+                            number.value, number.digits
+                        )
+                    });
+                    self.year = number;
+                    self.date_done(second.value, third.value);
+                } else {
+                    self.trace.say(|| {
+                        format!(
+                            "warning: value {} has less than 4 digits. Assuming MM/DD/YY[YY]",
+                            number.value
+                        )
+                    });
+                    self.year = third;
+                    self.date_done(number.value, second.value);
+                }
+            }
+            Some(Token::Month(month)) => {
+                self.take();
+                match self.peek() {
+                    Some(Token::Signed(year, _)) => {
+                        self.take();
+                        self.set_year(year, true)?;
+                    }
+                    Some(Token::Number(year)) => {
+                        self.take();
+                        self.set_year(year, false)?;
+                    }
+                    _ => {}
+                }
+                self.date_done(month, number.value);
+            }
+            Some(Token::Day(day)) => {
+                self.take();
+                self.weekday(day, Some(number.value));
+            }
+            Some(Token::Unit(unit)) => {
+                self.take();
+                self.relative(Shift::new(unit, number.value)?)?;
+            }
+            Some(Token::Signed(second, negative)) => {
+                self.take();
+                self.number_and_signed(number, second, negative)?;
+            }
+            _ => {
+                self.digits(number);
+                self.tell("number");
+            }
+        }
+        Some(())
+    }
+
+    /// 수 뒤에 부호 붙은 수: `2024-03-05`, `20240305 +1 day`, `12 +09`.
+    fn number_and_signed(&mut self, first: Integer, second: Integer, negative: bool) -> Option<()> {
+        match self.peek() {
+            Some(Token::Signed(third, _)) => {
+                self.take();
+                self.year = first;
+                (self.month, self.day) = (second.value.checked_neg()?, third.value.checked_neg()?);
+                if self.peek() != Some(Token::LetterT) {
+                    self.date_done(self.month, self.day);
+                    return Some(());
+                }
+                self.take();
+                let hour = self.plain_number()?;
+                match self.peek()? {
+                    Token::Mark(b':') => self.clock(hour, false)?,
+                    Token::Signed(..) => {
+                        self.zone_after_time()?;
+                        self.set_time(hour.value, 0, 0, 0);
+                    }
+                    _ => return None,
+                }
+                self.seen.times += 1;
+                self.seen.dates += 1;
+                self.tell("datetime");
+            }
+            Some(Token::Unit(unit)) => {
+                self.take();
+                self.digits(first);
+                self.shift_by(Shift::new(unit, second.value)?, 1)?;
+                self.tell_shift("hybrid");
+            }
+            _ => {
+                self.zone = self.hours_and_minutes(second, negative)?;
+                self.seen.zones += 1;
+                self.set_time(first.value, 0, 0, 0);
+                self.seen.times += 1;
+                self.tell("time");
+            }
+        }
+        Some(())
+    }
+
+    /// 이어 적은 숫자들: 해(`2024`), 날짜(`20240305`), 시각(`1430`).
+    fn digits(&mut self, number: Integer) {
+        if self.seen.dates > 0
+            && self.year.digits == 0
+            && !self.seen.shift
+            && (self.seen.times > 0 || number.digits > 2)
+        {
+            self.seen.year = true;
+            self.year = number;
+        } else if number.digits > 4 {
+            self.seen.dates += 1;
+            self.day = number.value % 100;
+            self.month = number.value / 100 % 100;
+            self.year = Integer {
+                value: number.value / 10_000,
+                digits: number.digits - 4,
+            };
+        } else {
+            self.seen.times += 1;
+            if number.digits <= 2 {
+                self.set_time(number.value, 0, 0, 0);
+            } else {
+                self.set_time(number.value / 100, number.value % 100, 0, 0);
+            }
+        }
+    }
+}
+
+/// 현지의 시각 하나: 유닉스 시간과 그때의 달력, UTC와의 차이.
+struct Local {
+    epoch: i64,
+    civil: Civil,
+    weekday: i64,
+    offset: i64,
+    daylight: bool,
+}
+
+/// C의 `mktime`: 달력의 시각을 유닉스 시간으로 바꾼다. 해가 넘치면 `None`이다.
+fn make(
+    civil: &Civil,
+    daylight: Option<bool>,
+    hint: i64,
+    place_at: &dyn Fn(i64) -> Place,
+) -> Option<Local> {
+    let epoch = from_local(civil.count()?, daylight, hint, place_at)?;
+    let place = place_at(epoch);
+    let moment = DateTime::new(
+        epoch,
+        Zone {
+            offset_seconds: place.offset,
+            name: String::new(),
+        },
+    );
+    year_fits(moment.year)?;
+    Some(Local {
+        epoch,
+        civil: Civil::of(&moment),
+        weekday: i64::from(moment.weekday),
+        offset: i64::from(place.offset),
+        daylight: place.daylight,
+    })
+}
+
+/// 12시간제의 시를 24시간제로 바꾼다.
+fn full_hour(hour: i64, meridian: Option<bool>) -> Option<i64> {
+    match meridian {
+        None => (0..24).contains(&hour).then_some(hour),
+        Some(afternoon) => (1..=12)
+            .contains(&hour)
+            .then_some(hour % 12 + if afternoon { 12 } else { 0 }),
+    }
+}
+
+/// 적힌 시각이 없는 시각일 때의 설명: 어디가 달라졌는지 밑줄로 가리킨다.
+fn tell_invalid(trace: &mut Trace, given: &Civil, made: &Civil, zone: Option<i64>) {
+    let mark = |same: bool, width: usize| {
+        if same {
+            String::new()
+        } else {
+            "-".repeat(width)
+        }
+    };
+    let same = [
+        given.year == made.year,
+        given.month == made.month,
+        given.day == made.day,
+        given.hour == made.hour,
+        given.minute == made.minute,
+        given.second == made.second,
+    ];
+    trace.say(|| "error: invalid date/time value:".to_string());
+    trace.say(|| format!("    user provided time: '{}'", given.text(zone)));
+    trace.say(|| format!("       normalized time: '{}'", made.text(zone)));
+    trace.say(|| {
+        format!(
+            "{:33}{:>4} {:>2} {:>2} {:>2} {:>2} {:>2}",
+            "",
+            mark(same[0], 4),
+            mark(same[1], 2),
+            mark(same[2], 2),
+            mark(same[3], 2),
+            mark(same[4], 2),
+            mark(same[5], 2)
+        )
+        .trim_end()
+        .to_string()
+    });
+    trace.say(|| "     possible reasons:".to_string());
+    if same == [true, true, true, false, true, true] {
+        trace.say(|| "       non-existing due to daylight-saving time;".to_string());
+    }
+    if !same[1] && !same[2] {
+        trace.say(|| "       invalid day/month combination;".to_string());
+    }
+    trace.say(|| "       numeric values overflow;".to_string());
+    trace.say(|| {
+        format!(
+            "       {}",
+            if zone.is_some() {
+                "incorrect timezone"
+            } else {
+                "missing timezone"
+            }
+        )
+    });
+}
+
+/// 읽은 것을 gnulib과 같은 순서로 셈한다: 적힌 날짜와 시각 → 요일 → 상대 해·달·날 → 시간대 → 상대 시·분·초.
 fn finish(
-    fields: &Fields,
-    seen: &Seen,
-    now: Moment,
+    reader: &mut Reader<'_>,
+    here: &Place,
     place_at: &dyn Fn(i64) -> Place,
 ) -> Option<Moment> {
-    // C의 `struct tm`에 들어가는 해까지만 받는다.
-    let year_fits = |year: i64| i32::try_from(year.checked_sub(1900)?).ok().map(|_| year);
-    let fixed = fields.offset;
-    let offset_of = |epoch: i64| fixed.unwrap_or_else(|| i64::from(place_at(epoch).offset));
-    let convert = |local: i64, hint: i64| match fixed {
-        Some(offset) => Some((local.checked_sub(offset)?, true)),
-        None => to_epoch(local, hint, place_at),
-    };
-    let broken = |epoch: i64| {
-        Some(DateTime::new(
-            epoch,
-            Zone {
-                offset_seconds: i32::try_from(offset_of(epoch)).ok()?,
-                name: String::new(),
-            },
-        ))
-    };
-    let clock = fields.hour * 3600 + fields.minute * 60 + fields.second;
-    let absolute = seen.dated || seen.timed || seen.weekday.is_some();
-    let here = place_at(now.0);
-    let mut start = if !absolute && fixed.is_none() {
-        // 날짜도 시각도 적지 않았다: 지금이다 (시계가 겹치는 한 시간 안에서도 지금 쪽이다).
-        now.0
-    } else {
-        year_fits(fields.year)?;
-        if !(1..=12).contains(&fields.month)
-            || !(1..=month_length(fields.year, fields.month)).contains(&fields.day)
-        {
-            return None;
+    let seen = reader.seen;
+    let zone = (seen.zones > 0).then_some(reader.zone);
+    let day_text = reader.day_text();
+    let trace = &mut *reader.trace;
+    let parts = [
+        (seen.times, "time"),
+        (seen.dates, "date"),
+        (seen.days, "days"),
+        (seen.daylight, "daylight-saving"),
+        (seen.local_zones + seen.zones, "time-zone"),
+    ];
+    if parts.iter().any(|(count, _)| *count > 1) {
+        for (_, name) in parts.iter().filter(|(count, _)| *count > 1) {
+            trace.say(|| format!("error: seen multiple {name} parts"));
         }
-        let days = days_from_civil(fields.year, fields.month as u32, fields.day as u32);
-        let (epoch, exact) = convert(days.checked_mul(86_400)?.checked_add(clock)?, 0)?;
-        if !exact {
-            return None;
-        }
-        if let Some(daylight) = fields.local_named {
-            let place = place_at(epoch);
-            if Some(i64::from(place.offset)) != fixed || place.daylight != daylight {
-                return None;
-            }
-        }
-        epoch
-    };
-    if let Some((wanted, ordinal)) = seen.weekday
-        && !seen.dated
-    {
-        // 그날의 요일에서 가장 가까운 다음 그 요일로 간다.
-        let tm = broken(start)?;
-        let days = days_from_civil(tm.year, tm.month, tm.day);
-        let current = i64::from(tm.weekday);
-        let skip = i64::from(ordinal > 0 && current != wanted);
-        let days = days + (wanted - current).rem_euclid(7) + 7 * (ordinal - skip);
-        let local = days
-            .checked_mul(86_400)?
-            .checked_add(i64::from(tm.hour * 3600 + tm.minute * 60 + tm.second))?;
-        start = convert(local, offset_of(start))?.0;
+        return None;
     }
-    if fields.shift_months != 0 || fields.shift_days != 0 {
-        let tm = broken(start)?;
-        // GNU처럼 `int`를 넘는 양은 받지 않는다.
-        i32::try_from(fields.shift_months).ok()?;
-        i32::try_from(i64::from(tm.day).checked_add(fields.shift_days)?).ok()?;
-        // 달이 넘치면 해로 올린다.
-        let months = tm.year * 12 + i64::from(tm.month) - 1 + fields.shift_months;
-        let year = year_fits(months.div_euclid(12))?;
-        let days = days_from_civil(year, months.rem_euclid(12) as u32 + 1, 1) + i64::from(tm.day)
-            - 1
-            + fields.shift_days;
-        let local = days.checked_mul(86_400)?.checked_add(clock)?;
-        start = convert(local, offset_of(start))?.0;
-        if !absolute && fixed.is_none() && place_at(start).daylight != here.daylight {
-            // 지금에서 센 것이다: GNU는 지금과 같은 쪽(일광 절약 시간이거나 아니거나)의 시계로 읽으려
-            // 하고, 가까운 때에 그런 시계가 있으면 그 차이로 센다. 그래서 여름과 겨울을 넘으면 한 시간
-            // 어긋난다 (`date -d '6 months'`).
-            if let Some(offset) = nearby_offset(start, here.daylight, place_at) {
-                start = local.checked_sub(i64::from(offset))?;
+    let mut year = reader.year.value;
+    if year >= 0 && reader.year.digits == 2 {
+        // 두 자리 해: 68까지는 2000년대, 69부터는 1900년대다.
+        year += if year < 69 { 2000 } else { 1900 };
+        trace.say(|| {
+            format!(
+                "warning: adjusting year value {} to {year}",
+                reader.year.value
+            )
+        });
+    }
+    let fits = year_fits(year).is_some();
+    if !fits {
+        trace.say(|| format!("error: out-of-range year {year}"));
+    }
+    if !fits
+        || i32::try_from(reader.month.saturating_sub(1)).is_err()
+        || i32::try_from(reader.day).is_err()
+    {
+        trace.say(|| "error: year, month, or day overflow".to_string());
+        return None;
+    }
+    let mut given = Civil {
+        year,
+        month: reader.month,
+        day: reader.day,
+        hour: 0,
+        minute: 0,
+        second: 0,
+    };
+    if seen.times > 0 || seen.shift && seen.dates == 0 && seen.days == 0 {
+        let Some(hour) = full_hour(reader.hour, reader.meridian) else {
+            let half = match reader.meridian {
+                Some(false) => "am",
+                Some(true) => "pm",
+                None => "",
+            };
+            trace.say(|| format!("error: invalid hour {}{half}", reader.hour));
+            return None;
+        };
+        (given.hour, given.minute, given.second) = (hour, reader.minute, reader.second);
+        let which = if seen.times > 0 {
+            "specified"
+        } else {
+            "current"
+        };
+        trace.say(|| {
+            format!(
+                "using {which} time as starting value: '{}'",
+                given.time_text()
+            )
+        });
+    } else {
+        reader.nanos = 0;
+        trace.say(|| "warning: using midnight as starting time: 00:00:00".to_string());
+    }
+    // 날짜도 시각도 적지 않았으면 지금의 시계로 읽는다 (시계가 겹치는 한 시간 안에서도 지금 쪽이다).
+    let daylight = if seen.local_zones > 0 {
+        reader.local_daylight
+    } else if seen.dates + seen.days + seen.times > 0 {
+        None
+    } else {
+        Some(here.daylight)
+    };
+    let made = make(&given, daylight, 0, place_at);
+    let mut local = match (made, zone) {
+        (Some(local), _) if local.civil == given => local,
+        // 이곳의 시계에는 없어도 적힌 시간대에는 있는 시각일 수 있다.
+        (made, Some(offset)) => {
+            let there = |_: i64| Place {
+                offset: offset as i32,
+                ..Place::default()
+            };
+            match make(&given, None, offset, &there) {
+                Some(local) if local.civil == given => local,
+                _ => {
+                    let made = made.map_or(given, |local| local.civil);
+                    tell_invalid(trace, &given, &made, zone);
+                    return None;
+                }
             }
+        }
+        (made, None) => {
+            let made = made.map_or(given, |local| local.civil);
+            tell_invalid(trace, &given, &made, zone);
+            return None;
+        }
+    };
+    if seen.days > 0 && seen.dates == 0 {
+        // 그날의 요일에서 가장 가까운 다음 그 요일로 간다.
+        let skip = i64::from(reader.ordinal > 0 && local.weekday != reader.weekday);
+        let ahead = (reader.weekday - local.weekday).rem_euclid(7);
+        let moved = (reader.ordinal - skip)
+            .checked_mul(7)
+            .and_then(|days| days.checked_add(ahead + local.civil.day))
+            .filter(|day| i32::try_from(*day).is_ok())
+            .and_then(|day| {
+                let civil = Civil { day, ..local.civil };
+                make(&civil, None, local.offset, place_at)
+            });
+        let Some(moved) = moved else {
+            trace.say(|| {
+                format!(
+                    "error: day '{day_text}' (day ordinal={} number={}) resulted in an invalid date: '{}'",
+                    reader.ordinal,
+                    reader.weekday,
+                    local.civil.text(zone)
+                )
+            });
+            return None;
+        };
+        local = moved;
+        trace.say(|| {
+            format!(
+                "new start date: '{day_text}' is '{}'",
+                local.civil.text(zone)
+            )
+        });
+    }
+    if seen.dates == 0 && seen.days == 0 {
+        trace.say(|| {
+            format!(
+                "using current date as starting value: '{}'",
+                local.civil.date_text()
+            )
+        });
+    }
+    if seen.dates > 0 && seen.days > 0 {
+        trace.say(|| format!("warning: day ({day_text}) ignored when explicit dates are given"));
+    }
+    trace.say(|| format!("starting date/time: '{}'", local.civil.text(zone)));
+
+    let shift = reader.shift;
+    if (shift.years, shift.months, shift.days) != (0, 0, 0) {
+        if (shift.years, shift.months) != (0, 0) && local.civil.day != 15 {
+            trace.say(|| "warning: when adding relative months/years, it is recommended to specify the 15th of the months".to_string());
+        }
+        if shift.days != 0 && local.civil.hour != 12 {
+            trace.say(|| {
+                "warning: when adding relative days, it is recommended to specify noon".to_string()
+            });
+        }
+        // GNU처럼 `int`를 넘는 양은 받지 않는다.
+        let fits = |value: i64, shift: i64| {
+            value
+                .checked_add(shift)
+                .filter(|sum| i32::try_from(*sum).is_ok())
+        };
+        let (Some(years), Some(months), Some(day)) = (
+            fits(local.civil.year - 1900, shift.years),
+            fits(local.civil.month - 1, shift.months),
+            fits(local.civil.day, shift.days),
+        ) else {
+            // GNU가 적는 그대로다: 자기 소스의 줄 번호를 말한다.
+            trace.say(|| "error: parse-datetime.y:2170".to_string());
+            return None;
+        };
+        let wanted = Civil {
+            year: years + 1900,
+            month: months + 1,
+            day,
+            ..given
+        };
+        let Some(moved) = make(&wanted, daylight, local.offset, place_at)
+            // GNU는 여기서 -1초(1969-12-31 23:59:59)와 `mktime`의 실패를 가리지 못한다.
+            .filter(|moved| moved.epoch != -1)
+        else {
+            trace.say(|| {
+                format!(
+                    "error: adding relative date resulted in an invalid date: '{}'",
+                    wanted.text(zone)
+                )
+            });
+            return None;
+        };
+        local = moved;
+        trace.say(|| {
+            format!(
+                "after date adjustment ({:+} years, {:+} months, {:+} days),",
+                shift.years, shift.months, shift.days
+            )
+        });
+        trace.say(|| format!("    new date/time = '{}'", local.civil.text(zone)));
+        if daylight.is_some_and(|daylight| daylight != local.daylight) {
+            trace.say(|| "warning: daylight saving time changed after date adjustment".to_string());
+        }
+        if shift.days == 0
+            && (local.civil.day != wanted.day
+                || shift.months == 0 && local.civil.month != wanted.month)
+        {
+            let spaced = |civil: &Civil| {
+                format!(
+                    "{} {:02} {:02}",
+                    year_text(civil.year),
+                    civil.month,
+                    civil.day
+                )
+            };
+            trace.say(|| "warning: month/year adjustment resulted in shifted dates:".to_string());
+            trace.say(|| format!("     adjusted Y M D: {}", spaced(&wanted)));
+            trace.say(|| format!("   normalized Y M D: {}", spaced(&local.civil)));
+        }
+    }
+    let mut start = local.epoch;
+    if let Some(offset) = zone {
+        let Some(moved) = start.checked_sub(offset - local.offset) else {
+            trace.say(|| format!("error: timezone {offset} caused time_t overflow"));
+            return None;
+        };
+        start = moved;
+    }
+    trace.say(|| format!("'{}' = {start} epoch-seconds", local.civil.text(zone)));
+
+    let nanos = i64::from(reader.nanos) + shift.nanos;
+    let later = (|| {
+        start
+            .checked_add(shift.hours.checked_mul(HOUR)?)?
+            .checked_add(shift.minutes.checked_mul(60)?)?
+            .checked_add(shift.seconds)?
+            .checked_add(nanos.div_euclid(BILLION))
+    })();
+    let Some(later) = later else {
+        trace.say(|| "error: adding relative time caused an overflow".to_string());
+        return None;
+    };
+    if (shift.hours, shift.minutes, shift.seconds, shift.nanos) != (0, 0, 0, 0) {
+        trace.say(|| {
+            format!(
+                "after time adjustment ({:+} hours, {:+} minutes, {:+} seconds, {:+} ns),",
+                shift.hours, shift.minutes, shift.seconds, shift.nanos
+            )
+        });
+        trace.say(|| format!("    new time = {later} epoch-seconds"));
+        if trace.on && place_at(later).daylight != local.daylight {
+            trace.say(|| "warning: daylight saving time changed after time adjustment".to_string());
         }
     }
     // 해가 `struct tm`을 넘는지는 GNU처럼 적는 쪽이 본다.
-    Some((start.checked_add(fields.extra_seconds)?, fields.nanos))
+    Some((later, nanos.rem_euclid(BILLION) as u32))
 }
 
 /// 현지 약어의 표: 지금의 것과, 앞으로 아홉 달 안에 일광 절약 시간 여부가 달라졌을 때의 것 (GNU와 같다).
-fn local_names(now: i64, place_at: &dyn Fn(i64) -> Place) -> Vec<Place> {
-    let here = place_at(now);
+fn local_names(
+    now: i64,
+    here: &Place,
+    place_at: &dyn Fn(i64) -> Place,
+) -> Vec<(String, Option<bool>)> {
     let other = (1..=3)
         .map(|quarter| place_at(now.saturating_add(quarter * 90 * 86_400)))
-        .find(|place| place.daylight != here.daylight)
-        .filter(|place| !place.name.eq_ignore_ascii_case(&here.name));
-    std::iter::once(here).chain(other).collect()
+        .find(|place| place.daylight != here.daylight);
+    match other {
+        // 한 약어를 두 시계가 함께 쓰면 어느 쪽인지 알 수 없다.
+        Some(place) if place.name == here.name => vec![(place.name, None)],
+        Some(place) => vec![
+            (here.name.clone(), Some(here.daylight)),
+            (place.name, Some(place.daylight)),
+        ],
+        None => vec![(here.name.clone(), Some(here.daylight))],
+    }
+}
+
+/// `text`를 읽는다. `now`는 지금, `place_at`은 어느 유닉스 시간에서의 현지 시간이다.
+///
+/// 일광 절약 시간 여부와 약어까지 알아야 시계가 바뀌는 곳에서 GNU `date`와 같은 쪽을 고르고,
+/// 현지 약어(`EST`)를 적은 시각을 가려 받는다.
+pub fn parse_in(text: &str, now: Moment, place_at: &dyn Fn(i64) -> Place) -> Option<Moment> {
+    parse_traced(text, now, place_at, &mut Trace::default())
+}
+
+/// `parse_in`과 같고, 읽은 과정을 `trace`에 적는다.
+pub fn parse_traced(
+    text: &str,
+    now: Moment,
+    place_at: &dyn Fn(i64) -> Place,
+    trace: &mut Trace,
+) -> Option<Moment> {
+    let here = place_at(now.0);
+    let today = Civil::of(&DateTime::new(
+        now.0,
+        Zone {
+            offset_seconds: here.offset,
+            name: String::new(),
+        },
+    ));
+    // 빈 글은 `0`을 적은 것과 같다: 오늘 0시.
+    let blank = text.bytes().all(|b| b.is_ascii_whitespace() || b == 0x0b);
+    let mut reader = Reader {
+        text: if blank { b"0" } else { text.as_bytes() },
+        at: 0,
+        ahead: None,
+        local_names: local_names(now.0, &here, place_at),
+        trace,
+        seen: Seen::default(),
+        told: Seen::default(),
+        year: Integer {
+            value: today.year,
+            digits: 0,
+        },
+        month: today.month,
+        day: today.day,
+        hour: today.hour,
+        minute: today.minute,
+        second: today.second,
+        nanos: now.1,
+        meridian: None,
+        zone: 0,
+        local_daylight: None,
+        ordinal: 0,
+        weekday: 0,
+        shift: Shift::default(),
+        epoch: None,
+    };
+    if reader.read().is_none() {
+        let rest = String::from_utf8_lossy(reader.text.get(reader.at..).unwrap_or_default());
+        reader.trace.say(|| {
+            if rest.is_empty() {
+                "error: parsing failed".to_string()
+            } else {
+                format!("error: parsing failed, stopped at '{rest}'")
+            }
+        });
+        return None;
+    }
+    tell_zone(&mut reader);
+    let found = match reader.epoch {
+        Some(epoch) => epoch,
+        None => finish(&mut reader, &here, place_at)?,
+    };
+    if trace.on {
+        tell_result(trace, found, place_at);
+    }
+    Some(found)
+}
+
+/// 어느 시간대로 읽는가.
+fn tell_zone(reader: &mut Reader<'_>) {
+    if !reader.trace.on {
+        return;
+    }
+    let mut line = "input timezone: ".to_string();
+    line.push_str(&if reader.epoch.is_some() {
+        "'@timespec' - always UTC".to_string()
+    } else if reader.seen.zones > 0 {
+        "parsed date/time string".to_string()
+    } else {
+        match &reader.trace.zone {
+            Some(zone) if reader.trace.zone_in_text => format!("TZ=\"{zone}\" in date string"),
+            Some(zone) if zone == "UTC0" => "TZ=\"UTC0\" environment value or -u".to_string(),
+            Some(zone) => format!("TZ=\"{zone}\" environment value"),
+            None => "system default".to_string(),
+        }
+    });
+    if reader.seen.local_zones > 0 && reader.seen.zones == 0 && reader.local_daylight == Some(true)
+    {
+        line.push_str(", dst");
+    }
+    if reader.seen.zones > 0 {
+        line.push_str(&format!(" ({})", zone_text(reader.zone)));
+    }
+    reader.trace.say(|| line);
+}
+
+fn tell_result(trace: &mut Trace, (seconds, nanos): Moment, place_at: &dyn Fn(i64) -> Place) {
+    let zone = match trace.zone.as_deref() {
+        None => "system default".to_string(),
+        Some("UTC0") => "Universal Time".to_string(),
+        Some(zone) => format!("TZ=\"{zone}\" environment value"),
+    };
+    trace.say(|| format!("timezone: {zone}"));
+    trace.say(|| format!("final: {seconds}.{nanos:09} (epoch-seconds)"));
+    let mut tell = |offset: i32, zone: String| {
+        let moment = DateTime::new(
+            seconds,
+            Zone {
+                offset_seconds: offset,
+                name: String::new(),
+            },
+        );
+        if moment.fits() {
+            trace.say(|| format!("final: {} (UTC{zone})", Civil::of(&moment).text(None)));
+        }
+    };
+    tell(0, String::new());
+    let offset = place_at(seconds).offset;
+    tell(offset, zone_text(i64::from(offset)));
+}
+
+/// `touch -t`의 꼴: `[[CC]YY]MMDDhhmm[.ss]`. 현지 시각이다.
+pub fn parse_stamp(text: &str, now: Moment, place_at: &dyn Fn(i64) -> Place) -> Option<Moment> {
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let (main, seconds) = text.split_once('.').unwrap_or((text, "00"));
+    if !digits(main) || !digits(seconds) || seconds.len() != 2 {
+        return None;
+    }
+    let number = |range: std::ops::Range<usize>| main[range].parse::<i64>().ok();
+    let (year, rest) = match main.len() {
+        8 => {
+            let zone = Zone {
+                offset_seconds: place_at(now.0).offset,
+                name: String::new(),
+            };
+            (DateTime::new(now.0, zone).year, 0)
+        }
+        10 => {
+            let short = number(0..2)?;
+            (short + if short >= 69 { 1900 } else { 2000 }, 2)
+        }
+        12 => (number(0..4)?, 4),
+        _ => return None,
+    };
+    let second: i64 = seconds.parse().ok()?;
+    // POSIX는 60초를 다음 분의 0초로 받으라고 한다.
+    let leap = i64::from(second == 60);
+    let given = Civil {
+        year,
+        month: number(rest..rest + 2)?,
+        day: number(rest + 2..rest + 4)?,
+        hour: number(rest + 4..rest + 6)?,
+        minute: number(rest + 6..rest + 8)?,
+        second: second - leap,
+    };
+    let local = make(&given, None, 0, place_at)?;
+    (local.civil == given).then_some((local.epoch + leap, 0))
 }
 
 /// 이 시계가 아는 현지 시간.
@@ -394,353 +1698,25 @@ pub fn leading_zone(text: &str) -> Option<(String, &str)> {
     None
 }
 
-/// `@` 뒤에 적은 유닉스 시간. 소수점(`.`이나 `,`) 아래는 나노초까지 읽고, 그보다 작은 것은 아래로 버린다.
-fn parse_epoch(text: &str) -> Option<Moment> {
-    let text = text.trim_start();
-    let (whole, fraction) = match text.split_once(['.', ',']) {
-        Some((whole, fraction)) if digits(fraction) => (whole, fraction),
-        Some(_) => return None,
-        None => (text, ""),
-    };
-    let seconds: i64 = whole.parse().ok()?;
-    let padded = format!("{fraction:0<9}");
-    let nanos: u32 = padded[..9].parse().ok()?;
-    if !whole.starts_with('-') {
-        return Some((seconds, nanos));
+/// 현지 시각(그곳의 시계로 읽은 값을 UTC인 것처럼 센 초)을 유닉스 시간으로 바꾼다. 시계에 꼭 한 번
+/// 있는 시각이 아닐 때 고르는 방식은 glibc `mktime`과 같다: `hint`(앞서 찾은 시간대의 차이)로 먼저
+/// 짐작하고, 없는 시각이면 두 후보 가운데 일광 절약 시간 쪽을, 둘이 같으면 먼저 짐작한 쪽을 고른다.
+/// 돌려주는 값의 둘째는 그 시각이 시계에 있는가다.
+fn to_epoch(local: i64, hint: i64, place_at: &dyn Fn(i64) -> Place) -> Option<(i64, bool)> {
+    let mut t = local.checked_sub(hint)?;
+    let (mut t1, mut t2, mut daylight2) = (t, t, false);
+    for _ in 0..6 {
+        let place = place_at(t);
+        let next = local.checked_sub(i64::from(place.offset))?;
+        if next == t {
+            return Some((t, true));
+        }
+        if t == t1 && t != t2 && daylight2 <= place.daylight {
+            return Some((t, false));
+        }
+        (t1, t2, t, daylight2) = (t2, t, next, place.daylight);
     }
-    let nanos = nanos + u32::from(padded[9..].bytes().any(|digit| digit != b'0'));
-    if nanos == 0 {
-        return Some((seconds, 0));
-    }
-    // -1.5초는 -2초에서 0.5초 뒤다.
-    let seconds = seconds.checked_sub(1)?;
-    Some((seconds, 1_000_000_000 - nanos))
-}
-
-/// `text`를 읽는다. `now`는 지금, `place_at`은 어느 유닉스 시간에서의 현지 시간이다.
-///
-/// 일광 절약 시간 여부와 약어까지 알아야 시계가 바뀌는 곳에서 GNU `date`와 같은 쪽을 고르고,
-/// 현지 약어(`EST`)를 적은 시각을 가려 받는다.
-pub fn parse_in(text: &str, now: Moment, place_at: &dyn Fn(i64) -> Place) -> Option<Moment> {
-    let text = text.trim();
-    if let Some(epoch) = text.strip_prefix('@') {
-        return parse_epoch(epoch);
-    }
-    let today = DateTime::new(
-        now.0,
-        Zone {
-            offset_seconds: place_at(now.0).offset,
-            name: String::new(),
-        },
-    );
-    let mut fields = Fields {
-        year: today.year,
-        month: i64::from(today.month),
-        day: i64::from(today.day),
-        hour: i64::from(today.hour),
-        minute: i64::from(today.minute),
-        second: i64::from(today.second),
-        nanos: now.1,
-        offset: None,
-        local_named: None,
-        extra_seconds: 0,
-        shift_months: 0,
-        shift_days: 0,
-    };
-    let midnight = |fields: &mut Fields| {
-        (fields.hour, fields.minute, fields.second, fields.nanos) = (0, 0, 0, 0);
-    };
-    let mut time_given = false;
-    // 요일을 적었으면 (요일, 몇 번째). 날짜를 다 읽은 뒤에 맞춘다.
-    let mut day_wanted: Option<(i64, i64)> = None;
-    // 날짜를 적었는가. 적었으면 GNU처럼 요일은 보지 않는다 (`2026-03-01 next sunday`는 그날이다).
-    let mut dated = false;
-    // 수 앞에 따로 적은 부호 (`now + 30 minutes`).
-    let mut sign = 1;
-    let words: Vec<&str> = text
-        .split_whitespace()
-        .map(|word| word.trim_end_matches(','))
-        .filter(|word| !word.is_empty())
-        .collect();
-    let mut index = 0;
-    while index < words.len() {
-        let word = words[index];
-        let lower = word.to_ascii_lowercase();
-        index += 1;
-        let next_is_unit = |index: usize| words.get(index).is_some_and(|next| unit(next).is_some());
-        if word == "+" || word == "-" {
-            sign = if word == "-" { -1 } else { 1 };
-            continue;
-        }
-        // `20240305`
-        if word.len() == 8 && digits(word) && !next_is_unit(index) {
-            let (year, month, day): (i64, i64, i64) = (
-                word[..4].parse().ok()?,
-                word[4..6].parse().ok()?,
-                word[6..].parse().ok()?,
-            );
-            if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-                return None;
-            }
-            (fields.year, fields.month, fields.day) = (year, month, day);
-            dated = true;
-            if !time_given {
-                midnight(&mut fields);
-            }
-            continue;
-        }
-        // `Mar 5 2024`, `March 5`, `5 Mar 2024`
-        let day_first = digits(word)
-            && word.len() <= 2
-            && words
-                .get(index)
-                .is_some_and(|next| month(&next.to_ascii_lowercase()).is_some());
-        if day_first || month(&lower).is_some() {
-            let (name, day) = if day_first {
-                index += 1;
-                (words[index - 1].to_ascii_lowercase(), Some(word))
-            } else {
-                let day = words
-                    .get(index)
-                    .copied()
-                    .filter(|next| digits(next) && next.len() <= 2);
-                if day.is_some() {
-                    index += 1;
-                }
-                (lower.clone(), day)
-            };
-            fields.month = month(&name)?;
-            dated = true;
-            fields.day = match day {
-                Some(day) => day.parse().ok().filter(|day| (1..=31).contains(day))?,
-                None => 1,
-            };
-            if let Some(year) = words
-                .get(index)
-                .filter(|next| digits(next) && next.len() == 4)
-            {
-                fields.year = year.parse().ok()?;
-                index += 1;
-            }
-            if !time_given {
-                midnight(&mut fields);
-            }
-            continue;
-        }
-        if let Some(day) = weekday(&lower) {
-            day_wanted = Some((day, 0));
-            if !time_given {
-                midnight(&mut fields);
-            }
-            continue;
-        }
-        if let Some((hour, minute, second)) = parse_meridian(&lower) {
-            (fields.hour, fields.minute, fields.second, fields.nanos) = (hour, minute, second, 0);
-            time_given = true;
-            continue;
-        }
-        if matches!(lower.as_str(), "am" | "pm" | "a.m." | "p.m.") && time_given {
-            if !(1..=12).contains(&fields.hour) {
-                return None;
-            }
-            fields.hour = fields.hour % 12 + if lower.starts_with('p') { 12 } else { 0 };
-            continue;
-        }
-        // 시각 뒤에 따로 적은 시간대 (`14:07:09 +0900`). 뒤에 단위가 오면 더하는 양이다.
-        if time_given
-            && word.starts_with(['+', '-'])
-            && word.len() >= 5
-            && !next_is_unit(index)
-            && let Some(offset) = parse_zone(word)
-        {
-            fields.offset = Some(offset);
-            continue;
-        }
-        // `2024-03-05T14:30:00`
-        let (date_part, time_part) = match word.split_once(['T', 't']) {
-            Some((date, time)) if parse_date(date).is_some() => (date, Some(time)),
-            _ => (word, None),
-        };
-        if let Some((year, month, day)) = parse_date(date_part) {
-            (fields.year, fields.month, fields.day) = (year, month, day);
-            dated = true;
-            if !time_given {
-                midnight(&mut fields);
-            }
-            if let Some(time) = time_part {
-                let (hour, minute, second, nanos, zone) = parse_time(time)?;
-                (fields.hour, fields.minute, fields.second, fields.nanos) =
-                    (hour, minute, second, nanos);
-                fields.offset = zone.or(fields.offset);
-                time_given = true;
-            }
-            continue;
-        }
-        if let Some((hour, minute, second, nanos, zone)) = parse_time(word) {
-            (fields.hour, fields.minute, fields.second, fields.nanos) =
-                (hour, minute, second, nanos);
-            fields.offset = zone.or(fields.offset);
-            time_given = true;
-            continue;
-        }
-        match lower.as_str() {
-            "now" | "today" => continue,
-            "yesterday" => {
-                fields.shift_days -= 1;
-                continue;
-            }
-            "tomorrow" => {
-                fields.shift_days += 1;
-                continue;
-            }
-            "midnight" => {
-                midnight(&mut fields);
-                time_given = true;
-                continue;
-            }
-            "noon" => {
-                midnight(&mut fields);
-                fields.hour = 12;
-                time_given = true;
-                continue;
-            }
-            _ => {}
-        }
-        // `next week`, `last month`, `3 days ago`, `+2 hours`, `-1 day`
-        let count: i64 = match lower.as_str() {
-            "next" => 1,
-            "last" => -1,
-            _ => match word.parse() {
-                Ok(count) => count,
-                // 시각 뒤에 따로 적은 시간대. 현지의 약어가 먼저다.
-                Err(_) => {
-                    let local = local_names(now.0, place_at)
-                        .into_iter()
-                        .filter(|place| place.name.bytes().all(|b| b.is_ascii_alphabetic()))
-                        .find(|place| {
-                            !place.name.is_empty() && place.name.eq_ignore_ascii_case(word)
-                        });
-                    match local {
-                        Some(place) => {
-                            fields.offset = Some(i64::from(place.offset));
-                            fields.local_named = Some(place.daylight);
-                        }
-                        None => {
-                            fields.offset = Some(parse_zone(word)?);
-                            fields.local_named = None;
-                        }
-                    }
-                    continue;
-                }
-            },
-        };
-        // `next friday`, `last sunday`
-        if let Some(day) = words
-            .get(index)
-            .and_then(|next| weekday(&next.to_ascii_lowercase()))
-            && matches!(lower.as_str(), "next" | "last")
-        {
-            index += 1;
-            day_wanted = Some((day, count));
-            if !time_given {
-                midnight(&mut fields);
-            }
-            continue;
-        }
-        let count = count * std::mem::replace(&mut sign, 1);
-        let (months, seconds) = unit(words.get(index)?)?;
-        index += 1;
-        let ago = words
-            .get(index)
-            .is_some_and(|next| next.eq_ignore_ascii_case("ago"));
-        if ago {
-            index += 1;
-        }
-        let count = if ago { -count } else { count };
-        fields.shift_months = fields
-            .shift_months
-            .checked_add(months.checked_mul(count)?)?;
-        if seconds % 86_400 == 0 {
-            fields.shift_days = fields
-                .shift_days
-                .checked_add((seconds / 86_400).checked_mul(count)?)?;
-        } else {
-            fields.extra_seconds = fields
-                .extra_seconds
-                .checked_add(seconds.checked_mul(count)?)?;
-        }
-    }
-    let seen = Seen {
-        dated,
-        timed: time_given,
-        weekday: day_wanted,
-    };
-    finish(&fields, &seen, now, place_at)
-}
-
-/// `touch -t`의 꼴: `[[CC]YY]MMDDhhmm[.ss]`. 현지 시각이다.
-pub fn parse_stamp(text: &str, now: Moment, place_at: &dyn Fn(i64) -> Place) -> Option<Moment> {
-    let (main, seconds) = text.split_once('.').unwrap_or((text, "0"));
-    if !digits(main) || !digits(seconds) || seconds.len() > 2 {
-        return None;
-    }
-    let number = |range: std::ops::Range<usize>| main[range].parse::<i64>().ok();
-    let this_year = DateTime::new(
-        now.0,
-        Zone {
-            offset_seconds: place_at(now.0).offset,
-            name: String::new(),
-        },
-    )
-    .year;
-    let (year, rest) = match main.len() {
-        8 => (this_year, 0),
-        10 => {
-            let short = number(0..2)?;
-            (
-                if short >= 69 {
-                    1900 + short
-                } else {
-                    2000 + short
-                },
-                2,
-            )
-        }
-        12 => (number(0..4)?, 4),
-        _ => return None,
-    };
-    let (month, day) = (number(rest..rest + 2)?, number(rest + 2..rest + 4)?);
-    let (hour, minute) = (number(rest + 4..rest + 6)?, number(rest + 6..rest + 8)?);
-    let second: i64 = seconds.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
-        return None;
-    }
-    if second > 61 {
-        return None;
-    }
-    finish(
-        &Fields {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            nanos: 0,
-            offset: None,
-            local_named: None,
-            extra_seconds: 0,
-            shift_months: 0,
-            shift_days: 0,
-        },
-        &Seen {
-            dated: true,
-            timed: true,
-            weekday: None,
-        },
-        now,
-        place_at,
-    )
+    None
 }
 
 /// 그곳의 시계로 읽은 값(UTC인 것처럼 센 초)을 C의 `mktime`처럼 유닉스 시간으로 바꾼다.
@@ -804,6 +1780,31 @@ mod tests {
 
     fn read(text: &str) -> Option<i64> {
         parse_in(text, NOW, &kst).map(|(seconds, _)| seconds)
+    }
+
+    #[test]
+    fn signed_numbers_after_a_time_are_zones() {
+        // `+1`은 시간대로 읽히고 `day`는 하루를 더한다.
+        assert_eq!(
+            read("2024-03-05 12:00 +1 day"),
+            Some(1_709_636_400 + 86_400)
+        );
+        assert_eq!(read("2024-03-05 12:00 1 day"), Some(NOW.0 + 86_400));
+        assert_eq!(read("20240305 +1 day"), Some(NOW.0 + 12 * 3600));
+        for wrong in ["noon", "midnight", "12:00 J", "DST"] {
+            assert_eq!(read(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn each_step_can_be_explained() {
+        let mut trace = Trace::on(None, false);
+        let read = parse_traced("2024-03-05 12:00 +0900", NOW, &kst, &mut trace);
+        let lines = trace.into_lines();
+        assert_eq!(read, Some(NOW));
+        assert_eq!(lines[0], "parsed date part: (Y-M-D) 2024-03-05");
+        assert_eq!(lines[1], "parsed time part: 12:00:00 UTC+09");
+        assert!(lines.contains(&"input timezone: parsed date/time string (+09)".to_string()));
     }
 
     #[test]

@@ -8,6 +8,13 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - Fixed: `date -d '2024-03-05 next friday'` moved to the Friday. GNU ignores the weekday when a date is written, and so does ZacoShell now. `date -d 'next friday'` is unchanged.
 - Fixed: Linux programs asking for extended attributes of a file that is not there now get "No such file or directory", and "Bad file descriptor" for a file that is not open. Before, the answer was that the file has no attributes.
 - Fixed: with `zacosh.exe` alone and no tools folder beside it, `nohup command &` was ended by SIGHUP.
+- `du`, `ls -s` and `stat -c %b` count sizes as Linux does. A directory takes 4 KiB instead of nothing, so `du` of a folder prints larger numbers than before, and a file with several hard links is counted once (`du -l` counts each).
+- `du` has the options of GNU that were missing: `--files0-from`, `--inodes`, `-X`, `-D`, `-H`, `-L`, `-P`, `-x`, `-l`, `--time` and the block size variables (`DU_BLOCK_SIZE`, `BLOCK_SIZE`). `du -L` no longer runs without end when a link leads back to a folder above it.
+- `find` has `-newerXY` (`find . -newermt '2 days ago'`), `-anewer`, `-cnewer`, `-used`, `-fstype`, `-ls`, `-fls`, `-fprint`, `-fprint0` and `-fprintf`. `-daystart`, `-xdev` and `-inum` were accepted and did nothing; now they work. `-mtime` and `-mmin` accept fractions and count files from the future as GNU does.
+- `touch -h`, `touch -r FILE -d '1 day'` (counted from the times of FILE), `ls --block-size`, `ls -H`, `ls --author`, `stat --cached` and `date --debug` now work.
+- `date -d` and `touch -d` read dates by the same rules as GNU. Words GNU does not know (`noon`, `midnight`) are now an error, and `12:00 +1 day` takes `+1` as a time zone, as GNU does.
+- Fixed: when a tool writes its output and its errors to the same place (`2>&1`), the errors come after the output before them, as with the GNU tools. The errors of `printf` too, as in bash.
+- Fixed: a path that goes through a file (`cat file/x`, `echo x > file/x`, `cd file/x`) says "Not a directory" instead of "Permission denied" or "No such file or directory".
 
 ## 0.1.27 (2026-12-31)
 

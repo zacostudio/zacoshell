@@ -21,6 +21,7 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Metadata {
     pub kind: Kind,
+    /// 파일의 바이트 수. 디렉터리는 4096, 링크는 적힌 대상의 길이다 (Linux 층의 `st_size`와 같다).
     pub size: u64,
     pub modified: SystemTime,
     pub accessed: SystemTime,
@@ -39,6 +40,29 @@ impl Metadata {
     pub fn is_link(&self) -> bool {
         self.kind == Kind::Link
     }
+
+    /// 디스크에서 차지하는 512바이트 블록 수. Linux 층의 `st_blocks`와 같은 규칙이라서, 여기서 센 것과
+    /// Linux 프로그램이 센 것이 같다. NTFS가 실제로 잡은 자리는 디렉터리가 0이고 클러스터 크기를 따라
+    /// 달라져서 쓰지 않는다.
+    pub fn blocks(&self) -> u64 {
+        match self.kind {
+            Kind::File | Kind::Directory => self.size.div_ceil(BLOCK),
+            Kind::Link | Kind::Character => 0,
+        }
+    }
+}
+
+/// `Metadata::blocks`가 세는 단위.
+pub const BLOCK: u64 = 512;
+
+/// 디렉터리의 크기로 보여 주는 값.
+pub const DIRECTORY_SIZE: u64 = 4096;
+
+/// 파일이 누구인가: 파일 시스템의 번호와 그 안에서의 번호. 같은 파일이면 어느 이름으로 물어도 같다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub device: u64,
+    pub file: u64,
 }
 
 /// 파일 시스템의 크기 (바이트).
@@ -73,9 +97,9 @@ pub trait Files: Sync {
     /// 링크를 따라가지 않고 본 정보.
     fn link_metadata(&self, path: &str) -> io::Result<Metadata>;
     fn open(&self, path: &str) -> io::Result<Box<dyn Read>>;
-    /// 파일이 디스크에서 차지하는 바이트 수. 압축되었거나 드문드문한 파일은 크기보다 작다.
-    fn allocated(&self, path: &str) -> io::Result<u64> {
-        self.link_metadata(path).map(|metadata| metadata.size)
+    /// 그 경로의 파일이 누구인가. `follow`면 링크를 따라간다.
+    fn identity(&self, _path: &str, _follow: bool) -> io::Result<FileIdentity> {
+        Err(io::ErrorKind::Unsupported.into())
     }
     /// 그 경로가 있는 파일 시스템의 크기.
     fn space(&self, _path: &str) -> io::Result<Space> {
@@ -124,6 +148,15 @@ pub trait Files: Sync {
         accessed: Option<SystemTime>,
         modified: Option<SystemTime>,
     ) -> io::Result<()>;
+    /// 링크를 따라가지 않고 링크 자체의 시각을 바꾼다 (`touch -h`).
+    fn set_link_times(
+        &self,
+        path: &str,
+        accessed: Option<SystemTime>,
+        modified: Option<SystemTime>,
+    ) -> io::Result<()> {
+        self.set_times(path, accessed, modified)
+    }
     fn set_readonly(&self, path: &str, readonly: bool) -> io::Result<()>;
     /// 링크를 모두 따라간 절대 경로. `/`로 적는다.
     fn canonical(&self, path: &str) -> io::Result<String>;

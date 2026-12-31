@@ -60,13 +60,14 @@ pub fn printf(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
         next: 0,
         out: Vec::new(),
         errors: Vec::new(),
+        failed: false,
         stop: false,
     };
     let mut status = ExitStatus::SUCCESS;
     loop {
         let before = formatter.next;
         if let Err(message) = formatter.run(&format) {
-            formatter.errors.push(message);
+            formatter.complain(message);
             break;
         }
         // 인자를 쓰지 않는 형식은 한 번만 찍는다.
@@ -74,10 +75,32 @@ pub fn printf(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
             break;
         }
     }
-    let Formatter { out, errors, .. } = formatter;
-    for message in errors {
-        context.error("printf", message);
+    let Formatter {
+        out,
+        errors,
+        failed,
+        ..
+    } = formatter;
+    if failed {
         status = FAILURE;
+    }
+    // bash의 출력은 줄 단위로 나간다: 오류는 그 앞까지 끝난 줄들의 뒤, 끝나지 않은 줄의 앞에 나온다.
+    // `-v`면 출력은 변수로만 간다.
+    let mut shown = 0;
+    let mut written = Ok(());
+    for (at, message) in errors {
+        let whole = out[shown..at]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(shown, |end| shown + end + 1);
+        if variable.is_none() && written.is_ok() && whole > shown {
+            written = context
+                .stdout
+                .write_all(&out[shown..whole])
+                .and_then(|()| context.stdout.flush());
+            shown = whole;
+        }
+        context.error("printf", message);
     }
     match variable {
         Some(name) => {
@@ -88,9 +111,8 @@ pub fn printf(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
             }
         }
         None => {
-            let written = context
-                .stdout
-                .write_all(&out)
+            let written = written
+                .and_then(|()| context.stdout.write_all(&out[shown..]))
                 .and_then(|()| context.stdout.flush());
             if let Err(error) = written {
                 context.error("printf", format_args!("write error: {error}"));
@@ -122,7 +144,10 @@ struct Formatter<'a> {
     values: &'a [String],
     next: usize,
     out: Vec<u8>,
-    errors: Vec<String>,
+    /// 오류와, 그때까지 만든 출력의 길이.
+    errors: Vec<(usize, String)>,
+    /// 상태를 실패로 만드는 오류가 있었다. `\x` 뒤에 숫자가 없다는 말 따위는 알리기만 한다.
+    failed: bool,
     /// `\c`를 만났다. 출력을 여기서 끊는다.
     stop: bool,
 }
@@ -264,6 +289,28 @@ fn trim_zeros(text: &str) -> String {
 }
 
 impl Formatter<'_> {
+    fn complain(&mut self, message: String) {
+        self.failed = true;
+        self.note(message);
+    }
+
+    /// 알리기만 하고 상태는 그대로 둔다.
+    fn note(&mut self, message: String) {
+        self.errors.push((self.out.len(), message));
+    }
+
+    /// `\x`, `\u`, `\U` 뒤에 16진수가 없으면 알린다. `at`은 백슬래시 다음을 가리킨다.
+    fn check_escape(&mut self, chars: &[char], at: usize) {
+        let what = match chars.get(at) {
+            Some('x') => "hex",
+            Some('u' | 'U') => "unicode",
+            _ => return,
+        };
+        if !chars.get(at + 1).is_some_and(char::is_ascii_hexdigit) {
+            self.note(format!("missing {what} digit for \\{}", chars[at]));
+        }
+    }
+
     /// 다음 인자. 없으면 `None`이다.
     fn argument(&mut self) -> Option<&str> {
         let value = self.values.get(self.next)?;
@@ -294,8 +341,9 @@ impl Formatter<'_> {
         // 읽을 수 있는 데까지만 읽고, 남은 것이 있으면 오류로 알린다.
         let valid: String = body.chars().take_while(|c| c.is_digit(radix)).collect();
         let magnitude = u64::from_str_radix(&valid, radix).unwrap_or(0);
-        if valid.len() != body.len() || body.is_empty() {
-            self.errors.push(format!("{text}: invalid number"));
+        // 빈 인자는 오류 없이 0이다.
+        if valid.len() != body.len() || (body.is_empty() && !text.is_empty()) {
+            self.complain(format!("{text}: invalid number"));
         }
         let value = magnitude as i64;
         if negative {
@@ -315,7 +363,19 @@ impl Formatter<'_> {
         match text.trim().parse::<f64>() {
             Ok(value) => value,
             Err(_) => {
-                // `0x10` 같은 정수 표기는 정수로 다시 읽는다.
+                // 앞쪽이 십진수면 거기까지만 읽는다 (`1.5y`). `0x10` 같은 표기는 정수로 다시 읽는다.
+                let body = text.trim_start();
+                let hexadecimal = body.contains(['x', 'X']);
+                let read = (1..body.len())
+                    .rev()
+                    .filter(|end| body.is_char_boundary(*end))
+                    .find_map(|end| body[..end].parse::<f64>().ok());
+                if let Some(value) = read
+                    && !hexadecimal
+                {
+                    self.complain(format!("{text}: invalid number"));
+                    return value;
+                }
                 self.next -= 1;
                 self.integer() as f64
             }
@@ -334,6 +394,7 @@ impl Formatter<'_> {
             let c = format[at];
             at += 1;
             if c == '\\' {
+                self.check_escape(format, at);
                 if escape(format, &mut at, &mut self.out, false) {
                     self.stop = true;
                     return Ok(());
@@ -349,6 +410,7 @@ impl Formatter<'_> {
                 self.out.push(b'%');
                 continue;
             }
+            let start = at;
             let mut spec = Spec::default();
             while let Some(flag) = format.get(at) {
                 match flag {
@@ -382,7 +444,8 @@ impl Formatter<'_> {
                 at += 1;
             }
             let Some(&conversion) = format.get(at) else {
-                return Err("`%': missing format character".to_string());
+                let given: String = format[start..].iter().collect();
+                return Err(format!("`%{given}': missing format character"));
             };
             at += 1;
             let text = match conversion {
@@ -453,7 +516,10 @@ impl Formatter<'_> {
                         position += 1;
                         if c != '\\' {
                             push(&mut bytes, c);
-                        } else if escape(&chars, &mut position, &mut bytes, true) {
+                            continue;
+                        }
+                        self.check_escape(&chars, position);
+                        if escape(&chars, &mut position, &mut bytes, true) {
                             stop = true;
                             break;
                         }
@@ -481,6 +547,20 @@ impl Formatter<'_> {
                 '(' => {
                     // `%(형식)T`: 인자는 유닉스 시간. 없거나 -1이면 지금, -2면 쉘이 시작한 시각이다.
                     let rest = &format[at..];
+                    // `)` 뒤가 `T`가 아니면 알리고, `%`를 글자로 적은 다음 그 뒤부터 다시 읽는다.
+                    if let Some(after) = rest
+                        .iter()
+                        .position(|c| *c == ')')
+                        .and_then(|end| rest.get(end + 1))
+                        .filter(|after| **after != 'T')
+                    {
+                        self.note(format!(
+                            "warning: `{after}': invalid time format specification"
+                        ));
+                        self.out.push(b'%');
+                        at = start;
+                        continue;
+                    }
                     let Some(end) = rest.windows(2).position(|pair| pair == [')', 'T']) else {
                         return Err("`(': invalid format character".to_string());
                     };

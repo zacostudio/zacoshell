@@ -468,7 +468,7 @@ fn is_root(context: &ToolContext<'_>) -> bool {
 }
 
 fn say(context: &mut ToolContext<'_>, message: std::fmt::Arguments<'_>) {
-    let _ = writeln!(context.stderr, "{message}");
+    context.notice(format_args!("{message}"));
 }
 
 /// 감독이 유닛의 기록에 관리자(systemd)의 말을 한 줄 적는다. 감독의 표준 출력이 그 유닛의 기록이다.
@@ -2762,7 +2762,7 @@ fn run_service(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Resul
             status
         }
         _ => {
-            context.stderr.write_all(context.tool.help.as_bytes())?;
+            context.notice(format_args!("{}", context.tool.help.trim_end_matches('\n')));
             Ok(ExitStatus::new(context.tool.usage_status))
         }
     }
@@ -2814,12 +2814,9 @@ fn run_journal(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Resul
     if !reads_logs(context) {
         // journalctl이 권한 없는 사람에게 하는 말.
         if !parsed.has("quiet") {
-            writeln!(
-                context.stderr,
-                "Hint: You are currently not seeing messages from other users and the system.\n      \
+            context.notice(format_args!("Hint: You are currently not seeing messages from other users and the system.\n      \
              Users in groups 'adm', 'systemd-journal', 'wheel' can see all messages.\n      \
-             Pass -q to turn off this notice."
-            )?;
+             Pass -q to turn off this notice."));
         }
         writeln!(context.stdout, "-- No entries --")?;
         return Ok(ExitStatus::SUCCESS);

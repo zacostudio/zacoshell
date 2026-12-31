@@ -944,6 +944,7 @@ impl Parser {
     }
 
     fn rule(&mut self) -> Parsed<()> {
+        let line = self.line();
         let pattern = match self.peek() {
             Token::Function => {
                 self.advance();
@@ -994,7 +995,11 @@ impl Parser {
             }
             None
         };
-        self.program.rules.push(Rule { pattern, action });
+        self.program.rules.push(Rule {
+            line,
+            pattern,
+            action,
+        });
         Ok(())
     }
 }

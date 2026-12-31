@@ -62,7 +62,7 @@ The column layout when writing to a terminal, the quoting of names (`'sp ace'`, 
 | `ln -s` | Permission | Anyone can create one | Needs developer mode or administrator rights. Without them, a directory is replaced by a junction and an existing file by a hard link (or a copy if that fails). Something made that way does not show as a link in `ls -l`, and it does not follow the target when the target is replaced by a new file |
 | `ln -s` | Missing target | Creates the link | Creates it only with the rights. Without them, `Operation not permitted` |
 | `mkdir` | `-m` | Sets the permissions | Accepted and ignored |
-| `touch` | `-h` | Changes the times of the link itself | Accepted and ignored |
+| `touch` | `-` (standard output) | Changes the times of the file standard output goes to | Leaves them as they are and succeeds |
 
 ### cat, tee, head, tail, wc
 
@@ -86,7 +86,6 @@ The column layout when writing to a terminal, the quoting of names (`'sp ace'`, 
 | `sort` | `-m` | Merges sorted inputs | Sorts (the result is the same for sorted inputs) |
 | `sort` | `-M` | Month names of the locale | English month names |
 | `uniq` | `--group` | Present | Absent |
-| `comm`, `join` | Where the out-of-order notice appears | When the out-of-order line is met | After the output is finished |
 | `join` | Input | Reads line by line | Reads both files completely, then joins |
 
 ### cut, tr, paste, fold, expand, nl, tac, rev, split
@@ -131,13 +130,14 @@ The regular expression engine is written from scratch. It knows basic regular ex
 | `grep` | Order of the `-r` walk | The order the directory gives | Same (NTFS gives name order) |
 | `grep` | Patterns with back-references | Searches by backtracking | Same. Without back-references it finishes in time proportional to the input length |
 | `grep` | Extent of subexpressions (unrelated to `-o`; for use by `sed` and `awk`) | POSIX rules (subexpressions are longest too) | The whole match is longest, subexpressions follow backtracking order (Perl style). They differ only in rare cases |
-| `find` | `-user` `-group` | Looks at the owner | True if it equals the current user name (same as what `ls -l` shows) |
-| `find` | `-uid` `-gid` `-inum` `-nouser` `-nogroup` | Present | Always false |
+| `find` | `-inum`, `-printf %i` | The number in the file system | A number made from the path (the same as `ls -i` and `stat` show) |
 | `find` | `-perm`, `-printf %m %M` | Unix permissions | The same approximation as `ls -l` (no write if read-only, execute for an executable extension) |
 | `find` | `-executable` | Execute permission | A directory or an extension in `PATHEXT` |
 | `find` | `-ctime` `-cmin` and the `-newer` family | Status change time | Uses the modification time (Windows has no separate one) |
 | `find` | `-links`, `-printf %n` | Hard link count | Always 1 |
-| `find` | `-ls` `-fls` `-fprint` `-fprintf` `-newerXY` `-used` `-fstype` `-context` | Present | Absent |
+| `find` | `-fstype` | Looks at the mounted file systems | Every file is on `ntfs` |
+| `find` | `-D` | Prints diagnostics | Accepts the names and prints nothing (`-D help` is the same) |
+| `find` | `-xautofs` | Present | Absent |
 | `find` | `-ok` | Reads the answer from the terminal | Reads the answer from standard input |
 | `find` | How much `-exec … {} +` gathers | About 128KiB | 30000 characters (the Windows command line limit) |
 | `find` | Quotation marks in error messages | Some messages have the form `` `-name' `` | Same (follows findutils as it is) |
@@ -246,7 +246,7 @@ Windows has no Unix permissions, owners or inodes, so the following values are m
 | `Birth` time | Shown if the file system gives it | The creation time is always shown | |
 | `IO Block` (`%o`) | The value of the file system | 4096 | |
 | `stat -f` | File system type and inode counts | Type `ntfs`, block size 4096, inode count 0 | |
-| Size in `du` | Blocks occupied | The size Windows has allocated. Very small files get no separate allocation, so for them it is the file size rounded up | |
+| Size in `du`, `ls -s`, `%b` | Blocks the file system gives | The file size rounded up to 512 bytes; a directory is 4096 bytes and a link 0. Holes in a file are counted | |
 | File systems in `df` | The mounted devices | One per drive (`C:` → `/c`) and the shell's root folder (`/`) | `/` shows the size of the drive that folder is on |
 | `df -i` | Inode counts | All `-` | |
 | `df --output` | Selects the columns | Absent | |

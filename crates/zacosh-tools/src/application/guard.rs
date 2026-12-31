@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use zacosh_kernel::domain::account::Identity;
 use zacosh_kernel::domain::permission::{self, Wish};
 
-use crate::domain::port::{Create, Entry, Files, Metadata, Space};
+use crate::domain::port::{Create, Entry, FileIdentity, Files, Metadata, Space};
 
 pub(crate) struct Guarded<'a> {
     pub(crate) inner: &'a dyn Files,
@@ -52,10 +52,10 @@ impl Guarded<'_> {
 
     /// 있는 파일이면 그 파일에, 없으면 그것이 놓일 디렉터리에 쓸 수 있어야 한다. 있었는가를 돌려준다.
     fn write_or_create(&self, path: &str) -> io::Result<bool> {
+        self.reach(path)?;
         if self.who.is_root() {
             return Ok(self.exists(path));
         }
-        self.reach(path)?;
         if self.exists(path) {
             self.write(path)?;
             Ok(true)
@@ -88,9 +88,9 @@ impl Files for Guarded<'_> {
         self.inner.open(path)
     }
 
-    fn allocated(&self, path: &str) -> io::Result<u64> {
+    fn identity(&self, path: &str, follow: bool) -> io::Result<FileIdentity> {
         self.reach(path)?;
-        self.inner.allocated(path)
+        self.inner.identity(path, follow)
     }
 
     fn space(&self, path: &str) -> io::Result<Space> {
@@ -246,6 +246,18 @@ impl Files for Guarded<'_> {
             self.write(path)?;
         }
         self.inner.set_times(path, accessed, modified)
+    }
+
+    fn set_link_times(
+        &self,
+        path: &str,
+        accessed: Option<SystemTime>,
+        modified: Option<SystemTime>,
+    ) -> io::Result<()> {
+        if permission::world().owned(&self.who, path).is_err() {
+            self.write(path)?;
+        }
+        self.inner.set_link_times(path, accessed, modified)
     }
 
     fn set_readonly(&self, path: &str, readonly: bool) -> io::Result<()> {

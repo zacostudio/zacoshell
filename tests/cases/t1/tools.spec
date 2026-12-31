@@ -205,7 +205,7 @@ sub
 cp: -r not specified; omitting directory 'd'
 cp: 'a' and 'a' are the same file
 cp: cannot stat 'nope': No such file or directory
-cp: target 'nodir': No such file or directory
+cp: target 'nodir' is not a directory
 cp: missing file operand
 Try 'cp --help' for more information.
 cp: cannot copy a directory, 'd', into itself, 'd/inner'
@@ -490,8 +490,8 @@ cd .. && rm -rf "t1-$$"
 -rwxr-xr-x
 drwxr-xr-x
 Dec 31 2019 empty
-total 2
+total 5
+4096 dir
 10 run.sh
 6 b.txt
-0 dir
 0 empty

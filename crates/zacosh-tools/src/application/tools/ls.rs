@@ -16,11 +16,12 @@ use zacosh_kernel::domain::width::text_width;
 use zacosh_kernel::domain::{account, vpath};
 
 use super::text;
+use super::units::Unit;
 use super::unix::epoch;
 use crate::application::{Tool, ToolContext};
 use crate::domain::options::{Mode, Parsed, Spec};
 use crate::domain::path::join;
-use crate::domain::port::{Kind, Metadata};
+use crate::domain::port::{BLOCK, FileIdentity, Kind, Metadata};
 
 pub(crate) const TOOL: Tool = Tool {
     name: "ls",
@@ -32,7 +33,10 @@ Sort entries alphabetically if none of -cftuvSUX nor --sort is specified.
 
   -a, --all                  do not ignore entries starting with .
   -A, --almost-all           do not list implied . and ..
+      --author               with -l, print the author of each file
   -b, --escape               print C-style escapes for nongraphic characters
+      --block-size=SIZE      with -l, scale sizes by SIZE when printing them;
+                               e.g., '--block-size=M'; see SIZE format below
   -B, --ignore-backups       do not list implied entries ending with ~
   -C                         list entries by columns
       --color[=WHEN]         colorize the output; WHEN can be 'always'
@@ -40,6 +44,9 @@ Sort entries alphabetically if none of -cftuvSUX nor --sort is specified.
   -d, --directory            list directories themselves, not their contents
   -f                         do not sort, enable -aU, disable -ls --color
   -F, --classify             append indicator (one of */@) to entries
+      --indicator-style=WORD append indicator with style WORD to entry names:
+                               none (default), slash (-p),
+                               file-type (--file-type), classify (-F)
       --file-type            likewise, except do not append '*'
       --format=WORD          across -x, commas -m, horizontal -x, long -l,
                                single-column -1, verbose -l, vertical -C
@@ -53,7 +60,13 @@ Sort entries alphabetically if none of -cftuvSUX nor --sort is specified.
       --hide=PATTERN         do not list implied entries matching shell PATTERN
                                (overridden by -a or -A)
   -I, --ignore=PATTERN       do not list implied entries matching shell PATTERN
-  -k, --kibibytes            default to 1024-byte blocks for disk usage
+  -H, --dereference-command-line
+                             follow symbolic links listed on the command line
+      --dereference-command-line-symlink-to-dir
+                             follow each command line symbolic link
+                               that points to a directory
+  -k, --kibibytes            default to 1024-byte blocks for disk usage;
+                               used only with -s and per directory totals
   -l                         use a long listing format
   -L, --dereference          show information for the file a link references
   -m                         fill width with a comma separated list of entries
@@ -62,6 +75,8 @@ Sort entries alphabetically if none of -cftuvSUX nor --sort is specified.
   -o                         like -l, but do not list group information
   -p                         append / indicator to directories
   -q, --hide-control-chars   print ? instead of nongraphic characters
+      --show-control-chars   show nongraphic characters as-is (the default,
+                               unless output is a terminal)
   -Q, --quote-name           enclose entry names in double quotes
       --quoting-style=WORD   use quoting style WORD for entry names:
                                literal, shell, shell-always, shell-escape,
@@ -73,13 +88,15 @@ Sort entries alphabetically if none of -cftuvSUX nor --sort is specified.
   -S                         sort by file size, largest first
       --sort=WORD            sort by WORD instead of name: none (-U), size (-S),
                                time (-t), version (-v), extension (-X)
-      --time=WORD            use access (atime, use) or creation (birth, ctime)
-                               time instead of modification time
+      --time=WORD            change the default of using modification times;
+                               access time (-u): atime, access, use;
+                               change time (-c): ctime, status;
+                               birth time: birth, creation
       --time-style=STYLE     full-iso, long-iso, iso, or +FORMAT
   -t                         sort by time, newest first
   -T, --tabsize=COLS         assume tab stops at each COLS instead of 8
   -u                         use time of last access
-  -c                         use time of creation
+  -c                         use time of last status change
   -U                         do not sort; list entries in directory order
   -v                         natural sort of (version) numbers within text
   -w, --width=COLS           set output width to COLS.  0 means no limit
@@ -88,6 +105,10 @@ Sort entries alphabetically if none of -cftuvSUX nor --sort is specified.
   -1                         list one file per line
       --help                 display this help and exit
       --version              output version information and exit
+
+The SIZE argument is an integer and optional unit (example: 10K is 10*1024).
+Units are K,M,G,T,P,E,Z,Y (powers of 1024) or KB,MB,... (powers of 1000).
+Binary prefixes can be used, too: KiB=K, MiB=M, and so on.
 
 Exit status is 0 if OK, 1 if minor problems (e.g., cannot access
 subdirectory), 2 if serious trouble (e.g., cannot access command-line argument).
@@ -118,7 +139,11 @@ const SPECS: &[Spec] = &[
     Spec::new("k", "kibibytes"),
     Spec::short("l"),
     Spec::new("L", "dereference"),
-    Spec::short("H"),
+    Spec::new("H", "dereference-command-line"),
+    Spec::long("dereference-command-line-symlink-to-dir"),
+    Spec::long("author"),
+    Spec::long("block-size").value(),
+    Spec::long("show-control-chars"),
     Spec::short("m"),
     Spec::new("n", "numeric-uid-gid"),
     Spec::new("N", "literal"),
@@ -195,6 +220,17 @@ enum Stamp {
     Created,
 }
 
+/// 어느 링크를 따라가는가.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Follow {
+    Never,
+    /// 명령줄에 적은 것 가운데 디렉터리를 가리키는 것만.
+    DirectoryOperands,
+    /// 명령줄에 적은 것만 (`-H`).
+    Operands,
+    Always,
+}
+
 struct Options {
     layout: Layout,
     sort: Sort,
@@ -204,13 +240,18 @@ struct Options {
     stamp: Stamp,
     recursive: bool,
     directory: bool,
-    follow: bool,
-    human: Option<u64>,
+    follow: Follow,
+    /// 차지한 자리(`-s`, `total`)를 적는 단위.
+    block_unit: Unit,
+    /// 긴 형식에서 파일의 크기를 적는 단위.
+    size_unit: Unit,
     blocks: bool,
     /// 이름 앞에 아이노드 번호를 적는다 (`-i`).
     inode: bool,
     owner: bool,
     group: bool,
+    /// 긴 형식에 만든 이를 적는다. GNU처럼 소유자와 같다.
+    author: bool,
     numeric: bool,
     color: bool,
     directories_first: bool,
@@ -238,7 +279,7 @@ struct Item {
     metadata: Option<Metadata>,
     /// 링크가 가리키는 곳. 긴 형식에서만 읽는다.
     target: Option<String>,
-    /// 디스크에서 차지하는 크기 (1KiB 단위). 긴 형식과 `-s`에서만 읽는다.
+    /// 디스크에서 차지하는 512바이트 블록 수.
     allocated: u64,
     /// 아이노드 번호. `-i`에서만 셈한다.
     inode: u64,
@@ -310,12 +351,14 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
         stamp: Stamp::Modified,
         recursive: false,
         directory: false,
-        follow: false,
-        human: None,
+        follow: Follow::Never,
+        block_unit: Unit::blocks(1024),
+        size_unit: Unit::blocks(1),
         blocks: false,
         inode: false,
         owner: true,
         group: true,
+        author: false,
         numeric: false,
         color: false,
         directories_first: false,
@@ -334,6 +377,8 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
     let mut quoting: Option<Quoting> = None;
     let mut tab_size: Option<usize> = None;
     let mut time_style: Option<&str> = None;
+    let mut unit: Option<Unit> = None;
+    let mut follow: Option<Follow> = None;
     for (key, value) in &parsed.options {
         let value = value.as_deref();
         match *key {
@@ -392,8 +437,20 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
             "o" => (options.layout, options.group) = (Layout::Long, false),
             "no-group" => options.group = false,
             "group-directories-first" => options.directories_first = true,
-            "human-readable" => options.human = Some(1024),
-            "si" => options.human = Some(1000),
+            "human-readable" => unit = Some(Unit::Human(1024)),
+            "si" => unit = Some(Unit::Human(1000)),
+            "block-size" => match Unit::parse(value.unwrap_or_default()) {
+                Ok(given) => unit = Some(given),
+                Err(problem) => {
+                    let message = problem.text("--block-size", value.unwrap_or_default());
+                    context.error(format_args!("{message}"));
+                    return Err(ExitStatus::new(2));
+                }
+            },
+            "author" => options.author = true,
+            "dereference-command-line" => follow = Some(Follow::Operands),
+            "dereference-command-line-symlink-to-dir" => follow = Some(Follow::DirectoryOperands),
+            "show-control-chars" => options.hide_control = false,
             "hide" => options
                 .hide
                 .push(Pattern::from_text(value.unwrap_or_default())),
@@ -401,7 +458,7 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
                 .ignore
                 .push(Pattern::from_text(value.unwrap_or_default())),
             "l" => options.layout = Layout::Long,
-            "dereference" => options.follow = true,
+            "dereference" => follow = Some(Follow::Always),
             "m" => options.layout = Layout::Commas,
             "numeric-uid-gid" => (options.layout, options.numeric) = (Layout::Long, true),
             "literal" => quoting = Some(Quoting::Literal),
@@ -429,12 +486,13 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
                 }
             }
             "u" => options.stamp = Stamp::Accessed,
-            "c" => options.stamp = Stamp::Created,
+            // Windows에는 상태가 바뀐 시각이 따로 없다. `stat`, `find`처럼 수정 시각을 쓴다.
+            "c" => options.stamp = Stamp::Modified,
             "time" => {
                 options.stamp = match value.unwrap_or_default() {
                     "atime" | "access" | "use" => Stamp::Accessed,
-                    "ctime" | "status" | "birth" | "creation" => Stamp::Created,
-                    "mtime" | "modification" => Stamp::Modified,
+                    "birth" | "creation" => Stamp::Created,
+                    "ctime" | "status" => Stamp::Modified,
                     word => return Err(choice(context, "time", word)),
                 }
             }
@@ -465,6 +523,32 @@ fn options(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Options, Ex
             _ => {}
         }
     }
+    match unit {
+        Some(unit) => (options.block_unit, options.size_unit) = (unit.clone(), unit),
+        None => {
+            options.block_unit = Unit::from_environment(context, "LS_BLOCK_SIZE");
+            // `BLOCKSIZE`는 파일의 크기를 적는 단위까지 바꾸지는 않는다.
+            if ["LS_BLOCK_SIZE", "BLOCK_SIZE"]
+                .iter()
+                .any(|name| context.variable(name).is_some())
+            {
+                options.size_unit = options.block_unit.clone();
+            }
+            if parsed.has("kibibytes") {
+                options.block_unit = Unit::blocks(1024);
+            }
+        }
+    }
+    options.follow = follow.unwrap_or(
+        if options.layout == Layout::Long
+            || options.directory
+            || options.indicator == Indicator::Classify
+        {
+            Follow::Never
+        } else {
+            Follow::DirectoryOperands
+        },
+    );
     if options.layout == Layout::Long {
         (options.recent_time, options.old_time) = time_formats(context, time_style)?;
     }
@@ -948,10 +1032,7 @@ impl Printer<'_> {
     }
 
     fn blocks_text(&self, blocks: u64) -> String {
-        match self.options.human {
-            Some(base) => human(blocks * 1024, base),
-            None => blocks.to_string(),
-        }
+        self.options.block_unit.text(blocks.saturating_mul(BLOCK))
     }
 
     /// 목록의 이름들을 적을 꼴로 바꾼다. 따옴표 친 이름이 섞여 있으면 치지 않은 이름 앞을 한 칸 띄워 줄을 맞춘다.
@@ -1081,13 +1162,13 @@ impl Printer<'_> {
 
     fn long(&self, context: &mut ToolContext<'_>, items: &[Item]) -> io::Result<()> {
         // 장치는 크기 대신 장치 번호(큰 번호, 작은 번호)를 적는다.
-        let size_text = |item: &Item, metadata: &Metadata| match self.options.human {
-            _ if metadata.kind == Kind::Character => {
+        let size_text = |item: &Item, metadata: &Metadata| {
+            if metadata.kind == Kind::Character {
                 let (major, minor) = super::unix::device_numbers(&item.path);
                 format!("{major}, {minor}")
+            } else {
+                self.options.size_unit.text(metadata.size)
             }
-            Some(base) => human(metadata.size, base),
-            None => metadata.size.to_string(),
         };
         let size_width = items
             .iter()
@@ -1172,6 +1253,9 @@ impl Printer<'_> {
             }
             if self.options.group {
                 line.push_str(&format!("{:<group_width$} ", who.1));
+            }
+            if self.options.author {
+                line.push_str(&format!("{:<who_width$} ", who.0));
             }
             line.push_str(&format!("{:>size_width$} ", size_text(item, metadata)));
             line.push_str(&self.date(context, self.options.time(metadata)));
@@ -1330,10 +1414,17 @@ impl Printer<'_> {
     }
 }
 
-fn item(context: &ToolContext<'_>, options: &Options, name: &str, shown_path: String) -> Item {
+/// 목록의 한 줄에 쓸 것을 모은다. `follow`면 링크가 가리키는 것을 본다.
+fn item(
+    context: &ToolContext<'_>,
+    options: &Options,
+    name: &str,
+    shown_path: String,
+    follow: bool,
+) -> Item {
     let path = context.resolve(&shown_path);
     let metadata = if options.needs_metadata() {
-        if options.follow {
+        if follow {
             context
                 .files
                 .metadata(&path)
@@ -1362,15 +1453,7 @@ fn item(context: &ToolContext<'_>, options: &Options, name: &str, shown_path: St
             let mut start = [0u8; 2];
             file.read_exact(&mut start).is_ok() && start == *b"#!"
         });
-    let allocated = if (options.layout == Layout::Long || options.blocks) && metadata.is_some() {
-        context
-            .files
-            .allocated(&path)
-            // 512바이트 블록으로 센 뒤 1KiB 단위로 올린다.
-            .map_or(0, |bytes| bytes.div_ceil(512).div_ceil(2))
-    } else {
-        0
-    };
+    let allocated = metadata.as_ref().map_or(0, Metadata::blocks);
     // Windows에는 아이노드가 없다. `stat`과 같은 규칙으로 경로에서 지어낸다. 같은 곳을 다르게 적어도
     // (`.`과 절대 경로) 같은 번호가 나오게 경로를 먼저 정리한다.
     let inode = if options.inode {
@@ -1402,9 +1485,22 @@ fn list_directory(
     path: &str,
     header: bool,
     first: &mut bool,
+    inside: &mut Vec<FileIdentity>,
 ) -> io::Result<bool> {
     context.check()?;
     let options = printer.options;
+    // 링크를 따라가다 자기를 담은 디렉터리로 돌아올 수 있다. GNU처럼 알리고 다시 나열하지 않는다.
+    let identity = if options.recursive {
+        context.files.identity(path, true).ok()
+    } else {
+        None
+    };
+    if identity.is_some_and(|identity| inside.contains(&identity)) {
+        context.error(format_args!(
+            "{shown}: not listing already-listed directory"
+        ));
+        return Ok(false);
+    }
     let entries = match context.files.read_directory(path) {
         Ok(entries) => entries,
         Err(error) => {
@@ -1433,7 +1529,10 @@ fn list_directory(
     });
     let mut items: Vec<Item> = names
         .iter()
-        .map(|name| item(context, options, name, join(shown, name)))
+        .map(|name| {
+            let follow = options.follow == Follow::Always;
+            item(context, options, name, join(shown, name), follow)
+        })
         .collect();
     options.sort(&mut items);
 
@@ -1452,6 +1551,7 @@ fn list_directory(
 
     let mut complete = true;
     if options.recursive {
+        inside.extend(identity);
         for child in &items {
             let is_directory = child.metadata.as_ref().is_some_and(Metadata::is_directory);
             if !is_directory || child.name == "." || child.name == ".." {
@@ -1464,7 +1564,11 @@ fn list_directory(
                 &child.path,
                 true,
                 first,
+                inside,
             )?;
+        }
+        if identity.is_some() {
+            inside.pop();
         }
     }
     Ok(complete)
@@ -1505,21 +1609,27 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let (mut files, mut directories) = (Vec::new(), Vec::new());
     for name in operands {
         let path = context.resolve(name);
-        // 명령줄에 적은 링크는 긴 형식이 아니면 따라가서 본다.
-        let follow = options.follow || !(options.layout == Layout::Long || options.directory);
-        let found = if follow {
-            context
-                .files
-                .metadata(&path)
-                .or_else(|_| context.files.link_metadata(&path))
-        } else {
-            context.files.link_metadata(&path)
-        };
+        let mut follow = matches!(options.follow, Follow::Always | Follow::Operands);
+        let mut found = super::unix::look(context, name, follow);
+        match options.follow {
+            Follow::DirectoryOperands
+                if found.as_ref().is_ok_and(Metadata::is_link)
+                    && let Ok(target) = context.files.metadata(&path)
+                    && target.is_directory() =>
+            {
+                (follow, found) = (true, Ok(target));
+            }
+            // 끊어진 링크는 링크 자체를 보여 준다.
+            Follow::Always if found.is_err() => {
+                found = super::unix::look(context, name, false).or(found);
+            }
+            _ => {}
+        }
         match found {
             Ok(metadata) if metadata.is_directory() && !options.directory => {
                 directories.push((name.clone(), path));
             }
-            Ok(_) => files.push(item(context, &options, name, name.clone())),
+            Ok(_) => files.push(item(context, &options, name, name.clone(), follow)),
             Err(error) => {
                 context.error(format_args!("cannot access '{name}': {}", describe(&error)));
                 status = 2;
@@ -1541,7 +1651,15 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     }
     let header = operands.len() > 1 || options.recursive;
     for (shown, path) in &directories {
-        if !list_directory(context, &printer, shown, path, header, &mut first)? {
+        if !list_directory(
+            context,
+            &printer,
+            shown,
+            path,
+            header,
+            &mut first,
+            &mut Vec::new(),
+        )? {
             // 명령줄에 적은 디렉터리를 읽지 못한 것은 큰 문제, 그 아래의 것은 작은 문제다.
             status = status.max(if context.files.read_directory(path).is_err() {
                 2

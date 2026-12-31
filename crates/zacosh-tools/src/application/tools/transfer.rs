@@ -87,7 +87,13 @@ pub(crate) fn split_operands<'a>(
         };
     }
     if sources.len() > 1 && !is_directory {
-        return not_a_directory("target", target, found);
+        // `ln`만 까닭을 따로 적는다.
+        if context.tool.name == "ln" {
+            return not_a_directory("target", target, found);
+        }
+        return Err(OperandError::Target(format!(
+            "target '{target}' is not a directory"
+        )));
     }
     Ok((sources, target, is_directory))
 }

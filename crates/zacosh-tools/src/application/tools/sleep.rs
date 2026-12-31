@@ -65,7 +65,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     }
     if invalid {
         let name = context.tool.name;
-        let _ = writeln!(context.stderr, "Try '{name} --help' for more information.");
+        context.notice(format_args!("Try '{name} --help' for more information."));
         return Ok(ExitStatus::new(1));
     }
     // 너무 큰 값은 끝없이 기다리는 것으로 본다.

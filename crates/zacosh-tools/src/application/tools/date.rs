@@ -181,6 +181,11 @@ fn show(context: &mut ToolContext<'_>, parsed: &Parsed) -> io::Result<ExitStatus
                 }
             },
             "set" => {
+                let wanted = value.as_deref().unwrap_or("");
+                if read(context, parsed, wanted).is_none() {
+                    context.error(format_args!("invalid date '{wanted}'"));
+                    return Ok(FAILURE);
+                }
                 // 시계를 바꾸는 것은 Windows를 바꾸는 일이라 하지 않는다.
                 context.error(format_args!("cannot set date: Operation not permitted"));
                 return Ok(FAILURE);
@@ -222,7 +227,7 @@ fn show(context: &mut ToolContext<'_>, parsed: &Parsed) -> io::Result<ExitStatus
     }
     let mut status = ExitStatus::SUCCESS;
     if let Some(wanted) = parsed.value("date") {
-        match context.read_date(wanted) {
+        match read(context, parsed, wanted) {
             Some(moment) => write(context, &format, moment, &mut status)?,
             None => {
                 context.error(format_args!("invalid date '{wanted}'"));
@@ -254,9 +259,11 @@ fn show(context: &mut ToolContext<'_>, parsed: &Parsed) -> io::Result<ExitStatus
                 return Ok(FAILURE);
             }
         };
-        for line in String::from_utf8_lossy(&bytes).lines() {
+        for whole in String::from_utf8_lossy(&bytes).split_inclusive('\n') {
             context.check()?;
-            match context.read_date(line) {
+            let line = whole.strip_suffix('\n').unwrap_or(whole);
+            // GNU처럼 줄바꿈까지 읽는다. 설명에 그대로 보인다.
+            match read(context, parsed, whole) {
                 Some(moment) => write(context, &format, moment, &mut status)?,
                 None => {
                     context.error(format_args!("invalid date '{line}'"));
@@ -268,6 +275,24 @@ fn show(context: &mut ToolContext<'_>, parsed: &Parsed) -> io::Result<ExitStatus
         write(context, &format, now, &mut status)?;
     }
     Ok(status)
+}
+
+/// 사람이 적은 날짜를 읽는다. `--debug`면 어떻게 읽었는지 표준 오류에 설명한다.
+fn read(context: &mut ToolContext<'_>, parsed: &Parsed, text: &str) -> Option<Moment> {
+    if !parsed.has("debug") {
+        return context.read_date(text);
+    }
+    let zone = if parsed.has("utc") || parsed.has("universal") {
+        Some("UTC0".to_string())
+    } else {
+        context.variable("TZ").map(str::to_string)
+    };
+    let (moment, lines) = context.explain_date(text, zone);
+    for line in lines {
+        // GNU는 설명을 적을 때 표준 출력을 먼저 내보내지 않는다. 오류를 알릴 때만 그렇게 한다.
+        let _ = writeln!(context.stderr, "date: {line}");
+    }
+    moment
 }
 
 /// 한 줄을 적는다. 해가 C의 `struct tm`에 들어가지 않는 시각은 GNU처럼 오류다.

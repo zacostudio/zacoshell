@@ -287,6 +287,8 @@ pub enum Pattern {
 
 #[derive(Debug)]
 pub struct Rule {
+    /// 규칙이 시작하는 줄.
+    pub line: usize,
     pub pattern: Pattern,
     /// 없으면 `{ print }`다.
     pub action: Option<Vec<Stmt>>,

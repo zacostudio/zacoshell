@@ -85,6 +85,8 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
              0inputs+0outputs (0major+0minor)pagefaults 0swaps\n"
         )
     };
+    // 명령이 끝났으니 그 출력은 이미 나가 있어야 한다.
+    context.stdout.flush()?;
     context.stderr.write_all(report.as_bytes())?;
     Ok(status)
 }

@@ -68,6 +68,7 @@ pub(crate) mod tr;
 mod transfer;
 pub(crate) mod uname;
 pub(crate) mod uniq;
+mod units;
 pub(crate) mod unix;
 pub(crate) mod useradd;
 pub(crate) mod visudo;

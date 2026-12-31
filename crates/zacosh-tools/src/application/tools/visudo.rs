@@ -55,10 +55,9 @@ fn check(
         fine = false;
         if !quiet {
             for (line, _) in &problems {
-                writeln!(
-                    context.stderr,
+                context.notice(format_args!(
                     ">>> {path}: syntax error near line {line} <<<"
-                )?;
+                ));
             }
             writeln!(
                 context.stdout,
@@ -132,10 +131,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     }
     let problems = Sudoers::parse(&edited).1;
     if let Some((line, _)) = problems.first() {
-        writeln!(
-            context.stderr,
+        context.notice(format_args!(
             ">>> {file}: syntax error near line {line} <<<"
-        )?;
+        ));
         context.error(format_args!("{file} was not changed"));
         return Ok(FAILURE);
     }

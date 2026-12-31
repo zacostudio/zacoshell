@@ -183,7 +183,7 @@ fn invalid(message: String) -> io::Error {
 
 /// 오류 메시지. rpm은 도구 이름 대신 `error:`를 앞에 붙인다.
 fn fail(context: &mut ToolContext<'_>, message: std::fmt::Arguments<'_>) {
-    let _ = writeln!(context.stderr, "error: {message}");
+    context.notice(format_args!("error: {message}"));
 }
 
 /// 오류의 설명. 패키지가 잘못된 것이면 그 까닭을, 아니면 운영체제가 말한 것을 적는다.
@@ -644,10 +644,9 @@ fn signature_holds(
         .filter(|key| signature.issuer.is_none_or(|issuer| issuer == key.id))
         .collect();
     if candidates.is_empty() {
-        let _ = writeln!(
-            context.stderr,
+        context.notice(format_args!(
             "warning: {file}: Header V4 RSA/SHA256 Signature, key ID {id}: NOKEY"
-        );
+        ));
         return true;
     }
     if candidates
@@ -761,7 +760,7 @@ pub(crate) fn install(
     }
     if !problems.is_empty() {
         for problem in &problems {
-            let _ = writeln!(context.stderr, "\t{problem}");
+            context.notice(format_args!("\t{problem}"));
         }
         return Ok(FAILURE);
     }
@@ -836,14 +835,14 @@ pub(crate) fn install(
         if !missing.is_empty() {
             fail(context, format_args!("Failed dependencies:"));
             for line in missing {
-                let _ = writeln!(context.stderr, "\t{line}");
+                context.notice(format_args!("\t{line}"));
             }
             return Ok(FAILURE);
         }
     }
     if !problems.is_empty() {
         for problem in &problems {
-            let _ = writeln!(context.stderr, "\t{problem}");
+            context.notice(format_args!("\t{problem}"));
         }
         return Ok(FAILURE);
     }
@@ -962,10 +961,9 @@ pub(crate) fn install(
     if verbose {
         for (link, target) in &unplaced {
             if inside_root(&path::resolve(parent(link), target)) {
-                let _ = writeln!(
-                    context.stderr,
+                context.notice(format_args!(
                     "warning: {link}: cannot create the link to {target}"
-                );
+                ));
             }
         }
     }
@@ -1048,12 +1046,11 @@ fn run_scriptlet(
         None => return Ok(()),
     };
     if status != ExitStatus::SUCCESS {
-        let _ = writeln!(
-            context.stderr,
+        context.notice(format_args!(
             "warning: {label}({}) scriptlet failed, exit status {}",
             package.full_name(),
             status.code()
-        );
+        ));
     }
     Ok(())
 }
@@ -1146,7 +1143,7 @@ fn extract(
                 // 고쳐 쓴 설정 파일은 덮어쓰지 않고 새것을 옆에 둔다.
                 if upgrading && file.flags & 1 != 0 && files.link_metadata(&path).is_ok() {
                     destination.push_str(".rpmnew");
-                    let _ = writeln!(context.stderr, "warning: {path} created as {destination}");
+                    context.notice(format_args!("warning: {path} created as {destination}"));
                 }
                 make_directories(files, parent(&destination))?;
                 let _ = files.set_readonly(&destination, false);
@@ -1368,7 +1365,7 @@ pub(crate) fn erase(
         if !broken.is_empty() {
             fail(context, format_args!("Failed dependencies:"));
             for line in broken {
-                let _ = writeln!(context.stderr, "\t{line}");
+                context.notice(format_args!("\t{line}"));
             }
             return Ok(FAILURE);
         }

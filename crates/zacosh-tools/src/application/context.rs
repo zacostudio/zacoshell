@@ -12,7 +12,7 @@ use zacosh_kernel::domain::io_text::describe;
 
 use crate::application::Tool;
 use crate::application::zone::ZonedClock;
-use crate::domain::date_text::{self, Moment};
+use crate::domain::date_text::{self, Moment, Trace};
 use crate::domain::options::{self, Mode, Parsed, Spec};
 use crate::domain::path;
 use crate::domain::port::{
@@ -111,6 +111,11 @@ impl ToolContext<'_> {
     /// 사람이 적은 날짜를 현지 시간으로 읽는다. 앞에 `TZ="지역"`이 있으면 그곳의 시각으로 읽는다.
     pub(crate) fn read_date(&self, text: &str) -> Option<Moment> {
         let now = crate::application::tools::unix::epoch(self.clock.now());
+        self.read_date_from(text, now)
+    }
+
+    /// `now`를 지금으로 삼아 읽는다: `1 day`는 `now`의 하루 뒤다.
+    pub(crate) fn read_date_from(&self, text: &str, now: Moment) -> Option<Moment> {
         match date_text::leading_zone(text) {
             Some((tz, rest)) => {
                 let clock = ZonedClock::new(self.system_clock, self.files, Some(&tz));
@@ -118,6 +123,31 @@ impl ToolContext<'_> {
             }
             None => date_text::parse_in(text, now, &date_text::places(self.clock)),
         }
+    }
+
+    /// `read_date`와 같고, 읽은 과정을 설명하는 줄들도 준다 (`date --debug`). `zone`은 쓰고 있는 `TZ`다.
+    pub(crate) fn explain_date(
+        &self,
+        text: &str,
+        zone: Option<String>,
+    ) -> (Option<Moment>, Vec<String>) {
+        let now = crate::application::tools::unix::epoch(self.clock.now());
+        let (moment, trace) = match date_text::leading_zone(text) {
+            Some((tz, rest)) => {
+                let clock = ZonedClock::new(self.system_clock, self.files, Some(&tz));
+                let mut trace = Trace::on(Some(tz), true);
+                let places = date_text::places(&clock);
+                let moment = date_text::parse_traced(rest, now, &places, &mut trace);
+                (moment, trace)
+            }
+            None => {
+                let mut trace = Trace::on(zone, false);
+                let places = date_text::places(self.clock);
+                let moment = date_text::parse_traced(text, now, &places, &mut trace);
+                (moment, trace)
+            }
+        };
+        (moment, trace.into_lines())
     }
 
     /// 도구가 받은 파일 이름을 절대 경로로 바꾼다.
@@ -177,6 +207,9 @@ impl ToolContext<'_> {
                 output_failed: self.output_failed,
             };
             let result = (tool.run)(&mut nested, &arguments[1..]);
+            if result.is_err() {
+                let _ = self.stdout.flush();
+            }
             return crate::application::settle(tool, result, self.stderr, self.output_failed.get())
                 .map(Some);
         }
@@ -262,6 +295,7 @@ impl ToolContext<'_> {
 
     /// `도구: 질문 `을 표준 오류에 쓰고 표준 입력에서 한 줄을 읽는다. `y`나 `Y`로 시작하면 참이다.
     pub fn confirm(&mut self, question: fmt::Arguments<'_>) -> io::Result<bool> {
+        let _ = self.stdout.flush();
         let _ = write!(self.stderr, "{}: {question} ", self.tool.name);
         let _ = self.stderr.flush();
         let mut first = None;
@@ -307,10 +341,22 @@ impl ToolContext<'_> {
         let _ = writeln!(self.stderr, "{}: {message}", self.tool.name);
     }
 
+    /// 도구 이름 없이 한 줄을 표준 오류에 적는다. 오류와 마찬가지로 앞서 적은 출력을 먼저 내보내서,
+    /// 둘을 한곳에 모아도(`2>&1`) 차례가 맞는다.
+    pub fn notice(&mut self, message: fmt::Arguments<'_>) {
+        let _ = self.stdout.flush();
+        let _ = writeln!(self.stderr, "{message}");
+    }
+
     /// 사용법 오류를 알리고 그때의 종료 상태를 돌려준다.
     pub fn usage_error(&mut self, message: fmt::Arguments<'_>) -> ExitStatus {
+        self.error(message);
+        self.try_help()
+    }
+
+    /// 사용법 오류 뒤에 붙는 안내를 적고 그때의 종료 상태를 돌려준다.
+    pub fn try_help(&mut self) -> ExitStatus {
         let name = self.tool.name;
-        let _ = writeln!(self.stderr, "{name}: {message}");
         // GNU grep은 사용법 한 줄을 함께 보여 준다.
         if USAGE_IN_ERRORS.contains(&name)
             && let Some(usage) = self.tool.help.lines().next()

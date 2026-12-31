@@ -148,6 +148,7 @@ pub(crate) fn ask(
             context.terminal.read_secret(prompt)
         }
         From::Input => {
+            context.stdout.flush()?;
             context.stderr.write_all(prompt.as_bytes())?;
             context.stderr.flush()?;
             line(context.stdin)
@@ -200,7 +201,7 @@ pub(crate) fn choose(
             return Ok(None);
         };
         if let Some(problem) = weakness(name, &new) {
-            writeln!(context.stderr, "BAD PASSWORD: {problem}")?;
+            context.notice(format_args!("BAD PASSWORD: {problem}"));
             if strict {
                 continue;
             }
@@ -209,7 +210,7 @@ pub(crate) fn choose(
             return Ok(None);
         };
         if new != again {
-            writeln!(context.stderr, "Sorry, passwords do not match.")?;
+            context.notice(format_args!("Sorry, passwords do not match."));
             continue;
         }
         let mut salt = [0u8; 16];

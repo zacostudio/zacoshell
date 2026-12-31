@@ -849,7 +849,7 @@ sudo sh -c 'echo "this is wrong" >> /etc/sudoers.d/bob'; sudo -n true; echo "rc=
          wheel:x:10:me,carol\n\
          uid=1001(bob) gid=1001(bob) groups=1001(bob)\n\
          carol : carol wheel\n\
-         total   8\n\
+         total   10\n\
          drwx------ bob bob .\n\
          drwxr-xr-x root root ..\n\
          -rw-r--r-- bob bob .bash_logout\n\

@@ -121,6 +121,7 @@ pub enum UsageError {
     MissingShortValue(char),
     MissingLongValue(&'static str),
     UnexpectedValue(&'static str),
+    /// 인자 전체와, 그것으로 시작하는 옵션들.
     Ambiguous(String, Vec<&'static str>),
 }
 
@@ -133,7 +134,7 @@ impl fmt::Display for UsageError {
             Self::MissingLongValue(name) => write!(f, "option '--{name}' requires an argument"),
             Self::UnexpectedValue(name) => write!(f, "option '--{name}' doesn't allow an argument"),
             Self::Ambiguous(given, candidates) => {
-                write!(f, "option '--{given}' is ambiguous; possibilities:")?;
+                write!(f, "option '{given}' is ambiguous; possibilities:")?;
                 for candidate in candidates {
                     write!(f, " '--{candidate}'")?;
                 }
@@ -167,7 +168,7 @@ fn find_long<'s>(specs: &'s [Spec], given: &str, argument: &str) -> Result<&'s S
         [] => Err(UsageError::UnknownLong(argument.to_string())),
         [only] => Ok(only),
         many => Err(UsageError::Ambiguous(
-            given.to_string(),
+            argument.to_string(),
             many.iter().map(|spec| spec.long).collect(),
         )),
     }

@@ -203,6 +203,7 @@ struct Awk<'p, 'a> {
     /// 실행을 시작할 때의 스택 자리.
     stack_base: usize,
     /// 지금 실행하는 문장의 줄.
+    /// 마지막으로 실행한 줄. 아직 실행한 것이 없으면 0이다.
     line: usize,
     /// 줄 번호를 오류에 적을 꼴로 바꾼다 (`cmd. line:3`).
     place: &'p dyn Fn(usize) -> String,
@@ -284,7 +285,7 @@ impl<'p, 'a> Awk<'p, 'a> {
     /// 실행 중에 알릴 것을 표준 오류에 쓴다.
     fn warn(&mut self, context: &mut ToolContext<'a>, message: std::fmt::Arguments<'_>) {
         let _ = context.stdout.flush();
-        let at = (self.place)(self.line);
+        let at = (self.place)(self.line.max(1));
         let whereabouts = self.whereabouts();
         context.error(format_args!("{at}: {whereabouts}warning: {message}"));
     }
@@ -1602,6 +1603,9 @@ impl<'p, 'a> Awk<'p, 'a> {
     fn record_rules(&mut self, context: &mut ToolContext<'a>) -> Run<()> {
         let program = self.program;
         for (index, rule) in program.rules.iter().enumerate() {
+            if matches!(rule.pattern, Pattern::Expr(_) | Pattern::Range(..)) {
+                self.line = rule.line;
+            }
             let selected = match &rule.pattern {
                 Pattern::Always => true,
                 Pattern::Expr(expr) => self.eval(context, expr)?.truthy(),
@@ -1908,7 +1912,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> std::io::Result<E
         status: ExitStatus::SUCCESS,
         newline: newline.clone(),
         empty: Rc::from(""),
-        line: 1,
+        line: 0,
         stack_base: stack_position(),
     };
     for (slot, text) in [
@@ -1974,13 +1978,18 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> std::io::Result<E
             let whereabouts = awk.whereabouts();
             context.error(format_args!(
                 "{}: {whereabouts}fatal: {message}",
-                place(awk.line)
+                place(awk.line.max(1))
             ));
             ExitStatus::new(2)
         }
         Err(Stop::Bare(message)) => {
             context.stdout.flush()?;
-            context.error(format_args!("fatal: {message}"));
+            // 규칙을 하나라도 실행했으면 마지막으로 실행한 줄을 함께 알린다.
+            if awk.line > 0 {
+                context.error(format_args!("{}: fatal: {message}", place(awk.line)));
+            } else {
+                context.error(format_args!("fatal: {message}"));
+            }
             ExitStatus::new(2)
         }
         Err(Stop::Exit | Stop::Next | Stop::NextFile) => ExitStatus::new(awk.exit_code),

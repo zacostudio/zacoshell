@@ -1,6 +1,7 @@
 //! `Files` 포트의 Windows 구현. 표준 라이브러리의 파일 API를 쓴다.
 
 use std::fs::{self, File, FileTimes, OpenOptions};
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsHandle;
@@ -9,7 +10,9 @@ use std::time::SystemTime;
 use zacosh_kernel::domain::procfs::Node;
 use zacosh_kernel::domain::vpath;
 
-use crate::domain::port::{Create, Entry, Files, Kind, Metadata, Space};
+use crate::domain::port::{
+    Create, DIRECTORY_SIZE, Entry, FileIdentity, Files, Kind, Metadata, Space,
+};
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 /// 디렉터리를 파일처럼 열 수 있게 한다 (시각을 바꿀 때).
@@ -30,10 +33,11 @@ fn describe(metadata: &fs::Metadata) -> Metadata {
     let time = |time: io::Result<SystemTime>| time.unwrap_or(SystemTime::UNIX_EPOCH);
     Metadata {
         kind,
-        size: if kind == Kind::File {
-            metadata.len()
-        } else {
-            0
+        size: match kind {
+            Kind::File => metadata.len(),
+            Kind::Directory => DIRECTORY_SIZE,
+            // 링크의 크기는 대상을 읽어야 안다 (`link_metadata`).
+            Kind::Link | Kind::Character => 0,
         },
         modified: time(metadata.modified()),
         accessed: time(metadata.accessed()),
@@ -162,8 +166,15 @@ impl Files for Win32Files {
                 .map(|node| made_metadata(made_kind(&node)))
                 .ok_or_else(|| io::ErrorKind::NotFound.into());
         }
+        let shown = path;
         let path = &real(path);
-        fs::symlink_metadata(path).map(|metadata| describe(&metadata))
+        let mut metadata = describe(&fs::symlink_metadata(path)?);
+        if metadata.kind == Kind::Link {
+            metadata.size = self
+                .read_link(shown)
+                .map_or(0, |target| target.len() as u64);
+        }
+        Ok(metadata)
     }
 
     fn open(&self, path: &str) -> io::Result<Box<dyn Read>> {
@@ -233,27 +244,49 @@ impl Files for Win32Files {
         })
     }
 
-    fn allocated(&self, path: &str) -> io::Result<u64> {
-        let path = &real(path);
-        /// `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`: 디렉터리도, 링크 자체도 연다.
-        const OPEN_ITSELF: u32 = 0x0200_0000 | 0x0020_0000;
+    fn identity(&self, path: &str, follow: bool) -> io::Result<FileIdentity> {
+        let path = &*known(path);
+        // 만들어 보여 주는 것에는 볼륨도 번호도 없다. 볼륨의 일련번호(32비트)와 겹치지 않는 수를 쓴다.
+        let invented = |device: u64, path: &str| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            path.hash(&mut hasher);
+            FileIdentity {
+                device: (1 << 32) + device,
+                file: hasher.finish(),
+            }
+        };
+        let outside;
+        let path = if follow {
+            match made(path) {
+                Some(found) => match found? {
+                    Ok(_) => return Ok(invented(0, path)),
+                    Err(target) => {
+                        outside = target;
+                        outside.as_str()
+                    }
+                },
+                None => path,
+            }
+        } else if zacosh_kernel::domain::procfs::covers(path) {
+            return Ok(invented(0, path));
+        } else {
+            path
+        };
+        // `/dev`는 Linux에서 따로 붙은 파일 시스템이다.
+        if is_character_device(path) || path == "/dev" || path.starts_with("/dev/") {
+            return Ok(invented(1, path));
+        }
+        /// `FILE_FLAG_OPEN_REPARSE_POINT`: 링크를 따라가지 않고 링크 자체를 연다.
+        const OPEN_ITSELF: u32 = 0x0020_0000;
+        let itself = if follow { 0 } else { OPEN_ITSELF };
         // 내용을 읽을 권한 없이 정보만 보려고 연다.
         let file = OpenOptions::new()
             .access_mode(0)
-            .custom_flags(OPEN_ITSELF)
-            .open(path)?;
-        let allocated =
-            zacosh_win32::io::allocated_size(file.as_handle()).map_err(io::Error::from)?;
-        if allocated == 0 {
-            // 자리를 따로 잡지 않은 작은 파일은 그 크기만큼 차지하는 것으로 본다.
-            let metadata = file.metadata()?;
-            return Ok(if metadata.is_file() {
-                metadata.len()
-            } else {
-                0
-            });
-        }
-        Ok(allocated)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | itself)
+            .open(real(path))?;
+        let (device, file) =
+            zacosh_win32::io::file_identity(file.as_handle()).map_err(io::Error::from)?;
+        Ok(FileIdentity { device, file })
     }
 
     fn is_placeholder(&self, path: &str) -> bool {
@@ -455,7 +488,15 @@ impl Files for Win32Files {
             };
         }
         let path = &real(path);
-        fs::read_link(path).map(|target| plain(&target))
+        fs::read_link(path).map(|target| {
+            let target = plain(&target);
+            // 정션은 절대 경로로만 이어지므로 Windows 경로가 온다. 도구가 보는 가상 경로로 바꾼다.
+            if std::path::Path::new(&target).is_absolute() {
+                vpath::mounts().to_virtual(&target)
+            } else {
+                target
+            }
+        })
     }
 
     fn set_times(
@@ -464,23 +505,16 @@ impl Files for Win32Files {
         accessed: Option<SystemTime>,
         modified: Option<SystemTime>,
     ) -> io::Result<()> {
-        if zacosh_kernel::domain::procfs::covers(path) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let path = &real(path);
-        let mut times = FileTimes::new();
-        if let Some(accessed) = accessed {
-            times = times.set_accessed(accessed);
-        }
-        if let Some(modified) = modified {
-            times = times.set_modified(modified);
-        }
-        // 속성만 쓰는 권한으로 연다. 읽기 전용 파일과 디렉터리의 시각도 바꿀 수 있다.
-        OpenOptions::new()
-            .access_mode(FILE_WRITE_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?
-            .set_times(times)
+        write_times(path, accessed, modified, true)
+    }
+
+    fn set_link_times(
+        &self,
+        path: &str,
+        accessed: Option<SystemTime>,
+        modified: Option<SystemTime>,
+    ) -> io::Result<()> {
+        write_times(path, accessed, modified, false)
     }
 
     fn set_readonly(&self, path: &str, readonly: bool) -> io::Result<()> {
@@ -508,6 +542,34 @@ impl Files for Win32Files {
             _ => false,
         }
     }
+}
+
+/// 접근 시각과 수정 시각을 적는다. `follow`가 아니면 링크 자체의 것을 적는다.
+fn write_times(
+    path: &str,
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+    follow: bool,
+) -> io::Result<()> {
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`.
+    const OPEN_ITSELF: u32 = 0x0020_0000;
+    if zacosh_kernel::domain::procfs::covers(path) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let mut times = FileTimes::new();
+    if let Some(accessed) = accessed {
+        times = times.set_accessed(accessed);
+    }
+    if let Some(modified) = modified {
+        times = times.set_modified(modified);
+    }
+    let itself = if follow { 0 } else { OPEN_ITSELF };
+    // 속성만 쓰는 권한으로 연다. 읽기 전용 파일과 디렉터리의 시각도 바꿀 수 있다.
+    OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | itself)
+        .open(real(path))?
+        .set_times(times)
 }
 
 /// `ERROR_PRIVILEGE_NOT_HELD`.

@@ -172,7 +172,10 @@ fn rename(
             (false, false) => {}
         }
     }
-    if metadata.is_directory() && !case_only && transfer::is_within(&source_path, &target_path) {
+    if metadata.is_directory()
+        && !case_only
+        && transfer::lands_within(context, &source_path, &target_path)
+    {
         context.error(format_args!(
             "cannot move '{source}' to a subdirectory of itself, '{target}'"
         ));

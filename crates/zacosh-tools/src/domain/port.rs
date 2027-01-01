@@ -355,6 +355,9 @@ pub trait Files {
 /// 읽을 파일과 쓸 파일이 같다는 오류의 번호. Windows가 쓰지 않는 자리(29번째 비트)의 것이다.
 pub const SAME_FILE: i32 = 0x2000_0001;
 
+/// 본문은 옮겼으나 다른 데이터 스트림까지 같게 하지는 못했다는 오류의 번호.
+pub const STREAMS_LEFT: i32 = 0x2000_0002;
+
 pub trait Clock {
     fn now(&self) -> SystemTime;
     /// 유닉스 시간 `epoch_seconds`에서의 현지 시간대.

@@ -19,10 +19,11 @@ use zacosh_kernel::domain::vpath;
 use super::win32_protected;
 use zacosh_win32::attributes::{self, Purpose};
 use zacosh_win32::named::{CANNOT_ACCESS, Named};
+use zacosh_win32::streams::{self, Act};
 
 use crate::domain::port::{
     Create, DIRECTORY_SIZE, Entry, Fifo, FileIdentity, Files, Kind, Marks, Metadata, SAME_FILE,
-    Space,
+    STREAMS_LEFT, Space,
 };
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -325,21 +326,15 @@ fn open_write(path: &str, how: Create, judge: Option<Judge<'_>>) -> io::Result<B
     }
 }
 
-/// 내려받은 파일이라는 표시. Windows가 그런 프로그램을 띄울 때 묻는다.
-const ORIGIN: &str = ":Zone.Identifier";
-
-/// 연 파일의 내용을 옮긴다. 수정 시각과 Windows의 속성, 내려받았다는 표시도 함께 옮긴다.
-fn pour(source: &mut File, target: &mut File, names: [&str; 2]) -> io::Result<u64> {
+/// `source`의 나머지를 `target`에 이어 쓴다.
+fn drain(source: &mut File, target: &mut File, length: u64) -> io::Result<u64> {
     const LARGE: u64 = 1 << 20;
-    /// 읽기 전용, 숨김, 시스템.
-    const KEPT: u32 = 0x1 | 0x2 | 0x4;
-    let found = source.metadata()?;
     // 한 바이트 더 큰 버퍼면 작은 파일은 두 번의 읽기로 끝을 본다.
-    let mut buffer = vec![0; found.len().clamp(4095, LARGE) as usize + 1];
+    let mut buffer = vec![0; length.clamp(4095, LARGE) as usize + 1];
     let mut copied = 0;
     loop {
         match source.read(&mut buffer) {
-            Ok(0) => break,
+            Ok(0) => return Ok(copied),
             Ok(count) => {
                 target.write_all(&buffer[..count])?;
                 copied += count as u64;
@@ -348,11 +343,44 @@ fn pour(source: &mut File, target: &mut File, names: [&str; 2]) -> io::Result<u6
             Err(error) => return Err(error),
         }
     }
-    if let Ok(mut origin) = File::open(format!("{}{ORIGIN}", names[0]))
-        && let Ok(mut kept) = File::create(format!("{}{ORIGIN}", names[1]))
-    {
-        io::copy(&mut origin, &mut kept)?;
+}
+
+/// `target`에 `source`의 다른 데이터 스트림을 모두 두고, `source`에 없는 것은 치운다. 내려받은 파일이라는 표시
+/// (`Zone.Identifier`)도 그런 스트림이다. `fresh`면 방금 만든 대상이라 치울 것이 없다. 하나가 되지 않아도 나머지는 한다.
+fn pour_streams(source: &File, target: &File, fresh: bool) -> io::Result<()> {
+    let (source, target) = (source.as_handle(), target.as_handle());
+    let kept = streams::others(source)?;
+    let mut result = Ok(());
+    if !fresh {
+        for name in streams::others(target)? {
+            if !kept.contains(&name) {
+                result = result.and(streams::open(target, &name, Act::Remove).map(drop));
+            }
+        }
     }
+    // 스트림이 없는 파일 시스템(FAT)에는 본문만 옮긴다.
+    if kept.is_empty() || !streams::supported(target) {
+        return result;
+    }
+    for name in kept {
+        let copied = streams::open(source, &name, Act::Read).and_then(|mut from| {
+            let length = from.metadata()?.len();
+            let mut to = streams::open(target, &name, Act::Replace)?;
+            drain(&mut from, &mut to, length)
+        });
+        result = result.and(copied.map(drop));
+    }
+    result
+}
+
+/// 연 파일의 내용을 옮긴다. 다른 데이터 스트림과 수정 시각, Windows의 속성도 함께 옮긴다.
+fn pour(source: &mut File, target: &mut File, fresh: bool) -> io::Result<u64> {
+    /// 읽기 전용, 숨김, 시스템.
+    const KEPT: u32 = 0x1 | 0x2 | 0x4;
+    let found = source.metadata()?;
+    let copied = drain(source, target, found.len())?;
+    // 본문이 먼저다. 스트림을 옮기지 못하면 그렇다고 알리되 본문은 이미 대상에 있다.
+    pour_streams(source, target, fresh).map_err(|_| io::Error::from_raw_os_error(STREAMS_LEFT))?;
     if let Ok(modified) = found.modified() {
         let _ = target.set_times(FileTimes::new().set_modified(modified));
     }
@@ -1108,7 +1136,9 @@ impl Files for Win32Files {
         let names = [&*reached(from)?, &*reached(to)?];
         let read = |stored, file: &File| judges[0](as_stored(stored), Some(file));
         let mut source = attributes::open_judged(names[0].as_ref(), Purpose::Read, &read)?;
-        let mut target = match make()? {
+        let made = make()?;
+        let fresh = made.is_some();
+        let mut target = match made {
             Some(file) => file,
             None => {
                 let target =
@@ -1123,7 +1153,7 @@ impl Files for Win32Files {
                 target
             }
         };
-        pour(&mut source, &mut target, names)
+        pour(&mut source, &mut target, fresh)
     }
 
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()> {

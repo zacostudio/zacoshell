@@ -37,9 +37,9 @@ unsafe extern "system" {
         index: *const u32,
         restart: u8,
     ) -> i32;
-    fn RtlNtStatusToDosError(status: i32) -> u32;
+    pub(crate) fn RtlNtStatusToDosError(status: i32) -> u32;
     fn RtlGetLastNtStatus() -> i32;
-    fn NtCreateFile(
+    pub(crate) fn NtCreateFile(
         file: *mut *mut core::ffi::c_void,
         access: u32,
         object: *const ObjectAttributes,
@@ -63,21 +63,21 @@ unsafe extern "system" {
 
 /// `UNICODE_STRING`. 길이는 바이트 수다.
 #[repr(C)]
-struct UnicodeString {
-    length: u16,
-    capacity: u16,
-    text: *mut u16,
+pub(crate) struct UnicodeString {
+    pub(crate) length: u16,
+    pub(crate) capacity: u16,
+    pub(crate) text: *mut u16,
 }
 
 /// `OBJECT_ATTRIBUTES`.
 #[repr(C)]
-struct ObjectAttributes {
-    length: u32,
-    root: *mut core::ffi::c_void,
-    name: *const UnicodeString,
-    attributes: u32,
-    security: *const core::ffi::c_void,
-    quality: *const core::ffi::c_void,
+pub(crate) struct ObjectAttributes {
+    pub(crate) length: u32,
+    pub(crate) root: *mut core::ffi::c_void,
+    pub(crate) name: *const UnicodeString,
+    pub(crate) attributes: u32,
+    pub(crate) security: *const core::ffi::c_void,
+    pub(crate) quality: *const core::ffi::c_void,
 }
 
 /// 디렉터리 안에서 확장 속성이 하나도 없는 것들의 이름과 파일 속성(`FILE_ATTRIBUTE_…`).
@@ -181,7 +181,7 @@ pub const SEALED: Stored = (Some(0), Some(0), Some(0o100));
 
 /// 디스크의 파일인데도 확장 속성을 모르는 파일 시스템이 내는 오류: `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`,
 /// `ERROR_INVALID_PARAMETER`, `ERROR_CALL_NOT_IMPLEMENTED`.
-const UNABLE: [u32; 4] = [1, 50, 87, 120];
+pub(crate) const UNABLE: [u32; 4] = [1, 50, 87, 120];
 
 /// 봉인(`F_ADD_SEALS`)을 적는 이름.
 const SEALS: &str = "ZACOSH.SEALS";

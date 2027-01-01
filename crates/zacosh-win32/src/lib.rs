@@ -27,6 +27,7 @@ pub mod registry;
 pub mod shared;
 pub mod signal;
 pub mod socket;
+pub mod streams;
 pub mod system;
 pub mod time;
 pub mod unsynced;

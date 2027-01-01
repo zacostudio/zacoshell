@@ -88,6 +88,7 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - Fixed: a new file, folder, pipe or socket has its owner and mode from the moment it exists. Before, they were written just after it was made, and a program of another user that waited for that moment could open it.
 - Security: an opened file is checked again by where it really is, and a folder is held in place while a name in it is made, moved or removed. Before, a user who swapped a folder on the way at the right moment could reach files in folders closed to them. The price, for users other than `root`: `rm -r` and `cp -r` of many files take about a third longer, and so does some work in folders that others may change. Opening your own files is about as fast as before.
 - Fixed: lines were lost when several programs appended to one file at the same time (`>>` from the shell, the tools and Linux programs). Each write now goes to the end of the file in one step, as on Linux.
+- Fixed: `cp -r s t`, where `t` is a link to `s` or leads into it, copied the folder into itself without end and filled the disk. It is now refused, as in GNU.
 - Fixed: with the git of Linux (`dnf install git`), `git clone` of a repository on the same computer failed with "hardlink different from source", and `git push` to one with "unpacker error". 0.1.27 has this problem.
 - Fixed: `cat a >> a` and `grep x a >> a` never ended once the file was larger than a few kilobytes, and filled the disk. They now stop with an error, as in GNU.
 

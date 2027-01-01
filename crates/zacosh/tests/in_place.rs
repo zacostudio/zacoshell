@@ -295,6 +295,118 @@ fn a_file_is_not_emptied_by_its_other_name() {
     );
 }
 
+/// 링크를 거쳐도 디렉터리를 자기 안에 복사하지 않는다. 막지 못하면 끝나지 않으므로 그때는 10초 뒤에 그 프로세스만 끝낸다.
+#[test]
+fn a_directory_is_not_copied_into_itself_through_a_link() {
+    let folder = Folder::new("itself");
+    folder.run(
+        0,
+        "mkdir -p s/in/deep other a o; echo X > s/f; ln -s s t; ln -s s/in up; ln -s other away; ln -s ../o a/l",
+    );
+    let run = |command: &str| {
+        let mut shell = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+            .args(["-c", &format!("cd /work || exit; {command} 2>&1")])
+            .env("ZACOSH_ROOT", &folder.0)
+            .env("ZACOSH_EUID", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while shell.try_wait().unwrap().is_none() {
+            if start.elapsed().as_secs() >= 10 {
+                shell.kill().unwrap();
+                shell.wait().unwrap();
+                panic!("{command}: it does not end");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let output = shell.wait_with_output().unwrap();
+        (
+            String::from_utf8_lossy(&output.stdout)
+                .trim_end()
+                .to_string(),
+            output.status.code(),
+        )
+    };
+    for (command, source, target) in [
+        ("cp -r s t", "s", "t/s"),
+        ("cp -a s t", "s", "t/s"),
+        ("cp -R s t/new", "s", "t/new"),
+        ("cp -r -t t s", "s", "t/s"),
+        ("cp -r s up", "s", "up/s"),
+        ("cp -r s up/deep", "s", "up/deep/s"),
+        ("cp -r s/. up", "s/.", "up/."),
+        ("cp -rL a o", "a/l", "o/a/l"),
+    ] {
+        let said = format!("cp: cannot copy a directory, '{source}', into itself, '{target}'");
+        assert_eq!(run(command), (said, Some(1)), "{command}");
+    }
+    assert_eq!(
+        run("mv s up"),
+        (
+            "mv: cannot move 's' to a subdirectory of itself, 'up/s'".to_string(),
+            Some(1)
+        )
+    );
+    // 다른 곳으로 가는 링크와 이름이 비슷한 이웃은 된다.
+    for command in ["cp -r s away", "cp -r s s2", "cp -rT s t/../s3"] {
+        assert_eq!(run(command), (String::new(), Some(0)), "{command}");
+    }
+    assert_eq!(
+        folder.run(0, "find s other s2 s3 | sort | tr '\\n' ' '"),
+        "other other/s other/s/f other/s/in other/s/in/deep s s/f s/in s/in/deep s2 s2/f s2/in s2/in/deep s3 s3/f s3/in s3/in/deep "
+    );
+}
+
+/// 대상의 다른 데이터 스트림은 원본의 것과 같아진다. 주인과 권한은 그대로다.
+#[test]
+fn a_copy_has_the_streams_of_its_source_and_no_others() {
+    let folder = Folder::new("streams");
+    folder.run(0, "chmod 777 .");
+    folder.run(
+        1000,
+        "echo X > s; echo plain > p; echo old > t; cp t u; chmod 604 t u",
+    );
+    // `join`은 `s:note`를 드라이브 `S:`의 것으로 본다.
+    let path = |name: &str| format!("{}/work/{name}", folder.0.display());
+    let mark = ":Zone.Identifier";
+    for (name, text) in [
+        (format!("s{mark}"), "ZoneId=3"),
+        ("s:note".to_string(), "new"),
+        ("t:note".to_string(), "a longer old text"),
+        ("t:left".to_string(), "old"),
+        (format!("u{mark}"), "ZoneId=3"),
+    ] {
+        std::fs::write(path(&name), text).unwrap();
+    }
+    assert_eq!(
+        folder.run(1000, "cp s t && cp s n && cp p u && s t u; cat t n u"),
+        "604 1000:1000|604 1000:1000|X|X|plain"
+    );
+    let read = |name: String| std::fs::read_to_string(path(&name)).ok();
+    for name in ["t", "n"] {
+        assert_eq!(read(format!("{name}{mark}")).as_deref(), Some("ZoneId=3"));
+        assert_eq!(read(format!("{name}:note")).as_deref(), Some("new"));
+    }
+    assert_eq!(read("t:left".to_string()), None);
+    assert_eq!(read(format!("u{mark}")), None);
+
+    // 다른 프로그램이 잡고 있는 스트림은 옮기지 못한다. 그래도 본문과 나머지는 옮기고, `-f`여도 대상을 지우지 않는다.
+    use std::os::windows::fs::OpenOptionsExt;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path("s:note"))
+        .unwrap();
+    assert_eq!(
+        folder.run(1000, "cp -f s u; echo $?; s u; cat u"),
+        "cp: cannot copy all other data streams of 's' to 'u'; the content itself is copied|1|604 1000:1000|X"
+    );
+    assert_eq!(read(format!("u{mark}")).as_deref(), Some("ZoneId=3"));
+    drop(held);
+}
+
 #[test]
 fn tools_write_to_devices() {
     let folder = Folder::new("devices");

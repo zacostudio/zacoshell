@@ -8,7 +8,7 @@ use zacosh_kernel::domain::protected::Guard;
 
 use crate::application::{FAILURE, ToolContext};
 use crate::domain::path::{base_name, directory_name, is_separator, join, normalize};
-use crate::domain::port::{Create, Kind, Metadata, SAME_FILE};
+use crate::domain::port::{Create, Kind, Metadata, SAME_FILE, STREAMS_LEFT};
 
 pub(crate) struct CopyOptions {
     pub recursive: bool,
@@ -185,6 +185,29 @@ pub(crate) fn is_within(outer: &str, inner: &str) -> bool {
     inner == outer || inner.starts_with(&format!("{}/", outer.trim_end_matches('/')))
 }
 
+/// 디렉터리 `source`를 `target`이라는 이름으로 두면 자기 안에 들게 되는가. 둘 다 절대 경로다. `target`까지 가는 길의 링크가
+/// `source`의 안으로 이어질 수도 있으므로 적힌 이름만이 아니라 실제 자리도 본다.
+pub(crate) fn lands_within(context: &ToolContext<'_>, source: &str, target: &str) -> bool {
+    if is_within(source, target) {
+        return true;
+    }
+    let files = context.files;
+    // 만들 이름이면 아직 없다. 그것이 놓일 디렉터리를 본다.
+    let there = files
+        .link_metadata(target)
+        .is_ok_and(|found| found.is_directory());
+    let folder = if there {
+        files.canonical(target)
+    } else {
+        files.canonical(&directory_name(target))
+    };
+    let (Ok(source), Ok(folder)) = (files.canonical(source), folder) else {
+        return false;
+    };
+    // 실제 자리의 이름은 대소문자까지 디스크에 적힌 그대로다. 대소문자만 다른 이웃 디렉터리는 다른 것이다.
+    folder == source || folder.starts_with(&format!("{}/", source.trim_end_matches('/')))
+}
+
 /// 두 경로가 한 디렉터리의 같은 이름인가. 하드 링크의 다른 이름은 아니다.
 pub(crate) fn same_name(context: &ToolContext<'_>, first: &str, second: &str) -> bool {
     let (first, second) = (normalize(first), normalize(second));
@@ -229,6 +252,17 @@ pub(crate) fn copy(
     options: &CopyOptions,
     source: &str,
     target: &str,
+) -> io::Result<bool> {
+    copy_entry(context, options, source, target, true)
+}
+
+/// [`copy`]와 같다. 디렉터리 안의 것을 옮기는 중이면 `first`가 거짓이다.
+fn copy_entry(
+    context: &mut ToolContext<'_>,
+    options: &CopyOptions,
+    source: &str,
+    target: &str,
+    first: bool,
 ) -> io::Result<bool> {
     context.check()?;
     let (source_path, target_path) = (context.resolve(source), context.resolve(target));
@@ -285,7 +319,13 @@ pub(crate) fn copy(
             ));
             return Ok(false);
         }
-        if is_within(&source_path, &target_path) {
+        // 링크를 따라가지 않으면 그 안의 디렉터리들은 처음 것과 함께 이미 본 셈이다.
+        let inside_itself = if first || options.follow_links {
+            lands_within(context, &source_path, &target_path)
+        } else {
+            is_within(&source_path, &target_path)
+        };
+        if inside_itself {
             context.error(format_args!(
                 "cannot copy a directory, '{source}', into itself, '{target}'"
             ));
@@ -325,11 +365,12 @@ pub(crate) fn copy(
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let mut complete = true;
         for entry in entries {
-            complete &= copy(
+            complete &= copy_entry(
                 context,
                 options,
                 &join(source, &entry.name),
                 &join(target, &entry.name),
+                false,
             )?;
         }
         if options.preserve {
@@ -450,6 +491,15 @@ pub(crate) fn copy(
         && error.raw_os_error() == Some(SAME_FILE)
     {
         context.error(format_args!("'{source}' and '{target}' are the same file"));
+        return Ok(false);
+    }
+    // 본문은 옮겼으므로 `-f`여도 대상을 지우지 않는다. `mv`는 원본을 남긴다.
+    if let Err(error) = &result
+        && error.raw_os_error() == Some(STREAMS_LEFT)
+    {
+        context.error(format_args!(
+            "cannot copy all other data streams of '{source}' to '{target}'; the content itself is copied"
+        ));
         return Ok(false);
     }
     // 읽기 전용인 대상에는 쓸 수 없다. `-f`면 지우고 다시 만든다.

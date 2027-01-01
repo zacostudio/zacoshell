@@ -2,7 +2,7 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.28 (unreleased)
+## 0.1.28 (2027-01-01)
 
 - Fixed: `date` took a local time that does not exist, the hour skipped when daylight saving time starts (`TZ=America/New_York date -d '2026-03-08 02:30'`). It now says "invalid date", as GNU `date` does. Reaching such a time with `tomorrow` or `1 month` moves it forward by the skipped hour, also as in GNU.
 - Fixed: `date -d '2024-03-05 next friday'` moved to the Friday. GNU ignores the weekday when a date is written, and so does ZacoShell now. `date -d 'next friday'` is unchanged.

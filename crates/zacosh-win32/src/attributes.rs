@@ -175,6 +175,14 @@ pub fn without_attributes(
 /// 파일에 적힌 소유자 번호, 그룹 번호, `st_mode`. 적히지 않은 것은 `None`이다.
 pub type Stored = (Option<u32>, Option<u32>, Option<u32>);
 
+/// 적힌 것이 있는지조차 볼 수 없는 파일은 이렇게 적힌 것으로 본다: `root`의 것이고 남은 아무것도 못 한다. 실행 비트 하나는
+/// `root`가 지나가고 실행하는 데에 든다.
+pub const SEALED: Stored = (Some(0), Some(0), Some(0o100));
+
+/// 디스크의 파일인데도 확장 속성을 모르는 파일 시스템이 내는 오류: `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`,
+/// `ERROR_INVALID_PARAMETER`, `ERROR_CALL_NOT_IMPLEMENTED`.
+const UNABLE: [u32; 4] = [1, 50, 87, 120];
+
 /// 봉인(`F_ADD_SEALS`)을 적는 이름.
 const SEALS: &str = "ZACOSH.SEALS";
 
@@ -187,26 +195,31 @@ pub fn read(file: BorrowedHandle<'_>) -> Result<Stored, Win32Error> {
     Ok((user, group, mode))
 }
 
-/// 연 파일에 적힌 것. 쓰기만 하려고 연 것도 된다. 그사이에 지워진 파일이면 [`io::ErrorKind::NotFound`]고, 적힌 것을 볼 수
-/// 없으면 `None`이다.
+/// 연 파일에 적힌 것. 쓰기만 하려고 연 것도 된다. 그사이에 지워진 파일이면 [`io::ErrorKind::NotFound`]고, 장치처럼 적어 둘
+/// 수 없는 것이면 `None`이다. 적어 둘 수 있는데 읽지 못하면 [`SEALED`]다.
 ///
 /// [`io::ErrorKind::NotFound`]: std::io::ErrorKind::NotFound
 pub fn recorded(file: BorrowedHandle<'_>) -> std::io::Result<Option<Stored>> {
     let gone = || Err(std::io::ErrorKind::NotFound.into());
     let stored = read(file).or_else(|error| {
-        if error.code() == DELETED {
+        if error.code() == DELETED || UNABLE.contains(&error.code()) {
             return Err(error);
         }
         // 쓰기만 하려고 연 것으로는 읽지 못한다.
-        crate::io::reopen(file, READ_ACCESS).and_then(|file| read(file.as_handle()))
+        crate::io::reopen_itself(file, READ_ACCESS).and_then(|file| read(file.as_handle()))
     });
     match stored {
         Ok(stored) => Ok(Some(stored)),
         Err(error) if error.code() == DELETED => gone(),
         // 지워진 파일은 다시 열지 못한다.
         Err(_) if crate::io::file_facts(file).is_ok_and(|facts| facts.links == 0) => gone(),
-        Err(_) => Ok(None),
+        Err(error) => Ok(unread(crate::io::handle_kind(file), error.code())),
     }
+}
+
+/// 적힌 것을 읽다가 오류 `code`가 났을 때 그 대신으로 볼 것.
+fn unread(kind: crate::io::HandleKind, code: u32) -> Option<Stored> {
+    (kind == crate::io::HandleKind::Disk && !UNABLE.contains(&code)).then_some(SEALED)
 }
 
 /// 디렉터리를 열고 거기 적힌 것을 준다. 쥐고 있는 동안 그것과 그 위의 디렉터리들은 이름이 바뀌지도 지워지지도 않는다.
@@ -248,7 +261,7 @@ pub fn hold(folder: &std::path::Path) -> std::io::Result<(std::fs::File, Stored)
             opened => break opened?,
         }
     };
-    let stored = read(file.as_handle()).unwrap_or_default();
+    let stored = recorded(file.as_handle())?.unwrap_or_default();
     Ok((file, stored))
 }
 
@@ -337,12 +350,26 @@ fn look<const N: usize>(
     file: BorrowedHandle<'_>,
     names: [&str; N],
 ) -> Result<[Option<u32>; N], Win32Error> {
-    // 다른 프로그램이 적은 속성까지 담길 자리. 모자라면 우리 것이 없는 것으로 본다.
-    let mut buffer = [0u32; 1024];
+    /// 한 파일에 적을 수 있는 확장 속성은 모두 64KB까지다.
+    const MOST: usize = 0x1_0000;
+    let (found, whole) = look_in(file, names, &mut [0u32; 1024])?;
+    if whole {
+        return Ok(found);
+    }
+    // 다른 프로그램이 적은 것이 많아 우리 것이 잘렸을 수 있다.
+    look_in(file, names, &mut vec![0u32; MOST / 4 + 64]).map(|(found, _)| found)
+}
+
+/// [`look`]과 같되 `buffer`에 들어가는 데까지만 본다. 다 들어갔는지도 준다.
+fn look_in<const N: usize>(
+    file: BorrowedHandle<'_>,
+    names: [&str; N],
+    buffer: &mut [u32],
+) -> Result<([Option<u32>; N], bool), Win32Error> {
     let bytes = buffer.as_mut_ptr().cast::<u8>();
-    let length = size_of_val(&buffer);
+    let length = size_of_val(buffer);
     let mut block = [0usize; 2];
-    // SAFETY: `file`은 부른 쪽이 살려 둔 핸들이고, `buffer`는 적은 길이만큼 쓸 수 있는 4바이트 정렬된 지역 변수다.
+    // SAFETY: `file`은 부른 쪽이 살려 둔 핸들이고, `buffer`는 적은 길이만큼 쓸 수 있는 4바이트 정렬된 자리다.
     let status = unsafe {
         NtQueryEaFile(
             file.as_raw_handle(),
@@ -358,7 +385,7 @@ fn look<const N: usize>(
     };
     let mut found = [None; N];
     if NONE.contains(&(status as u32)) {
-        return Ok(found);
+        return Ok((found, true));
     }
     // `STATUS_DELETE_PENDING`, `STATUS_FILE_DELETED`.
     if matches!(status as u32, 0xC000_0056 | 0xC000_0123) {
@@ -404,7 +431,7 @@ fn look<const N: usize>(
         }
         at += next;
     }
-    Ok(found)
+    Ok((found, status as u32 != 0x8000_0005))
 }
 
 /// 소유자 번호, 그룹 번호, `st_mode`를 적는다. 전에 적힌 것은 갈아 끼운다.
@@ -640,6 +667,40 @@ mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsHandle;
+
+    /// 읽지 못한 것과 적어 둘 수 없는 것은 다르다.
+    #[test]
+    fn what_cannot_be_read_is_closed() {
+        use crate::io::HandleKind;
+        assert_eq!(unread(HandleKind::Disk, 5), Some(SEALED));
+        for unable in UNABLE {
+            assert_eq!(unread(HandleKind::Disk, unable), None);
+        }
+        assert_eq!(unread(HandleKind::Character, 5), None);
+        let device = std::fs::OpenOptions::new().write(true).open("NUL").unwrap();
+        assert_eq!(recorded(device.as_handle()).unwrap(), None);
+    }
+
+    /// 다른 프로그램이 많이 적어 둔 파일에서도 우리 것을 찾는다.
+    #[test]
+    fn our_record_is_found_behind_many_others() {
+        let path = std::env::temp_dir().join(format!("zacosh-many-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .access_mode(WRITE_ACCESS | 0x4000_0000)
+            .open(&path)
+            .unwrap();
+        for number in 0..400 {
+            put(file.as_handle(), &[(&format!("OTHER{number:04}"), number)]).unwrap();
+        }
+        write(file.as_handle(), 0, 0, 0o600).unwrap();
+        let stored = read(file.as_handle()).unwrap();
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(stored, (Some(0), Some(0), Some(0o600)));
+    }
 
     /// 지워졌지만 누가 계속 열고 있는 이름에 만들려 해도 멈추지 않는다: 만들거나, 지워지는 중이라고 한다.
     #[test]

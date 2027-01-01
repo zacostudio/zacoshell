@@ -44,10 +44,14 @@ impl Named {
     /// 연다. 상대를 기다리지는 않는다 ([`Named::meet`]). FIFO의 자리가 아니면 [`CANNOT_ACCESS`]다.
     pub fn open(native: &str, read: bool, write: bool) -> io::Result<Self> {
         // 재분석 지점 자체를 연다 (FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS).
-        let node = OpenOptions::new()
-            .access_mode(0)
-            .custom_flags(0x0220_0000)
-            .open(native)?;
+        // 적힌 주인을 읽을 권한이 없으면 자리만 연다.
+        let open = |access: u32| {
+            OpenOptions::new()
+                .access_mode(access)
+                .custom_flags(0x0220_0000)
+                .open(native)
+        };
+        let node = open(crate::attributes::READ_ACCESS).or_else(|_| open(0))?;
         if reparse_tag(node.as_handle())? != FIFO_TAG {
             return Err(io::Error::from_raw_os_error(CANNOT_ACCESS));
         }
@@ -336,6 +340,25 @@ mod tests {
         let opened = Named::open(path.to_str().unwrap(), true, false);
         assert_eq!(opened.unwrap_err().raw_os_error(), Some(CANNOT_ACCESS));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// 연 FIFO의 자리에서 적힌 주인을 읽을 수 있어야 연 것을 보고 다시 검사한다.
+    #[test]
+    fn an_open_fifo_shows_who_owns_it() {
+        use crate::attributes::{WRITE_ACCESS, recorded, write};
+        let node = Node::new("owner");
+        let place = OpenOptions::new()
+            .access_mode(WRITE_ACCESS)
+            .custom_flags(0x0220_0000)
+            .open(&node.0)
+            .unwrap();
+        write(place.as_handle(), 0, 0, 0o600).unwrap();
+        drop(place);
+        let opened = node.open(true, true);
+        assert_eq!(
+            recorded(opened.node().as_handle()).unwrap(),
+            Some((Some(0), Some(0), Some(0o600)))
+        );
     }
 
     #[test]

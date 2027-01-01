@@ -353,3 +353,44 @@ fn a_root_written_in_a_roundabout_way_works() {
         assert_eq!(said, "x\n", "{root}");
     }
 }
+
+/// 적힌 주인을 Windows가 보여 주지 않는 것은 `root`의 것으로 본다. 적힌 것이 없는 파일은 그대로 쓴다.
+#[test]
+fn what_hides_its_owner_is_closed() {
+    let folder = Folder::new("hidden");
+    let made = folder.run(
+        0,
+        "chmod 777 .; mkdir shut; echo in > shut/in; chmod 666 shut/in; chmod 700 shut; \
+         echo a > f; chmod 600 f",
+    );
+    assert_eq!(made, "");
+    let plain = folder.0.join("work/plain");
+    std::fs::write(&plain, "p\n").unwrap();
+    let me = std::env::var("USERNAME").unwrap();
+    let hide = |name: &str, how: [&str; 2]| {
+        let done = Command::new("icacls")
+            .arg(folder.0.join("work").join(name))
+            .args(how)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(done.success(), "{name}");
+    };
+    for name in ["shut", "f"] {
+        hide(name, ["/deny", &format!("{me}:(REA)")]);
+    }
+    let said = folder.run(
+        1000,
+        "cat shut/in; (echo x >> f); tee f < /dev/null; cat plain",
+    );
+    let root = folder.run(0, "echo b >> f && echo c > shut/new && echo done");
+    for name in ["shut", "f"] {
+        hide(name, ["/remove:d", &me]);
+    }
+    assert_eq!(
+        said,
+        "cat: shut/in: Permission denied|zacosh: line 2: f: Permission denied|tee: f: Permission denied|p"
+    );
+    assert_eq!(root, "done");
+    assert_eq!(folder.run(0, "cat f shut/new"), "a|b|c");
+}

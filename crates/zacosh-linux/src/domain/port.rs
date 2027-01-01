@@ -1043,7 +1043,7 @@ pub trait File {
     fn marks(&self) -> Option<(u32, u32, u32)> {
         None
     }
-    /// [`File::marks`]와 같되 적히지 않은 것도 알린다 (주인, 그룹, `st_mode`). 적힌 것을 볼 수 없는 것이면 `None`이고,
+    /// [`File::marks`]와 같되 적히지 않은 것도 알린다 (주인, 그룹, `st_mode`). 장치처럼 적어 둘 수 없는 것이면 `None`이고,
     /// 그사이에 지워진 파일이면 [`Errno::ENOENT`]다. 지워진 뒤에도 [`File::marks`]가 답할 수 있게 기억해 둔다.
     fn recorded(&mut self) -> Result<Option<Recorded>, Errno> {
         Ok(None)

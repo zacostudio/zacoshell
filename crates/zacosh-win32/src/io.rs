@@ -867,6 +867,14 @@ pub fn reopen(file: BorrowedHandle<'_>, access: u32) -> Result<OwnedHandle, Win3
     reopen_with(file, access, 0)
 }
 
+/// [`reopen`]과 같되 디렉터리와, Windows가 따라갈 줄 모르는 재분석 지점 자체도 연다.
+pub(crate) fn reopen_itself(
+    file: BorrowedHandle<'_>,
+    access: u32,
+) -> Result<OwnedHandle, Win32Error> {
+    reopen_with(file, access, 0x0220_0000)
+}
+
 /// `flags`는 `CreateFile`의 깃발이다 (0x0200_0000: 디렉터리도 연다).
 fn reopen_with(
     file: BorrowedHandle<'_>,

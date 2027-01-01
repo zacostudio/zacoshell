@@ -136,6 +136,18 @@ fn forget_unmarked(path: &str) {
     }
 }
 
+/// Windows 경로 `path`가 루트 폴더 안의 것인가.
+fn is_in_root(path: &str) -> bool {
+    let root = &vpath::mounts().root;
+    let path = path.replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    !root.is_empty()
+        && path
+            .get(..root.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(root))
+        && path[root.len()..].starts_with('/')
+}
+
 impl Attributes for Ntfs {
     fn read(&self, path: &str, follow: bool) -> Lookup {
         if let Some(found) = known_unmarked(path).filter(|found| found & REPARSE == 0) {
@@ -162,7 +174,14 @@ impl Attributes for Ntfs {
             Ok((file, metadata))
         });
         let Ok((file, metadata)) = opened else {
-            // 확장 속성은 못 읽어도 파일은 있을 수 있다 (남의 폴더 등).
+            // 확장 속성은 못 읽어도 파일은 있을 수 있다 (남의 폴더 등). 루트 폴더 안의 것이면 적힌 것이 있어야 하므로 막힌
+            // 것으로 본다.
+            let stored = if is_in_root(path) {
+                let (user, group, mode) = attributes::SEALED;
+                Stored { user, group, mode }
+            } else {
+                Stored::default()
+            };
             let found = if follow {
                 std::fs::metadata(long(path))
             } else {
@@ -172,7 +191,7 @@ impl Attributes for Ntfs {
                 Ok(metadata) => Lookup::Found {
                     directory: metadata.is_dir(),
                     readonly: metadata.file_attributes() & READONLY != 0,
-                    stored: Stored::default(),
+                    stored,
                     link: follow
                         && std::fs::symlink_metadata(long(path))
                             .is_ok_and(|found| found.is_symlink()),
@@ -239,7 +258,8 @@ impl Attributes for Ntfs {
     fn leads(&self, file: &std::fs::File, real: &str) -> bool {
         let identity = |file: &std::fs::File| zacosh_win32::io::file_identity(file.as_handle());
         let Ok(known) = identity(file) else {
-            return true;
+            return zacosh_win32::io::handle_kind(file.as_handle())
+                != zacosh_win32::io::HandleKind::Disk;
         };
         // 번호가 없는 파일 시스템에서는 견줄 것이 없다.
         known.1 == 0

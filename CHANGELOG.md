@@ -62,6 +62,23 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - Fixed: Linux programs, and a ZacoShell started by the shell, now have the files the shell has open as descriptor 3 and up. `exec 9>lock; flock 9`, `cat /dev/fd/3 3< file` and `cmd 3>&1 1>&2 2>&3` work as in bash. Windows programs do not get them.
 - Fixed: a pipe between commands holds 64 KiB, as on Linux. It held much less, so a command could wait for a reader that had not started to read.
 - Fixed: the refusal of links to system folders could be got around with a space or a dot at the end of the name (`/c/Windows.`).
+- New: terminal programs run inside each other on Linux programs' own terminals. `tmux`, `screen`, `vim`, `less`, `script` and `expect` work, with Ctrl+Z, window sizes and job control, and a Windows program started in such a terminal gets a real console.
+- New: Linux programs can use named pipes, Unix sockets with user checks and passed files, abstract and datagram sockets, real shared memory (`MAP_SHARED`, `memfd_create`), file locks as the kernel keeps them (`flock`, POSIX and OFD locks, `/proc/locks`) and `fsync` that reaches the disk. SQLite in WAL mode works with several writers.
+- New: `chroot` for Linux programs, so `rpm --root` and `dnf --installroot` work. It never leads out of the Linux root.
+- Fixed: Linux programs look for a file by walking the path as the kernel does: `..`, slashes at the end, links, `/proc/self/fd/N`, and the permission of every folder on the way. The errors for a wrong path are the ones Linux gives.
+- Fixed: a link whose target had many `../` could lead a Linux program to a Windows folder outside the Linux root. 0.1.27 has this problem.
+- Hard links show one inode number and the real count to Linux programs, so `tar`, `cp -a`, `du` and `find -samefile` recognise them. Sparse files, device numbers, mount tables and creation times are shown as on Linux.
+- Fixed: signals sent to a Linux program while it stops or starts another program are no longer lost, real-time signals arrive in order, orphans go to process 1, and waiting for a continued child (`WCONTINUED`) returns.
+- Fixed: stopping and continuing Linux programs (Ctrl+Z, `fg`, `kill -STOP`) is much faster, and a stopped program does not hold up the others.
+- Security: a program of an ordinary user can no longer end or stop programs of `root`, neither with the shell's `kill` nor from a Linux program, and a second Linux root on the same computer is out of reach.
+- Security: messages on a Unix socket name the user who sends them, also after the program has given up `root`, and another user cannot make `memfd_create` fail.
+- Fixed: `kill` accepts a process group, so `trap 'kill -- -$$' EXIT`, `trap 'kill 0' EXIT` and `kill -TERM -- -PID` work. `kill -- -1` is refused. With several targets, `kill` succeeds when it reached at least one, as in bash.
+- Starting a Linux program takes about 5% less time than in 0.1.27, `fork` with `exec` 10% less, `stat` 28% less, and making and removing links 77% less.
+- Before you install this version, close every open ZacoShell window. The old and the new version do not share the table of links and programs while both run.
+- Linux programs run as native code inside ZacoShell, without a sandbox. A harmful Linux program can do what a harmful Windows program of the same user can do. The Linux users and permissions keep ordinary programs apart; they do not protect against malware.
+- Fixed: `sed -i` made a script with mode 755 lose its execute bit. The file now keeps its mode, owner and group.
+- Fixed: a file with mode 444 or 440 can be replaced and removed when the folder allows it, as on Linux. Reinstalling a package with such a file could stop with `rename failed`.
+- `mv` asks before it overwrites a write-protected file, as GNU does. It asks only in a terminal and not with `-f`.
 
 ## 0.1.27 (2026-12-31)
 

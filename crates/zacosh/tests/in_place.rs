@@ -199,6 +199,8 @@ fn linux_programs_replace_read_only_files_as_the_folder_allows() {
     let program = r"
 import ctypes, errno, os, subprocess, sys, tempfile
 libc = ctypes.CDLL(None, use_errno=True)
+drive, rest = os.environ['SHELL_UNDER_TEST'].split(':', 1)
+shell = '/' + drive.lower() + rest.replace('\\', '/')
 top = tempfile.mkdtemp(); os.chmod(top, 0o755); os.chdir(top)
 def exchange(a, b):
     if libc.renameat2(-100, a.encode(), -100, b.encode(), 2): raise OSError(ctypes.get_errno(), '')
@@ -207,7 +209,7 @@ def attempt(call, *names):
     except OSError as e: return errno.errorcode[e.errno]
 def make(folder):
     # 쉘의 chmod는 Windows의 읽기 전용 속성까지 건다.
-    subprocess.run(['/bin/sh', '-c', 'cd %s; rm -f *; echo a > a; echo b > b; chmod 444 a b' % folder], check=True)
+    subprocess.run([shell, '-c', 'cd %s; rm -f *; echo a > a; echo b > b; chmod 444 a b' % folder], check=True)
 def all(folder):
     out = []
     for call, names in ((os.rename, 'ba'), (exchange, 'ab'), (os.unlink, 'a')):
@@ -223,13 +225,15 @@ make('closed'); make('sticky'); sys.stdout.flush()
 if os.fork() == 0:
     os.setgid(1000); os.setuid(1000)
     print(all('closed')); print(all('sticky')); sys.stdout.flush(); os._exit(0)
-os.wait(); subprocess.run(['/bin/sh', '-c', 'rm -rf ' + top])
+os.wait(); os.chdir('/'); subprocess.run([shell, '-c', 'rm -rf ' + top])
 ";
     let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
         .args(["-c", "exec /usr/bin/python3 -c \"$PROGRAM\" 2>&1"])
         .env("ZACOSH_ROOT", &root)
         .env("ZACOSH_EUID", "0")
         .env("PROGRAM", program)
+        // 빌드 폴더에는 도구 폴더가 없어서 `/bin/sh`가 없다.
+        .env("SHELL_UNDER_TEST", env!("CARGO_BIN_EXE_zacosh"))
         .stdin(Stdio::null())
         .output()
         .unwrap();

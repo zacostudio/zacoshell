@@ -2,7 +2,7 @@
 
 [English](tool-differences.md) | [한국어](tool-differences.ko.md) | **日本語**
 
-更新: 2026-12-27
+更新: 2027-01-01
 
 zacoshに含まれるツール(`ls`、`cat`、`sort`など)が、LinuxのGNUツールと異なる動作をする箇所をまとめた文書である。ここにない動作はGNUと同じでなければならない。異なればバグである。
 
@@ -227,6 +227,8 @@ Git for WindowsのツールがLinuxと異なる動作をするため、zacoshが
 
 - `printf '-5\n'`: bashは`-`で始まる書式をオプションと見なしてエラーを出す。zacoshも同じになるよう修正した。`printf -- '-5\n'`と書く。
 - コンソールで`cat`、`read`が入力を待っているときにCtrl+Cがすぐに効かなかったのを修正した。
+- `kill -- -1` は「Operation not permitted」で拒む。bash では、そのユーザーがシグナルを送れるすべてのプロセスに送るものなので、ここでは一度の誤りでログイン中のユーザーのすべての Linux プログラムが終わってしまう。
+- `mv --no-preserve-root` と、システムフォルダのファイルを `rm` と `mv` が拒むことは GNU にはない。
 
 ### md5sum, sha1sum, sha256sum, base64, cmp, mktemp
 

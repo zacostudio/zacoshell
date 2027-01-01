@@ -2,7 +2,7 @@
 
 **English** | [한국어](tool-differences.ko.md) | [日本語](tool-differences.ja.md)
 
-Updated: 2026-12-27
+Updated: 2027-01-01
 
 This document collects the places where the tools built into zacosh (`ls`, `cat`, `sort` and so on) behave differently from the GNU tools on Linux. Any behavior not listed here must be the same as GNU. If it differs, it is a bug.
 
@@ -227,6 +227,8 @@ These are shell behaviors that were fixed while comparing the tools.
 
 - `printf '-5\n'`: bash sees a format that starts with `-` as an option and gives an error. zacosh was fixed to do the same. Write it as `printf -- '-5\n'`.
 - Ctrl+C did not take effect at once while `cat` or `read` was waiting for input on the console. This was fixed.
+- `kill -- -1` is refused with "Operation not permitted". In bash it signals every process the user may signal, which here would end every Linux program of the login by one slip.
+- `mv --no-preserve-root` and the refusal of `rm` and `mv` for files of system folders do not exist in GNU.
 
 ### md5sum, sha1sum, sha256sum, base64, cmp, mktemp
 

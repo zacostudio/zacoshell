@@ -2,7 +2,7 @@
 
 [English](tool-differences.md) | **한국어** | [日本語](tool-differences.ja.md)
 
-갱신: 2026-12-27
+갱신: 2027-01-01
 
 zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르게 동작하는 곳을 모은 문서다. 여기 없는 동작은 GNU와 같아야 한다. 다르면 버그다.
 
@@ -227,6 +227,8 @@ Git for Windows의 도구가 Linux와 다르게 동작해서, zacosh가 Git Bash
 
 - `printf '-5\n'`: bash는 `-`로 시작하는 형식을 옵션으로 보고 오류를 낸다. zacosh도 같게 고쳤다. `printf -- '-5\n'`로 적는다.
 - 콘솔에서 `cat`, `read`가 입력을 기다릴 때 Ctrl+C가 바로 듣지 않던 것을 고쳤다.
+- `kill -- -1`은 "Operation not permitted"로 거절한다. bash에서는 그 사용자가 신호를 보낼 수 있는 모든 프로세스에 보내는 것이어서, 여기서는 한 번의 실수로 로그인한 사용자의 모든 Linux 프로그램이 끝난다.
+- `mv --no-preserve-root`와, 시스템 폴더의 파일을 `rm`과 `mv`가 거절하는 것은 GNU에 없다.
 
 ### md5sum, sha1sum, sha256sum, base64, cmp, mktemp
 

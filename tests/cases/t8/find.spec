@@ -1,7 +1,7 @@
 === the diagnostics of find -D
 --- script
 rm -rf "$SCRATCH/plan-$$"; mkdir "$SCRATCH/plan-$$" && cd "$SCRATCH/plan-$$" || exit 99
-mkdir -p t/a; echo > t/1; echo > t/a/2; echo > t/a/3; echo > t/z
+mkdir -p t/a; echo > t/1; echo > t/a/2; echo > t/a/3; echo > t/z; touch -d '2020-01-01' t/1
 find -D tree t -maxdepth 0 -name x -o -type f 2>&1
 find -D opt -O3 t -maxdepth 0 -size 1 -type f -name '*.c' 2>&1; find -O1 -D rates t -type f -name 1 2>&1
 find -D search,stat t/a -newer t/1 -prune 2>&1; find -D exec t/1 -exec true {} \; 2>&1 | sed 's/PID=[0-9]*/PID=N/'

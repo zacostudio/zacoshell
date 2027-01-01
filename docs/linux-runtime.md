@@ -360,6 +360,18 @@ Where the code is:
 | `zacosh-linux/src/infrastructure` | Connecting to real memory and Windows files |
 | `zacosh/src/linux.rs` | `--linux-exec` |
 
+**Terminals, sockets, locks, pipes (0.1.28).** What was added, and where Windows sets a limit:
+
+- No sandbox: a Linux program runs as native code in a process of the Windows user. It can do what any Windows program of that user can do. The Linux users and permissions are kept by the system calls only.
+- Pseudo-terminals (`/dev/ptmx`, `/dev/pts`) with sessions and job control. A Windows program started in one gets a real console (ConPTY) when its input, output and errors are all that terminal and `TERM` and the size are set.
+- File locks are kept in one table for POSIX, OFD and `flock` locks (this replaces the range locks of T9.7). Programs of two different Linux roots do not see each other's processes, locks, terminals or abstract sockets.
+- `MAP_SHARED` is a real shared mapping of the file. `fsync` and `fdatasync` reach the disk.
+- `chroot` works for Linux programs and never leads out of the Linux root. Windows programs are not started inside one.
+- Named pipes: a Windows program cannot open one by name, it has to be given the open pipe. A pipe opened with `<>` is not passed on as descriptor 3 and up. A pipe cannot be made larger than 64 KiB.
+- Unix sockets: a datagram holds at most about 65,000 bytes, and a queue 8 MB. A file passed in a datagram is lost when the sender ends before it is read.
+- Sparse files have holes in units of 64 KiB, and space reserved with `fallocate` is given back when the file is closed.
+- During an upgrade an old and a new version do not share the process table and the lock of the link ledger. Close every ZacoShell window first.
+
 ## 9. What is not yet known
 
 - Whether anything the glibc dynamic linker requires is a blocker (T9.4).

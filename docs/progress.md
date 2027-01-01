@@ -2,9 +2,9 @@
 
 **English** | [한국어](progress.ko.md) | [日本語](progress.ja.md)
 
-Updated: 2026-12-31
+Updated: 2027-01-01
 
-Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pieces of work to gain more speed (the last line of T9.7 below) and the "Remaining work" in `docs/tool-audit.md`. 84 tools, 585 tests
+Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pieces of work to gain more speed (the last line of T9.7 below) and the "Remaining work" in `docs/tool-audit.md`. 86 tools, 786 tests
 
 ## Shell stages
 
@@ -57,7 +57,7 @@ Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pie
 - [x] V Virtual paths | Linux outside, Windows inside: `/home/user` `/tmp` `/c/…`; other people's scripts run without being edited
   - [x] Path layout settled | Drives as `/c/…`, home as `/home/user`, paths passed to Windows programs converted to Windows paths
   - [x] Path conversion | `pwd` gives `/home/user/…`, `PATH` is separated by `:`, `C:/…` is also accepted as input
-  - [x] Virtual folders | `/tmp` `/bin` `/usr/bin` `/etc` `/mnt/c`, shown in `ls /` together with the drives
+  - [x] Virtual folders | `/tmp` `/bin` `/usr/bin` `/etc` `/mnt/c`, shown in `ls /`; the drives open as `/c` and are listed in `/mnt`
   - [x] Calling Windows programs | Virtual paths in arguments and environment variables are converted to `C:\…`; turned off with `MSYS_NO_PATHCONV=1`
   - [x] The names `sh`, `bash` | `#!/bin/bash` and `sh -c` run with zacosh. Tools appear as `/usr/bin/ls`
   - [x] Verification | 326 tests, 344 specs pass. Reflected in `build/`
@@ -130,6 +130,7 @@ The same as Red Hat Enterprise Linux 9 (rebuilt on 2026-12-29).
 - [x] GNU `tar` writes compressed archives (0.1.25) | The Linux `creat` system call was missing. The `tar.exe` of Windows fails on a folder with a slash at the end; that is noted in `docs/tool-differences.md`
 - [x] Faults seen on the side, and `dnf` (0.1.26) | `dnf` gets the new package list when a package is gone (404), Linux programs use the time zone of Windows, ignored signals are inherited (`nohup`, `trap '' HUP`), a script does not wait for a backgrounded tool at its end
 - [x] The background subshell and the limits that were left (0.1.27) | A group, subshell, list, pipeline or function in the background is run by a new process (a script does not wait), `exec` redirections inside a group or function stay, a command substitution does not wait for a job that writes elsewhere, `/etc/localtime` is a link to the zone file, the small gap for ignored signals, the link errors of `ls -l`, a bundled `nohup`, `date` reads zone names in `TZ`, the status of `! command &` and the hidden readonly error
+- [x] Linux programs closer to Linux, and protection of system folders (0.1.28) | Pseudo-terminals (`tmux`, `vim`), Unix sockets, named pipes, file locks, shared memory, `chroot` (`rpm --root`), signals and job control. One table of links and one of mounts for the shell, its tools and Linux programs. No links to system folders, and `rm`, `mv`, `chmod -R`, `userdel -r` keep away from them. Descriptors 3 and up reach programs (`flock`), `kill` takes process groups, new tools `mkfifo` and `mknod`. Three independent reviews
 - [x] Linux programs | Run as the same user as the shell (`getuid`, owner, permission bits, the `chown` and `chmod` system calls)
 - [x] Security and performance review | Including an independent review. Fixed 3 critical issues (claiming `root` with the value `00`, swapping the executable, swapping the root folder) and 10 others. Read-side speed was brought back to what it was before the permission work. The results and the remaining limits are in `docs/tool-audit.md`
 - [x] Name | The official name is **ZacoShell** (no space; the installed app, Start menu, Windows Terminal profile, installer messages, `--version`, document titles). The name used for the command and files is `zacosh` (executable, messages, `ZACOSH_*`, data folder, crates). The former `zbsh` data folder is moved at first run and the old cache is discarded

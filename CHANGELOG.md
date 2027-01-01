@@ -79,6 +79,8 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - Fixed: `sed -i` made a script with mode 755 lose its execute bit. The file now keeps its mode, owner and group.
 - Fixed: a file with mode 444 or 440 can be replaced and removed when the folder allows it, as on Linux. Reinstalling a package with such a file could stop with `rename failed`.
 - `mv` asks before it overwrites a write-protected file, as GNU does. It asks only in a terminal and not with `-f`.
+- Links work the same with Windows developer mode on and off. With it on, `ln -s` makes a real Windows link when its target exists and Windows can follow it, so Windows programs see it; a link to something that does not exist yet is seen by Windows programs once the target is there.
+- `df` passes over a mount point whose folder is missing, as GNU does.
 
 ## 0.1.27 (2026-12-31)
 

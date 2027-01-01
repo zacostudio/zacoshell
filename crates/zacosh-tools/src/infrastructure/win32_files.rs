@@ -373,7 +373,11 @@ impl Files for Win32Files {
             return Ok(made_metadata(Kind::Character));
         }
         let native = reached(path)?;
-        let mut metadata = taken(&native, true)?;
+        let mut metadata = match taken(&native, true) {
+            // 장치로 가는 진짜 링크는 Windows가 따라가지 못한다.
+            Err(_) if links::adopt(path) => return self.metadata(path),
+            found => found?,
+        };
         settle(path, &mut metadata);
         Ok(metadata)
     }
@@ -413,6 +417,7 @@ impl Files for Win32Files {
         let mut metadata = taken(path, false)?;
         settle(shown, &mut metadata);
         if metadata.kind == Kind::Link {
+            links::adopt(shown);
             metadata.size = self
                 .read_link(shown)
                 .map_or(0, |target| target.len() as u64);
@@ -450,9 +455,11 @@ impl Files for Win32Files {
             },
             None => path,
         };
+        let name = path;
         let path = &reached(path)?;
         match File::open(path) {
             Ok(file) => Ok(Box::new(file)),
+            Err(_) if links::adopt(name) => Win32Files.open(name),
             // 디렉터리를 열면 Windows는 접근 거부라고만 한다.
             Err(error) if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) => {
                 let _ = error;
@@ -609,6 +616,10 @@ impl Files for Win32Files {
     }
 
     fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write>> {
+        // 장치로 가는 진짜 링크를 Windows가 따라가면 진짜 폴더에 파일이 생긴다.
+        if how != Create::New {
+            links::adopt(path);
+        }
         // 없을 때만 만드는 것은 링크를 따라가지 않는다.
         let path = &*named(path, how != Create::New);
         if crate::domain::path::is_endless_device(path) {

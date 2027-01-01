@@ -63,6 +63,8 @@ pub trait Disk: Send + Sync {
     /// 진짜 심볼릭 링크를 만들었는가. `written`은 Windows가 읽을 글이고, 만들 권한이 없거나 그 글이
     /// 지킬 폴더에 닿으면 그 자리를 건드리지 않고 `false`다.
     fn symbolic(&self, written: &str, link: &str, directory: bool) -> io::Result<bool>;
+    /// 진짜 링크나 정션에 적힌 글 그대로.
+    fn text(&self, link: &str) -> Option<String>;
     /// `link`에 적을 글을 Windows가 읽으면 지킬 폴더인가 (`C:\\Windows`).
     fn names_refused(&self, target: &str, link: &str) -> bool;
     /// 대신 놓은 것이나 링크를 지운다. 가리키는 것은 그대로다. 진짜 디렉터리는 지우지 않는다.
@@ -213,7 +215,7 @@ impl Row {
 enum Mark {
     /// 파일(하드 링크나 복사본)을 놓았다: 그 파일의 번호.
     Placed(u64, u64),
-    /// 정션을 놓았다: 정션 자신의 번호.
+    /// 정션이나 진짜 심볼릭 링크를 놓았다: 그것 자신의 번호.
     Junction(u64, u64),
     /// 놓지 못했다: 링크가 든 디렉터리의 번호.
     Missing(u64, u64),
@@ -1278,15 +1280,14 @@ fn settle(which: Which<'_>) -> Vec<String> {
     };
     let mut placed = Vec::new();
     for (target, links) in waiting {
-        let target = windows(&target);
-        if disk.reaches(&target).is_none() {
+        if disk.reaches(&windows(&target)).is_none() {
             continue;
         }
         for link in links {
             let row = with(|ledger, _| ledger.entries.get(&link).cloned()).flatten();
             if let Some(row) = row
                 && state(&link, &row) == Some(State::Missing)
-                && disk.stand_in(&target, &windows(&link)).is_ok()
+                && place(disk, &row.target, &link).is_ok_and(|placed| placed)
             {
                 let mark = mark(&link, None);
                 placed.push((link, row, mark));
@@ -1371,10 +1372,7 @@ pub fn replace_junctions(arrived: &[String]) {
             && let Some(kept) = kept(link)
             && disk.remove(&native).is_ok()
         {
-            let pointed = windows(&pointed(link, &target));
-            if disk.reaches(&pointed).is_some() {
-                let _ = disk.stand_in(&pointed, &native);
-            }
+            let _ = place(disk, &target, link);
             record(link, &target, Some(&kept), None);
         }
     }
@@ -1396,6 +1394,39 @@ pub fn renamed(from: &str, to: &str) {
     }
 }
 
+/// Windows가 읽을 링크의 글.
+fn written_text(target: &str) -> String {
+    if target.starts_with('/') {
+        windows(target).replace('/', "\\")
+    } else {
+        target.replace('/', "\\")
+    }
+}
+
+/// `target`을 적은 링크 `link`가 가리키는 것이 있으면 놓는다. 없으면 `false`다.
+///
+/// 만들 권한이 있으면 진짜 링크를, 없으면 대신할 것을 놓는다. Windows가 진짜 링크를 따라가 같은 곳에 닿을 때만 그것을 쓴다:
+/// `/dev`와 `/proc`은 Windows의 폴더가 아니고, 가상 폴더(`/usr/bin`, `/tmp`)에서 본 상대 경로는 Windows에게 다른 곳이다.
+/// 어느 쪽이든 장부에 적으므로 그 뒤로는 똑같이 다룬다.
+fn place(disk: &dyn Disk, target: &str, link: &str) -> io::Result<bool> {
+    let (there, native) = (pointed(link, target), windows(link));
+    let reached = windows(&there);
+    let Some(directory) = disk.reaches(&reached) else {
+        return Ok(false);
+    };
+    if !is_outside(&there)
+        && beyond(&there, true).is_none()
+        && disk.symbolic(&written_text(target), &native, directory)?
+    {
+        let real = disk.real(&native);
+        if real.is_some() && real == disk.real(&reached) {
+            return Ok(true);
+        }
+        disk.remove(&native)?;
+    }
+    disk.stand_in(&reached, &native).map(|()| true)
+}
+
 /// 링크를 만든다. `target`은 적을 글 그대로다. `like`는 이미 있는 링크에 이름을 더 붙일 때 그 링크다. 아니면 주인이 `owner`인
 /// 새 링크다. 지킬 폴더로 가는 링크는 [`Refusal::NotPermitted`]로 거절한다.
 pub fn make_link(
@@ -1413,30 +1444,23 @@ pub fn make_link(
     if disk.names_refused(target, &native) {
         return Err(refused());
     }
-    let written = if target.starts_with('/') {
-        windows(target).replace('/', "\\")
-    } else {
-        target.replace('/', "\\")
-    };
-    let pointed = windows(&pointed(link, target));
-    let reached = disk.reaches(&pointed);
-    if disk.symbolic(&written, &native, reached == Some(true))? {
-        // 진짜 링크에는 주인을 링크 파일에 적는다.
-        let _ = permission::world().set_owner(link, Some(owner.0), Some(owner.1), false);
-        return Ok(());
-    }
-    // 가리키는 것이 있으면 대신할 것을 놓고(`rpm`이 패키지의 링크를 놓을 때와 같은 방식이다) 장부에 적어 둔다:
-    // `readlink`와 `lstat`가 링크라고 답하고, 가리키는 것이 아직 없으면 생겼을 때 놓는다.
-    if reached.is_some() {
-        disk.stand_in(&pointed, &native)?;
-    }
+    // 가리키는 것이 있으면 링크나 대신할 것을 놓고(`rpm`이 패키지의 링크를 놓을 때와 같은 방식이다) 장부에 적어 둔다:
+    // `readlink`와 `lstat`가 링크라고 답하고, 가리키는 것이 아직 없으면 생겼을 때 놓는다. 그때까지는 진짜 링크도 놓지
+    // 않는다: Windows의 링크는 만들 때 파일로 가는지 디렉터리로 가는지 정해야 한다.
+    let placed = place(disk, target, link)?;
     match enter(link, target, like, Some(owner), true) {
         Entered::Yes => {}
         Entered::Exists => return Err(io::ErrorKind::AlreadyExists.into()),
         Entered::Nowhere => return Err(io::ErrorKind::NotFound.into()),
-        // 장부를 쓸 수 없으면(쉘의 루트가 없다) 놓은 것만으로 둔다.
-        Entered::No if reached.is_some() => {}
-        Entered::No => return Err(refused()),
+        // 장부를 쓸 수 없으면(쉘의 루트가 없다) 놓은 것만으로 둔다. 진짜 링크에는 주인을 링크 파일에 적는다.
+        Entered::No => {
+            if !placed && !disk.symbolic(&written_text(target), &native, false)? {
+                return Err(refused());
+            }
+            if look(link).is_some_and(|found| found.shape.is_link()) {
+                let _ = permission::world().set_owner(link, Some(owner.0), Some(owner.1), false);
+            }
+        }
     }
     settle_links(Which::Into(link));
     Ok(())
@@ -1771,6 +1795,7 @@ pub fn beyond(path: &str, follow: bool) -> Option<String> {
     if is_outside(path) {
         return None;
     }
+    adopt_along(above(&normalize(path)));
     let leads_out = with(|ledger, _| {
         let entries = &ledger.entries;
         *ledger.outward.get_or_insert_with(|| {
@@ -1799,6 +1824,96 @@ pub fn beyond(path: &str, follow: bool) -> Option<String> {
         path = normalize(&format!("{}{rest}", pointed(link, &target)));
     }
     None
+}
+
+/// 장부에 없는 진짜 링크(예전 버전, 패키지, `mklink`가 만든 것)가 `/dev`, `/proc`, `/sys`에 이르면 장부에 적는다. Windows는
+/// 거기서 빈 폴더만 본다. 나머지는 Windows가 따라가므로 적지 않는다: 그런 링크(정션)가 수천 개인 폴더도 있다.
+///
+/// 적은 것이 있는가를 돌려준다. 디스크를 열어 보므로, 링크인 것을 보았거나 `path`에 쓰려 할 때만 부른다.
+pub fn adopt(path: &str) -> bool {
+    let Some(disk) = disk() else {
+        return false;
+    };
+    let mut at = normalize(path);
+    let mut chain: Vec<(String, Option<String>)> = Vec::new();
+    for _ in 0..MOST_LINKS {
+        if is_outside(&at) {
+            // 안쪽 것부터 적지 않아도 된다: 모두 적어야 이어진다.
+            let fresh = chain.into_iter().filter_map(|(link, text)| {
+                let text = text?;
+                let owner = permission::world().link_facts(&link);
+                Some(record(
+                    &link,
+                    &text,
+                    None,
+                    owner.map(|own| (own.user, own.group)),
+                ))
+            });
+            return fresh.fold(false, |any, done| any | done);
+        }
+        let target = match found(&at) {
+            Some((target, _)) => {
+                chain.push((at.clone(), None));
+                target
+            }
+            None => {
+                if !look(&at).is_some_and(|found| found.shape.is_link()) {
+                    return false;
+                }
+                let Some(text) = disk.text(&windows(&at)) else {
+                    return false;
+                };
+                let text = shown_text(&text);
+                chain.push((at.clone(), Some(text.clone())));
+                text
+            }
+        };
+        at = pointed(&at, &target);
+    }
+    false
+}
+
+/// 진짜 링크에 적힌 Windows의 글을 쉘의 이름으로.
+fn shown_text(text: &str) -> String {
+    // `/dev/null`로 가는 링크를 예전 버전은 이렇게 적었다.
+    if text.eq_ignore_ascii_case("NUL") {
+        return "/dev/null".to_string();
+    }
+    vpath::mounts().to_virtual(text)
+}
+
+/// `path`와 그것이 지나가는 폴더마다 [`adopt`]한다. 한 번 본 것은 잠깐 기억한다: 파일마다 부르는 것이다.
+pub fn adopt_along(path: &str) {
+    /// 같은 이름을 다시 보는 사이.
+    const AGAIN: Duration = Duration::from_secs(1);
+    /// 이보다 많이 기억하지 않는다.
+    const MOST: usize = 4096;
+    static SEEN: Mutex<Option<HashMap<String, Duration>>> = Mutex::new(None);
+    if disk().is_none() || path.starts_with("//") {
+        return;
+    }
+    let plain = normalize(path);
+    let mut folder = &*plain;
+    let mut fresh = Vec::new();
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let seen = seen.get_or_insert_default();
+        if seen.len() > MOST {
+            seen.clear();
+        }
+        while folder != "/"
+            && seen
+                .get(folder)
+                .is_none_or(|at| coarse_clock::since(*at) >= AGAIN)
+        {
+            seen.insert(folder.to_string(), coarse_clock::now());
+            fresh.push(folder.to_string());
+            folder = above(folder);
+        }
+    }
+    for folder in fresh.iter().rev() {
+        adopt(folder);
+    }
 }
 
 /// 놓지 못한 링크를 지나가는 경로를 푼 것. 놓인 링크는 Windows가 따라간다.
@@ -1972,6 +2087,8 @@ mod tests {
     struct Fake {
         items: Mutex<HashMap<String, Item>>,
         next: std::sync::atomic::AtomicU64,
+        /// 진짜 링크를 만들 권한이 있다.
+        may_link: AtomicBool,
         /// 잠긴 동안에는 장부 파일 말고 아무것도 보지 않아야 한다.
         locked: std::sync::Arc<AtomicBool>,
     }
@@ -1997,12 +2114,41 @@ mod tests {
             self.items.lock().unwrap().remove(path)
         }
 
+        /// 지나가는 폴더의 링크를 Windows처럼 적힌 글만 보고 따라간 이름.
+        fn place_of(&self, path: &str) -> String {
+            let mut path = path.to_string();
+            for _ in 0..MOST_LINKS {
+                let items = self.items.lock().unwrap();
+                let passing = path.match_indices('/').skip(1).find_map(|(at, _)| {
+                    let (shape, _, text, _) = items.get(&path[..at])?;
+                    shape.is_link().then(|| {
+                        let text = String::from_utf8_lossy(text).replace('\\', "/");
+                        format!("{}{}", pointed_by(&path[..at], &text), &path[at..])
+                    })
+                });
+                match passing {
+                    Some(next) => path = next,
+                    None => break,
+                }
+            }
+            path
+        }
+
         fn free(&self, path: &str) {
             assert!(
                 path.contains("links") || !self.locked.load(Ordering::SeqCst),
                 "잠근 채로 {path}를 보았다"
             );
         }
+    }
+
+    /// Windows의 링크 `link`에 적힌 글이 가리키는 곳.
+    fn pointed_by(link: &str, text: &str) -> String {
+        if text.contains(':') {
+            return text.to_string();
+        }
+        let folder = link[2..].rsplit_once('/').unwrap().0;
+        format!("C:{}", normalize(&format!("{folder}/{text}")))
     }
 
     impl Disk for &'static Fake {
@@ -2040,8 +2186,9 @@ mod tests {
         }
         fn look(&self, path: &str) -> Option<Found> {
             self.free(path);
+            let path = self.place_of(path);
             let items = self.items.lock().unwrap();
-            let (shape, id, content, born) = items.get(path)?;
+            let (shape, id, content, born) = items.get(&path)?;
             let time = UNIX_EPOCH + Duration::from_secs(*born);
             Some(Found {
                 shape: *shape,
@@ -2055,10 +2202,20 @@ mod tests {
             Some(self.look(&self.real(path)?)?.shape == Shape::Directory)
         }
         fn real(&self, path: &str) -> Option<String> {
-            match self.look(path)?.shape {
-                Shape::DirectoryLink => String::from_utf8(self.load(path)?).ok(),
-                _ => Some(path.to_string()),
+            let mut at = path.to_string();
+            for _ in 0..MOST_LINKS {
+                let at_end = self.place_of(&at);
+                let (shape, text) = {
+                    let items = self.items.lock().unwrap();
+                    let item = items.get(&at_end)?;
+                    (item.0, String::from_utf8_lossy(&item.2).replace('\\', "/"))
+                };
+                if !shape.is_link() {
+                    return Some(at_end);
+                }
+                at = pointed_by(&at_end, &text);
             }
+            None
         }
         fn stand_in(&self, pointed: &str, link: &str) -> io::Result<()> {
             if self.look(link).is_some() {
@@ -2067,13 +2224,30 @@ mod tests {
             if self.reaches(pointed) == Some(true) {
                 self.put(link, Shape::DirectoryLink, pointed);
             } else {
-                let item = self.items.lock().unwrap()[pointed].clone();
+                let whole = self.real(pointed).unwrap();
+                let item = self.items.lock().unwrap()[&whole].clone();
                 self.items.lock().unwrap().insert(link.to_string(), item);
             }
             Ok(())
         }
-        fn symbolic(&self, _: &str, _: &str, _: bool) -> io::Result<bool> {
-            Ok(false)
+        fn symbolic(&self, written: &str, link: &str, directory: bool) -> io::Result<bool> {
+            if !self.may_link.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            if self.look(link).is_some() {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            let shape = if directory {
+                Shape::DirectoryLink
+            } else {
+                Shape::Link
+            };
+            self.put(link, shape, written);
+            Ok(true)
+        }
+        fn text(&self, link: &str) -> Option<String> {
+            self.look(link).filter(|found| found.shape.is_link())?;
+            String::from_utf8(self.load(link)?).ok()
         }
         fn names_refused(&self, target: &str, _: &str) -> bool {
             target.starts_with("C:")
@@ -2099,6 +2273,7 @@ mod tests {
             fake
         });
         fake.locked.store(false, Ordering::SeqCst);
+        fake.may_link.store(false, Ordering::SeqCst);
         fake.put(&format!("C:/{folder}"), Shape::Directory, "");
         (fake, turn)
     }
@@ -2169,6 +2344,133 @@ mod tests {
         disk.put("C:/t/l", Shape::File, "mine");
         assert_eq!(found("/c/t/l"), None);
         assert!(forget("/c/t/l") && !forget("/c/t/l"));
+    }
+
+    /// 링크를 만들 권한이 있든 없든 답이 같아야 한다.
+    #[test]
+    fn links_answer_alike_with_and_without_the_right_to_make_them() {
+        let mut answers = Vec::new();
+        for may in [false, true] {
+            let (disk, _turn) = fake("s");
+            disk.may_link.store(may, Ordering::SeqCst);
+            for (path, shape) in [
+                ("C:/s/f", Shape::File),
+                ("C:/s/d", Shape::Directory),
+                ("C:/s/d/x", Shape::File),
+                ("C:/s/o", Shape::Directory),
+                ("C:/root/dev", Shape::Directory),
+            ] {
+                disk.put(path, shape, "x");
+            }
+            let links = [
+                ("f", "lf"),
+                ("lf", "ll"),
+                ("d", "ld"),
+                ("/c/s/d", "la"),
+                ("ld/x", "deep"),
+                ("none", "lx"),
+                ("y", "y"),
+                ("/dev", "dev"),
+                ("dev", "dd"),
+                ("/dev/null", "n"),
+                ("/proc", "p"),
+            ];
+            for (target, link) in links {
+                make_link(target, &format!("/c/s/{link}"), None, (1, 2)).unwrap();
+            }
+            // Windows도 따라갈 수 있는 것만 진짜 링크다.
+            let real = |link: &str| {
+                let item = disk.items.lock().unwrap();
+                item.get(&format!("C:/s/{link}"))
+                    .map(|(shape, _, text, _)| (*shape, String::from_utf8(text.clone()).unwrap()))
+            };
+            if may {
+                assert_eq!(real("lf"), Some((Shape::Link, "f".into())));
+                assert_eq!(real("ld"), Some((Shape::DirectoryLink, "d".into())));
+                assert_eq!(real("deep"), Some((Shape::Link, "ld\\x".into())));
+                for link in ["lx", "y", "n", "p"] {
+                    assert_eq!(real(link), None, "{link}");
+                }
+            }
+            let mut answer = Vec::new();
+            let mut note = |path: &str| {
+                let path = format!("/c/s/{path}");
+                answer.push(format!(
+                    "{path} {:?} {:?} {:?} {:?} {:?}",
+                    found(&path),
+                    owner_of(&path),
+                    followed(&path).ok(),
+                    beyond(&path, true),
+                    shown(&path, identity(&path)).map(|shown| (shown.length, shown.names)),
+                ));
+            };
+            for (_, link) in links {
+                note(link);
+            }
+            for path in ["dd/null", "p/version", "ld/x", "lx/y"] {
+                note(path);
+            }
+            // 가리키는 것이 나중에 생긴다.
+            disk.put("C:/s/none", Shape::Directory, "");
+            settle_links(Which::Into("/c/s/none"));
+            note("lx");
+            if may {
+                assert_eq!(real("lx"), Some((Shape::DirectoryLink, "none".into())));
+            }
+            // 이름을 바꾸어 다른 폴더로 옮긴다.
+            for name in ["lf", "ld"] {
+                let item = disk.take(&format!("C:/s/{name}")).unwrap();
+                disk.items
+                    .lock()
+                    .unwrap()
+                    .insert(format!("C:/s/o/{name}"), item);
+                renamed(&format!("/c/s/{name}"), &format!("/c/s/o/{name}"));
+                note(name);
+                note(&format!("o/{name}"));
+            }
+            for (_, link) in links {
+                forget(&format!("/c/s/{link}"));
+                disk.take(&format!("C:/s/{link}"));
+            }
+            for name in ["o/lf", "o/ld"] {
+                forget(&format!("/c/s/{name}"));
+                disk.take(&format!("C:/s/{name}"));
+            }
+            disk.take("C:/s/none");
+            answers.push(answer);
+        }
+        for (without, with) in answers[0].iter().zip(&answers[1]) {
+            assert_eq!(without, with);
+        }
+    }
+
+    /// 예전 버전이나 `mklink`가 만들어 장부에 없는 링크.
+    #[test]
+    fn links_made_by_others_lead_out_of_windows_too() {
+        let (disk, _turn) = fake("m");
+        disk.put("C:/root/dev", Shape::Directory, "");
+        disk.put("C:/m/f", Shape::File, "");
+        for (link, text, shape) in [
+            ("d", "/dev", Shape::DirectoryLink),
+            ("dd", "d", Shape::DirectoryLink),
+            ("n", "NUL", Shape::Link),
+            ("l", "f", Shape::Link),
+            ("y", "y", Shape::Link),
+        ] {
+            disk.put(&format!("C:/m/{link}"), shape, text);
+        }
+        // 지나가는 폴더는 묻는 대로 알아본다.
+        assert_eq!(beyond("/c/m/dd/null", true).as_deref(), Some("/dev/null"));
+        assert!(adopt("/c/m/n"));
+        assert_eq!(beyond("/c/m/n", true).as_deref(), Some("/dev/null"));
+        assert_eq!(beyond("/c/m/n", false), None);
+        // 나머지는 Windows가 따라간다.
+        for path in ["/c/m/l", "/c/m/y", "/c/m/f", "/c/m/none"] {
+            assert!(!adopt(path) && entry(path).is_none(), "{path}");
+        }
+        for link in ["d", "dd", "n"] {
+            assert!(forget(&format!("/c/m/{link}")));
+        }
     }
 
     #[test]

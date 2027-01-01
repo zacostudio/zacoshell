@@ -1,0 +1,47 @@
+# 진짜 Linux 프로그램이 있어야 하는 테스트를 돌린다. Rocky Linux의 패키지를 ZacoShell의 dnf로 내려받아 깐다.
+# 바깥의 거울 서버에 기대므로 커밋마다 돌리지 않고, 릴리스 전에 손으로 돌린다.
+name: linux-programs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      - name: Build the tests
+        run: cargo test --workspace --no-run
+
+      # 이 러너에서 심볼릭 링크를 만들 수 있는지에 따라 링크가 다른 길로 놓인다.
+      - name: Show whether developer mode is on
+        shell: pwsh
+        run: |
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -ErrorAction SilentlyContinue |
+            Select-Object AllowDevelopmentWithoutDevLicense
+
+      - name: Install the packages
+        shell: pwsh
+        run: |
+          $root = Join-Path (Split-Path $env:GITHUB_WORKSPACE) 'linux-root'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          "ZACOSH_ROOT=$($root.Replace('\', '/'))" >> $env:GITHUB_ENV
+          $env:ZACOSH_ROOT = $root.Replace('\', '/')
+          & target/debug/zacosh.exe -c 'id -u; dnf install -y python3 bash coreutils util-linux procps-ng; echo "dnf: $?"; rpm -qa | wc -l; /usr/bin/python3 --version'
+          icacls $root /grant 'Users:(OI)(CI)M' /T /Q | Out-Null
+
+      - name: Test
+        shell: pwsh
+        run: .github/scripts/test-as-user.ps1

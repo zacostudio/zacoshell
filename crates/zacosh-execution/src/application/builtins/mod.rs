@@ -255,6 +255,15 @@ fn path_options<'a>(
 
 /// 디렉터리가 아니어서 들어갈 수 없는 `path`에 대해 bash가 적는 까닭.
 fn closed(context: &BuiltinContext<'_>, path: &str) -> String {
+    // ERROR_CANT_RESOLVE_FILENAME: 도는 링크. 장부의 것도 Windows의 것도 이렇게 알린다.
+    const LOOP: i32 = 1921;
+    let around = zacosh_kernel::domain::links::followed(path)
+        .err()
+        .or_else(|| context.files.read_directory(path).err())
+        .filter(|error| error.raw_os_error() == Some(LOOP));
+    if let Some(error) = around {
+        return describe(&error);
+    }
     let through_file = || {
         zacosh_kernel::domain::permission::world().reach(&context.state.identity(), path)
             == Err(zacosh_kernel::domain::permission::Refusal::NotDirectory)

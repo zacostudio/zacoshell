@@ -154,7 +154,8 @@ fn beyond(operand: &str, state: &ShellState) -> Option<String> {
     if operand.is_empty() {
         return None;
     }
-    let there = links::beyond(&path::resolve(state.directory(), operand), true)?;
+    let whole = path::resolve(state.directory(), operand);
+    let there = links::beyond(&whole, true)?;
     Some(if names_directory(operand) {
         there + "/"
     } else {
@@ -207,7 +208,13 @@ pub fn unary(op: &str, operand: &str, state: &ShellState, files: &dyn FileSystem
         return Some(descriptor_test(op, number, state));
     }
     let there = is_about_a_file(op)
-        .then(|| opened_name(operand, state).or_else(|| beyond(operand, state)))
+        .then(|| {
+            // 장치로 가는 진짜 링크는 장치인지 물을 때만 찾는다. 파일마다 묻기에는 비싸다.
+            if matches!(op, "-c" | "-b") {
+                links::adopt(&path::resolve(state.directory(), operand));
+            }
+            opened_name(operand, state).or_else(|| beyond(operand, state))
+        })
         .flatten();
     let operand = there.as_deref().unwrap_or(operand);
     let info = || info(operand, state, files);

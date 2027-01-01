@@ -119,3 +119,86 @@ fn a_link_is_made_where_a_file_can_be_made() {
     let script = "ln -s ../pub open/l && cat open/l; ln -s pub l; mkdir d; ln target open/hard && cat open/hard";
     assert_eq!(root.run(1000, script), format!("pub|{DENIED}|{DENIED}|t"));
 }
+
+/// 링크를 거쳐도 닫힌 폴더는 닫혀 있다. 링크를 만들 권한이 있는 Windows에서는 진짜 링크로 같은 것을 본다.
+#[test]
+fn a_link_does_not_open_a_closed_folder() {
+    let root = Root::new("through");
+    let made =
+        "ln -s ../priv open/p; ln -s ../priv/s open/ps; ln -s p open/pp; ln -s \"$W/priv\" open/w";
+    assert_eq!(root.run(1000, made), "");
+    for command in [
+        "cat open/p/s",
+        "cat < open/p/s",
+        "cat open/ps",
+        "cat open/pp/s",
+        "cat open/w/s",
+        "echo x > open/p/s",
+        "echo x > open/ps",
+        "echo x > open/p/new",
+        "cp pub open/p/new",
+        "rm -f open/p/s",
+        "cd open/p",
+    ] {
+        assert_eq!(root.run(1000, command), DENIED, "{command}");
+    }
+    let seen = "[ -r open/ps ] || echo no; [ -L open/p ] && echo link; rm open/p open/ps open/pp open/w; ls open";
+    assert_eq!(root.run(1000, seen), "no|link");
+    assert_eq!(root.run(0, "ls priv; cat priv/s"), "s|secret");
+}
+
+/// 진짜 Linux 프로그램이 있어야 한다. `ZACOSH_ROOT`에 파이썬이 없으면 건너뛴다.
+#[test]
+fn linux_programs_make_and_follow_links() {
+    let Some(root) = std::env::var_os("ZACOSH_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    if !root.join("usr/bin/python3").exists() {
+        return;
+    }
+    let program = r"
+import errno, os, shutil, tempfile
+top = tempfile.mkdtemp(); os.chmod(top, 0o777); os.chdir(top)
+def attempt(call):
+    try: return call()
+    except OSError as e: return errno.errorcode[e.errno]
+def read(path): return attempt(lambda: open(path).read())
+for d in ('d', 'priv'): os.mkdir(d); open(d + '/x', 'w').write(d)
+for target, link in (('d', 'l'), ('l', 'll'), ('d/x', 'f'), (top + '/d', 'a'), ('/dev', 'dev'), ('/dev/null', 'n'), ('/proc', 'p'), ('y', 'y'), ('late', 'later'), ('../' * 40 + 'etc', 'up'), ('priv', 'closed')):
+    os.symlink(target, link)
+print([os.readlink(n).replace(top, 'TOP') for n in ('l', 'll', 'f', 'a', 'dev', 'n', 'y', 'later')])
+print([read(n) for n in ('l/x', 'll/x', 'f', 'a/x', 'y', 'later/x')], os.path.realpath('ll/x') == top + '/d/x')
+open('n', 'w').write('gone'); open('dev/null', 'w').write('gone')
+print(read('n') == '', read('p/version')[:5], os.path.samefile('up', '/etc'), os.lstat('l').st_size, os.stat('d/x').st_nlink)
+print(attempt(lambda: os.open('f', os.O_RDONLY | os.O_NOFOLLOW)))
+os.mkdir('late'); open('late/x', 'w').write('now'); print(read('later/x'), sorted(os.listdir('later')))
+os.rename('l', 'moved'); print(read('moved/x'), read('ll/x'), os.path.islink('moved'))
+os.chmod('priv', 0o700)
+if os.fork() == 0:
+    os.setgid(1000); os.setuid(1000)
+    print(read('closed/x'), read('d/x')); os.sys.stdout.flush(); os._exit(0)
+os.wait(); os.mkdir('t'); os.symlink('../d', 't/d'); shutil.rmtree('t'); print(os.listdir('d'), read('d/x'))
+os.chdir('/'); shutil.rmtree(top); print(os.path.exists(top), os.path.exists('/dev/null'))
+";
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args(["-c", "exec /usr/bin/python3 -u -c \"$PROGRAM\" 2>&1"])
+        .env("ZACOSH_ROOT", &root)
+        .env("ZACOSH_EUID", "0")
+        .env("PROGRAM", program)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace('\r', ""),
+        "['d', 'l', 'd/x', 'TOP/d', '/dev', '/dev/null', 'y', 'late']
+['d', 'd', 'd', 'd', 'ELOOP', 'ENOENT'] True
+True Linux True 1 1
+ELOOP
+now ['x']
+d ENOENT True
+EACCES d
+['x'] d
+False True
+"
+    );
+}

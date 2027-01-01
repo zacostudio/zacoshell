@@ -2613,8 +2613,11 @@ impl<'e> Executor<'e> {
             target.to_string()
         };
         // `/dev`나 `/proc`으로 가는 링크를 거친 이름은 거기서의 이름으로 연다.
-        let there = links::beyond(&path::resolve(self.state.directory(), target), true)
-            .filter(|_| !target.is_empty());
+        let whole = path::resolve(self.state.directory(), target);
+        if mode != OpenMode::Read {
+            links::adopt_along(&whole);
+        }
+        let there = links::beyond(&whole, true).filter(|_| !target.is_empty());
         let mut plain = there.unwrap_or(plain);
         // `/dev/stdin`과 `/dev/fd/N`은 Linux에서처럼 `/proc/self/fd/N`의 다른 이름이다.
         if let Some(number) = descriptor::number(&devices::plain(&plain), true) {

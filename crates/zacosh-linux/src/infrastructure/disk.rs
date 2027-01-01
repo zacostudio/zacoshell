@@ -258,6 +258,11 @@ impl Disk for WindowsDisk {
         Ok(true)
     }
 
+    fn text(&self, link: &str) -> Option<String> {
+        let text = fs::read_link(link).ok()?;
+        Some(text.to_string_lossy().into_owned())
+    }
+
     fn names_refused(&self, target: &str, link: &str) -> bool {
         guarded::names_refused(target, link)
     }

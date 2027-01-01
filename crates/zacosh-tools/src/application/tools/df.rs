@@ -214,7 +214,19 @@ impl Job {
         let room = match super::unix::room(context, &mount.point) {
             Ok(room) if room.blocks == 0 && !self.all && !self.named => return Ok(None),
             Ok(room) => Some(room),
-            Err(_) if self.all && !self.named => None,
+            // 표에는 있지만 지금 없거나 볼 수 없는 자리는 진짜 `df`도 말없이 넘어간다. `-a`면 값 없이 보인다.
+            Err(error)
+                if !self.named
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                if !self.all {
+                    return Ok(None);
+                }
+                None
+            }
             Err(error) => return Err(error),
         };
         Ok(Some(Row {

@@ -3,6 +3,7 @@
 //! 쉘 동작 대부분은 `tests/` 묶음이 같은 프로세스 안에서 검증한다.
 //! 여기서는 실행 파일이어야만 확인되는 것(프로세스 종료 코드, 스레드 스택 크기)만 본다.
 
+use std::path::Path;
 use std::process::{Command, Output};
 
 fn zacosh(args: &[&str]) -> Output {
@@ -647,7 +648,53 @@ lf l f
 "#,
             "",
         ),
+        // 링크가 든 폴더를 통째로 다룬다. 가리키는 것은 그대로다.
+        (
+            r#"mkdir -p t/d h; echo x > t/d/x; echo f > t/f; ln -s ../t/d h/rel; ln -s "$PWD/t/d" h/abs; ln -s ../t/f h/file; ln -s /etc h/etc; ln -s ../t/late h/late
+stat -c %N h/rel h/file h/etc h/late; [ "$(stat -c %N h/abs)" = "'h/abs' -> '$PWD/t/d'" ] && echo absolute
+chmod -R 700 h; stat -c '%a %n' t/d/x t/f; find -L h/rel h/abs h/file | sort
+cp -a h copy; stat -c %N copy/rel copy/file; cat copy/rel/x copy/file; mkdir away; mv h away/h; cat away/h/abs/x; cat away/h/rel/x; mv away/h h; cat h/rel/x h/file
+mkdir t/late; echo late > t/late/x; cat h/late/x; (cd h/late && pwd -P | sed 's/.*[0-9]//'); ls h/late/; rm t/f; echo again > t/f; cat h/file copy/file; rm -r h copy; cat t/d/x t/late/x; find t | sort
+"#,
+            r#"'h/rel' -> '../t/d'
+'h/file' -> '../t/f'
+'h/etc' -> '/etc'
+'h/late' -> '../t/late'
+absolute
+644 t/d/x
+644 t/f
+h/abs
+h/abs/x
+h/file
+h/rel
+h/rel/x
+'copy/rel' -> '../t/d'
+'copy/file' -> '../t/f'
+x
+f
+x
+x
+f
+late
+/t/late
+x
+again
+again
+x
+late
+t
+t/d
+t/d/x
+t/f
+t/late
+t/late/x
+"#,
+            r#"cat: away/h/rel/x: No such file or directory
+"#,
+        ),
     ];
+    // 링크를 만들 권한이 있는 컴퓨터에서는 다른 길로 돈다. 한 번에 모두 볼 수 있게 끝까지 돌고 나서 알린다.
+    let mut wrong = Vec::new();
     for (number, (script, out, errors)) in cases.into_iter().enumerate() {
         let folder = base.join(format!("links{number}"));
         std::fs::create_dir_all(&folder).unwrap();
@@ -660,14 +707,119 @@ lf l f
             .current_dir(&folder)
             .output()
             .unwrap();
-        assert_eq!(text(&output.stdout).replace("\r\n", "\n"), out, "{script}");
-        assert_eq!(
-            text(&output.stderr).replace("\r\n", "\n"),
-            errors,
-            "{script}"
+        for (found, expected) in [(&output.stdout, out), (&output.stderr, errors)] {
+            let found = text(found).replace("\r\n", "\n");
+            if found != expected {
+                wrong.push(format!(
+                    "{script}\n--- found\n{found}--- expected\n{expected}"
+                ));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n=====\n"));
+}
+
+/// 다른 프로그램이 만든 Windows의 링크. 정션은 누구나 만들 수 있고, 심볼릭 링크는 만들 권한이 있을 때만 본다.
+#[test]
+fn links_made_by_windows_programs_follow_the_rules_of_the_shell() {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let base = home_directory("windows-links");
+    let root = base.join("root");
+    for name in ["etc", "var", "usr/bin", "dev", "proc"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let run = |folder: &Path, script: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+            .args(["-c", &format!("{{ {script}\n}} 2>&1")])
+            .env("ZACOSH_ROOT", &root)
+            .env("ZACOSH_EUID", "0")
+            .current_dir(folder)
+            .output()
+            .unwrap();
+        text(&output.stdout).replace("\r\n", "\n")
+    };
+    let mut wrong = Vec::new();
+    let mut expect = |what: &str, found: String, expected: &str| {
+        if found != expected {
+            wrong.push(format!(
+                "{what}\n--- found\n{found}--- expected\n{expected}"
+            ));
+        }
+    };
+    let junction = |target: &Path, link: &Path| {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, target].map(|path| path.to_string_lossy().replace('/', "\\")))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", text(&made.stderr));
+    };
+    let directories = r#"echo gone > dev/null; echo $?; [ -c dev/null ] && echo device; stat -c %N dev proc; read -r word rest < proc/version; echo $word
+cd y; echo $?; ls y/; cat h/l/x; (cd h/l/..; pwd | sed 's/.*[/]//'); find h | sort; find -L h | sort; cp -a h/l c; cat c/x; [ -L c ] && echo link
+chmod -R 700 h; chown -R 5 h; stat -c '%a %u' d/x; mv h g; cat g/l/x; mv g/l k; cat k/x; rm k; mkdir -p r; cp -a c r/c; rm -r r c g; cat d/x; rm dev proc y; ls
+"#;
+    let listed = "0\ndevice\n'dev' -> '/dev'\n'proc' -> '/proc'\nLinux\nzacosh: line 2: cd: y: Too many levels of symbolic links\n1\n\
+         ls: cannot access 'y/': Too many levels of symbolic links\nx\nh\nh\nh/l\nh\nh/l\nh/l/x\nx\nlink\n\
+         644 1000\nx\nx\nx\nd\n";
+    for symbolic in [false, true] {
+        let folder = base.join(format!("directories{symbolic}"));
+        for name in ["d", "h"] {
+            std::fs::create_dir_all(folder.join(name)).unwrap();
+        }
+        std::fs::write(folder.join("d/x"), "x\n").unwrap();
+        let links = [
+            (root.join("dev"), "dev"),
+            (root.join("proc"), "proc"),
+            (folder.join("y"), "y"),
+            (folder.join("d"), "h/l"),
+        ];
+        let made = links.iter().all(|(target, link)| {
+            let link = folder.join(link);
+            if symbolic {
+                return symlink_dir(target, link).is_ok();
+            }
+            junction(target, &link);
+            true
+        });
+        if made {
+            let what = if symbolic {
+                "symbolic links"
+            } else {
+                "junctions"
+            };
+            expect(what, run(&folder, directories), listed);
+            // 버린 것이 진짜 폴더의 파일이 되지 않았다.
+            assert!(!root.join("dev/null").exists(), "{what}");
+        }
+    }
+    let folder = base.join("files");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("f"), "x\n").unwrap();
+    // 예전 버전은 `/dev/null`로 가는 링크를 이렇게 적었다.
+    let links = [
+        ("f", "l"),
+        ("l", "ll"),
+        ("y", "y"),
+        ("none", "x"),
+        ("NUL", "n"),
+    ];
+    if links
+        .iter()
+        .all(|(target, link)| symlink_file(target, folder.join(link)).is_ok())
+    {
+        let script = r#"stat -c %N l ll y x n; cat ll; cat y; cat x; echo new > x; cat none; echo gone > n; [ -c n ] && echo device
+cp -a ll c; stat -c %N c; echo more >> c; cat f; chmod 600 l; stat -c '%a %F' f l; mv l m; cat m; rm m ll c n x y none; ls"#;
+        expect(
+            "symbolic links to files",
+            run(&folder, script),
+            "'l' -> 'f'\n'll' -> 'l'\n'y' -> 'y'\n'x' -> 'none'\n'n' -> '/dev/null'\nx\ncat: y: Too many levels of symbolic links\n\
+             cat: x: No such file or directory\nnew\ndevice\n'c' -> 'l'\nx\nmore\n600 regular file\n\
+             777 symbolic link\nx\nmore\nf\n",
         );
     }
     let _ = std::fs::remove_dir_all(&base);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n=====\n"));
 }
 
 #[test]
@@ -764,10 +916,14 @@ umask 022; echo a > held; chmod 640 /dev/fd/3 3< held; stat -c %a held; ls -lL /
         .current_dir(&base)
         .output()
         .unwrap();
-    assert_eq!(text(&output.stderr), "df: no file systems processed\n");
     assert_eq!(
-        text(&output.stdout).replace("\r\n", "\n"),
-        "Type     Mounted on\next4     /\ndevtmpfs /dev\nproc     /proc\ntmpfs    /dev/shm\n\
+        (
+            text(&output.stderr),
+            text(&output.stdout).replace("\r\n", "\n")
+        ),
+        (
+            "df: no file systems processed\n".to_string(),
+            "Type     Mounted on\next4     /\ndevtmpfs /dev\nproc     /proc\ntmpfs    /dev/shm\n\
          C:             /\ndevtmpfs       /dev\ntmpfs          /dev/shm\n/\n/proc\n/sys\n/dev\n\
          /dev/pts\n/dev/shm\n  Inodes IUse%\n16777216   50%\nMounted on\n/dev\n/dev/shm\n\
          Filesystem     Type     \ndevtmpfs       devtmpfs \n1\n/ ext2/ext3 ef53 16777216\n\
@@ -780,6 +936,35 @@ umask 022; echo a > held; chmod 640 /dev/fd/3 3< held; stat -c %a held; ls -lL /
          mkdir: cannot create directory '/proc/x': No such file or directory\n\
          mkdir: cannot create directory '/proc/self': File exists\nd dd empty kind m p\n\
          640\n-rw-r-----\nreal\n1\n"
+                .to_string()
+        )
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 표에 있는 자리의 폴더가 없어도 `df`는 말없이 넘어간다. 물어본 것이 없을 때만 알린다.
+#[test]
+fn df_passes_over_a_mount_point_that_is_not_there() {
+    let base = home_directory("df");
+    let root = base.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    // 쉘은 뜰 때 이 폴더를 만든다. 뜬 다음에 Windows가 지우게 한다.
+    let script = r#"cmd.exe /c rd "$SHM"; df --output=target; echo $?; df -a --output=size,target | grep shm; df /dev/shm; echo $?"#;
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args(["-c", &format!("{{ {script}; }} 2>&1")])
+        .env("ZACOSH_ROOT", &root)
+        .env("SHM", root.join("dev").join("shm"))
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    let found = text(&output.stdout).replace("\r\n", "\n");
+    let lines: Vec<String> = found
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        lines.join("|"),
+        "Mounted on|/|/dev|0|- /dev/shm|df: /dev/shm: No such file or directory|1"
     );
     let _ = std::fs::remove_dir_all(&base);
 }

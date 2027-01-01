@@ -1146,7 +1146,6 @@ fn extract(
                     context.notice(format_args!("warning: {path} created as {destination}"));
                 }
                 make_directories(files, parent(&destination))?;
-                let _ = files.set_readonly(&destination, false);
                 let _ = files.remove_file(&destination);
                 let algorithm = match file.digest.len() {
                     64 => Some(Algorithm::Sha256),
@@ -1289,7 +1288,6 @@ fn remove_files(
                 let _ = files.remove_directory(path);
             }
             Ok(metadata) => {
-                let _ = files.set_readonly(path, false);
                 if files.remove_file(path).is_err() && metadata.is_link() {
                     let _ = files.remove_directory(path);
                 }

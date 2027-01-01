@@ -178,7 +178,7 @@ fn moment((seconds, nanoseconds): (i64, u32)) -> SystemTime {
 /// 정션과 디렉터리로 가는 링크는 디렉터리를 지우듯, 나머지는 파일을 지우듯 지운다. 가리키는 것은 그대로다.
 fn delete(native: &str) -> io::Result<()> {
     // 거의 모두 파일이다. 되지 않을 때만 무엇인지 본다.
-    let Err(error) = fs::remove_file(native) else {
+    let Err(error) = zacosh_win32::io::remove_file(native.as_ref()) else {
         return Ok(());
     };
     if fs::symlink_metadata(native).is_ok_and(|found| found.file_type().is_symlink_dir()) {
@@ -1077,14 +1077,15 @@ fn owner() -> (u32, u32) {
     (account::ROOT, account::ROOT)
 }
 
-/// 이름을 바꾸고, 장부의 줄도 따라 옮긴다.
+/// 이름을 바꾸고, 장부의 줄도 따라 옮긴다. 읽기 전용 파일도 덮는다: 그래도 되는지는 디렉터리의 권한이 정한다 (`Guarded`).
 fn rename(from: &str, to: &str) -> io::Result<()> {
     if links::is_standing(from) || links::is_standing(to) {
         return Err(io::ErrorKind::ResourceBusy.into());
     }
     let (source, target) = (real(from), real(to));
+    let replace = || zacosh_win32::io::rename(source.as_ref(), target.as_ref());
     // 링크와 얽힌 것이 없으면 이름만 바꾼다. 되지 않으면 아래에서 덮이는 것이 무엇인지부터 본다.
-    if !links::concerns(from) && !links::concerns(to) && fs::rename(&source, &target).is_ok() {
+    if !links::concerns(from) && !links::concerns(to) && replace().is_ok() {
         return Ok(());
     }
     // 정션은 디렉터리의 한 가지라, 디렉터리가 아닌 것으로 덮지 못한다. Linux의 링크는 덮인다: 치우고 옮긴다.
@@ -1096,7 +1097,7 @@ fn rename(from: &str, to: &str) -> io::Result<()> {
         if covered.is_some() {
             fs::remove_dir(&target)?;
         }
-        let moved = fs::rename(&source, &target);
+        let moved = replace();
         // 옮기지 못했으면 치운 링크를 되돌린다.
         if moved.is_err()
             && let Some((Ok(text), name)) = &covered

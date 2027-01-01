@@ -46,12 +46,12 @@ rc=0
 0000020   y  \n   y  \n   y  \n   y  \n   y  \n   y  \n   y  \n   y  \n
 200
 125
-rc=4
-A
+rc=0
+Z
 b
 f.txt
 rc=4
-A
+Z
 b
 f.txt
 63

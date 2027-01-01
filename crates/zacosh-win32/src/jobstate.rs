@@ -66,6 +66,8 @@ pub fn stopped(process_id: u32) -> Option<u8> {
         {
             Some(signal)
         }
+        // 막 적고 있는 표시는 아직 비어 있다. 지우면 멈춘 것을 아무도 모르게 된다. 끝난 프로세스의 것이면 아래에서 지운다.
+        None if process::is_running(process_id) => None,
         _ => {
             let _ = fs::remove_file(path);
             None
@@ -337,6 +339,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_marks_that_no_one_is_writing_are_cleaned_up() {
+        let mut child = child("sleep", "-");
+        let id = child.id();
+        let path = stop_file(id).unwrap();
+        // 만들어졌지만 아직 적히지 않은 표시: 멈춘 것은 아니고, 지우지도 않는다.
+        write(path.clone(), "");
+        let empty = (stopped(id), path.exists());
+        // 번호를 먼저 쓰던 프로세스의 표시: 새 프로세스가 멈춘 것으로 보이지 않고, 지워진다.
+        write(path.clone(), "19 1");
+        let reused = (stopped(id), path.exists());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // 끝난 프로세스의 것은 비어 있어도 지워진다.
+        write(path.clone(), "");
+        let gone = (stopped(id), path.exists());
+        assert_eq!(
+            (empty, reused, gone),
+            ((None, true), (None, false), (None, false))
+        );
+    }
+
     /// 쉬지 않고 덩이를 쥐었다 놓는다. 멈춰 세워지기 가장 나쁜 프로세스다.
     fn churn(block: &Block) -> ! {
         loop {
@@ -357,6 +381,10 @@ mod tests {
             return;
         };
         let (role, name) = role.split_once(':').unwrap();
+        if role == "sleep" {
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
         let (block, _) = Block::create(name, 64).unwrap();
         if role == "churn" {
             churn(&block);

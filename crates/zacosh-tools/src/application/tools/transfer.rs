@@ -368,12 +368,7 @@ pub(crate) fn copy(
         Some(existing) if existing.is_link() && existing.directory_link => {
             files.remove_directory(&target_path)
         }
-        Some(existing) => {
-            if existing.readonly {
-                let _ = files.set_readonly(&target_path, false);
-            }
-            files.remove_file(&target_path)
-        }
+        Some(_) => files.remove_file(&target_path),
         None => Ok(()),
     };
     if replaces && existing.is_some() {
@@ -496,6 +491,22 @@ fn keep_attributes(context: &ToolContext<'_>, source: &str, target: &str) {
     }
 }
 
+/// 지금 사용자가 쓸 수 없는 파일이면 그 권한. 덮거나 지우기 전에 터미널에서 물어볼 때 쓴다. 링크에는 권한이 없다.
+pub(crate) fn write_protected(
+    context: &ToolContext<'_>,
+    path: &str,
+    metadata: &Metadata,
+) -> Option<u32> {
+    use zacosh_kernel::domain::permission::{self, Wish};
+    if metadata.is_link() {
+        return None;
+    }
+    let world = permission::world();
+    let who = super::unix::identity(context);
+    world.access(&who, path, Wish::Write).err()?;
+    world.facts(path).map(|facts| facts.mode & 0o7777)
+}
+
 /// 디렉터리와 그 안의 것을 모두 지운다. 링크는 따라가지 않는다.
 pub(crate) fn remove_tree(context: &ToolContext<'_>, path: &str) -> io::Result<()> {
     context.check()?;
@@ -508,9 +519,6 @@ pub(crate) fn remove_tree(context: &ToolContext<'_>, path: &str) -> io::Result<(
         };
     }
     if !metadata.is_directory() {
-        if metadata.readonly {
-            let _ = context.files.set_readonly(path, false);
-        }
         return context.files.remove_file(path);
     }
     for entry in context.files.read_directory(path)? {

@@ -2533,7 +2533,7 @@ impl Host for WindowsHost {
                 Ok(())
             }
             Ok(_) => {
-                fs::remove_file(&native).map_err(errno)?;
+                zacosh_win32::io::remove_file(native.as_ref()).map_err(errno)?;
                 if !links::is_empty() {
                     links::forget(path);
                 }
@@ -2666,7 +2666,8 @@ impl Host for WindowsHost {
             if covered.is_some() {
                 fs::remove_dir(&target)?;
             }
-            let moved = fs::rename(&source, &target);
+            // 읽기 전용 파일도 덮는다. 그래도 되는지는 디렉터리의 권한으로 이미 가렸다.
+            let moved = zacosh_win32::io::rename(source.as_ref(), target.as_ref());
             // 옮기지 못했으면 치운 링크를 되돌린다.
             if moved.is_err()
                 && let Some((pointed, text, kept)) = &covered
@@ -2688,7 +2689,7 @@ impl Host for WindowsHost {
             // 장부에만 있는 링크다. 덮이는 것이 있으면 치운다.
             match fs::symlink_metadata(&target) {
                 Ok(found) if found.file_type().is_symlink_dir() => fs::remove_dir(&target),
-                Ok(_) => fs::remove_file(&target),
+                Ok(_) => zacosh_win32::io::remove_file(target.as_ref()),
                 Err(_) => Ok(()),
             }
             .map_err(errno)?;

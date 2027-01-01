@@ -130,6 +130,110 @@ pub fn reparse_tag(file: BorrowedHandle<'_>) -> Result<u32, Win32Error> {
     })
 }
 
+/// 이름을 바꾼다. Linux처럼 읽기 전용 파일도 덮는다: 그것을 정하는 것은 파일이 아니라 디렉터리의 권한이다.
+///
+/// 덮이는 파일의 속성을 먼저 풀지 않는다. 풀어 놓고 옮기지 못하면 파일이 바뀐 채로 남고, 같은 파일의 다른 이름도 바뀐다.
+pub fn rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    let Err(error) = std::fs::rename(from, to) else {
+        return Ok(());
+    };
+    let covered = std::fs::symlink_metadata(to)
+        .ok()
+        .filter(|found| !found.is_dir() && found.permissions().readonly());
+    match covered {
+        Some(covered) if error.raw_os_error() == Some(ACCESS_DENIED) => {
+            match rename_over_readonly(from, to) {
+                // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER: 이 깃발을 모르는 파일 시스템이나 Windows다.
+                Err(refused) if matches!(refused.raw_os_error(), Some(1 | 50 | 87)) => {
+                    without_readonly(to, &covered, || std::fs::rename(from, to))
+                }
+                result => result,
+            }
+        }
+        _ => Err(error),
+    }
+}
+
+/// 파일을 지운다. 읽기 전용이어도 지운다 ([`rename`]과 같다).
+pub fn remove_file(path: &std::path::Path) -> std::io::Result<()> {
+    // 표준 라이브러리는 읽기 전용이라 막히면 그 속성을 무시하라는 깃발로 다시 지운다. 그 깃발을 모르는 파일 시스템만 남는다.
+    let Err(error) = std::fs::remove_file(path) else {
+        return Ok(());
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if !found.is_dir() && found.permissions().readonly() => {
+            without_readonly(path, &found, || std::fs::remove_file(path)).map_err(|_| error)
+        }
+        _ => Err(error),
+    }
+}
+
+/// 읽기 전용 속성을 풀고 `work`를 한다. 되지 않으면 도로 건다.
+fn without_readonly(
+    path: &std::path::Path,
+    found: &std::fs::Metadata,
+    work: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let before = found.permissions();
+    let mut open = before.clone();
+    #[allow(clippy::permissions_set_readonly_false)]
+    open.set_readonly(false);
+    std::fs::set_permissions(path, open)?;
+    work().inspect_err(|_| {
+        let _ = std::fs::set_permissions(path, before);
+    })
+}
+
+/// 읽기 전용 속성을 무시하고 덮는다 (Windows 10 1809부터).
+fn rename_over_readonly(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_RENAME_FLAG_REPLACE_IF_EXISTS, FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE.
+    const FLAGS: u32 = 0x1 | 0x2 | 0x40;
+    // DELETE와 SYNCHRONIZE 권한으로, 링크면 링크 자신을 연다.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0x0011_0000)
+        .share_mode(7)
+        .custom_flags(0x0220_0000)
+        .open(from)?;
+    let whole = std::path::absolute(to)?;
+    let mut name: Vec<u16> = whole.as_os_str().encode_wide().collect();
+    // 긴 이름도 되게 `\\?\`를 붙인다. 네트워크 경로나 이미 붙은 것은 그대로 쓴다.
+    if name.get(1) == Some(&u16::from(b':')) {
+        name.splice(0..0, r"\\?\".encode_utf16());
+    }
+    // FILE_RENAME_INFO: 깃발(4바이트)과 빈 자리, 기준 폴더(없음), 이름의 길이(바이트), 이름과 끝의 0.
+    let size = 20 + name.len() * 2 + 2;
+    let mut bytes = Vec::with_capacity(size.next_multiple_of(8));
+    bytes.extend(FLAGS.to_le_bytes());
+    bytes.extend([0; 12]);
+    bytes.extend(((name.len() * 2) as u32).to_le_bytes());
+    bytes.extend(name.iter().flat_map(|unit| unit.to_le_bytes()));
+    bytes.resize(size.next_multiple_of(8), 0);
+    // 8바이트 단위로 잡아 구조체의 정렬을 맞춘다.
+    let buffer: Vec<u64> = bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|chunk| u64::from_le_bytes(*chunk))
+        .collect();
+    // SAFETY: `file`은 살아 있는 핸들이고, `buffer`는 `size` 바이트 이상인 FILE_RENAME_INFO 꼴의 버퍼다.
+    // 22는 FileRenameInfoEx다.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            22,
+            buffer.as_ptr().cast(),
+            size as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// 두 이름을 한꺼번에 맞바꾼다. `aside`는 그 볼륨의, 아직 없는 이름이다.
 ///
 /// NTFS의 트랜잭션으로 한다: 다른 프로세스는 바꾸기 전이나 바꾼 뒤만 보고, 도중에 꺼져도 둘 중 하나로 남는다. 트랜잭션을
@@ -1348,5 +1452,45 @@ mod tests {
         assert_eq!(names(&[record(size, 4), vec![0; 20]].concat()), ["ab"]);
         assert_eq!(names(&record(4, 4)), ["ab"]);
         assert!(names(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_read_only_file_is_covered_even_under_a_long_name() {
+        let top = std::env::temp_dir().join(format!("zacosh-io-rename-{}", std::process::id()));
+        let long = top.join("d".repeat(200)).join("e".repeat(200));
+        std::fs::create_dir_all(&long).unwrap();
+        for folder in [&top, &long] {
+            let (from, to) = (folder.join("from"), folder.join("to"));
+            std::fs::write(&from, "new").unwrap();
+            std::fs::write(&to, "old").unwrap();
+            let mut closed = std::fs::metadata(&to).unwrap().permissions();
+            closed.set_readonly(true);
+            std::fs::set_permissions(&to, closed).unwrap();
+            rename(&from, &to).unwrap();
+            assert_eq!(std::fs::read_to_string(&to).unwrap(), "new");
+            assert!(!from.exists());
+            remove_file(&to).unwrap();
+            assert!(!to.exists());
+        }
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
+    /// 깃발을 모르는 파일 시스템에서 쓰는 길: 속성을 풀고 하되, 되지 않으면 도로 건다.
+    #[test]
+    fn the_attribute_comes_back_when_the_work_fails() {
+        let path = std::env::temp_dir().join(format!("zacosh-io-attribute-{}", std::process::id()));
+        std::fs::write(&path, "x").unwrap();
+        let mut closed = std::fs::metadata(&path).unwrap().permissions();
+        closed.set_readonly(true);
+        std::fs::set_permissions(&path, closed).unwrap();
+        let found = std::fs::symlink_metadata(&path).unwrap();
+        let readonly = || std::fs::metadata(&path).unwrap().permissions().readonly();
+        let failed = without_readonly(&path, &found, || {
+            assert!(!readonly());
+            Err(std::io::ErrorKind::Other.into())
+        });
+        assert!(failed.is_err() && readonly());
+        without_readonly(&path, &found, || std::fs::remove_file(&path)).unwrap();
+        assert!(!path.exists());
     }
 }

@@ -179,11 +179,14 @@ fn remove(context: &mut ToolContext<'_>, options: &Options, name: &str) -> io::R
         };
     }
 
-    // 읽기 전용 파일은 유닉스의 쓰기 금지 파일에 해당한다. 터미널에서는 물어보고, 아니면 그냥 지운다.
-    let protected = metadata.readonly && !metadata.is_link();
+    // 쓸 수 없는 파일은 터미널에서는 물어보고, 아니면 그냥 지운다. Windows에서 읽기 전용으로 둔 것은 `root`에게도 묻는다.
     let question = if options.ask == Ask::Always {
         Some(format!("remove {kind} '{name}'?"))
-    } else if protected && !options.force && context.stdin_terminal {
+    } else if !options.force
+        && context.stdin_terminal
+        && (metadata.readonly && !metadata.is_link()
+            || transfer::write_protected(context, &path, &metadata).is_some())
+    {
         Some(format!("remove write-protected {kind} '{name}'?"))
     } else {
         None
@@ -193,18 +196,11 @@ fn remove(context: &mut ToolContext<'_>, options: &Options, name: &str) -> io::R
     {
         return Ok(true);
     }
-    let delete = |context: &ToolContext<'_>| {
-        if metadata.is_link() && metadata.directory_link {
-            context.files.remove_directory(&path)
-        } else {
-            context.files.remove_file(&path)
-        }
+    let result = if metadata.is_link() && metadata.directory_link {
+        context.files.remove_directory(&path)
+    } else {
+        context.files.remove_file(&path)
     };
-    let mut result = delete(context);
-    // Windows는 읽기 전용 파일을 지우지 못한다. 속성을 풀고 다시 지운다.
-    if result.is_err() && protected && context.files.set_readonly(&path, false).is_ok() {
-        result = delete(context);
-    }
     match result {
         Ok(()) => {
             if options.verbose {

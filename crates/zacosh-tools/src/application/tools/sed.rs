@@ -140,7 +140,7 @@ struct Editing<'a> {
 
 /// 원본의 주인과 권한을 임시 파일에 옮긴다. GNU sed처럼 `root`는 주인과 그룹을 모두, 다른 사용자는 자기가 든 그룹만 옮긴다.
 /// 주인을 바꾸면 setuid와 setgid 비트가 지워지므로 권한은 그 뒤에 적는다.
-fn carry(context: &ToolContext<'_>, from: &Facts, temporary: &str) -> io::Result<()> {
+pub(crate) fn carry(context: &ToolContext<'_>, from: &Facts, temporary: &str) -> io::Result<()> {
     let world = permission::world();
     let who = super::unix::identity(context);
     // GNU sed처럼 주인을 옮기지 못한 것은 넘어간다.

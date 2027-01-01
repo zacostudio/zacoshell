@@ -2,9 +2,10 @@
 
 use std::io;
 
-use zacosh_kernel::domain::{ExitStatus, account};
+use zacosh_kernel::domain::io_text::describe;
+use zacosh_kernel::domain::{ExitStatus, account, permission};
 
-use super::{accounts, unix};
+use super::{accounts, sed, unix};
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
 use crate::domain::sudoers::Sudoers;
@@ -104,11 +105,20 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         return Ok(if fine { ExitStatus::SUCCESS } else { FAILURE });
     }
     // 사본을 편집기로 고치게 하고, 문법이 맞을 때만 제자리에 놓는다.
+    // 링크면 가리키는 파일을 고친다.
+    let linked = context
+        .all_files
+        .link_metadata(&file)
+        .is_ok_and(|found| found.is_link());
+    let file = match context.all_files.canonical(&file) {
+        Ok(real) if linked => real,
+        _ => file,
+    };
     let original = accounts::read(context.all_files, &file).unwrap_or_default();
     let draft = format!("{file}.tmp");
     // 내용을 쓰기 전에 남이 읽지 못하게 한다.
     accounts::write(context.all_files, &draft, "")?;
-    let _ = zacosh_kernel::domain::permission::world().set_mode(&draft, 0o600);
+    let _ = permission::world().set_mode(&draft, 0o600);
     accounts::write(context.all_files, &draft, &original)?;
     let editor = ["SUDO_EDITOR", "VISUAL", "EDITOR"]
         .into_iter()
@@ -121,25 +131,41 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let directory = context.directory.to_string();
     let ran = context.run_command(&words, &environment, &directory, false)?;
     let edited = accounts::read(context.all_files, &draft).unwrap_or_default();
-    let _ = context.all_files.remove_file(&draft);
     if ran.is_none() {
+        let _ = context.all_files.remove_file(&draft);
         context.error(format_args!(
             "no editor found (editor path = {editor}); set EDITOR, or edit the file and run visudo -c"
         ));
         return Ok(FAILURE);
     }
     if edited == original {
+        let _ = context.all_files.remove_file(&draft);
         context.error(format_args!("{draft} unchanged"));
         return Ok(ExitStatus::SUCCESS);
     }
     let problems = Sudoers::parse(&edited).1;
     if let Some((line, _)) = problems.first() {
+        let _ = context.all_files.remove_file(&draft);
         context.notice(format_args!(
             ">>> {file}: syntax error near line {line} <<<"
         ));
         context.error(format_args!("{file} was not changed"));
         return Ok(FAILURE);
     }
-    accounts::write(context.all_files, &file, &edited)?;
+    // 다 쓴 사본을 한 번에 바꿔 넣는다. 규칙 파일은 보통 읽기 전용(440)이라 그 자리에 쓸 수 없고, 쓰다 만 것이 읽히지도 않는다.
+    let placed = match permission::world().facts(&file) {
+        Some(facts) => sed::carry(context, &facts, &draft),
+        None => permission::world().set_mode(&draft, 0o440),
+    }
+    .and_then(|()| context.all_files.rename(&draft, &file));
+    permission::forget();
+    if let Err(error) = placed {
+        let _ = context.all_files.remove_file(&draft);
+        context.error(format_args!(
+            "unable to replace {file}: {}",
+            describe(&error)
+        ));
+        return Ok(FAILURE);
+    }
     Ok(ExitStatus::SUCCESS)
 }

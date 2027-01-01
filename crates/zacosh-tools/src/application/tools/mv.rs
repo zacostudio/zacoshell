@@ -51,6 +51,8 @@ struct Options {
     /// 시스템 폴더의 파일을 옮기지 않는다. 폴더는 이것과 상관없이 옮기지 않는다.
     preserve_root: bool,
     interactive: bool,
+    /// 쓸 수 없는 파일을 덮을 때도 묻지 않는다.
+    force: bool,
     no_clobber: bool,
     update: bool,
     verbose: bool,
@@ -108,6 +110,19 @@ fn rename(
             return Ok(true);
         }
         if options.interactive && !context.confirm(format_args!("overwrite '{target}'?"))? {
+            return Ok(true);
+        }
+        // 쓸 수 없는 파일을 덮기 전에는 터미널에서 물어본다. 아니면 그냥 덮는다: 되는지는 디렉터리의 권한이 정한다.
+        if !options.interactive
+            && !options.force
+            && context.stdin_terminal
+            && !existing.is_directory()
+            && let Some(mode) = transfer::write_protected(context, &target_path, existing)
+            && !context.confirm(format_args!(
+                "replace '{target}', overriding mode {mode:04o} ({})?",
+                &super::unix::mode_text(mode)[1..]
+            ))?
+        {
             return Ok(true);
         }
         match (metadata.is_directory(), existing.is_directory()) {
@@ -170,10 +185,6 @@ fn rename(
         );
         return Ok(false);
     }
-    if existing.is_some_and(|existing| existing.readonly && !existing.is_directory()) {
-        let _ = context.files.set_readonly(&target_path, false);
-    }
-
     let mut result = context.files.rename(&source_path, &target_path);
     // 다른 드라이브로는 이름을 바꿀 수 없다. 복사한 뒤 원본을 지운다.
     if let Err(error) = &result
@@ -228,15 +239,22 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     let mut options = Options {
         preserve_root: !parsed.has("no-preserve-root"),
         interactive: false,
+        force: false,
         no_clobber: false,
         update: false,
         verbose: false,
     };
     for (key, _) in &parsed.options {
         match *key {
-            "force" => (options.interactive, options.no_clobber) = (false, false),
-            "interactive" => (options.interactive, options.no_clobber) = (true, false),
-            "no-clobber" => (options.no_clobber, options.interactive) = (true, false),
+            "force" => {
+                (options.force, options.interactive, options.no_clobber) = (true, false, false);
+            }
+            "interactive" => {
+                (options.force, options.interactive, options.no_clobber) = (false, true, false);
+            }
+            "no-clobber" => {
+                (options.force, options.interactive, options.no_clobber) = (false, false, true);
+            }
             "u" | "update" => options.update = true,
             "verbose" => options.verbose = true,
             _ => {}

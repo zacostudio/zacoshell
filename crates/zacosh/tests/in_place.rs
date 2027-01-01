@@ -1,4 +1,4 @@
-//! 파일을 새로 써서 바꿔 놓는 `sed -i`가 원본의 주인과 권한을 지키는지 `zacosh.exe`로 확인한다.
+//! 파일을 바꿔 놓고 지우는 일을 `zacosh.exe`로 확인한다: `sed -i`가 원본의 주인과 권한을 지키는지, 읽기 전용 파일도 디렉터리의 권한대로 바뀌는지.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -77,4 +77,167 @@ fn nobody_else_reads_the_temporary_file() {
 until [ -e sed?????* ] || [ $((n += 1)) -gt 100 ]; do sleep 0.02; done; sleep 0.1
 stat -c %a sed?????*; echo more > p; wait; s f; cat f";
     assert_eq!(folder.run(0, script), "600|600 0:0|secret|more");
+}
+
+/// `f`는 `chmod`로 쓰기를 막은 파일이다. Windows의 읽기 전용 속성도 걸린다.
+const READ_ONLY: &str = "rm -rf f g h; echo a > f; echo b > g; chmod 444 f";
+
+#[test]
+fn a_read_only_file_is_replaced_and_removed() {
+    let folder = Folder::new("read-only");
+    folder.run(0, "chmod 777 .");
+    for user in [0, 1000] {
+        for (script, left) in [
+            ("mv g f; echo $?; cat f", "0|b"),
+            ("sed -i s/a/b/ f; echo $?; cat f; stat -c %a f", "0|b|444"),
+            ("cp -f g f; echo $?; cat f", "0|b"),
+            ("ln -f g f; echo $?; cat f", "0|b"),
+            ("rm -f f; echo $?; ls", "0|g"),
+            // 같은 파일의 다른 이름은 그대로 막혀 있다.
+            (
+                "ln f h; mv g f; echo $?; cat f h; stat -c %a h",
+                "0|b|a|444",
+            ),
+            ("ln f h; rm -f f; echo $?; stat -c %a h", "0|444"),
+        ] {
+            let script = format!("{READ_ONLY}; {script}");
+            assert_eq!(folder.run(user, &script), left, "{user}: {script}");
+        }
+    }
+}
+
+#[test]
+fn a_file_only_windows_made_read_only_is_replaced_too() {
+    let folder = Folder::new("attribute");
+    folder.run(0, "chown 1000 .");
+    let file = folder.0.join("work/f");
+    for script in [
+        "echo b > g; mv g f",
+        "sed -i s/a/b/ f",
+        "echo b > g; cp -f g f",
+    ] {
+        std::fs::write(&file, "a\n").unwrap();
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        let script = format!("{script}; echo $?; cat f; rm -f f g; ls");
+        assert_eq!(folder.run(1000, &script), "0|b", "{script}");
+    }
+}
+
+#[test]
+fn the_folder_decides_who_replaces_a_file() {
+    let folder = Folder::new("denied");
+    let made = folder.run(
+        0,
+        "mkdir -m 755 closed; mkdir sticky; chmod 1777 sticky
+for d in closed sticky; do for m in 444 666; do echo a > $d/f$m; chmod $m $d/f$m; done; done
+chmod 777 .; echo b > g; chmod 666 g",
+    );
+    assert_eq!(made, "");
+    for file in ["closed/f444", "closed/f666", "sticky/f444", "sticky/f666"] {
+        for script in ["mv g", "rm -f", "ln -f g", "sed -i s/a/b/"] {
+            let output = folder.run(1000, &format!("{script} {file}; echo $?"));
+            assert!(
+                !output.ends_with("|0") && output != "0",
+                "{script} {file}: {output}"
+            );
+            // 거절된 뒤에도 내용과 권한이 그대로이고, 임시 파일도 남지 않는다.
+            let mode = &file[file.len() - 3..];
+            let directory = &file[..file.len() - 5];
+            let check = format!("cat {file} g; stat -c %a {file}; ls {directory}");
+            assert_eq!(
+                folder.run(0, &check),
+                format!("a|b|{mode}|f444|f666"),
+                "{script} {file}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_replaced_stays_read_only() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let folder = Folder::new("busy");
+    for script in ["mv g f", "ln -f g f", "rm -f f"] {
+        folder.run(0, READ_ONLY);
+        // 지우기를 허락하지 않고 연 파일은 Windows가 덮거나 지우지 못하게 한다.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(folder.0.join("work/f"))
+            .unwrap();
+        let output = folder.run(0, &format!("{script}; echo $?"));
+        assert!(output.ends_with("|1"), "{script}: {output}");
+        let found = held.metadata().unwrap();
+        assert!(found.permissions().readonly(), "{script}");
+    }
+}
+
+#[test]
+fn visudo_saves_a_read_only_file() {
+    let folder = Folder::new("visudo");
+    let script = "echo 'root ALL=(ALL) ALL' > s; chmod 440 s
+EDITOR='sed -i 1p' visudo -f /work/s; echo $?; s s; cat s
+EDITOR='sed -i s/ALL.*//' visudo -f /work/s > /dev/null 2>&1; echo $?; cat s; ls";
+    let rule = "root ALL=(ALL) ALL";
+    assert_eq!(
+        folder.run(0, script),
+        format!("0|440 0:0|{rule}|{rule}|1|{rule}|{rule}|s")
+    );
+}
+
+/// 진짜 Linux 프로그램이 있어야 한다. `ZACOSH_ROOT`에 파이썬이 없으면 건너뛴다.
+#[test]
+fn linux_programs_replace_read_only_files_as_the_folder_allows() {
+    let Some(root) = std::env::var_os("ZACOSH_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    if !root.join("usr/bin/python3").exists() {
+        return;
+    }
+    let program = r"
+import ctypes, errno, os, subprocess, sys, tempfile
+libc = ctypes.CDLL(None, use_errno=True)
+top = tempfile.mkdtemp(); os.chmod(top, 0o755); os.chdir(top)
+def exchange(a, b):
+    if libc.renameat2(-100, a.encode(), -100, b.encode(), 2): raise OSError(ctypes.get_errno(), '')
+def attempt(call, *names):
+    try: call(*names); return 'ok'
+    except OSError as e: return errno.errorcode[e.errno]
+def make(folder):
+    # 쉘의 chmod는 Windows의 읽기 전용 속성까지 건다.
+    subprocess.run(['/bin/sh', '-c', 'cd %s; rm -f *; echo a > a; echo b > b; chmod 444 a b' % folder], check=True)
+def all(folder):
+    out = []
+    for call, names in ((os.rename, 'ba'), (exchange, 'ab'), (os.unlink, 'a')):
+        if os.getuid() == 0: make(folder)
+        out.append(attempt(call, *[folder + '/' + n for n in names]))
+        left = [n + '=' + open(folder + '/' + n).read().strip() for n in sorted(os.listdir(folder))]
+        out.append(' '.join(left))
+    return out
+for folder, mode in (('open', 0o777), ('closed', 0o755), ('sticky', 0o1777)):
+    os.mkdir(folder); os.chmod(folder, mode); make(folder)
+print(all('open'))
+make('closed'); make('sticky'); sys.stdout.flush()
+if os.fork() == 0:
+    os.setgid(1000); os.setuid(1000)
+    print(all('closed')); print(all('sticky')); sys.stdout.flush(); os._exit(0)
+os.wait(); subprocess.run(['/bin/sh', '-c', 'rm -rf ' + top])
+";
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args(["-c", "exec /usr/bin/python3 -c \"$PROGRAM\" 2>&1"])
+        .env("ZACOSH_ROOT", &root)
+        .env("ZACOSH_EUID", "0")
+        .env("PROGRAM", program)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).replace('\r', ""),
+        "['ok', 'a=b', 'ok', 'a=b b=a', 'ok', 'b=b']
+['EACCES', 'a=a b=b', 'EACCES', 'a=a b=b', 'EACCES', 'a=a b=b']
+['EPERM', 'a=a b=b', 'EPERM', 'a=a b=b', 'EPERM', 'a=a b=b']
+"
+    );
 }

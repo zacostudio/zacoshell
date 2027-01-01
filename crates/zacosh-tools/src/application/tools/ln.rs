@@ -173,9 +173,6 @@ fn link(
         } else if existing.is_link() && existing.directory_link {
             context.files.remove_directory(&link_path)
         } else {
-            if existing.readonly {
-                let _ = context.files.set_readonly(&link_path, false);
-            }
             context.files.remove_file(&link_path)
         };
         if let Err(error) = removed {

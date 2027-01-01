@@ -11,7 +11,8 @@ use std::io::{self, Read};
 use std::os::windows::io::OwnedHandle;
 use std::thread;
 
-use zacosh_execution::application::{Descriptor, Host};
+pub use zacosh_execution::application::Descriptor;
+use zacosh_execution::application::Host;
 use zacosh_execution::infrastructure::win32_clock::Win32Clock;
 use zacosh_execution::infrastructure::win32_file_system::Win32FileSystem;
 use zacosh_execution::infrastructure::win32_process::Win32ProcessLauncher;
@@ -20,6 +21,7 @@ use zacosh_execution::infrastructure::win32_stream::{Win32Stream, Win32Streams};
 use zacosh_execution::interface::cli::{self, Start, Startup};
 use zacosh_kernel::domain::ExitStatus;
 
+pub use zacosh_execution::infrastructure::win32_process::accept_descriptors;
 pub use zacosh_execution::infrastructure::win32_stream::standard_streams;
 
 /// Ctrl+C와 Ctrl+Break, 콘솔 창 닫힘을 쉘이 직접 다루게 한다 (`trap`). 실행 파일이 시작할 때 한 번 부른다.
@@ -94,7 +96,12 @@ fn heed_ignored_signals(own: u64) {
     }
 }
 
-pub fn run_as_tool(program: &str, arguments: &[String]) -> Option<ExitStatus> {
+/// `descriptors`는 띄운 쪽이 물려준 fd 3 이상이다 ([`accept_descriptors`]). 도구로 불린 것이 아니면 그대로 남긴다.
+pub fn run_as_tool(
+    program: &str,
+    arguments: &[String],
+    descriptors: &[(u32, Descriptor)],
+) -> Option<ExitStatus> {
     let name = std::path::Path::new(program)
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_ascii_lowercase());
@@ -104,7 +111,7 @@ pub fn run_as_tool(program: &str, arguments: &[String]) -> Option<ExitStatus> {
     let leash = nohup
         .then(zacosh_tools::infrastructure::win32_machine::leash)
         .flatten();
-    let status = tools::run_standalone(program, arguments);
+    let status = tools::run_standalone(program, arguments, descriptors);
     if let Some(leash) = leash {
         leash.release();
     }
@@ -134,7 +141,7 @@ pub fn run_for_authority(arguments: &[String]) -> Option<u8> {
             }
             let environment: Vec<(String, String)> = std::env::vars().collect();
             Some(
-                tools::run_named(program, &arguments[2..], &environment)
+                tools::run_named(program, &arguments[2..], &environment, &[])
                     .map_or(1, |status| status.code()),
             )
         }
@@ -145,7 +152,7 @@ pub fn run_for_authority(arguments: &[String]) -> Option<u8> {
                 return Some(1);
             };
             install_mounts();
-            let status = tools::run_named(&job.program, &job.arguments, &job.environment)
+            let status = tools::run_named(&job.program, &job.arguments, &job.environment, &[])
                 .map_or(1, |status| status.code());
             Some(job.finish(status))
         }
@@ -721,6 +728,8 @@ pub struct Invocation<'a> {
     pub owns_process: bool,
     /// 표준 입력, 표준 출력, 표준 오류.
     pub stdio: [Descriptor; 3],
+    /// 띄운 쪽이 물려준 fd 3 이상 ([`accept_descriptors`]).
+    pub descriptors: Vec<(u32, Descriptor)>,
 }
 
 /// 쉘을 한 번 실행한다.
@@ -744,6 +753,7 @@ pub fn run(mut invocation: Invocation<'_>) -> ExitStatus {
             process_id: invocation.process_id,
             owns_process: invocation.owns_process,
             stdio: invocation.stdio,
+            descriptors: invocation.descriptors,
         },
         Host {
             launcher: &Win32ProcessLauncher,
@@ -807,6 +817,7 @@ pub fn run_captured(
                     process_id,
                     owns_process: false,
                     stdio,
+                    descriptors: Vec::new(),
                 })
             })?;
         let status = shell

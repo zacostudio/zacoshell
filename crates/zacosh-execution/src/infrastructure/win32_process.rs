@@ -19,18 +19,25 @@ use zacosh_win32::process::{Child, SpawnRequest, spawn};
 use crate::domain::port::{
     CommandLine, Descriptor, Process, ProcessGroup, ProcessLauncher, ProcessRequest,
 };
-use crate::domain::port::{Handed, OpenMode, Streams};
-use crate::infrastructure::win32_stream::{Win32Stream, Win32Streams};
-use std::os::windows::io::OwnedHandle;
+use crate::domain::port::{OpenMode, Streams};
+use crate::infrastructure::win32_stream::{Lending, Win32Stream, Win32Streams};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
+use zacosh_kernel::domain::descriptor::{self, Lent};
+use zacosh_win32::named::Relay;
+use zacosh_win32::shared::{LockOwner, Presence};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Win32ProcessLauncher;
 
-struct Win32Process(Child);
+/// 자식과, 이름 붙은 파이프를 준 자식이면 그 사이의 옮김들.
+struct Win32Process(Child, Vec<Relay>);
 
 impl Win32Process {
     /// 끝난 프로그램이 가상 콘솔에서 돌았으면, 남은 출력을 다 옮기고 터미널을 거둔다.
-    fn ended(&self) {
+    fn ended(&mut self) {
+        for relay in self.1.drain(..) {
+            relay.finish();
+        }
         zacosh_win32::pty::finish(self.0.id());
         // 그 프로그램이 링크를 만들거나 지웠을 수 있다.
         zacosh_kernel::domain::links::doubt();
@@ -256,8 +263,9 @@ impl ProcessLauncher for Win32ProcessLauncher {
         &self,
         request: &ProcessRequest,
         stdio: [Option<&Descriptor>; 3],
+        extra: &[(u32, &Descriptor)],
     ) -> io::Result<Box<dyn Process>> {
-        spawn_with(request, stdio, &[], &[])
+        spawn_with(request, stdio, extra, None)
     }
 
     fn spawn_shell(
@@ -269,8 +277,6 @@ impl ProcessLauncher for Win32ProcessLauncher {
         started: &mut dyn FnMut(u32),
     ) -> io::Result<Box<dyn Process>> {
         use std::io::Write;
-        use std::os::windows::io::{AsHandle, AsRawHandle};
-        let value = |handle: &OwnedHandle| handle.as_raw_handle() as usize as u64;
         // 상태는 파이프로 건넨다. 읽는 쪽 끝을 새 프로세스가 물려받고, 그 값을 명령줄로 알린다. 파이프의
         // 버퍼를 상태보다 크게 잡아, 새 프로세스가 읽어 가기를 기다리지 않고 다 써 둔다. 이 쉘이 바로 끝나도
         // (`{ … } & exit`) 써 둔 것은 남는다.
@@ -279,28 +285,9 @@ impl ProcessLauncher for Win32ProcessLauncher {
         let reader = zacosh_win32::process::inheritable(source.as_handle())?;
         // 물려줄 사본만 남긴다. 이쪽에 읽는 끝이 남아 있으면, 새 프로세스가 죽어도 쓰기가 실패하지 않는다.
         drop(source);
-        let mut places = vec![value(&reader).to_string()];
-        let mut handles = vec![reader];
-        for (fd, stream) in extra {
-            let stream = stream
-                .as_any()
-                .downcast_ref::<Win32Stream>()
-                .ok_or_else(|| io::Error::other("the stream has no Windows handle"))?;
-            match stream.console_side() {
-                // 콘솔은 새 프로세스가 스스로 연다.
-                Some(input) => places.push(format!("{fd}=c{}", u8::from(!input))),
-                None => {
-                    let handle = zacosh_win32::process::inheritable(stream.handle())?;
-                    places.push(format!("{fd}={}", value(&handle)));
-                    handles.push(handle);
-                }
-            }
-        }
-        let borrowed: Vec<_> = handles.iter().map(AsHandle::as_handle).collect();
-        let process = spawn_with(request, stdio, &borrowed, &places)?;
+        let process = spawn_with(request, stdio, extra, Some(&reader))?;
         // 이쪽의 사본은 닫는다. 읽는 쪽이 사라지면(새 프로세스가 죽으면) 아래의 쓰기가 실패로 끝난다.
-        drop(borrowed);
-        drop(handles);
+        drop(reader);
         // 새 프로세스가 읽지 못하고 끝났으면 쓰기가 실패한다. 그 프로세스의 종료 상태가 말해 준다.
         let _ = writer.write_all(state);
         drop(writer);
@@ -308,40 +295,114 @@ impl ProcessLauncher for Win32ProcessLauncher {
         Ok(process)
     }
 
-    fn handed(&self, places: &[String]) -> io::Result<Handed> {
+    fn handed(&self, places: &[String]) -> io::Result<Vec<u8>> {
         use std::io::Read;
-        let broken = || io::Error::from(io::ErrorKind::InvalidInput);
-        let adopt = |text: &str| {
-            text.parse::<u64>()
-                .ok()
-                .and_then(zacosh_win32::process::adopt_handle)
-                .map(std::fs::File::from)
-                .ok_or_else(broken)
+        let [place] = places else {
+            return Err(io::ErrorKind::InvalidInput.into());
         };
-        let (first, rest) = places.split_first().ok_or_else(broken)?;
+        let handle = place
+            .parse::<u64>()
+            .ok()
+            .and_then(zacosh_win32::process::adopt_handle)
+            .ok_or(io::ErrorKind::InvalidInput)?;
         let mut state = Vec::new();
-        adopt(first)?.read_to_end(&mut state)?;
-        let mut extra = Vec::new();
-        for place in rest {
-            let (fd, source) = place.split_once('=').ok_or_else(broken)?;
-            let fd: u32 = fd.parse().map_err(|_| broken())?;
-            let stream = match source {
-                "c0" => Win32Streams.open("CONIN$", OpenMode::Read)?,
-                "c1" => Win32Streams.open("CONOUT$", OpenMode::Append)?,
-                handle => Win32Stream::from_file(adopt(handle)?),
-            };
-            extra.push((fd, stream));
-        }
-        Ok((state, extra))
+        std::fs::File::from(handle).read_to_end(&mut state)?;
+        Ok(state)
     }
 }
 
-/// 프로그램을 띄운다. `inherit`는 표준 입출력 말고 더 물려줄 핸들, `more`는 명령줄 뒤에 덧붙일 인자다.
+fn value(handle: &OwnedHandle) -> u64 {
+    handle.as_raw_handle() as usize as u64
+}
+
+/// 띄운 쪽이 물려준 fd 3 이상을 받는다. 프로세스가 시작할 때, 다른 것을 띄우거나 환경을 읽기 전에 한 번 부른다.
+///
+/// 그 뒤로 이 프로세스의 환경에는 그것을 적은 변수가 없다.
+pub fn accept_descriptors() -> Vec<(u32, Descriptor)> {
+    let Some(text) = std::env::var_os(descriptor::VARIABLE) else {
+        return Vec::new();
+    };
+    zacosh_win32::process::set_environment(descriptor::VARIABLE, None);
+    let Some(lent) = descriptor::parse(&text.to_string_lossy()) else {
+        return Vec::new();
+    };
+    let marks = lent.iter().map(|one| one.keeper.1);
+    let values: Vec<u64> = lent
+        .iter()
+        .map(|one| one.handle)
+        .chain(marks.filter(|mark| *mark != 0))
+        .collect();
+    let Some(mut handles) = zacosh_win32::process::adopt_inherited(&values) else {
+        return Vec::new();
+    };
+    let mut marks = handles.split_off(lent.len()).into_iter();
+    let streams = lent.iter().zip(handles).filter_map(|(one, handle)| {
+        let owner = (one.keeper.1 != 0)
+            .then(|| marks.next())
+            .flatten()
+            .and_then(|mark| LockOwner::with(one.keeper.0, Presence::adopt(mark)).ok());
+        let stream = if zacosh_win32::console::is_console(handle.as_handle()) {
+            // 콘솔은 스스로 연다.
+            let (name, mode) = if one.read && !one.write {
+                ("CONIN$", OpenMode::Read)
+            } else {
+                ("CONOUT$", OpenMode::Append)
+            };
+            Win32Streams.open(name, mode).ok()?
+        } else {
+            Win32Stream::handed(handle.into(), owner)
+        };
+        Some((one.number, stream))
+    });
+    streams.collect()
+}
+
+fn win32(stream: &Descriptor) -> io::Result<&Win32Stream> {
+    stream
+        .as_any()
+        .downcast_ref::<Win32Stream>()
+        .ok_or_else(|| io::Error::other("the stream has no Windows handle"))
+}
+
+/// 자식에게 물려줄 fd 3 이상: 그것을 적은 글, 물려줄 사본들, 이름 붙은 파이프의 옮김들.
+///
+/// 사본은 자식을 만든 뒤에, 만들지 못했어도, 닫아야 한다.
+fn lend(extra: &[(u32, &Descriptor)]) -> io::Result<(String, Vec<OwnedHandle>, Vec<Relay>)> {
+    let (mut lent, mut copies, mut relays) = (Vec::new(), Vec::new(), Vec::new());
+    for (number, stream) in extra {
+        let stream = win32(stream)?;
+        let (read, write) = stream.access();
+        // 읽고 쓰는 이름 붙은 파이프는 Windows의 파이프 하나로 줄 수 없다.
+        if !(read || write) || (stream.is_named() && read && write) {
+            continue;
+        }
+        let lending = stream.lend(read)?;
+        let copy = zacosh_win32::process::inheritable(lending.handle())?;
+        relays.extend(lending.relay());
+        let mut one = Lent {
+            number: *number,
+            handle: value(&copy),
+            read,
+            write,
+            keeper: (0, 0),
+        };
+        copies.push(copy);
+        if let Some(owner) = stream.lock_owner() {
+            let mark = zacosh_win32::process::inheritable(owner.handle())?;
+            one.keeper = (owner.number(), value(&mark));
+            copies.push(mark);
+        }
+        lent.push(one);
+    }
+    Ok((descriptor::compose(&lent), copies, relays))
+}
+
+/// 프로그램을 띄운다. `extra`는 함께 물려줄 fd 3 이상, `place`는 물려주면서 그 값을 명령줄 뒤에 덧붙일 핸들이다.
 fn spawn_with(
     request: &ProcessRequest,
     stdio: [Option<&Descriptor>; 3],
-    inherit: &[std::os::windows::io::BorrowedHandle<'_>],
-    more: &[String],
+    extra: &[(u32, &Descriptor)],
+    place: Option<&OwnedHandle>,
 ) -> io::Result<Box<dyn Process>> {
     let plain;
     let request = match &request.command_line {
@@ -392,23 +453,44 @@ fn spawn_with(
         }
         let directory = mounts.to_windows(&request.directory).replace('/', "\\");
         let command_line = match &request.command_line {
-            CommandLine::Arguments(arguments) if more.is_empty() => build_command_line(arguments),
-            CommandLine::Arguments(arguments) => {
-                build_command_line(&[arguments.as_slice(), more].concat())
-            }
+            CommandLine::Arguments(arguments) => match place {
+                None => build_command_line(arguments),
+                Some(place) => build_command_line(
+                    &[arguments.as_slice(), &[value(place).to_string()]].concat(),
+                ),
+            },
             CommandLine::Raw(line) => line.clone(),
         };
-        let mut handles = [None, None, None];
-        for (slot, stream) in handles.iter_mut().zip(stdio) {
+        let (text, copies, mut relays) = if extra.is_empty() {
+            Default::default()
+        } else {
+            lend(extra)?
+        };
+        let inherit: Vec<BorrowedHandle<'_>> = place
+            .into_iter()
+            .chain(&copies)
+            .map(AsHandle::as_handle)
+            .collect();
+        let marked;
+        let environment = if text.is_empty() {
+            &request.environment
+        } else {
+            let variable = (descriptor::VARIABLE.to_string(), text);
+            marked = [request.environment.as_slice(), &[variable]].concat();
+            &marked
+        };
+        let mut lendings = [None, None, None];
+        for (fd, (slot, stream)) in lendings.iter_mut().zip(stdio).enumerate() {
             if let Some(stream) = stream {
-                let stream = stream
-                    .as_any()
-                    .downcast_ref::<Win32Stream>()
-                    .ok_or_else(|| io::Error::other("the stream has no Windows handle"))?;
-                *slot = Some(stream.handle());
+                *slot = Some(win32(stream)?.lend(fd == 0)?);
             }
         }
-        let [stdin, stdout, stderr] = handles;
+        let [stdin, stdout, stderr] = [0, 1, 2].map(|fd| {
+            lendings
+                .get(fd)
+                .and_then(Option::as_ref)
+                .map(Lending::handle)
+        });
         let terminal = request.terminal && zacosh_win32::pty::wraps(Path::new(&application));
         let group = request
             .group
@@ -427,14 +509,14 @@ fn spawn_with(
         let child = spawn(&SpawnRequest {
             application: Path::new(&application),
             command_line: &command_line,
-            environment: &request.environment,
+            environment,
             directory: Path::new(&directory),
             stdin,
             stdout,
             stderr,
             job: group.map(|group| &group.0),
             new_process_group: group.is_some(),
-            inherit,
+            inherit: &inherit,
             windowless: false,
             // SIGHUP을 무시하고 도는 명령(`nohup 명령`, `trap '' HUP` 아래의 명령)은 작업의 묶음 밖에 둔다.
             // 작업을 이끄는 서브쉘이 SIGHUP으로 끝나 묶음의 나머지를 끝낼 때에도 이 명령은 남는다. 묶음에
@@ -444,6 +526,8 @@ fn spawn_with(
         if heeds {
             await_mailbox(&child);
         }
-        Ok(Box::new(Win32Process(child)))
+        // 물려준 사본과 옮김의 자식 쪽 끝은 여기서 닫힌다.
+        relays.extend(lendings.into_iter().flatten().filter_map(Lending::relay));
+        Ok(Box::new(Win32Process(child, relays)))
     }
 }

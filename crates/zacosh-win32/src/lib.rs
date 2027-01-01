@@ -15,6 +15,7 @@ pub mod io;
 pub mod job;
 pub mod jobstate;
 pub mod mailbox;
+pub mod named;
 pub mod network;
 pub mod pipe;
 pub mod privilege;

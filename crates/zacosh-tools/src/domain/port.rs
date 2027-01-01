@@ -135,7 +135,17 @@ pub struct NoDescriptors;
 
 impl Descriptors for NoDescriptors {}
 
-pub trait Files: Sync {
+/// 연 이름 붙은 파이프. 기다리는 일은 모두 `stopped`가 참이 되면 그만둔다.
+pub trait Fifo {
+    /// 상대 쪽이 열 때까지 기다린다. 그만두었으면 `false`다.
+    fn meet(&self, stopped: &dyn Fn() -> bool) -> bool;
+    /// 읽는다. 쓰는 쪽이 모두 닫혔으면 0, 그만두었으면 `None`이다.
+    fn read(&self, buffer: &mut [u8], stopped: &dyn Fn() -> bool) -> io::Result<Option<usize>>;
+    /// 쓴다. 읽는 쪽이 없으면 `BrokenPipe`, 그만두었으면 `None`이다.
+    fn write(&self, bytes: &[u8], stopped: &dyn Fn() -> bool) -> io::Result<Option<usize>>;
+}
+
+pub trait Files {
     /// `path`가 열려 있는 fd를 가리키는 이름이고 그 fd가 파일이나 장치면 그것의 경로, 아니면 `path` 그대로.
     fn opened_name<'p>(&self, path: &'p str, _follow: bool) -> Cow<'p, str> {
         path.into()
@@ -144,7 +154,11 @@ pub trait Files: Sync {
     fn metadata(&self, path: &str) -> io::Result<Metadata>;
     /// 링크를 따라가지 않고 본 정보.
     fn link_metadata(&self, path: &str) -> io::Result<Metadata>;
-    fn open(&self, path: &str) -> io::Result<Box<dyn Read>>;
+    fn open(&self, path: &str) -> io::Result<Box<dyn Read + '_>>;
+    /// 이름 붙은 파이프를 연다. 상대 쪽을 기다리지는 않는다. 그런 것이 아니면 `None`이다.
+    fn open_fifo(&self, _path: &str, _read: bool) -> io::Result<Option<Box<dyn Fifo>>> {
+        Ok(None)
+    }
     /// 그 경로의 파일이 누구인가. `follow`면 링크를 따라간다.
     fn identity(&self, _path: &str, _follow: bool) -> io::Result<FileIdentity> {
         Err(io::ErrorKind::Unsupported.into())
@@ -171,12 +185,12 @@ pub trait Files: Sync {
         false
     }
 
-    fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read>> {
+    fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read + '_>> {
         let mut file = self.open(path)?;
         io::copy(&mut file.as_mut().take(offset), &mut io::sink())?;
         Ok(file)
     }
-    fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write>>;
+    fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write + '_>>;
     /// 디렉터리에 든 것들. `.`과 `..`은 없다. 순서는 정해져 있지 않다.
     fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>>;
     fn create_directory(&self, path: &str) -> io::Result<()>;
@@ -244,7 +258,7 @@ pub trait Files: Sync {
     fn same_file(&self, first: &str, second: &str) -> bool;
 }
 
-pub trait Clock: Sync {
+pub trait Clock {
     fn now(&self) -> SystemTime;
     /// 유닉스 시간 `epoch_seconds`에서의 현지 시간대.
     fn zone_at(&self, epoch_seconds: i64) -> Zone;
@@ -446,8 +460,8 @@ pub trait Commands {
 /// 도구가 쓰는 포트 묶음.
 #[derive(Clone, Copy)]
 pub struct System<'a> {
-    pub files: &'a dyn Files,
-    pub clock: &'a dyn Clock,
+    pub files: &'a (dyn Files + Sync),
+    pub clock: &'a (dyn Clock + Sync),
     pub terminal: &'a dyn Terminal,
     pub network: &'a dyn Network,
     pub machine: &'a dyn Machine,

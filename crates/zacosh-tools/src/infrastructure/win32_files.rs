@@ -17,8 +17,10 @@ use zacosh_kernel::domain::protected::Guard;
 use zacosh_kernel::domain::vpath;
 
 use super::win32_protected;
+use zacosh_win32::named::{CANNOT_ACCESS, Named};
+
 use crate::domain::port::{
-    Create, DIRECTORY_SIZE, Entry, FileIdentity, Files, Kind, Marks, Metadata, Space,
+    Create, DIRECTORY_SIZE, Entry, Fifo, FileIdentity, Files, Kind, Marks, Metadata, Space,
 };
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -120,8 +122,22 @@ fn taken(native: &str, follow: bool) -> io::Result<Metadata> {
     Ok(described)
 }
 
-/// `ERROR_CANT_ACCESS_FILE`: Windows가 모르는 재분석 지점이다.
-const CANNOT_ACCESS: i32 = 1920;
+/// 이름 붙은 파이프.
+struct Pipe(Named);
+
+impl Fifo for Pipe {
+    fn meet(&self, stopped: &dyn Fn() -> bool) -> bool {
+        self.0.meet(stopped)
+    }
+
+    fn read(&self, buffer: &mut [u8], stopped: &dyn Fn() -> bool) -> io::Result<Option<usize>> {
+        self.0.read_unless(buffer, stopped)
+    }
+
+    fn write(&self, bytes: &[u8], stopped: &dyn Fn() -> bool) -> io::Result<Option<usize>> {
+        self.0.write_unless(bytes, stopped)
+    }
+}
 
 /// 재분석 지점 자체를 연 `file`이 이름 붙은 파이프나 소켓의 자리면 그 종류.
 fn node_kind(file: &File) -> Option<Kind> {
@@ -446,6 +462,14 @@ impl Files for Win32Files {
         }
     }
 
+    fn open_fifo(&self, path: &str, read: bool) -> io::Result<Option<Box<dyn Fifo>>> {
+        match Named::open(&reached(&known(path))?, read, !read) {
+            Ok(named) => Ok(Some(Box::new(Pipe(named)))),
+            Err(error) if error.raw_os_error() == Some(CANNOT_ACCESS) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn space(&self, path: &str) -> io::Result<Space> {
         let path = reached(path)?;
         // 없는 경로는 Windows가 "경로를 찾을 수 없다"고 한다. 유닉스처럼 "그런 파일이 없다"로 알린다.
@@ -573,7 +597,7 @@ impl Files for Win32Files {
         zacosh_win32::io::is_store_placeholder(std::path::Path::new(&real(path)))
     }
 
-    fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read>> {
+    fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read + '_>> {
         if zacosh_kernel::domain::procfs::covers(path) {
             let mut file = self.open(path)?;
             io::copy(&mut file.as_mut().take(offset), &mut io::sink())?;

@@ -476,12 +476,12 @@ fn repositories(context: &mut ToolContext<'_>, parsed: &Parsed) -> io::Result<Ve
 }
 
 /// 읽은 것의 해시를 함께 셈하는 읽개.
-struct Hashing {
-    inner: Box<dyn Read>,
+struct Hashing<'a> {
+    inner: Box<dyn Read + 'a>,
     digest: Rc<RefCell<Digest>>,
 }
 
-impl Read for Hashing {
+impl Read for Hashing<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self.inner.read(buffer)?;
         self.digest.borrow_mut().update(&buffer[..count]);
@@ -489,7 +489,7 @@ impl Read for Hashing {
     }
 }
 
-fn hashing(inner: Box<dyn Read>) -> (Hashing, Rc<RefCell<Digest>>) {
+fn hashing<'a>(inner: Box<dyn Read + 'a>) -> (Hashing<'a>, Rc<RefCell<Digest>>) {
     let digest = Rc::new(RefCell::new(Digest::new(Algorithm::Sha256)));
     (
         Hashing {

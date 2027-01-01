@@ -6,6 +6,7 @@ use zacosh::{Invocation, SHELL_STACK_SIZE};
 fn main() -> ExitCode {
     // 처음 쓸 때 올리는 DLL이 있다 (`build.rs`). 다른 일을 하기 전에 찾는 곳부터 정한다.
     zacosh::restrict_libraries();
+    let mut descriptors = Vec::new();
     // 유니코드로 표현할 수 없는 인자는 대체 문자로 바뀐다.
     let mut arguments = std::env::args_os().map(|text| text.to_string_lossy().into_owned());
     if let Some(program) = arguments.next() {
@@ -26,6 +27,8 @@ fn main() -> ExitCode {
             }
             _ => {}
         }
+        // 띄운 쪽이 물려준 3번부터의 파일 (`zacosh -c 'echo x >&3' 3> 파일`). 다른 것을 띄우기 전에 받아야 한다.
+        descriptors = zacosh::accept_descriptors();
         // `sudo`가 `root`의 권한을 얻는 길: 전달자, 도우미, 작업자.
         if matches!(
             arguments.first().map(String::as_str),
@@ -50,7 +53,10 @@ fn main() -> ExitCode {
         let tool = thread::Builder::new()
             .name("tool".to_string())
             .stack_size(SHELL_STACK_SIZE)
-            .spawn(move || zacosh::run_as_tool(&program, &arguments));
+            .spawn({
+                let descriptors = descriptors.clone();
+                move || zacosh::run_as_tool(&program, &arguments, &descriptors)
+            });
         match tool.map(thread::JoinHandle::join) {
             Ok(Ok(Some(status))) => return ExitCode::from(status.code()),
             Ok(Ok(None)) => {}
@@ -70,7 +76,7 @@ fn main() -> ExitCode {
     let shell = thread::Builder::new()
         .name("shell".to_string())
         .stack_size(SHELL_STACK_SIZE)
-        .spawn(run_shell);
+        .spawn(move || run_shell(descriptors));
     match shell.map(thread::JoinHandle::join) {
         Ok(Ok(code)) => ExitCode::from(code),
         // 쉘 스레드가 패닉했다. 패닉 메시지는 이미 표준 오류로 나갔다.
@@ -85,7 +91,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_shell() -> u8 {
+fn run_shell(descriptors: Vec<(u32, zacosh::Descriptor)>) -> u8 {
     // 유니코드로 표현할 수 없는 인자와 환경 변수는 대체 문자로 바뀐다.
     let lossy = |text: std::ffi::OsString| text.to_string_lossy().into_owned();
     let arguments: Vec<String> = std::env::args_os().skip(1).map(lossy).collect();
@@ -121,6 +127,7 @@ fn run_shell() -> u8 {
         process_id: std::process::id(),
         owns_process: true,
         stdio,
+        descriptors,
     })
     .code()
 }

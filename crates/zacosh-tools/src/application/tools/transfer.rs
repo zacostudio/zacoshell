@@ -315,6 +315,12 @@ pub(crate) fn copy(
             files.hard_link(&source_path, &target_path)
         } else if options.symbolic_link {
             files.symbolic_link(&source_path, &target_path, false)
+        } else if metadata.kind == Kind::Pipe && !options.recursive {
+            // Windows는 파이프의 자리를 베낀다. `-r`이면 그것이 맞고, 아니면 지나가는 내용을 옮긴다.
+            let mut source = files.open(&source_path)?;
+            let mut target = files.create(&target_path, Create::Truncate)?;
+            io::copy(&mut source, &mut target)?;
+            target.flush()
         } else {
             files.copy_file(&source_path, &target_path).map(|_| ())
         }

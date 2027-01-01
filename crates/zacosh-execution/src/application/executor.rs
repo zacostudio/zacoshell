@@ -52,7 +52,7 @@ use crate::domain::model::{
 use crate::domain::model::{Foreground, Job, JobControl, JobTable};
 use crate::domain::port::OpenMode as JobOpenMode;
 use crate::domain::port::{
-    CommandLine, Descriptor, OpenMode, Process, ProcessRequest, Reader, Signals, ToolCall,
+    CommandLine, Descriptor, OpenMode, Process, ProcessRequest, Reader, Signals, Special, ToolCall,
     ToolCommand, ToolLimit, Writer, read_to_end, write_all,
 };
 use crate::domain::service::command_search::{
@@ -85,6 +85,8 @@ enum RedirectFailure {
     /// 파일을 열지 못한 경우 등. 메시지를 알리고 명령을 실행하지 않는다.
     Message(String),
     Expansion(ExpansionError),
+    /// 여는 동안 온 신호가 명령이나 쉘을 끝냈다.
+    Interrupt(Interrupt),
 }
 
 impl From<ExpansionError> for RedirectFailure {
@@ -214,6 +216,7 @@ const PARCEL_VERSION: u8 = 1;
 pub fn resume(
     places: &[String],
     stdio: [Descriptor; 3],
+    extra: Vec<(u32, Descriptor)>,
     base: ShellState,
     host: Host,
 ) -> ExitStatus {
@@ -224,7 +227,7 @@ pub fn resume(
         );
         ExitStatus::SHELL_ERROR
     };
-    let (bytes, extra) = match host.launcher.handed(places) {
+    let bytes = match host.launcher.handed(places) {
         Ok(handed) => handed,
         Err(error) => return failed(&stdio[2], &describe(&error)),
     };
@@ -1246,7 +1249,11 @@ impl<'e> Executor<'e> {
                 executor.line = line;
                 executor.fixed_line = fixed_line;
                 executor.job_report = report;
-                let handed = if simple {
+                // 이름 붙은 파이프에 이은 명령은 여는 것부터 새 프로세스가 한다. 상대 쪽이 늦게 열어도 이 쉘은 `$!`를
+                // 알고, 기다리지 않고 끝날 수 있다 (`echo x > 파이프 & exit`).
+                let handed = if executor.starts_at_a_fifo(&node) {
+                    executor.run_in_new_shell(&Work::List(node.clone()))
+                } else if simple {
                     None
                 } else {
                     executor.hand_over_list(&node)
@@ -1292,6 +1299,40 @@ impl<'e> Executor<'e> {
             print_error(self.state, format_args!("[{}] {pid}", job.number));
         }
         Ok(ExitStatus::SUCCESS)
+    }
+
+    /// 명령 하나이고, 그 리디렉션이 이름 붙은 파이프를 여는가. 미리 확장해도 달라지는 것이 없는 이름만 본다.
+    fn starts_at_a_fifo(&mut self, node: &AndOr) -> bool {
+        fn harmless(parts: &[WordPart]) -> bool {
+            parts.iter().all(|part| match part {
+                WordPart::Literal(_) | WordPart::QuotedLiteral(_) => true,
+                WordPart::DoubleQuoted(parts) => harmless(parts),
+                WordPart::Parameter(one) => {
+                    one.index.is_none() && !one.indirect && one.op.is_none()
+                }
+                _ => false,
+            })
+        }
+        let redirects = match node.first.commands.as_slice() {
+            [Command::Simple(simple)] => &simple.redirects,
+            [Command::Compound(_, redirects, _)] => redirects,
+            _ => return false,
+        };
+        node.rest.is_empty()
+            && redirects.iter().any(|redirect| {
+                let Redirect::File { target, .. } = redirect else {
+                    return false;
+                };
+                harmless(&target.parts)
+                    && self
+                        .expand(|expander| expander.fields([target]))
+                        .is_ok_and(|words| matches!(words.as_slice(), [name] if self.is_fifo(name)))
+            })
+    }
+
+    fn is_fifo(&self, name: &str) -> bool {
+        let path = path::resolve(self.state.directory(), name);
+        self.host.files.special(&path) == Some(Special::Pipe)
     }
 
     /// 백그라운드로 돌린 목록을 새 프로세스의 서브쉘에 넘긴다. 넘기지 못했으면 `None`이다.
@@ -1397,14 +1438,10 @@ impl<'e> Executor<'e> {
             // 작업 안에서 띄운 것은 그 작업의 프로세스 묶음에 든다.
             group: self.state.job.as_ref().and_then(|job| job.group().cloned()),
             terminal: false,
+            descriptors: true,
         };
         let stdio = [0, 1, 2].map(|fd| self.state.descriptors.get(fd));
-        let extra: Vec<(u32, &Descriptor)> = self
-            .state
-            .descriptors
-            .iter()
-            .filter(|(fd, _)| *fd > 2)
-            .collect();
+        let extra = self.state.descriptors.extra();
         // 백그라운드 작업의 명령이면 `$!`가 이 프로세스의 번호가 된다.
         let mut report = self.job_report.take();
         let mut started = |process_id| {
@@ -2226,6 +2263,7 @@ impl<'e> Executor<'e> {
                     RedirectFailure::Expansion(error) => {
                         self.expansion_failed(line, error).map(|_| None)
                     }
+                    RedirectFailure::Interrupt(interrupt) => Err(interrupt),
                 };
                 self.state.descriptors = saved;
                 return result;
@@ -2292,9 +2330,11 @@ impl<'e> Executor<'e> {
         };
         let mut buffer = vec![0u8; 64 * 1024];
         loop {
-            match input.read(&mut buffer) {
-                Ok(0) => return Ok(ExitStatus::SUCCESS),
-                Ok(count) => {
+            let (state, signals) = (&*self.state, self.host.signals);
+            match input.read_unless(&mut buffer, &|| stop_signal(state, signals).is_some()) {
+                Ok(None) => return Ok(FAILURE),
+                Ok(Some(0)) => return Ok(ExitStatus::SUCCESS),
+                Ok(Some(count)) => {
                     if write_all(&*output, &buffer[..count]).is_err() {
                         return Ok(FAILURE);
                     }
@@ -2452,6 +2492,7 @@ impl<'e> Executor<'e> {
                                 .host
                                 .files
                                 .is_file(&path::resolve(self.state.directory(), target))
+                            && !self.is_fifo(target)
                         {
                             return Err(RedirectFailure::Message(format!(
                                 "{target}: cannot overwrite existing file"
@@ -2613,6 +2654,21 @@ impl<'e> Executor<'e> {
                 failure(describe(&error))
             }
         })?;
+        // 이름 붙은 파이프는 상대 쪽도 열 때까지 기다린다.
+        if self.job_report.is_some() && !opened.meet(&|| true) {
+            // `$!`를 기다리는 쪽을 놓아 준다. 명령은 그대로 새 프로세스에서 돌아야 하므로 자리는 남긴다.
+            self.job_report = Some(mpsc::channel().0);
+        }
+        loop {
+            let (state, signals) = (&*self.state, self.host.signals);
+            if opened.meet(&|| stop_signal(state, signals).is_some()) {
+                break;
+            }
+            // `trap`이 있으면 실행하고 이어서 기다린다. 없으면 여기서 끝난다.
+            self.job_signal()
+                .and_then(|()| self.check_signals())
+                .map_err(RedirectFailure::Interrupt)?;
+        }
         if made {
             // 새로 만든 파일에 주인과 권한을 적는다.
             let wanted = permission::creation_mode(&path, 0o666, self.state.umask, false);
@@ -2937,6 +2993,7 @@ impl<'e> Executor<'e> {
             directory: self.state.directory().to_string(),
             group,
             terminal: false,
+            descriptors: true,
         };
         // 백그라운드 작업의 명령이면 `$!`가 이 프로세스의 번호가 된다.
         let report = self.job_report.take();
@@ -2955,7 +3012,6 @@ impl<'e> Executor<'e> {
         let front = self.front();
         let launcher = self.host.launcher;
         let modes = front.as_ref().and_then(|_| launcher.terminal_modes());
-        // 자식은 쉘의 fd 0, 1, 2만 물려받는다.
         let stdio = [0, 1, 2].map(|fd| self.state.descriptors.get(fd));
         // 터미널을 통째로 내주는 것은 앞쪽에서, 표준 입출력이 모두 터미널일 때만이다.
         request.terminal = request.terminal
@@ -2964,7 +3020,12 @@ impl<'e> Executor<'e> {
                 .iter()
                 .all(|stream| stream.is_some_and(|stream| stream.is_terminal()))
             && !keeps_the_keys(&request);
-        let mut process = match launcher.spawn(&request, stdio) {
+        let extra = if request.descriptors {
+            self.state.descriptors.extra()
+        } else {
+            Vec::new()
+        };
+        let mut process = match launcher.spawn(&request, stdio, &extra) {
             Ok(process) => process,
             Err(error) => {
                 self.report(line, format_args!("{name}: {}", describe(&error)));
@@ -3321,6 +3382,7 @@ impl<'e> Executor<'e> {
             directory: directory.clone(),
             group: group.clone(),
             terminal: !own,
+            descriptors: own,
         };
         let request = match classify(&file, &prefix, &pathext) {
             Launch::Native if path::is_own_program(&file) => {

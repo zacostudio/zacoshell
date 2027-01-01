@@ -159,7 +159,7 @@ enum Stream<'a> {
     Reader(Option<Guarded<'a>>, Records),
     /// 명령의 출력을 받아 둔 것.
     Captured(std::io::Cursor<Vec<u8>>, Records, ExitStatus),
-    Writer(Box<dyn Write>),
+    Writer(Box<dyn Write + 'a>),
     /// 명령에 넘길 글을 모아 둔 것. 닫을 때 실행한다.
     Pipe(Vec<u8>),
     Stdout,

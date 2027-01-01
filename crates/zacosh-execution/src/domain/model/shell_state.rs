@@ -871,6 +871,8 @@ impl ShellState {
         by_upper.remove(account::VARIABLE);
         by_upper.remove(zacosh_kernel::domain::permission::MASK_VARIABLE);
         by_upper.remove(zacosh_kernel::domain::exit_status::IGNORED_VARIABLE);
+        // 물려주는 fd를 적는 변수는 띄울 때 그 프로그램에만 준다.
+        by_upper.remove(zacosh_kernel::domain::descriptor::VARIABLE);
         let mut environment: Vec<(String, String)> = by_upper.into_values().collect();
         zacosh_kernel::domain::exit_status::mark_ignored(&mut environment, self.traps.ignored());
         account::mark(&mut environment, self.user());

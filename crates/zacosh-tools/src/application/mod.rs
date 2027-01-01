@@ -152,7 +152,7 @@ pub fn run(
     );
     let mut stderr = context::Diagnostics::new(standard.stderr, interrupted);
     // `root`가 아니면 남의 파일을 고치지 못하게 막아 둔다.
-    let guarded = guard::Guarded::of(system.files, environment, standard.descriptors);
+    let guarded = guard::Guarded::of(system.files, environment, standard.descriptors, interrupted);
     let clock = context::clock(system.clock, &guarded, environment);
     let mut context = ToolContext {
         tool,

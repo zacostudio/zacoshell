@@ -129,8 +129,8 @@ fn delimiter(text: &str) -> Option<u8> {
 }
 
 /// 입력을 한 바이트씩 내주는 버퍼.
-struct Input {
-    file: Option<Box<dyn Read>>,
+struct Input<'a> {
+    file: Option<Box<dyn Read + 'a>>,
     buffer: Vec<u8>,
     at: usize,
     filled: usize,
@@ -139,7 +139,7 @@ struct Input {
     lines: usize,
 }
 
-impl Input {
+impl Input<'_> {
     fn byte(&mut self, stdin: &mut dyn Read) -> io::Result<Option<u8>> {
         if self.at == self.filled {
             if self.ended {

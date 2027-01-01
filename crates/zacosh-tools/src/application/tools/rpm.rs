@@ -164,12 +164,12 @@ impl<R: Read> Read for Payload<R> {
     }
 }
 
-struct Hashing {
-    inner: Box<dyn Read>,
+struct Hashing<'a> {
+    inner: Box<dyn Read + 'a>,
     digest: Digest,
 }
 
-impl Read for Hashing {
+impl Read for Hashing<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self.inner.read(buffer)?;
         self.digest.update(&buffer[..count]);

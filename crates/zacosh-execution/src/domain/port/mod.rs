@@ -47,6 +47,9 @@ pub struct ProcessRequest {
     /// 터미널을 통째로 내준다: 글쇠를 쉘이 먼저 받아 전해 주므로, 키보드를 읽는 프로그램도 Ctrl+Z로
     /// 멈출 수 있다. 앞쪽에서 도는, 이 쉘의 것이 아닌 프로그램이고 표준 입출력이 모두 터미널일 때만 켠다.
     pub terminal: bool,
+    /// Linux처럼 쉘의 3번부터의 fd도 물려받는 프로그램인가: Linux 프로그램과 이 쉘, 이 쉘의 도구. 다른 Windows
+    /// 프로그램은 그런 것을 모르면서 쥐고만 있어, 파이프를 읽는 쪽이 끝을 보지 못하게 된다.
+    pub descriptors: bool,
 }
 
 /// 열려 있는 파일 하나: 디스크의 파일, 파이프, 콘솔.
@@ -60,6 +63,15 @@ pub trait Stream: Send + Sync {
     /// 콘솔에 이어져 있는가.
     fn is_terminal(&self) -> bool {
         false
+    }
+    /// 여는 일이 끝날 때까지 기다린다: 이름 붙은 파이프는 상대 쪽도 열어야 열린다. `stopped`가 참이 되어 그만두었으면
+    /// `false`다.
+    fn meet(&self, _stopped: &dyn Fn() -> bool) -> bool {
+        true
+    }
+    /// 기다리는 읽기를 [`Stream::read_unless`]로 그만두게 할 수 있는가.
+    fn heeds_stop(&self) -> bool {
+        self.is_terminal()
     }
     /// 무엇이 열려 있는가. 메모리에만 있는 것은 파이프로 보인다.
     fn opened(&self) -> Opened {
@@ -217,7 +229,7 @@ impl Write for Writer {
 /// 스트림을 `std::io::Read`로 읽게 해 주는 어댑터. fd가 닫혀 있으면 읽을 때 오류가 난다.
 pub struct Reader<'a> {
     stream: Option<Descriptor>,
-    /// 콘솔에서 읽을 때, 기다리는 것을 그만두게 할 일이 생겼는가.
+    /// 콘솔이나 이름 붙은 파이프에서 읽을 때, 기다리는 것을 그만두게 할 일이 생겼는가.
     stopped: Option<&'a dyn Fn() -> bool>,
 }
 
@@ -229,12 +241,12 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// 콘솔 앞에서 기다리다가도 `stopped`가 참이 되면 읽기를 그만둔다.
+    /// 콘솔이나 이름 붙은 파이프 앞에서 기다리다가도 `stopped`가 참이 되면 읽기를 그만둔다.
     pub fn interruptible(stream: Option<Descriptor>, stopped: &'a dyn Fn() -> bool) -> Self {
-        let waits_for_keys = stream.as_ref().is_some_and(|stream| stream.is_terminal());
+        let heeds = stream.as_ref().is_some_and(|stream| stream.heeds_stop());
         Self {
             stream,
-            stopped: waits_for_keys.then_some(stopped),
+            stopped: heeds.then_some(stopped),
         }
     }
 }
@@ -516,21 +528,20 @@ pub trait Process: Send {
     fn id(&self) -> u32;
 }
 
-/// 새 프로세스로 띄워진 서브쉘이 넘겨받은 것: 쉘의 상태를 싼 것과 fd 3 이상.
-pub type Handed = (Vec<u8>, Vec<(u32, Descriptor)>);
-
 pub trait ProcessLauncher: Sync {
     /// 프로그램을 실행한다. `stdio`는 자식의 표준 입력, 표준 출력, 표준 오류다.
-    /// `None`인 자리는 자식에게 열린 핸들을 주지 않는다. 그 밖의 핸들은 자식에게 넘어가지 않는다.
+    /// `None`인 자리는 자식에게 열린 핸들을 주지 않는다. `extra`는 함께 물려줄 fd 3 이상이다
+    /// ([`ProcessRequest::descriptors`]). 그 밖의 핸들은 자식에게 넘어가지 않는다.
     fn spawn(
         &self,
         request: &ProcessRequest,
         stdio: [Option<&Descriptor>; 3],
+        extra: &[(u32, &Descriptor)],
     ) -> io::Result<Box<dyn Process>>;
 
     /// 이 쉘의 실행 파일을 새 프로세스로 띄워 서브쉘을 돌리게 한다 (`묶음 &`, `함수 &`). `request`의 명령줄
     /// 뒤에 넘기는 것들의 자리를 덧붙여 띄우고, `state`(쉘의 상태를 싼 것)를 그 프로세스에 건넨다. `extra`는
-    /// 쉘이 열어 둔 fd 3 이상이다. 띄워진 쪽은 [`Self::handed`]로 받는다. 할 수 없는 환경이면 `Unsupported`다.
+    /// 쉘이 열어 둔 fd 3 이상이다. 띄워진 쪽은 상태를 [`Self::handed`]로 받는다. 할 수 없는 환경이면 `Unsupported`다.
     ///
     /// 상태를 다 건넨 뒤에 `started`에 그 프로세스의 ID를 알린다. 그 뒤로는 이 쉘이 끝나도 된다.
     fn spawn_shell(
@@ -545,8 +556,8 @@ pub trait ProcessLauncher: Sync {
     }
 
     /// [`Self::spawn_shell`]로 띄워진 프로세스가, 명령줄에 덧붙어 온 자리(`places`)에서 넘겨받은 것을 꺼낸다:
-    /// 쉘의 상태를 싼 것과 fd 3 이상.
-    fn handed(&self, _places: &[String]) -> io::Result<Handed> {
+    /// 쉘의 상태를 싼 것.
+    fn handed(&self, _places: &[String]) -> io::Result<Vec<u8>> {
         Err(io::ErrorKind::Unsupported.into())
     }
 

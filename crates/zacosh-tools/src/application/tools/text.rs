@@ -9,7 +9,7 @@ use crate::application::{FAILURE, ToolContext};
 
 /// 신호가 오면 읽기를 그만두는 파일.
 pub(crate) struct Guarded<'a> {
-    inner: Box<dyn Read>,
+    inner: Box<dyn Read + 'a>,
     interrupted: &'a dyn Fn() -> bool,
 }
 

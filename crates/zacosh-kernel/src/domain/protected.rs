@@ -77,6 +77,14 @@ fn is_drive(name: &str) -> bool {
     bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+/// 쉘은 Windows가 이름 끝에서 버리거나 받지 않는 글자를 사용자 영역으로 옮겨 적는다 (`Windows.`은 `Windows\u{f02e}`).
+/// 그렇게 온 빈칸, 점, `:`를 되돌린다.
+fn unshifted(name: &str) -> String {
+    name.replace('\u{f020}', " ")
+        .replace('\u{f02e}', ".")
+        .replace('\u{f03a}', ":")
+}
+
 /// 어떻게 적었든 같은 폴더면 같은 이름들이 되게 한다.
 fn place(path: &str) -> Place {
     let path = path.replace('\\', "/").to_lowercase();
@@ -109,6 +117,14 @@ fn place(path: &str) -> Place {
         return Place::Unknown;
     }
     for part in network.unwrap_or(path).split('/') {
+        // 옮겨 적은 점은 `..`이 되지 않는다: Windows는 그것을 이름으로 읽는다.
+        if part.trim_end_matches(' ') == ".." {
+            if parts.len() > root {
+                parts.pop();
+            }
+            continue;
+        }
+        let part = &*unshifted(part);
         // Windows는 이름 끝의 점과 빈칸을 버리고, `:` 뒤는 그 파일의 스트림 이름으로 읽는다
         // (`Windows::$INDEX_ALLOCATION`은 Windows 폴더다).
         let name = if parts.is_empty() {
@@ -116,12 +132,6 @@ fn place(path: &str) -> Place {
         } else {
             part.split(':').next().unwrap_or_default()
         };
-        if name.trim_end_matches(' ') == ".." {
-            if parts.len() > root {
-                parts.pop();
-            }
-            continue;
-        }
         let name = if parts.is_empty() {
             name
         } else {
@@ -322,6 +332,24 @@ mod tests {
             "\\\\?\\UNC\\server\\C$",
             "\\\\server\\c$\\..\\..\\..\\Windows",
         ]);
+    }
+
+    #[test]
+    fn letters_the_shell_has_shifted_do_not_get_around_it() {
+        // `/c/Windows.`, `/c/Windows. `, `/c/Windows .`, `/c/Windows `, `/c/Users.`을 쉘의 경로 층이 옮긴 꼴.
+        refused(&[
+            "C:/Windows\u{f02e}",
+            "C:/Windows.\u{f020}",
+            "C:/Windows \u{f02e}",
+            "C:/Windows\u{f020}",
+            "C:/Users\u{f02e}",
+            "C:\\Windows\u{f02e}\\System32",
+            "C:/Windows\u{f03a}\u{f03a}$INDEX_ALLOCATION",
+            // 옮겨 적은 점 둘은 위로 올라가는 것이 아니다.
+            "C:/Windows/\u{f02e}\u{f02e}/work",
+            "C:/Windows/.\u{f02e}/work",
+        ]);
+        allowed(&["C:/work\u{f02e}", "C:/work/Windows\u{f02e}"]);
     }
 
     #[test]

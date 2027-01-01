@@ -266,14 +266,18 @@ impl Commands for ProcessCommands {
 }
 
 /// 실행 파일이 도구 이름으로 불렸을 때: 프로세스의 표준 입출력, 현재 디렉터리, 환경 변수로 도구를 실행한다.
-pub fn run_standalone(program: &str, arguments: &[String]) -> Option<ExitStatus> {
+pub fn run_standalone(
+    program: &str,
+    arguments: &[String],
+    descriptors: &[(u32, Descriptor)],
+) -> Option<ExitStatus> {
     let name = multicall::invoked_as(program)?;
     crate::install_mounts();
     let lossy = |text: std::ffi::OsString| text.to_string_lossy().into_owned();
     let environment: Vec<(String, String)> = std::env::vars_os()
         .map(|(name, value)| (lossy(name), lossy(value)))
         .collect();
-    run_named(name, arguments, &environment)
+    run_named(name, arguments, &environment, descriptors)
 }
 
 /// 이 프로세스의 표준 입력이나 표준 출력이 가리키는 것.
@@ -282,11 +286,12 @@ fn standard_file(standard: &impl AsHandle) -> io::Result<Descriptor> {
     Ok(Win32Stream::from_file(handle.into()))
 }
 
-/// 이 프로세스의 표준 입출력과 현재 디렉터리로, 주어진 환경에서 도구를 실행한다.
+/// 이 프로세스의 표준 입출력과 현재 디렉터리로, 주어진 환경에서 도구를 실행한다. `descriptors`는 fd 3 이상이다.
 pub fn run_named(
     name: &str,
     arguments: &[String],
     environment: &[(String, String)],
+    descriptors: &[(u32, Descriptor)],
 ) -> Option<ExitStatus> {
     let directory = match std::env::current_dir() {
         Ok(directory) => {
@@ -309,6 +314,7 @@ pub fn run_named(
     ]
     .into_iter()
     .filter_map(|(number, stream)| Some((number, stream.ok()?)))
+    .chain(descriptors.iter().cloned())
     .collect();
     multicall::run(
         name,

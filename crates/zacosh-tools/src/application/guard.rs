@@ -12,7 +12,9 @@ use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::permission::{self, Wish};
 use zacosh_kernel::domain::protected::Guard;
 
-use crate::domain::port::{Create, Descriptors, Entry, FileIdentity, Files, Kind, Metadata, Space};
+use crate::domain::port::{
+    Create, Descriptors, Entry, Fifo, FileIdentity, Files, Kind, Metadata, Space,
+};
 
 pub(crate) struct Guarded<'a> {
     pub(crate) inner: &'a dyn Files,
@@ -20,6 +22,41 @@ pub(crate) struct Guarded<'a> {
     /// 새 파일의 권한에서 뺄 비트들 (`umask`).
     pub(crate) mask: u32,
     pub(crate) descriptors: &'a dyn Descriptors,
+    /// 도구를 그만두게 할 신호가 왔는가. 이름 붙은 파이프 앞에서 기다릴 때 본다.
+    pub(crate) interrupted: &'a dyn Fn() -> bool,
+}
+
+/// `ERROR_CANT_ACCESS_FILE`: 보통 파일로 열 수 없는 자리다.
+const NODE: i32 = 1920;
+
+/// 상대 쪽과 만난 이름 붙은 파이프.
+struct Joined<'a> {
+    fifo: Box<dyn Fifo>,
+    interrupted: &'a dyn Fn() -> bool,
+}
+
+fn given_up() -> io::Error {
+    io::Error::other("Interrupted system call")
+}
+
+impl Read for Joined<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.fifo
+            .read(buffer, self.interrupted)?
+            .ok_or_else(given_up)
+    }
+}
+
+impl Write for Joined<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.fifo
+            .write(bytes, self.interrupted)?
+            .ok_or_else(given_up)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// 도구가 준 경로가 닿는 곳.
@@ -45,12 +82,14 @@ impl<'a> Guarded<'a> {
         inner: &'a dyn Files,
         environment: &[(String, String)],
         descriptors: &'a dyn Descriptors,
+        interrupted: &'a dyn Fn() -> bool,
     ) -> Self {
         Self {
             inner,
             who: Identity::of(zacosh_kernel::domain::account::effective(environment)),
             mask: permission::mask(environment),
             descriptors,
+            interrupted,
         }
     }
 }
@@ -85,6 +124,32 @@ impl Guarded<'_> {
             },
             None => Ok(None),
         }
+    }
+
+    /// 보통 파일로 열다가 난 오류 `error`가 이름 붙은 파이프라서 난 것이면, 그것을 열고 상대 쪽을 기다린다.
+    fn join(&self, path: &str, read: bool, error: io::Error) -> io::Result<Joined<'_>> {
+        if error.raw_os_error() != Some(NODE) {
+            return Err(error);
+        }
+        let Some(fifo) = self.inner.open_fifo(path, read)? else {
+            return Err(error);
+        };
+        if !fifo.meet(self.interrupted) {
+            return Err(given_up());
+        }
+        Ok(Joined {
+            fifo,
+            interrupted: self.interrupted,
+        })
+    }
+
+    /// 읽어서 옮긴다. Windows가 베끼지 못하는 것에 쓴다.
+    fn pour(&self, from: &str, to: &str) -> io::Result<u64> {
+        let mut source = self.open(from)?;
+        let mut file = self.create(to, Create::Truncate)?;
+        let copied = io::copy(&mut source, &mut file)?;
+        file.flush()?;
+        Ok(copied)
     }
 
     fn read(&self, path: &str) -> io::Result<()> {
@@ -166,13 +231,16 @@ impl Files for Guarded<'_> {
         self.inner.link_metadata(path)
     }
 
-    fn open(&self, path: &str) -> io::Result<Box<dyn Read>> {
+    fn open(&self, path: &str) -> io::Result<Box<dyn Read + '_>> {
         let path = match self.place(path, true)? {
             Place::Path(path) => path,
             Place::Stream(number, _) => return self.descriptors.reader(number),
         };
         self.read(&path)?;
-        self.inner.open(&path)
+        match self.inner.open(&path) {
+            Err(error) => Ok(Box::new(self.join(&path, true, error)?)),
+            opened => opened,
+        }
     }
 
     fn head(&self, path: &str, buffer: &mut [u8]) -> io::Result<usize> {
@@ -208,16 +276,19 @@ impl Files for Guarded<'_> {
         self.inner.is_placeholder(path)
     }
 
-    fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read>> {
+    fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read + '_>> {
         let path = match self.place(path, true)? {
             Place::Path(path) => path,
             Place::Stream(number, _) => return self.descriptors.reader(number),
         };
         self.read(&path)?;
-        self.inner.open_from(&path, offset)
+        match self.inner.open_from(&path, offset) {
+            Err(error) => Ok(Box::new(self.join(&path, true, error)?)),
+            opened => opened,
+        }
     }
 
-    fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write>> {
+    fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write + '_>> {
         let path = match self.place(path, how != Create::New)? {
             Place::Path(path) => path,
             Place::Stream(number, _) => return self.descriptors.writer(number),
@@ -226,7 +297,10 @@ impl Files for Guarded<'_> {
         // 링크에 쓰면 가리키는 파일에 쓴다. 없으면 거기에 만든다.
         let target = links::followed(path)?;
         let existed = self.write_or_create(&target)?;
-        let file = self.inner.create(path, how)?;
+        let file = match self.inner.create(path, how) {
+            Ok(file) => file,
+            Err(error) => Box::new(self.join(path, false, error)?),
+        };
         if !existed {
             self.stamp(&target, 0o666, false);
         }
@@ -305,11 +379,9 @@ impl Files for Guarded<'_> {
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
         let (source, target) = (self.place(from, true)?, self.place(to, true)?);
         if matches!(source, Place::Stream(..)) || matches!(target, Place::Stream(..)) {
-            let mut file = self.create(to, Create::Truncate)?;
-            let copied = io::copy(&mut self.open(from)?, &mut file)?;
-            file.flush()?;
-            return Ok(copied);
+            return self.pour(from, to);
         }
+        let names = (from, to);
         let (from, to) = (&*source.path(from), &*target.path(to));
         self.read(from)?;
         let to = &*links::followed(to)?;
@@ -319,7 +391,13 @@ impl Files for Guarded<'_> {
         let world = permission::world();
         let source = world.facts(from);
         let before = if existed { world.facts(to) } else { None };
-        let copied = self.inner.copy_file(from, to)?;
+        let copied = match self.inner.copy_file(from, to) {
+            // 이름 붙은 파이프는 읽어서 옮긴다.
+            Err(error) if error.raw_os_error() == Some(NODE) => {
+                return self.pour(names.0, names.1);
+            }
+            copied => copied?,
+        };
         match (before, source) {
             (Some(before), _) if before.exact => {
                 let _ = world.set_owner(to, Some(before.user), Some(before.group), true);

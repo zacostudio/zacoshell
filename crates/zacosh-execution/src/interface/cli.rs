@@ -29,6 +29,8 @@ pub struct Startup {
     pub owns_process: bool,
     /// 표준 입력, 표준 출력, 표준 오류.
     pub stdio: [Descriptor; 3],
+    /// 띄운 쪽이 물려준 fd 3 이상.
+    pub descriptors: Vec<(u32, Descriptor)>,
 }
 
 const USAGE: &str = "\
@@ -89,9 +91,13 @@ pub fn start(args: &[String], startup: Startup, host: Host) -> Start {
         return Start::Finished(crate::application::executor::resume(
             places,
             startup.stdio,
+            startup.descriptors,
             state,
             host,
         ));
+    }
+    for (fd, stream) in startup.descriptors {
+        state.descriptors.set(fd, stream);
     }
     let mut files = StartupFiles::default();
     match run_shell(args, startup.stdio, &mut state, host, &mut files) {
@@ -294,6 +300,7 @@ mod tests {
             &self,
             _: &ProcessRequest,
             _: [Option<&Descriptor>; 3],
+            _: &[(u32, &Descriptor)],
         ) -> io::Result<Box<dyn Process>> {
             Err(io::ErrorKind::Unsupported.into())
         }
@@ -348,6 +355,7 @@ mod tests {
                 process_id: 1,
                 owns_process: false,
                 stdio: [Arc::new(input), stdout.clone(), stderr.clone()],
+                descriptors: Vec::new(),
             },
             Host {
                 launcher: &Nothing,

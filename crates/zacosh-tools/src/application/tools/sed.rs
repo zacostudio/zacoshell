@@ -112,10 +112,10 @@ enum Target {
     File(usize),
 }
 
-enum Sink {
+enum Sink<'a> {
     Stdout,
     Stderr,
-    File(Box<dyn Write>),
+    File(Box<dyn Write + 'a>),
 }
 
 enum Flow {
@@ -129,8 +129,8 @@ enum Flow {
 }
 
 /// 고쳐 쓰고 있는 파일 (`-i`).
-struct Editing {
-    writer: Box<dyn Write>,
+struct Editing<'a> {
+    writer: Box<dyn Write + 'a>,
     target: String,
     temporary: String,
 }
@@ -167,9 +167,9 @@ struct Sed<'s, 'a> {
     appended: Vec<Appended>,
     readers: HashMap<String, Option<(Guarded<'a>, Lines)>>,
     // 출력.
-    editing: Option<Editing>,
+    editing: Option<Editing<'a>>,
     main_missing: bool,
-    sinks: Vec<(Sink, bool)>,
+    sinks: Vec<(Sink<'a>, bool)>,
     status: ExitStatus,
 }
 

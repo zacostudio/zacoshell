@@ -6,7 +6,7 @@ use std::fs::{File, FileTimes, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsHandle, BorrowedHandle, OwnedHandle};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -14,6 +14,8 @@ use zacosh_kernel::domain::descriptor::Opened;
 use zacosh_kernel::domain::devices;
 use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::vpath;
+use zacosh_win32::named::{CANNOT_ACCESS, Named, Relay};
+use zacosh_win32::shared::LockOwner;
 
 use crate::domain::port::{Descriptor, OpenMode, Stream, Streams};
 
@@ -34,6 +36,10 @@ pub struct Win32Stream {
     console: Option<Console>,
     /// `/dev/full`이다: 쓰면 언제나 자리가 없다.
     full: bool,
+    /// 이름 붙은 파이프다. `file`은 그것이 놓인 자리일 뿐이고, 읽고 쓰는 것은 이것이다.
+    named: Option<Arc<Named>>,
+    /// 이 열린 파일에 건 `flock` 잠금의 임자. 프로그램에 넘길 때 만들고, 이 스트림이 닫힐 때 잠금도 풀린다.
+    owner: OnceLock<Option<LockOwner>>,
 }
 
 /// 콘솔에서 읽어 두고 아직 주지 않은 입력. 콘솔 입력은 프로세스에 하나라서 스트림들이 함께 쓴다.
@@ -94,12 +100,35 @@ impl Win32Stream {
         Ok(Some(count))
     }
 
-    pub fn from_file(file: File) -> Descriptor {
-        Arc::new(Self {
+    fn new(file: File) -> Self {
+        Self {
             file,
             console: None,
             full: false,
-        })
+            named: None,
+            owner: OnceLock::new(),
+        }
+    }
+
+    pub fn from_file(file: File) -> Descriptor {
+        Arc::new(Self::new(file))
+    }
+
+    /// 띄운 쪽이 물려준 파일. `owner`는 함께 온 잠금의 임자다.
+    pub fn handed(file: File, owner: Option<LockOwner>) -> Descriptor {
+        let stream = Self::new(file);
+        if owner.is_some() {
+            let _ = stream.owner.set(owner);
+        }
+        Arc::new(stream)
+    }
+
+    fn from_named(named: Named) -> io::Result<Descriptor> {
+        let node = named.node().try_clone()?;
+        Ok(Arc::new(Self {
+            named: Some(Arc::new(named)),
+            ..Self::new(node)
+        }))
     }
 
     /// `/dev/full`에 쓰는 쪽. Windows에는 이런 장치가 없다. 핸들만 물려받는 다른 프로그램도 쓰지 못하게, 읽는 쪽을 닫은
@@ -107,9 +136,8 @@ impl Win32Stream {
     fn full() -> io::Result<Descriptor> {
         let (_, writer) = io::pipe()?;
         Ok(Arc::new(Self {
-            file: File::from(OwnedHandle::from(writer)),
-            console: None,
             full: true,
+            ..Self::new(File::from(OwnedHandle::from(writer)))
         }))
     }
 
@@ -120,17 +148,76 @@ impl Win32Stream {
             .map(|console| matches!(console, Console::Input))
     }
 
-    /// 자식 프로세스에 물려줄 핸들.
-    pub fn handle(&self) -> BorrowedHandle<'_> {
-        self.file.as_handle()
+    /// 자식 프로세스에 물려줄 핸들. `input`이면 자식이 거기서 읽는다.
+    pub fn lend(&self, input: bool) -> io::Result<Lending<'_>> {
+        match &self.named {
+            None => Ok(Lending::Same(self.file.as_handle())),
+            Some(named) => {
+                let (handle, relay) = named.give(input)?;
+                Ok(Lending::Relayed(handle, relay))
+            }
+        }
     }
 
+    /// 이름 붙은 파이프인가.
+    pub fn is_named(&self) -> bool {
+        self.named.is_some()
+    }
+
+    /// 이 핸들로 읽을 수 있는가와 쓸 수 있는가.
+    pub fn access(&self) -> (bool, bool) {
+        if let Some(named) = &self.named {
+            return named.access();
+        }
+        // FILE_READ_DATA, FILE_WRITE_DATA, FILE_APPEND_DATA.
+        let access = zacosh_win32::io::access_of(self.file.as_handle()).unwrap_or(0);
+        (access & 1 != 0, access & 6 != 0)
+    }
+
+    /// 이 열린 파일의 잠금의 임자. 디스크의 파일이 아니면 잠글 일이 없다.
+    pub fn lock_owner(&self) -> Option<&LockOwner> {
+        let own = || {
+            let disk = zacosh_win32::io::handle_kind(self.file.as_handle())
+                == zacosh_win32::io::HandleKind::Disk;
+            (disk && self.named.is_none())
+                .then(|| LockOwner::new().ok())
+                .flatten()
+        };
+        self.owner.get_or_init(own).as_ref()
+    }
+
+    /// Linux의 파이프만큼 담는다. 그만큼까지는 읽는 쪽이 아직 읽지 않아도 쓰기가 바로 끝난다.
     pub fn pipe() -> io::Result<(Descriptor, Descriptor)> {
-        let (reader, writer) = io::pipe()?;
+        const CAPACITY: usize = 65_536;
+        let (reader, writer) = zacosh_win32::io::pipe_holding(CAPACITY)?;
         Ok((
-            Self::from_file(File::from(OwnedHandle::from(reader))),
-            Self::from_file(File::from(OwnedHandle::from(writer))),
+            Self::from_file(File::from(reader)),
+            Self::from_file(File::from(writer)),
         ))
+    }
+}
+
+/// 자식에게 물려주려고 내놓은 것.
+pub enum Lending<'a> {
+    /// 스트림의 핸들 그대로.
+    Same(BorrowedHandle<'a>),
+    /// 이름 붙은 파이프와 이어진 Windows의 파이프와, 그 사이의 옮김.
+    Relayed(OwnedHandle, Relay),
+}
+
+impl Lending<'_> {
+    pub fn handle(&self) -> BorrowedHandle<'_> {
+        match self {
+            Self::Same(handle) => *handle,
+            Self::Relayed(handle, _) => handle.as_handle(),
+        }
+    }
+
+    pub fn relay(self) -> Option<Relay> {
+        match self {
+            Self::Same(_) => None,
+            Self::Relayed(_, relay) => Some(relay),
+        }
     }
 }
 
@@ -141,9 +228,8 @@ pub fn standard_streams() -> io::Result<[Descriptor; 3]> {
     fn stream<T: AsHandle + IsTerminal>(standard: &T, console: Console) -> io::Result<Descriptor> {
         match standard.as_handle().try_clone_to_owned() {
             Ok(handle) => Ok(Arc::new(Win32Stream {
-                file: File::from(handle),
                 console: standard.is_terminal().then_some(console),
-                full: false,
+                ..Win32Stream::new(File::from(handle))
             })),
             Err(_) => Ok(Win32Stream::from_file(
                 OpenOptions::new().read(true).write(true).open("NUL")?,
@@ -159,6 +245,11 @@ pub fn standard_streams() -> io::Result<[Descriptor; 3]> {
 
 impl Stream for Win32Stream {
     fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        if let Some(named) = &self.named {
+            return named
+                .read_unless(buffer, &|| false)
+                .map(Option::unwrap_or_default);
+        }
         match self.console {
             Some(Console::Input) => loop {
                 // Ctrl+C로 끊긴 읽기는 다시 한다. 그만둘지는 `read_unless`를 쓰는 쪽이 정한다.
@@ -175,6 +266,9 @@ impl Stream for Win32Stream {
         buffer: &mut [u8],
         stopped: &dyn Fn() -> bool,
     ) -> io::Result<Option<usize>> {
+        if let Some(named) = &self.named {
+            return named.read_unless(buffer, stopped);
+        }
         if self.console != Some(Console::Input) {
             return self.read(buffer).map(Some);
         }
@@ -197,6 +291,9 @@ impl Stream for Win32Stream {
         if self.full && !bytes.is_empty() {
             return Err(io::ErrorKind::StorageFull.into());
         }
+        if let Some(named) = &self.named {
+            return named.write(bytes);
+        }
         // 콘솔에는 한 번에 다 쓰고 바로 내보낸다. 자식 프로세스의 출력과 순서가 뒤섞이지 않아야 한다.
         match self.console {
             Some(Console::Output) => {
@@ -216,7 +313,15 @@ impl Stream for Win32Stream {
     }
 
     fn is_terminal(&self) -> bool {
-        self.console.is_some() || self.file.is_terminal()
+        self.console.is_some() || (self.named.is_none() && self.file.is_terminal())
+    }
+
+    fn meet(&self, stopped: &dyn Fn() -> bool) -> bool {
+        self.named.as_ref().is_none_or(|named| named.meet(stopped))
+    }
+
+    fn heeds_stop(&self) -> bool {
+        self.named.is_some() || self.is_terminal()
     }
 
     fn opened(&self) -> Opened {
@@ -239,6 +344,9 @@ impl Stream for Win32Stream {
     }
 
     fn file_size(&self) -> Option<u64> {
+        if self.named.is_some() {
+            return None;
+        }
         let metadata = self.file.metadata().ok()?;
         // 파이프도 파일이라고 답하지만, 만든 때가 없다.
         (metadata.is_file() && metadata.creation_time() != 0).then_some(metadata.len())
@@ -263,6 +371,9 @@ impl Stream for Win32Stream {
     }
 
     fn read_before(&self, buffer: &mut [u8], deadline: Instant) -> io::Result<Option<usize>> {
+        if let Some(named) = &self.named {
+            return named.read_unless(buffer, &|| Instant::now() >= deadline);
+        }
         // 읽기는 다른 스레드에 맡기고, 제때 오지 않으면 그 스레드의 읽기를 그만두게 한다.
         let file = match self.console {
             Some(Console::Input) => None,
@@ -342,7 +453,7 @@ impl Streams for Win32Streams {
         }
         let handle = stream
             .and_then(|stream| stream.as_any().downcast_ref::<Win32Stream>())
-            .filter(|stream| stream.console.is_none())
+            .filter(|stream| stream.console.is_none() && stream.named.is_none())
             .and_then(|stream| stream.file.try_clone().ok())
             .or_else(|| OpenOptions::new().read(true).write(true).open("NUL").ok())
             .map(OwnedHandle::from);
@@ -389,7 +500,18 @@ impl Streams for Win32Streams {
         // 쉘이 주는 경로는 가상 경로다.
         let path = links::followed(path)?;
         let native = zacosh_kernel::domain::vpath::mounts().to_windows(&path);
-        let file = options.open(native)?;
+        let file = match options.open(&native) {
+            Ok(file) => file,
+            Err(error) if error.raw_os_error() == Some(CANNOT_ACCESS) => {
+                let (read, write) = match mode {
+                    OpenMode::Read => (true, false),
+                    OpenMode::Truncate | OpenMode::Append => (false, true),
+                    OpenMode::ReadWrite => (true, true),
+                };
+                return Win32Stream::from_named(Named::open(&native, read, write)?);
+            }
+            Err(error) => return Err(error),
+        };
         if mode != OpenMode::Read {
             // 방금 만든 것을 가리키던 링크가 있으면 대신할 것을 놓는다.
             links::settle_new(&path);

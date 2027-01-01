@@ -31,6 +31,14 @@ impl FdTable {
     pub fn iter(&self) -> impl Iterator<Item = (u32, &Descriptor)> {
         self.open.iter().map(|(fd, stream)| (*fd, stream))
     }
+
+    /// 표준 입출력 말고 열려 있는 fd들 (3 이상). 번호순이다.
+    pub fn extra(&self) -> Vec<(u32, &Descriptor)> {
+        self.open
+            .range(3..)
+            .map(|(fd, stream)| (*fd, stream))
+            .collect()
+    }
 }
 
 impl fmt::Debug for FdTable {

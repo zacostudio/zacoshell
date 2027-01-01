@@ -63,7 +63,7 @@ pub struct ToolContext<'a> {
     /// 파일 시스템. 지금 사용자의 권한으로 본다: `root`가 아니면 남의 것을 고치지 못한다.
     pub files: &'a dyn Files,
     /// 권한을 따지지 않는 파일 시스템. 쉘이 스스로 놓는 파일(기본 설정 등)과 `sudo`가 쓴다.
-    pub all_files: &'a dyn Files,
+    pub all_files: &'a (dyn Files + Sync),
     /// 환경의 `TZ`를 따르는 시계.
     pub clock: &'a dyn Clock,
     /// `TZ`를 모르는 이 컴퓨터의 시계.
@@ -244,8 +244,12 @@ impl ToolContext<'_> {
                 self.descriptors
             };
             // 명령은 받은 환경에 적힌 사용자로 돈다 (`sudo`가 그렇게 `root`로 바꾼다).
-            let guarded =
-                crate::application::guard::Guarded::of(self.all_files, environment, descriptors);
+            let guarded = crate::application::guard::Guarded::of(
+                self.all_files,
+                environment,
+                descriptors,
+                self.interrupted,
+            );
             let clock = clock(self.system_clock, &guarded, environment);
             let mut nested = ToolContext {
                 tool,

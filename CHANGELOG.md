@@ -31,7 +31,7 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - `wc --files0-from`, `touch -` (the file standard output goes to), `find -xautofs` and `find -printf %B` now work. `wc < file` uses as many columns as GNU.
 - `/dev` looks like the one of Linux: `/dev/full`, `/dev/console`, `/dev/ptmx` and `/dev/pts` are there, `/dev/fd` and `/dev/stdin` are links, and `ls`, `stat` and `find -ls` show the device numbers, groups and inode numbers Linux programs see. Writing to `/dev/full` says "No space left on device". `stat %d` and `find %D` give the same numbers as in Linux programs everywhere.
 - Fixed: `cp /dev/null file` failed with "Invalid argument"; it now empties the file. `touch /dev/null` works. `cp` of a file you may not read says "cannot open 'file' for reading", as in GNU.
-- New tools: `mkfifo` and `mknod` (`mknod NAME p`). Named pipes and sockets made by them or by Linux programs are shown as such by `ls`, `stat`, `find -type p`, `du` and `[ -p ]`, and can be moved, removed and given a mode. Opening them from the shell is still to come.
+- New tools: `mkfifo` and `mknod` (`mknod NAME p`). Named pipes and sockets made by them or by Linux programs are shown as such by `ls`, `stat`, `find -type p`, `du` and `[ -p ]`, and can be moved, removed and given a mode. The shell and its tools can open them: `echo hi > p & cat p`, `while read -r line; do …; done < p`, `cp p file`. Opening waits for the other side, as on Linux, and Ctrl+C or `timeout` ends the wait. Windows programs can be started on them too.
 - `df`, `stat -f` and `find -fstype`/`%F` show the same mounted file systems as Linux programs do (`ext4`, `proc`, `devtmpfs`, …) instead of `ntfs` everywhere. `df` gained `--output` and `--direct`, and `df -i` shows numbers.
 - Fixed: a path through a link to `/dev` or `/proc` (`ln -s /dev d; cat d/null`) was not found, both in the tools and in redirections and `[ … ]`.
 - Fixed: `cp /proc/version file` failed.
@@ -53,6 +53,9 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - The shell and its tools start faster, about 21 ms instead of 26: Windows libraries that few commands need are loaded at first use, and only from the system folder of Windows.
 - Fixed: `find -used` compared the wrong way round. `stat` prints `?` for an unknown letter in a format and reports a width without a letter (`%5`), as in GNU.
 - Fixed: a link made or removed by a Linux program could stay unseen by the shell for up to 0.2 seconds after the program ended.
+- Fixed: Linux programs, and a ZacoShell started by the shell, now have the files the shell has open as descriptor 3 and up. `exec 9>lock; flock 9`, `cat /dev/fd/3 3< file` and `cmd 3>&1 1>&2 2>&3` work as in bash. Windows programs do not get them.
+- Fixed: a pipe between commands holds 64 KiB, as on Linux. It held much less, so a command could wait for a reader that had not started to read.
+- Fixed: the refusal of links to system folders could be got around with a space or a dot at the end of the name (`/c/Windows.`).
 
 ## 0.1.27 (2026-12-31)
 

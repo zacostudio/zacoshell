@@ -294,9 +294,9 @@ enum Out {
 }
 
 /// `-fprint` 따위가 적는 파일. 같은 이름은 한 번만 연다.
-struct Target {
+struct Target<'c> {
     name: String,
-    file: io::BufWriter<Box<dyn io::Write>>,
+    file: io::BufWriter<Box<dyn io::Write + 'c>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,7 +333,7 @@ struct Parser<'a, 'c> {
     context: &'a ToolContext<'c>,
     settings: Settings,
     batches: Vec<Batch>,
-    targets: Vec<Target>,
+    targets: Vec<Target<'c>>,
     has_action: bool,
     syntax: Dialect,
     now: SystemTime,
@@ -1415,7 +1415,7 @@ fn kind_letter(metadata: &Metadata) -> char {
 struct Finder<'a> {
     settings: Settings,
     batches: Vec<Batch>,
-    targets: Vec<Target>,
+    targets: Vec<Target<'a>>,
     now: SystemTime,
     /// `-ls`의 아이노드와 블록 칸의 폭.
     list_widths: (usize, usize),

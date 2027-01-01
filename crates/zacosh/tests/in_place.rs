@@ -295,6 +295,22 @@ fn a_file_is_not_emptied_by_its_other_name() {
     );
 }
 
+/// `cp -f`는 대상에 쓰지 못할 때만 그것을 지운다. 원본을 읽지 못한 것이면 대상이 그대로 남는다.
+#[test]
+fn a_forced_copy_keeps_the_target_when_the_source_cannot_be_read() {
+    let folder = Folder::new("forced");
+    folder.run(0, "chmod 777 .");
+    assert_eq!(
+        folder.run(
+            1000,
+            "echo S > a; echo P > b; chmod 0 a; cp -f a b; echo $?; cat b; chmod 600 a; chmod 400 b; cp a b; echo $?; \
+             cat b; cp -f a b; echo $?; cat b"
+        ),
+        "cp: cannot open 'a' for reading: Permission denied|1|P|\
+         cp: cannot create regular file 'b': Permission denied|1|P|0|S"
+    );
+}
+
 /// 링크를 거쳐도 디렉터리를 자기 안에 복사하지 않는다. 막지 못하면 끝나지 않으므로 그때는 10초 뒤에 그 프로세스만 끝낸다.
 #[test]
 fn a_directory_is_not_copied_into_itself_through_a_link() {

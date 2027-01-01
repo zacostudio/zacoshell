@@ -4,7 +4,7 @@
 
 Updated: 2027-01-01
 
-Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pieces of work to gain more speed (the last line of T9.7 below) and the "Remaining work" in `docs/tool-audit.md`. 86 tools, 824 tests
+Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pieces of work to gain more speed (the last line of T9.7 below) and the "Remaining work" in `docs/tool-audit.md`. 86 tools, 825 tests
 
 ## Shell stages
 

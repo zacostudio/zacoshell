@@ -502,11 +502,13 @@ fn copy_entry(
         ));
         return Ok(false);
     }
-    // 읽기 전용인 대상에는 쓸 수 없다. `-f`면 지우고 다시 만든다.
+    // 읽기 전용인 대상에는 쓸 수 없다. `-f`면 지우고 다시 만든다. 원본을 읽지 못한 것이면 지워도 다시 만들 수 없으므로 그대로
+    // 둔다. 파이프는 여는 것만으로 상대를 기다리게 되므로 열어 보지 않는다.
     if !from_input
         && result.is_err()
         && options.force
         && existing.is_some()
+        && (replaces || metadata.kind == Kind::Pipe || files.open(&source_path).is_ok())
         && remove_existing().is_ok()
     {
         result = make();

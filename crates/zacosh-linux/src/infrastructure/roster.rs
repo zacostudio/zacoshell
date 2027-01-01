@@ -690,7 +690,7 @@ fn send(row: &Row, signal: u32, info: &Info) -> bool {
     let courier = super::windows_host::Mailman;
     let known_as = row.member.known_as;
     let wakes = matches!(signal, SIGCONT | SIGKILL);
-    // 멈춘 프로세스는 편지를 읽지 못한다. 명부에 적어 두면 다시 돌 때 하던 일보다 먼저 본다.
+    // 밖에서 멈춰 세운 프로세스는 편지를 읽지 못한다. 명부에 적어 두면 다시 돌 때 하던 일보다 먼저 본다.
     let leave = || {
         if jobstate::stopped(known_as).is_none() {
             return false;
@@ -721,14 +721,15 @@ fn send(row: &Row, signal: u32, info: &Info) -> bool {
         });
         left != Some(true)
     };
-    if leave() {
+    // 스스로 멈춘 프로세스는 멈춰 있어도 편지를 받는다. 길이 하나여야 멈추고 다시 돌리는 신호의 앞뒤가 바뀌지 않는다.
+    if !jobstate::rests(known_as) && leave() {
         return true;
     }
     let sent = courier.send(row.member.process, signal, info)
         || known_as != row.member.process && courier.send(known_as, signal, info);
-    // 보내는 사이에 스스로 멈췄을 수 있다.
-    if wakes {
-        leave();
+    // 받지 못했으면 그사이 밖에서 멈춰 세워졌을 수 있다.
+    if !sent {
+        return leave();
     }
     sent
 }
@@ -832,12 +833,6 @@ pub(super) fn forget_terminal(session: u32, terminal: u32) {
             }
         }
     });
-}
-
-/// 명부를 쥔 채로 `work`를 한다: 명부를 쥔 프로세스가 멈춰 세워지는 일이 없게 한다.
-pub(super) fn quietly(work: impl FnOnce()) {
-    let _grip = block().and_then(|block| block.hold().ok());
-    work();
 }
 
 #[cfg(test)]

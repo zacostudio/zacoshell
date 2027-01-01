@@ -24,7 +24,7 @@ use crate::domain::lent::Lent;
 use crate::domain::locks::Lock;
 use crate::domain::port::{
     Allocate, Children, Courier, Ends, Entry, File, Host, Kind, Machine, Member, Mount, Open,
-    Outside, Passed, Program, Ready, Socket, Spawn, Status, Stream, Terminal, Waiter, Whence,
+    Outside, Passed, Program, Ready, Rest, Socket, Spawn, Status, Stream, Terminal, Waiter, Whence,
     device_number, filesystem,
 };
 use crate::domain::signals::Info;
@@ -192,6 +192,16 @@ impl Children for WindowsChildren {
     }
 }
 
+impl Rest for zacosh_win32::jobstate::Halt {
+    fn wake(&self) {
+        self.wake();
+    }
+
+    fn sleep(&self) {
+        self.sleep();
+    }
+}
+
 /// 신호를 다른 프로세스의 우편함에 넣는다.
 pub(super) struct Mailman;
 
@@ -347,7 +357,18 @@ impl Courier for Mailman {
         roster::may_stop(process)
     }
 
-    fn stop_self(&self, known_as: u32, signal: u32, parent: u32, files: &[(u32, String)]) {
+    fn prepare_stop(&self, known_as: u32) -> Option<Arc<dyn Rest>> {
+        Some(Arc::new(zacosh_win32::jobstate::Halt::new(known_as)?))
+    }
+
+    fn stop_self(
+        &self,
+        rest: &dyn Rest,
+        known_as: u32,
+        signal: u32,
+        parent: u32,
+        files: &[(u32, String)],
+    ) {
         const SIGCHLD: u32 = 17;
         // 다시 돌 때까지 쥐고 있는다.
         let _shown = super::inquiry::leave(process::own_id(), files);
@@ -360,17 +381,9 @@ impl Courier for Mailman {
             third: u64::from(signal),
         };
         let _ = roster::signal(parent, SIGCHLD, &info) || self.signal(parent, SIGCHLD);
-        // 함께 보는 메모리를 쥔 프로세스를 멈추면 다른 프로세스가 모두 기다리게 된다. 명부와 제 터미널을 먼저 쥐고 멈춘다.
-        let terminal = roster::member(process::own_id())
-            .filter(Member::has_pseudo)
-            .and_then(|member| tty::Shared::existing(member.terminal));
-        roster::quietly(|| {
-            super::pipe_table::quietly(|| match &terminal {
-                Some(terminal) => terminal.quietly(zacosh_win32::jobstate::stop_below),
-                None => zacosh_win32::jobstate::stop_below(),
-            });
-        });
-        zacosh_win32::jobstate::halt(known_as);
+        rest.sleep();
+        // 편지로 깨었으면 적힌 것이 남아 있다.
+        zacosh_win32::jobstate::clear_stopped(known_as);
     }
 
     fn stop(&self, process: u32, known_as: u32, signal: u32) {
@@ -3289,13 +3302,17 @@ impl Host for WindowsHost {
         let _ = std::thread::Builder::new()
             .stack_size(64 << 10)
             .spawn(move || {
+                zacosh_win32::jobstate::stay_awake();
                 let mut failures = 0;
+                let mut buffer = [0; zacosh_win32::mailbox::LIMIT];
                 // 한두 번의 실패로 귀를 닫지는 않는다. 잇달아 실패하면 우편함이 망가진 것이다.
                 while failures < 16 {
-                    let Ok(letter) = mailbox.receive() else {
+                    // 이 프로세스가 멈춰 있을 때도 도는 스레드다. 다른 스레드가 쥐고 있을 수 있는 힙을 쓰지 않는다.
+                    let Ok(length) = mailbox.receive_into(&mut buffer) else {
                         failures += 1;
                         continue;
                     };
+                    let letter = &buffer[..length];
                     failures = 0;
                     let word = |at: usize| {
                         let word = letter.get(at..at + 4)?.try_into().ok()?;

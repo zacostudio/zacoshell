@@ -23,7 +23,7 @@ use windows_sys::Win32::System::Pipes::{
 use crate::wide::to_wide_null;
 
 /// 글 하나의 가장 큰 길이.
-const LIMIT: usize = 256;
+pub const LIMIT: usize = 256;
 
 fn path(name: &str) -> io::Result<Vec<u16>> {
     to_wide_null(format!(r"\\.\pipe\{name}").as_ref())
@@ -62,6 +62,14 @@ impl Mailbox {
 
     /// 글 하나가 올 때까지 기다린다. 보내는 쪽이 아무것도 넣지 않고 갔으면 빈 글이다.
     pub fn receive(&self) -> io::Result<Vec<u8>> {
+        let mut buffer = [0; LIMIT];
+        let length = self.receive_into(&mut buffer)?;
+        Ok(buffer[..length].to_vec())
+    }
+
+    /// [`Mailbox::receive`]와 같되 글을 `buffer`에 받고 길이를 돌려준다. 힙을 쓰지 않는다: 이 프로세스의 다른 스레드들이 멈춰 있어도
+    /// 받을 수 있다.
+    pub fn receive_into(&self, buffer: &mut [u8; LIMIT]) -> io::Result<usize> {
         let handle = self.pipe.as_raw_handle();
         // SAFETY: 살아 있는 파이프 핸들이다. 겹친 입출력을 쓰지 않으므로 보내는 쪽이 올 때까지 멈춘다.
         if unsafe { ConnectNamedPipe(handle, ptr::null_mut()) } == 0 {
@@ -72,7 +80,6 @@ impl Mailbox {
                 return Err(error);
             }
         }
-        let mut buffer = [0u8; LIMIT];
         let mut count = 0u32;
         // SAFETY: `buffer`는 그 길이만큼 쓸 수 있고 `count`는 호출 동안 살아 있다.
         let ok = unsafe {
@@ -88,12 +95,12 @@ impl Mailbox {
             let error = io::Error::last_os_error();
             // 보내는 쪽이 아무것도 넣지 않고 닫았다.
             if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
-                Ok(Vec::new())
+                Ok(0)
             } else {
                 Err(error)
             }
         } else {
-            Ok(buffer[..count as usize].to_vec())
+            Ok((count as usize).min(LIMIT))
         };
         // SAFETY: 같은 핸들이다. 다음 사람이 붙을 수 있게 지금 사람을 뗀다.
         unsafe { DisconnectNamedPipe(handle) };

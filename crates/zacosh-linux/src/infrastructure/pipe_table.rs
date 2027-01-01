@@ -327,12 +327,6 @@ impl Table {
     }
 }
 
-/// 표를 쥔 채로 `work`를 한다: 표를 쥔 프로세스가 멈춰 세워지는 일이 없게 한다.
-pub(super) fn quietly(work: impl FnOnce()) {
-    let _table = Table::hold();
-    work();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

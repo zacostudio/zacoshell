@@ -5,7 +5,7 @@
 //! 같은 꼴의 틀(`rt_sigframe`)을 쓰고 레지스터를 처리기의 첫머리로 돌려놓는 일이다. 처리기가 끝나면
 //! `rt_sigreturn`이 그 틀에서 레지스터를 되돌린다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use zacosh_kernel::domain::{account, exit_status};
 use super::kernel::{Kernel, Outcome};
 use crate::domain::errno::Errno;
 use crate::domain::port::{
-    ASKED, CONSOLE, Children, Courier, Outside, Registers, Repair, SHED, Thread,
+    ASKED, CONSOLE, Children, Courier, Outside, Registers, Repair, Rest, SHED, Thread,
 };
 pub(crate) use crate::domain::signals::Info;
 use crate::domain::signals::{Queue, bit};
@@ -258,11 +258,31 @@ pub(crate) struct Pump {
     pub(crate) proxy: AtomicU32,
     /// 대리인이 신호를 넘길 때 쓰는 것들. 대리인이 되면 커널을 영영 잡고 있으므로 미리 꺼내 둔다.
     forwarders: Mutex<Option<Forwarders>>,
+    letters: Mutex<Letters>,
 }
 
 /// 신호를 넘기는 길, 자식들, 부모가 이 프로세스를 아는 번호, 부모, 새 프로그램에 물려준 무시하는 신호들, 새 프로그램이
 /// Linux의 것인가.
 type Forwarders = (Arc<dyn Courier>, Arc<dyn Children>, u32, u32, u64, bool);
+
+/// 밖에서 온 편지들. 커널을 쥔 쪽이 하던 일을 마치면 차례로 본다 ([`Kernel::open_letters`]).
+#[derive(Default)]
+struct Letters {
+    left: VecDeque<Outside>,
+    /// 이 프로세스가 멈춰 있는 동안: 깨우는 길.
+    rest: Option<Arc<dyn Rest>>,
+}
+
+/// 멈춘 프로세스가 듣는 신호인가: 다시 돌리는 것과 죽이는 것.
+fn wakes(event: &Outside) -> bool {
+    matches!(
+        event,
+        Outside::Signal {
+            signal: SIGCONT | SIGKILL,
+            ..
+        }
+    )
+}
 
 impl Pump {
     pub(crate) fn new() -> Self {
@@ -271,6 +291,7 @@ impl Pump {
             changed: Condvar::new(),
             proxy: AtomicU32::new(0),
             forwarders: Mutex::new(None),
+            letters: Mutex::new(Letters::default()),
         }
     }
 
@@ -328,6 +349,52 @@ impl Pump {
         }
     }
 
+    fn letters(&self) -> std::sync::MutexGuard<'_, Letters> {
+        self.letters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 편지 `event`를 남겨 둔다. 이 프로세스가 멈춰 있고 깨우는 편지면 깨운다. 멈춰 있으면 `true`다.
+    fn leave_letter(&self, event: Outside) -> bool {
+        let mut letters = self.letters();
+        // 깨우는 것이 먼저다: 남겨 둘 자리를 늘리려면 힙이 있어야 하는데, 멈춘 스레드가 쥐고 있을 수 있다.
+        if let Some(rest) = &letters.rest
+            && wakes(&event)
+        {
+            rest.wake();
+        }
+        letters.left.push_back(event);
+        letters.rest.is_some()
+    }
+
+    /// 멈추기 시작한다. 멈추라는 신호를 꺼낸 뒤에 벌써 온 깨우는 편지가 있으면 자지 않는다.
+    fn begin_rest(&self, rest: &Arc<dyn Rest>) {
+        let mut letters = self.letters();
+        // 멈춘 동안에는 힙을 쓰지 않게 자리를 미리 잡는다.
+        letters.left.reserve(64);
+        if letters.left.iter().any(wakes) {
+            rest.wake();
+        }
+        letters.rest = Some(Arc::clone(rest));
+    }
+
+    fn end_rest(&self) {
+        self.letters().rest = None;
+    }
+
+    /// 대리인이 된 이 프로세스에 남은 편지들을 `target`에게 넘긴다.
+    fn pass_on(&self, target: u32) {
+        loop {
+            let next = self.letters().left.pop_front();
+            match next {
+                Some(Outside::Signal { signal, info, .. }) => self.forward(target, signal, info),
+                Some(_) => {}
+                None => return,
+            }
+        }
+    }
+
     /// 살필 것이 생겼다.
     pub(crate) fn notify(&self) {
         *self
@@ -335,6 +402,17 @@ impl Pump {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
         self.changed.notify_one();
+    }
+
+    /// [`Pump::notify`]와 같되 자물쇠를 기다리지 않는다. 남이 쥐고 있어 알리지 못했으면 `false`다.
+    fn try_notify(&self) -> bool {
+        match self.state.try_lock() {
+            Ok(mut pending) => *pending = true,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => *poisoned.into_inner() = true,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        }
+        self.changed.notify_one();
+        true
     }
 
     fn wait(&self, limit: Option<Duration>) {
@@ -360,11 +438,24 @@ impl Pump {
     }
 }
 
+/// 커널을 한 번 잡아 보고 `work`를 한다. 남이 쥐고 있으면 `work`를 돌려준다.
+fn try_kernel<W: FnOnce(&mut Kernel)>(kernel: &Mutex<Kernel>, work: W) -> Option<W> {
+    match kernel.try_lock() {
+        Ok(mut guard) => work(&mut guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => work(&mut poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => return Some(work),
+    }
+    None
+}
+
+/// 커널을 잡으려다 못 잡았을 때 다시 해 보기까지.
+const RETRY: Duration = Duration::from_micros(200);
+
 /// 커널을 잡고 `work`를 한다. 이 프로세스가 대리인이 되었으면(커널은 영영 잡혀 있다) 하지 않고 그 프로세스의 번호를 돌려준다.
 pub(super) fn with_kernel(
     kernel: &Weak<Mutex<Kernel>>,
     pump: &Pump,
-    work: impl FnOnce(&mut Kernel),
+    mut work: impl FnOnce(&mut Kernel),
 ) -> Option<u32> {
     let kernel = kernel.upgrade()?;
     loop {
@@ -372,19 +463,8 @@ pub(super) fn with_kernel(
         if proxy != 0 {
             return Some(proxy);
         }
-        match kernel.try_lock() {
-            Ok(mut guard) => {
-                work(&mut guard);
-                return None;
-            }
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                work(&mut poisoned.into_inner());
-                return None;
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                std::thread::sleep(Duration::from_micros(200));
-            }
-        }
+        work = try_kernel(&kernel, work)?;
+        std::thread::sleep(RETRY);
     }
 }
 
@@ -393,6 +473,7 @@ pub(crate) fn pump(kernel: Weak<Mutex<Kernel>>, pump: Arc<Pump>) {
     loop {
         let mut limit = None;
         let proxy = with_kernel(&kernel, &pump, |kernel| {
+            kernel.open_letters();
             let now = Instant::now();
             kernel.fire_timers(now);
             limit = if kernel.kick_threads() {
@@ -408,7 +489,11 @@ pub(crate) fn pump(kernel: Weak<Mutex<Kernel>>, pump: Arc<Pump>) {
                     .map(|next| next.saturating_duration_since(now))
             };
         });
-        if proxy.is_some() || kernel.strong_count() == 0 {
+        if let Some(target) = proxy {
+            pump.pass_on(target);
+            return;
+        }
+        if kernel.strong_count() == 0 {
             return;
         }
         pump.wait(limit);
@@ -416,12 +501,44 @@ pub(crate) fn pump(kernel: Weak<Mutex<Kernel>>, pump: Arc<Pump>) {
 }
 
 /// 프로세스 밖에서 온 일을 받는 함수를 만든다.
+///
+/// 편지를 받는 스레드는 커널을 오래 기다리지 않는다. 커널을 쥔 쪽이 다른 프로세스에게 편지를 넣고 있고 그 프로세스도 이쪽에 넣고
+/// 있으면, 서로 상대가 받기를 기다리게 된다. 바로 잡지 못하면 남겨 두고, [`pump`]의 스레드가 커널을 잡는 대로 본다.
 pub(crate) fn inbox(kernel: Weak<Mutex<Kernel>>, pump: Arc<Pump>) -> impl Fn(Outside) {
+    /// 바로 잡아 보는 횟수.
+    const TRIES: u32 = 4;
     move |event| {
-        let proxy = with_kernel(&kernel, &pump, |kernel| kernel.outside(event));
-        // 대리인이면 새 프로그램을 돌리는 프로세스에게 그대로 넘긴다. 터미널의 Ctrl+C는 그 프로세스도 직접 받는다.
-        if let (Some(target), Outside::Signal { signal, info, .. }) = (proxy, event) {
-            pump.forward(target, signal, info);
+        if !matches!(event, Outside::Signal { .. }) {
+            // 터미널의 일. 대리인이면 새 프로그램을 돌리는 프로세스도 직접 받으므로 넘기지 않는다.
+            let _ = with_kernel(&kernel, &pump, |kernel| kernel.outside(event));
+            return;
+        }
+        let Some(kernel) = kernel.upgrade() else {
+            return;
+        };
+        if pump.leave_letter(event) {
+            return;
+        }
+        for _ in 0..TRIES {
+            if pump.proxy.load(Ordering::SeqCst) != 0 || pump.letters().rest.is_some() {
+                break;
+            }
+            if try_kernel(&kernel, Kernel::open_letters).is_none() {
+                return;
+            }
+            std::thread::sleep(RETRY);
+        }
+        // 멈추면서 재운 스레드가 자물쇠를 쥐고 있을 수 있으므로 기다리지 않는다. 멈췄으면 깨면서 편지를 본다.
+        while !pump.try_notify() {
+            if pump.letters().rest.is_some() {
+                return;
+            }
+            std::thread::sleep(RETRY);
+        }
+        // 대리인이 되면 `pump`의 스레드가 끝난다. 끝난 뒤에 남긴 것은 여기서 넘긴다.
+        let target = pump.proxy.load(Ordering::SeqCst);
+        if target != 0 {
+            pump.pass_on(target);
         }
     }
 }
@@ -585,8 +702,13 @@ impl Kernel {
             return;
         }
         let files = self.open_list();
+        let Some(rest) = self.courier.prepare_stop(self.known_as) else {
+            return;
+        };
+        self.pump.begin_rest(&rest);
         self.courier
-            .stop_self(self.known_as, signal, self.parent, &files);
+            .stop_self(&*rest, self.known_as, signal, self.parent, &files);
+        self.pump.end_rest();
         // 다시 돈다고 부모에게 알린다.
         let info = Info {
             code: 6,
@@ -597,6 +719,18 @@ impl Kernel {
         self.courier.send(self.parent, SIGCHLD, &info);
         // 멈춘 동안 온 신호를 지금 받아야, 하던 일을 다시 하기 전에 그 신호가 먼저 듣는다.
         self.receive_left();
+        self.open_letters();
+    }
+
+    /// 남아 있는 편지들을 온 차례대로 본다.
+    fn open_letters(&mut self) {
+        loop {
+            let next = self.pump.letters().left.pop_front();
+            match next {
+                Some(event) => self.outside(event),
+                None => return,
+            }
+        }
     }
 
     /// 명부에 남겨진 신호들을 받는다: 멈춰 있거나 `execve`로 프로세스가 바뀌는 사이에 온 것이다.

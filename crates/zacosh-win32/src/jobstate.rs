@@ -9,10 +9,13 @@ use std::fs;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::PathBuf;
 
-use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::fifo::{owned, wide};
+use windows_sys::Win32::System::Threading::{
+    EVENT_MODIFY_STATE, INFINITE, OpenEventW, ResetEvent, WaitForSingleObject,
+};
+
+use crate::fifo::{event, owned, set, wide};
 use crate::process;
 
 fn folder() -> Option<PathBuf> {
@@ -118,81 +121,85 @@ pub fn stop_tree(process_id: u32, signal: u8) {
     mark_stopped(process_id, signal);
 }
 
-/// 이 프로세스가 띄운 것들을 멈추고 이 프로세스도 멈춘다. 다른 프로세스가 다시 돌리면 돌아온다.
-pub fn stop_self() {
-    stop_below();
-    suspend_self();
+/// 프로세스가 스스로 멈춰 있는 동안에도 도는 스레드의 번호 ([`stay_awake`]). 없으면 0이다.
+static AWAKE: AtomicU32 = AtomicU32::new(0);
+
+/// 부른 스레드는 이 프로세스가 [`Halt::sleep`]으로 멈춰 있는 동안에도 돈다. 밖에서 오는 편지를 받는 스레드가 부른다: 멈춘 프로세스에
+/// 편지를 넣는 쪽이 기다리지 않게 한다. 이 스레드는 다른 스레드가 쥐고 있을 수 있는 잠금을 기다리면 안 된다.
+pub fn stay_awake() {
+    // SAFETY: 인자가 없고 실패하지 않는다.
+    let own = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    AWAKE.store(own, Ordering::SeqCst);
 }
 
-/// 스스로 멈추는 프로세스가 "아직 멈추라고 적혀 있는지 보고 멈추는" 동안 쥐는 문. 멈춰 있는 동안에도 쥐고 있고, 다시 돌면
-/// 놓는다. 깨우는 쪽은 적힌 것을 지운 다음 이 문이 열릴 때까지 깨우면 된다: 언제 멈추든 놓치지 않는다.
-struct Door(OwnedHandle);
+/// 스스로 멈추는 일 하나. 멈췄다고 적기 전에 만들고, 적은 다음 [`Halt::sleep`]으로 잔다.
+///
+/// 깨우는 쪽은 적힌 것을 지우고 이 이벤트를 올린다. 이벤트는 올라간 채로 남으므로, 막 자려던 참이어도 놓치지 않는다.
+#[derive(Debug)]
+pub struct Halt(OwnedHandle);
 
-impl Door {
-    fn new(process_id: u32) -> Option<Self> {
-        let name = wide(&format!("Local\\zacosh-halt-{process_id}"));
-        // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다. 처음부터 쥐지는 않는다.
-        owned(unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) })
-            .ok()
-            .map(Self)
-    }
-
-    /// 길어야 `milliseconds` 동안 기다려 쥔다. 쥔 프로세스가 죽었으면 바로 쥐어진다.
-    fn hold(&self, milliseconds: u32) -> bool {
-        // SAFETY: 살아 있는 뮤텍스 핸들이다.
-        let outcome = unsafe { WaitForSingleObject(self.0.as_raw_handle(), milliseconds) };
-        matches!(outcome, WAIT_OBJECT_0 | WAIT_ABANDONED)
-    }
-
-    /// 쥔 스레드가 놓는다.
-    fn release(&self) {
-        // SAFETY: 살아 있는 뮤텍스 핸들이다. 쥐지 않은 스레드가 부르면 실패할 뿐이다.
-        unsafe { ReleaseMutex(self.0.as_raw_handle()) };
-    }
+fn halt_name(process_id: u32) -> String {
+    format!("Local\\zacosh-halt-{process_id}")
 }
 
-/// `known_as`가 아직 멈췄다고 적혀 있으면 이 프로세스를 멈춘다. [`mark_stopped`]와 [`stop_below`] 다음에 부른다. 그사이에
-/// 누가 다시 돌렸으면 멈추지 않고, 멈춰 둔 자손들을 다시 돌린다.
-pub fn halt(known_as: u32) {
-    let door = Door::new(known_as).filter(|door| door.hold(u32::MAX));
-    if stopped(known_as).is_some() {
-        suspend_self();
-    } else {
-        let own = process::own_id();
-        for id in process::tree(own).into_iter().rev() {
-            if id != own {
-                let _ = process::resume(id);
-            }
+impl Halt {
+    pub fn new(known_as: u32) -> Option<Self> {
+        let wake = event(&halt_name(known_as), true).ok()?;
+        // 쥔 수를 적는 자리를 미리 만든다. 만드는 중인 스레드를 멈춰 세우면 그 수를 볼 수 없다.
+        drop(crate::shared::busy());
+        // SAFETY: 살아 있는 이벤트 핸들이다. 지난번에 올라간 것을 내린다.
+        unsafe { ResetEvent(wake.as_raw_handle()) };
+        Some(Self(wake))
+    }
+
+    /// 깨운다. 아직 자지 않았으면 자지 않고 지나간다.
+    pub fn wake(&self) {
+        set(&self.0);
+    }
+
+    /// 이 프로세스가 띄운 것들과 이 프로세스의 스레드들을 멈추고, 깨울 때까지 잔다. 깨면 멈춘 것만 도로 돌린다.
+    pub fn sleep(&self) {
+        let below = stop_below();
+        let others = process::suspend_others(AWAKE.load(Ordering::SeqCst));
+        // SAFETY: 살아 있는 이벤트 핸들이다.
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), INFINITE) };
+        others.thaw();
+        for frozen in below.iter().rev() {
+            frozen.thaw();
         }
     }
-    if let Some(door) = door {
-        door.release();
-    }
 }
 
-/// 이 프로세스를 멈춘다. 함께 보는 메모리를 쥔 채로 멈추지 않게 한다.
-pub fn suspend_self() {
-    let _still = crate::shared::still();
-    let _ = process::suspend(process::own_id());
+fn bell_of(process_id: u32) -> Option<OwnedHandle> {
+    let name = wide(&halt_name(process_id));
+    // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다.
+    owned(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) }).ok()
+}
+
+/// 그 프로세스가 스스로 멈춰 있는가([`Halt`]). 그렇다면 편지는 받는다.
+pub fn rests(process_id: u32) -> bool {
+    bell_of(process_id).is_some()
 }
 
 /// 이 프로세스가 띄운 것들을 멈춘다.
-pub fn stop_below() {
+fn stop_below() -> Vec<process::Frozen> {
     let own = process::own_id();
-    let mut stopped: Vec<u32> = Vec::new();
+    let mut seen = vec![own];
+    let mut frozen = Vec::new();
     for _ in 0..8 {
         let fresh: Vec<u32> = process::tree(own)
             .into_iter()
-            .filter(|id| *id != own && !stopped.contains(id))
+            .filter(|id| !seen.contains(id))
             .collect();
         if fresh.is_empty() {
             break;
         }
         for id in fresh {
-            let _ = process::suspend(id);
-            stopped.push(id);
+            frozen.extend(process::suspend(id));
+            seen.push(id);
         }
     }
+    frozen
 }
 
 /// [`stop_tree`]나 스스로 멈춘 프로세스를 다시 돌린다.
@@ -204,22 +211,10 @@ pub fn continue_tree(process_id: u32) {
     }
     release(process_id);
     clear_stopped(process_id);
-    process::resume_tree(process_id);
-    // 스스로 멈추는 프로세스는 멈췄다고 적은 뒤에야 멈춘다. 그 사이에 깨우면 깨운 것이 헛일이 되고 프로세스는 영영
-    // 멈춘다. 문이 열릴 때까지 다시 깨운다. 문이 열렸으면 다시 돌고 있거나, 아직 멈추지 않았고 지운 것을 보게 된다.
-    // 그사이 누가 다시 멈추라고 했으면 그만둔다.
-    let door = Door::new(process_id);
-    for _ in 0..500 {
-        if door.as_ref().is_none_or(|door| door.hold(10)) {
-            break;
-        }
-        if stopped(process_id).is_some() {
-            return;
-        }
-        process::resume_tree(process_id);
-    }
-    if let Some(door) = door {
-        door.release();
+    // 스스로 멈춘 것은 스스로 일어나며 제가 멈춘 것들을 돌린다. 여기서 돌리면 멈춘 수가 어긋난다.
+    match bell_of(process_id) {
+        Some(bell) => set(&bell),
+        None => process::resume_tree(process_id),
     }
 }
 
@@ -305,5 +300,122 @@ pub fn forget_foreground(shell: u32) {
         && foreground().is_none_or(|foreground| foreground.shell == shell)
     {
         let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::Block;
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+
+    /// 자식 쪽이 할 일을 고르는 환경 변수. 값은 `할 일:덩이의 이름`이다.
+    const ROLE: &str = "ZACOSH_JOBSTATE_CHILD";
+
+    fn child(role: &str, name: &str) -> Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "jobstate::tests::child_side"])
+            .env(ROLE, format!("{role}:{name}"))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn count(block: &Block) -> u32 {
+        let mut value = [0; 4];
+        block.hold().unwrap().read(0, &mut value);
+        u32::from_le_bytes(value)
+    }
+
+    /// `done`이 참이 될 때까지 길어야 10초 기다린다.
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < limit, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// 쉬지 않고 덩이를 쥐었다 놓는다. 멈춰 세워지기 가장 나쁜 프로세스다.
+    fn churn(block: &Block) -> ! {
+        loop {
+            let grip = block.hold().unwrap();
+            let mut value = [0; 4];
+            grip.read(0, &mut value);
+            grip.write(
+                0,
+                &(u32::from_le_bytes(value).wrapping_add(1)).to_le_bytes(),
+            );
+        }
+    }
+
+    /// 아래 테스트들이 자식으로 실행하는 쪽. 직접 실행되면 아무것도 하지 않는다.
+    #[test]
+    fn child_side() {
+        let Ok(role) = std::env::var(ROLE) else {
+            return;
+        };
+        let (role, name) = role.split_once(':').unwrap();
+        let (block, _) = Block::create(name, 64).unwrap();
+        if role == "churn" {
+            churn(&block);
+        }
+        let own = process::own_id();
+        let name = name.to_string();
+        std::thread::spawn(move || churn(&Block::create(&name, 64).unwrap().0));
+        for _ in 0..20 {
+            let halt = Halt::new(own).unwrap();
+            mark_stopped(own, 19);
+            halt.sleep();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::process::exit(7);
+    }
+
+    #[test]
+    fn a_suspended_process_holds_nothing_others_wait_for() {
+        let name = format!("jobstate-test-{}-churn", std::process::id());
+        let (block, _) = Block::create(&name, 64).unwrap();
+        let mut child = child("churn", &name);
+        until("the child works", || count(&block) != 0);
+        let mut frozen_rounds = 0;
+        for _ in 0..200 {
+            let Ok(frozen) = process::suspend(child.id()) else {
+                continue;
+            };
+            frozen_rounds += 1;
+            let asked = Instant::now();
+            let before = count(&block);
+            assert!(asked.elapsed() < Duration::from_millis(500));
+            assert_eq!(count(&block), before, "it runs while suspended");
+            frozen.thaw();
+        }
+        assert!(frozen_rounds > 100, "{frozen_rounds}");
+        let before = count(&block);
+        until("it runs again", || count(&block) != before);
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_process_that_stopped_itself_is_woken_however_early() {
+        let name = format!("jobstate-test-{}-halt", std::process::id());
+        let (block, _) = Block::create(&name, 64).unwrap();
+        let mut child = child("halt", &name);
+        let id = child.id();
+        for round in 0..20 {
+            until("it stops", || stopped(id).is_some());
+            // 절반은 막 멈추려는 참에, 절반은 다 멈춘 뒤에 깨운다.
+            if round % 2 == 1 {
+                std::thread::sleep(Duration::from_millis(100));
+                let before = count(&block);
+                std::thread::sleep(Duration::from_millis(5));
+                assert_eq!(count(&block), before, "a thread runs while stopped");
+            }
+            continue_tree(id);
+        }
+        until("it ends", || child.try_wait().unwrap().is_some());
+        assert_eq!(child.wait().unwrap().code(), Some(7));
     }
 }

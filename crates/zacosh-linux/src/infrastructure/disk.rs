@@ -160,9 +160,12 @@ impl Disk for WindowsDisk {
         .ok()?;
         let until = Instant::now() + Duration::from_secs(2);
         loop {
+            // 쥐고 있는 동안에는 이 프로세스를 멈춰 세우지 못하게 한다.
+            let busy = zacosh_win32::shared::busy();
             match file.try_lock() {
-                Ok(()) => return Some(Box::new(Locked(file))),
+                Ok(()) => return Some(Box::new((Locked(file), busy))),
                 Err(fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                    drop(busy);
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 Err(_) => return None,

@@ -921,17 +921,163 @@ const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
 unsafe extern "system" {
     fn NtSuspendProcess(process: HANDLE) -> i32;
     fn NtResumeProcess(process: HANDLE) -> i32;
+    fn NtGetNextThread(
+        process: HANDLE,
+        before: HANDLE,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        next: *mut HANDLE,
+    ) -> i32;
+}
+
+/// 멈춰 세운 프로세스. 다시 돌리려면 [`Frozen::thaw`]를 부른다.
+#[derive(Debug)]
+pub struct Frozen(OwnedHandle);
+
+impl Frozen {
+    pub fn thaw(&self) {
+        // SAFETY: 다시 돌릴 권한으로 연 살아 있는 핸들이다.
+        unsafe { NtResumeProcess(self.0.as_raw_handle()) };
+    }
 }
 
 /// 그 프로세스의 모든 스레드를 멈춘다. 다시 돌릴 때까지 아무것도 하지 못한다.
-pub fn suspend(process_id: u32) -> Result<(), Win32Error> {
-    let process = open(process_id, PROCESS_SUSPEND_RESUME)?;
-    // SAFETY: `process`는 멈출 권한으로 연 유효한 핸들이다.
-    let status = unsafe { NtSuspendProcess(process.as_raw_handle()) };
-    if status < 0 {
-        return Err(Win32Error::from_code(status as u32));
+///
+/// 여러 프로세스가 함께 보는 것을 쥔 채로 멈추면([`crate::shared::busy`]) 다른 프로세스가 모두 기다리게 된다. 그럴 때는 바로
+/// 다시 돌려, 잠깐 새로 쥐지 말아 달라고 하고 또 해 본다. 1초가 지나도 놓지 않으면 멈추지 않는다.
+pub fn suspend(process_id: u32) -> Result<Frozen, Win32Error> {
+    const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
+    let process = open(
+        process_id,
+        PROCESS_SUSPEND_RESUME | PROCESS_QUERY_INFORMATION,
+    )
+    .or_else(|_| open(process_id, PROCESS_SUSPEND_RESUME))?;
+    let target = crate::shared::Target::new(process_id);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        // SAFETY: `process`는 멈출 권한으로 연 유효한 핸들이다.
+        let status = unsafe { NtSuspendProcess(process.as_raw_handle()) };
+        if status < 0 {
+            return Err(Win32Error::from_code(status as u32));
+        }
+        // 멈추라는 말은 바로 돌아온다. 스레드들이 정말 멈춘 뒤에 본다.
+        for thread in threads(process.as_raw_handle()) {
+            settle(&thread);
+        }
+        let frozen = Frozen(process.try_clone().map_err(|_| Win32Error::last())?);
+        if !target.is_busy() {
+            return Ok(frozen);
+        }
+        frozen.thaw();
+        if std::time::Instant::now() >= until {
+            return Err(Win32Error::from_code(
+                windows_sys::Win32::Foundation::ERROR_BUSY,
+            ));
+        }
+        target.ask();
+        std::thread::sleep(std::time::Duration::from_micros(200));
     }
-    Ok(())
+}
+
+/// 프로세스 `process`의 스레드들. 물어볼 권한이 없으면 비어 있다.
+fn threads(process: HANDLE) -> Vec<OwnedHandle> {
+    /// `THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION`.
+    const ACCESS: u32 = 0x0002 | 0x0008 | 0x0800;
+    let mut found: Vec<OwnedHandle> = Vec::new();
+    loop {
+        let before = found
+            .last()
+            .map_or(ptr::null_mut(), |thread| thread.as_raw_handle());
+        let mut next: HANDLE = ptr::null_mut();
+        // SAFETY: `process`와 `before`는 살아 있는 핸들이고(처음에는 널이다), `next`는 쓸 수 있는 자리다.
+        let status = unsafe { NtGetNextThread(process, before, ACCESS, 0, 0, &mut next) };
+        if status < 0 || next.is_null() {
+            return found;
+        }
+        // SAFETY: 방금 받은, 우리만 가진 핸들이다.
+        found.push(unsafe { OwnedHandle::from_raw_handle(next) });
+    }
+}
+
+/// 멈추라고 한 스레드가 정말 멈출 때까지 기다린다: 레지스터를 물으면 Windows가 그때까지 기다렸다가 답한다.
+fn settle(thread: &OwnedHandle) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
+    // Windows는 이 구조체가 16바이트 경계에 놓여 있기를 바란다.
+    #[repr(C, align(16))]
+    struct Aligned(CONTEXT);
+    // SAFETY: CONTEXT는 정수와 정수 배열로만 이루어져 0으로 채운 값이 유효하다.
+    let mut aligned: Aligned = unsafe { std::mem::zeroed() };
+    // CONTEXT_AMD64 | CONTEXT_CONTROL.
+    aligned.0.ContextFlags = 0x0010_0001;
+    // SAFETY: 살아 있는 스레드 핸들이고, 구조체는 부르는 동안 살아 있으며 경계가 맞는다. 값은 쓰지 않는다.
+    unsafe { GetThreadContext(thread.as_raw_handle(), &raw mut aligned.0) };
+}
+
+/// [`suspend_others`]로 멈춘 이 프로세스의 스레드들.
+#[derive(Debug)]
+pub struct FrozenThreads(Vec<(u32, OwnedHandle)>);
+
+impl FrozenThreads {
+    /// 다시 돌린다. 다 돌리기 전에는 메모리를 잡지 않는다: 멈춘 스레드가 쥐고 있을 수 있는 것을 기다리지 않는다.
+    pub fn thaw(self) {
+        for (_, thread) in &self.0 {
+            // SAFETY: 이 값이 멈춘, 살아 있는 스레드 핸들이다.
+            unsafe { ResumeThread(thread.as_raw_handle()) };
+        }
+    }
+}
+
+/// 이 프로세스에서 부른 스레드와 `awake`번 스레드만 남기고 모두 멈춘다.
+///
+/// 멈춘 스레드가 함께 보는 것이나 힙의 잠금을 쥐고 있지 않게 한다. 돌아온 뒤 [`FrozenThreads::thaw`]까지는 다른 스레드가 쥐었을
+/// 수 있는 그 밖의 잠금을 기다리면 안 된다.
+pub fn suspend_others(awake: u32) -> FrozenThreads {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock, HeapUnlock};
+    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadId, SuspendThread};
+    // SAFETY: 인자가 없고 실패하지 않는다.
+    let own = unsafe { GetCurrentThreadId() };
+    let target = crate::shared::Target::new(own_id());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        // SAFETY: 이 프로세스의 힙이다. 잠근 스레드가 아래에서 푼다. 그동안 이 스레드는 힙을 그대로 쓸 수 있다.
+        let locked = unsafe { HeapLock(GetProcessHeap()) } != 0;
+        let mut frozen = FrozenThreads(Vec::new());
+        // 멈추는 사이에 생긴 스레드가 없을 때까지 다시 훑는다.
+        loop {
+            // SAFETY: 의사 핸들은 언제나 유효하다.
+            let all = threads(unsafe { GetCurrentProcess() });
+            let before = frozen.0.len();
+            for thread in all {
+                // SAFETY: 살아 있는 스레드 핸들이다.
+                let id = unsafe { GetThreadId(thread.as_raw_handle()) };
+                if id == own || id == awake || frozen.0.iter().any(|(other, _)| *other == id) {
+                    continue;
+                }
+                // SAFETY: 멈출 권한으로 연 살아 있는 스레드 핸들이고, 부른 스레드가 아니다.
+                if unsafe { SuspendThread(thread.as_raw_handle()) } != u32::MAX {
+                    settle(&thread);
+                    frozen.0.push((id, thread));
+                }
+            }
+            if frozen.0.len() == before {
+                break;
+            }
+        }
+        if locked {
+            // SAFETY: 위에서 이 스레드가 잠갔다.
+            unsafe { HeapUnlock(GetProcessHeap()) };
+        }
+        if !target.is_busy() {
+            return frozen;
+        }
+        frozen.thaw();
+        if std::time::Instant::now() >= until {
+            return FrozenThreads(Vec::new());
+        }
+        target.ask();
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
 }
 
 /// [`suspend`]로 멈춘 프로세스를 다시 돌린다. 멈춘 적이 없으면 아무 일도 없다.

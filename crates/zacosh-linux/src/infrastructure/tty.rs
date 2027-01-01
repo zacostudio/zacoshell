@@ -127,12 +127,6 @@ impl Shared {
         Presence::exists(&end_name(self.number, false))
     }
 
-    /// 터미널을 쥔 채로 `work`를 한다 ([`roster::quietly`]).
-    pub(super) fn quietly(&self, work: impl FnOnce()) {
-        let _grip = self.block.hold().ok();
-        work();
-    }
-
     pub(super) fn state(&self) -> Option<State> {
         self.work(|line| *line.state).ok()
     }

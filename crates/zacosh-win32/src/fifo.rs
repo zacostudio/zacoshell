@@ -118,8 +118,8 @@ pub(crate) fn held(name: &str) -> bool {
     owned(unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) }).is_ok()
 }
 
-/// 뮤텍스를 쥐고 있는 동안. 사라질 때 푼다.
-pub(crate) struct Held<'a>(&'a OwnedHandle);
+/// 뮤텍스를 쥐고 있는 동안. 사라질 때 푼다. 그동안 이 프로세스는 멈춰 세워지지 않는다: 풀고 나서야 `Busy`가 버려진다.
+pub(crate) struct Held<'a>(&'a OwnedHandle, crate::shared::Busy);
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
@@ -131,10 +131,11 @@ impl Drop for Held<'_> {
 }
 
 pub(crate) fn hold(mutex: &OwnedHandle) -> io::Result<Held<'_>> {
+    let busy = crate::shared::busy();
     // SAFETY: 살아 있는 뮤텍스 핸들이다. 쥔 프로세스가 죽었으면 `WAIT_ABANDONED`로 넘겨받는다: 든 값은 쓸 때마다
     // 확인하므로 그대로 이어 쓴다.
     match unsafe { WaitForSingleObject(mutex.as_raw_handle(), INFINITE) } {
-        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Held(mutex)),
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Held(mutex, busy)),
         _ => Err(Win32Error::last().into()),
     }
 }

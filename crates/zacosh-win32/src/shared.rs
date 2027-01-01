@@ -5,7 +5,8 @@
 
 use std::io;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
-use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, INVALID_HANDLE_VALUE};
@@ -18,9 +19,141 @@ use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 use crate::error::Win32Error;
 use crate::fifo::{Held, event, held, hold, owned, set, wide};
 
-/// 이 프로세스의 스레드가 덩이를 쥐고 있는 동안 이 프로세스를 멈추지 않게 하는 문. 쥔 채로 멈추면 다른 프로세스들이 다시
-/// 돌 때까지 기다리게 된다.
-static GATE: RwLock<()> = RwLock::new(());
+/// 프로세스마다 하나씩 있는, 멈춰 세우는 쪽과 멈춰 세워지는 쪽이 함께 보는 자리.
+struct Holds {
+    /// 이 프로세스의 스레드들이 여러 프로세스가 함께 보는 것을 쥐고 있는 수. 쥔 채로 멈추면 다른 프로세스들이 다시 돌 때까지
+    /// 기다리게 되므로, 멈추는 쪽은 0일 때만 멈춘다 ([`crate::process::suspend`]).
+    count: Counter,
+    /// 이때([`ticks`])까지는 새로 쥐지 말아 달라는 부탁. 놓자마자 또 쥐는 프로세스도 멈출 수 있게 한다. 때가 지나면 저절로
+    /// 없던 일이 되므로, 부탁한 프로세스가 죽어도 남지 않는다.
+    asked: Counter,
+}
+
+/// 켜진 뒤로 흐른 밀리초. 모든 프로세스에서 같다.
+fn ticks() -> u64 {
+    // SAFETY: 인자가 없고 실패하지 않는다.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+fn holds_names(process: u32) -> [String; 2] {
+    [format!("busy-{process}"), format!("ask-{process}")]
+}
+
+impl Holds {
+    /// 이 프로세스의 것. 만들지 못하면 `None`이고, 그러면 언제 멈춰 세워도 된다고 보인다.
+    fn own() -> Option<&'static Self> {
+        static OWN: OnceLock<Option<Holds>> = OnceLock::new();
+        OWN.get_or_init(|| {
+            let [count, asked] = holds_names(std::process::id()).map(|name| {
+                Block::everywhere(&name, size_of::<u64>())
+                    .ok()
+                    .map(|(block, _)| Counter(block))
+            });
+            Some(Self {
+                count: count?,
+                asked: asked?,
+            })
+        })
+        .as_ref()
+    }
+
+    fn of(process: u32) -> Option<Self> {
+        let [count, asked] = holds_names(process).map(|name| {
+            Block::open(&format!("Local\\zacosh-{name}"), size_of::<u64>()).map(Counter)
+        });
+        Some(Self {
+            count: count?,
+            asked: asked?,
+        })
+    }
+
+    fn is_busy(&self) -> bool {
+        self.count.value().load(Ordering::SeqCst) != 0
+    }
+
+    fn ask(&self, until: u64) {
+        self.asked.value().store(until, Ordering::SeqCst);
+    }
+}
+
+/// 멈춰 세우려는 프로세스 하나의 [`Holds`].
+pub(crate) struct Target(Option<Holds>, bool);
+
+impl Target {
+    pub(crate) fn new(process: u32) -> Self {
+        let own = process == std::process::id();
+        Self(if own { None } else { Holds::of(process) }, own)
+    }
+
+    fn holds(&self) -> Option<&Holds> {
+        if self.1 {
+            Holds::own()
+        } else {
+            self.0.as_ref()
+        }
+    }
+
+    /// 함께 보는 것을 지금 쥐고 있는가. 멈춰 세운 다음에 물어야 답이 바뀌지 않는다.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.holds().is_some_and(Holds::is_busy)
+    }
+
+    /// 잠깐 새로 쥐지 말아 달라고 한다.
+    pub(crate) fn ask(&self) {
+        /// 부탁이 듣는 시간(밀리초). 멈춰 세우는 쪽은 그 안에 여러 번 해 본다.
+        const PAUSE: u64 = 20;
+        if let Some(holds) = self.holds() {
+            holds.ask(ticks() + PAUSE);
+        }
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        if let Some(holds) = self.holds() {
+            holds.ask(0);
+        }
+    }
+}
+
+thread_local! {
+    /// 이 스레드가 가진 [`Busy`]의 수.
+    static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// 이 값이 살아 있는 동안 이 프로세스를 멈춰 세우지 않는다. 다른 프로세스가 기다릴 수 있는 것을 쥐기 전에 만들고, 놓은 뒤에
+/// 버린다. 오래 쥐지 않는다. 만든 스레드가 버린다.
+#[derive(Debug)]
+pub struct Busy(std::marker::PhantomData<*const ()>);
+
+/// [`Busy`]를 만든다. 누가 이 프로세스를 멈춰 세우려는 참이면 잠깐 기다린다. 이미 무엇을 쥔 스레드는 기다리지 않는다: 그것을 놓아야
+/// 멈출 수 있다.
+pub fn busy() -> Busy {
+    let depth = DEPTH.get();
+    if let Some(holds) = Holds::own() {
+        let count = holds.count.value();
+        loop {
+            count.fetch_add(1, Ordering::SeqCst);
+            let asked = holds.asked.value().load(Ordering::SeqCst);
+            if depth != 0 || asked == 0 || ticks() >= asked {
+                break;
+            }
+            count.fetch_sub(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
+    DEPTH.set(depth + 1);
+    Busy(std::marker::PhantomData)
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        DEPTH.set(DEPTH.get().saturating_sub(1));
+        if let Some(holds) = Holds::own() {
+            holds.count.value().fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
 
 /// 이름들이 통하는 범위를 알아 오는 길 ([`scope_by`]).
 static SCOPE: OnceLock<fn() -> Option<u64>> = OnceLock::new();
@@ -45,12 +178,6 @@ pub fn scope() -> u64 {
 
 fn path(name: &str) -> String {
     format!("Local\\zacosh-{:x}-{name}", scope())
-}
-
-/// 이 프로세스의 어느 스레드도 덩이를 쥐고 있지 않은 동안. 스스로 멈추기 직전에 얻는다.
-pub fn still() -> RwLockWriteGuard<'static, ()> {
-    GATE.write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// 이름 붙은 메모리 한 덩이.
@@ -118,11 +245,14 @@ impl Block {
 
     /// 이미 있는 덩이를 연다. 없으면 `None`이다.
     pub fn existing(name: &str, size: usize) -> Option<Self> {
-        let path = path(name);
+        Self::open(&path(name), size)
+    }
+
+    fn open(path: &str, size: usize) -> Option<Self> {
         let wide = wide(&format!("{path}-s"));
         // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다.
         let section = owned(unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, wide.as_ptr()) });
-        Self::attach(&path, section.ok()?, size).ok()
+        Self::attach(path, section.ok()?, size).ok()
     }
 
     /// 부모가 물려준 섹션으로 다시 붙인다.
@@ -137,11 +267,9 @@ impl Block {
 
     /// 다른 쪽이 만지지 못하게 쥔다.
     pub fn hold(&self) -> io::Result<Grip<'_>> {
-        let gate = GATE.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(Grip {
             block: self,
             _held: hold(&self.mutex)?,
-            _gate: gate,
         })
     }
 }
@@ -157,11 +285,10 @@ impl Drop for Block {
     }
 }
 
-/// 덩이를 쥐고 있는 동안. 쥔 순서와 거꾸로 놓는다: 뮤텍스 먼저, 문은 나중.
+/// 덩이를 쥐고 있는 동안.
 pub struct Grip<'a> {
     block: &'a Block,
     _held: Held<'a>,
-    _gate: RwLockReadGuard<'static, ()>,
 }
 
 impl Grip<'_> {

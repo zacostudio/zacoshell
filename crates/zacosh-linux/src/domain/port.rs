@@ -679,6 +679,14 @@ pub trait Terminal: Send + Sync {
     fn change(&self, work: &mut dyn FnMut(&mut super::terminal::Line<'_>)) -> Result<(), Errno>;
 }
 
+/// 스스로 멈추는 일 하나 ([`Courier::prepare_stop`]).
+pub trait Rest: Send + Sync {
+    /// 깨운다. 아직 자지 않았으면 자지 않고 지나간다.
+    fn wake(&self);
+    /// 이 프로세스가 띄운 것들과 이 프로세스를 멈추고, 깨울 때까지 잔다.
+    fn sleep(&self);
+}
+
 /// 다른 프로세스에게 신호를 보내는 길.
 pub trait Courier: Send + Sync {
     /// 그 프로세스가 Linux 프로그램이 아니면(받는 곳이 없으면) `false`다. 신호 0은 받는 곳이 있는지만 본다.
@@ -822,7 +830,20 @@ pub trait Courier: Send + Sync {
     /// 이 프로세스가 `signal`로 멈춘다: 부모(`parent`)가 `known_as`라는 번호로 아는 프로세스가 멈췄다고
     /// 적고, 부모에게 알리고, 이 프로세스가 띄운 것들과 이 프로세스를 멈춘다. 누가 다시 돌리면 돌아온다.
     /// 멈춘 동안에는 물음에 답하지 못하므로, 열어 둔 파일들(`files`)을 다른 프로세스가 볼 수 있게 내놓고 멈춘다.
-    fn stop_self(&self, _known_as: u32, _signal: u32, _parent: u32, _files: &[(u32, String)]) {}
+    fn stop_self(
+        &self,
+        _rest: &dyn Rest,
+        _known_as: u32,
+        _signal: u32,
+        _parent: u32,
+        _files: &[(u32, String)],
+    ) {
+    }
+
+    /// `known_as`라는 번호로 알려진 이 프로세스가 멈출 채비를 한다. 멈출 수 없으면 `None`이다.
+    fn prepare_stop(&self, _known_as: u32) -> Option<std::sync::Arc<dyn Rest>> {
+        None
+    }
 
     /// 신호를 받지 못하는 프로세스(Windows 프로그램)와 그것이 띄운 것들을 멈춘다. 멈춘 것은 `known_as`라는
     /// 번호로 적는다.

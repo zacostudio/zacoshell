@@ -42,7 +42,7 @@ fn wide(name: &str) -> Vec<u16> {
 }
 
 /// 잠금을 쥐고 있는 동안. 사라질 때 푼다.
-struct Held<'a>(&'a AtomicU32);
+struct Held<'a>(&'a AtomicU32, crate::shared::Busy);
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
@@ -129,6 +129,7 @@ impl SharedQueue {
 
     /// 잠금을 쥔다. 쥔 프로세스가 죽어서 풀리지 않으면 잠시 뒤에 빼앗는다.
     fn hold(&self) -> Held<'_> {
+        let busy = crate::shared::busy();
         let lock = self.word(0);
         let started = Instant::now();
         while lock
@@ -141,7 +142,7 @@ impl SharedQueue {
             }
             std::thread::yield_now();
         }
-        Held(lock)
+        Held(lock, busy)
     }
 
     fn room(&self) -> usize {

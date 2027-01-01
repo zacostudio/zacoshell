@@ -16,6 +16,8 @@ pub(crate) struct CopyOptions {
     pub preserve: bool,
     /// 원본의 링크를 따라가서 가리키는 것을 복사한다. 아니면 링크를 다시 만든다.
     pub follow_links: bool,
+    /// 명령에 적은 링크만 따라간다 (`-H`).
+    pub follow_operands: bool,
     /// 열 수 없는 대상 파일은 지우고 다시 만든다.
     pub force: bool,
     pub interactive: bool,
@@ -185,6 +187,26 @@ pub(crate) fn is_within(outer: &str, inner: &str) -> bool {
     inner == outer || inner.starts_with(&format!("{}/", outer.trim_end_matches('/')))
 }
 
+/// `이름/`과 `이름/.`은 디렉터리의 이름이다. 이름이 링크여도 그것이 가리키는 디렉터리를 말한다.
+fn names_directory(name: &str) -> bool {
+    name.strip_suffix('.')
+        .unwrap_or(name)
+        .ends_with(is_separator)
+}
+
+/// 링크를 따라가지 않고 본다. 디렉터리의 이름으로 적은 것만 따라가고, 디렉터리가 아니면 오류다.
+fn look(context: &ToolContext<'_>, path: &str) -> io::Result<Metadata> {
+    if !names_directory(path) {
+        return context.files.link_metadata(path);
+    }
+    let found = context.files.metadata(path)?;
+    if found.is_directory() {
+        Ok(found)
+    } else {
+        Err(io::ErrorKind::NotADirectory.into())
+    }
+}
+
 /// 디렉터리 `source`를 `target`이라는 이름으로 두면 자기 안에 들게 되는가. 둘 다 절대 경로다. `target`까지 가는 길의 링크가
 /// `source`의 안으로 이어질 수도 있으므로 적힌 이름만이 아니라 실제 자리도 본다.
 pub(crate) fn lands_within(context: &ToolContext<'_>, source: &str, target: &str) -> bool {
@@ -193,9 +215,7 @@ pub(crate) fn lands_within(context: &ToolContext<'_>, source: &str, target: &str
     }
     let files = context.files;
     // 만들 이름이면 아직 없다. 그것이 놓일 디렉터리를 본다.
-    let there = files
-        .link_metadata(target)
-        .is_ok_and(|found| found.is_directory());
+    let there = look(context, target).is_ok_and(|found| found.is_directory());
     let folder = if there {
         files.canonical(target)
     } else {
@@ -266,10 +286,11 @@ fn copy_entry(
 ) -> io::Result<bool> {
     context.check()?;
     let (source_path, target_path) = (context.resolve(source), context.resolve(target));
-    let stat = if options.follow_links {
+    let follow = options.follow_links || first && options.follow_operands;
+    let stat = if follow && !names_directory(source) {
         context.files.metadata(&source_path)
     } else {
-        context.files.link_metadata(&source_path)
+        look(context, &source_path)
     };
     let metadata = match stat {
         Ok(metadata) => metadata,
@@ -278,7 +299,7 @@ fn copy_entry(
             return Ok(false);
         }
     };
-    let existing = context.files.link_metadata(&target_path).ok();
+    let existing = look(context, &target_path).ok();
     let same = |follow| {
         context
             .files
@@ -394,7 +415,7 @@ fn copy_entry(
         if !may_replace(context, options, &metadata, target, existing)? {
             return Ok(true);
         }
-    } else if target.ends_with(is_separator) {
+    } else if names_directory(target) {
         context.error(format_args!(
             "cannot create regular file '{target}': Not a directory"
         ));
@@ -420,6 +441,10 @@ fn copy_entry(
     }
 
     let files = context.files;
+    let clock = context.clock;
+    let now = || clock.now();
+    // 유닉스의 `cp`처럼 새 파일은 지금 시각을 갖게 한다. 옮기면서 적었으면 다시 적지 않는다.
+    let timed = std::cell::Cell::new(false);
     let make = || -> io::Result<()> {
         if metadata.is_link() {
             let link = files.read_link(&source_path)?;
@@ -442,8 +467,13 @@ fn copy_entry(
             let mut target = files.create(&target_path, over(existing.is_some()))?;
             io::copy(&mut source, &mut target)?;
             target.flush()
-        } else {
+        } else if options.preserve {
             files.copy_file(&source_path, &target_path).map(|_| ())
+        } else {
+            timed.set(true);
+            files
+                .copy_file_now(&source_path, &target_path, &now)
+                .map(|_| ())
         }
     };
     // 있던 것을 지우기 전에 가린다.
@@ -543,9 +573,8 @@ fn copy_entry(
         context.error(format_args!("{what} '{target}': {}", describe(&error)));
         return Ok(false);
     }
-    // Windows의 복사는 수정 시각까지 옮긴다. 유닉스의 `cp`처럼 새 파일은 지금 시각을 갖게 한다.
-    if !options.preserve && !replaces {
-        let now = context.clock.now();
+    if !options.preserve && !replaces && !timed.get() {
+        let now = now();
         let _ = context.files.set_times(&target_path, Some(now), Some(now));
     }
     if options.preserve && metadata.is_link() {
@@ -626,10 +655,15 @@ pub(crate) fn write_protected(
     path: &str,
     metadata: &Metadata,
 ) -> Option<u32> {
-    use zacosh_kernel::domain::permission::{self, Wish};
     if metadata.is_link() {
         return None;
     }
+    closed_to_write(context, path)
+}
+
+/// [`write_protected`]와 같되, `path`가 링크가 아닌 것을 이미 안다.
+pub(crate) fn closed_to_write(context: &ToolContext<'_>, path: &str) -> Option<u32> {
+    use zacosh_kernel::domain::permission::{self, Wish};
     let world = permission::world();
     let who = super::unix::identity(context);
     world.access(&who, path, Wish::Write).err()?;
@@ -651,7 +685,13 @@ pub(crate) fn remove_tree(context: &ToolContext<'_>, path: &str) -> io::Result<(
         return context.files.remove_file(path);
     }
     for entry in context.files.read_directory(path)? {
-        remove_tree(context, &join(path, &entry.name))?;
+        let path = &join(path, &entry.name);
+        if entry.is_file {
+            context.check()?;
+            context.files.remove_file(path)?;
+        } else {
+            remove_tree(context, path)?;
+        }
     }
     context.files.remove_directory(path)
 }

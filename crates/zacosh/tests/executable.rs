@@ -1472,6 +1472,142 @@ echo "n=$n enough=$((own > n / 20))""#
     assert_eq!(secret, "SECRET\n");
 }
 
+/// `rm`, `cp`, `mv`는 일하는 디렉터리를 붙들어 두지만, 그것을 지우거나 옮길 때와 끝났을 때에는 놓는다.
+#[test]
+fn a_folder_that_is_kept_is_let_go_in_time() {
+    let apart = Apart::new("kept");
+    assert_eq!(apart.run("0", "chmod 777 /tt"), "");
+    // 깊은 디렉터리, 층마다 파일과 이웃 디렉터리.
+    let found = apart.run(
+        "1000",
+        "cd /tt; d=deep; for i in {1..90}; do d+=/d; done; mkdir -p $d
+d=deep; for i in {1..90}; do echo $i > $d/f; mkdir $d/e; echo > $d/e/f; d+=/d; done
+cp -r deep copy; find copy | wc -l; cat copy/d/d/f; rm -r deep copy; ls",
+    );
+    assert_eq!(found, "361\n3\n");
+    // 방금 그 안에서 일한 디렉터리를 같은 명령이, 이어서 다음 명령이 옮기고 지운다.
+    let found = apart.run(
+        "1000",
+        "cd /tt; mkdir p q; touch p/f p/g p/h; mv p/f p q; ls q q/p; rm -r q/f q/p/g q/p q; \
+         mkdir -p s/a s/b; echo a > s/a/f; echo b > s/b/f; cp -r s/a s/b s d 2>&1; \
+         mkdir d; cp -r s/a s/b s d; mv d/s d/a e 2>&1; mv d e; cat e/a/f e/b/f e/s/b/f; rm -r e s; ls",
+    );
+    assert_eq!(
+        found,
+        "q:\nf\np\n\nq/p:\ng\nh\ncp: target 'd' is not a directory\n\
+         mv: target 'e' is not a directory\na\nb\nb\n"
+    );
+}
+
+/// 사람의 답을 기다리는 동안에는 붙들지 않는다: 다른 프로그램이 그 디렉터리의 이름을 바꿀 수 있다.
+#[test]
+fn no_folder_is_kept_while_a_question_waits() {
+    use std::io::{Read, Write};
+    let apart = Apart::new("kept-asking");
+    let made = "chmod 777 /tt; cd /tt; mkdir p; chmod 777 p; touch p/1 p/2; chown 1000 p/1 p/2";
+    assert_eq!(apart.run("0", made), "");
+    let mut child = apart
+        .command("1000")
+        .args(["-c", "cd /tt; rm -ri p"])
+        .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut answers, mut questions) = (child.stdin.take().unwrap(), child.stderr.take().unwrap());
+    let mut said = String::new();
+    let mut wait_for = |question: &str| {
+        let mut byte = [0];
+        while !said.ends_with(question) {
+            assert_eq!(questions.read(&mut byte).unwrap(), 1, "{said}");
+            said.push(char::from(byte[0]));
+        }
+    };
+    wait_for("'p'? ");
+    answers.write_all(b"y\n").unwrap();
+    wait_for("'p/1'? ");
+    answers.write_all(b"y\n").unwrap();
+    wait_for("'p/2'? ");
+    let folder = apart.root().join("tt");
+    std::fs::rename(folder.join("p"), folder.join("moved")).unwrap();
+    answers.write_all(b"y\ny\n").unwrap();
+    drop(answers);
+    assert!(!child.wait().unwrap().success());
+    assert!(!folder.join("moved/1").exists());
+    assert!(folder.join("moved/2").exists());
+}
+
+/// 일하는 디렉터리의 이름을 다른 프로그램이 바꾸면 `cp -r`은 오류를 내지, 다른 내용을 적거나 닫힌 곳을 건드리지 않는다.
+#[test]
+fn folders_that_change_their_names_do_not_mislead_a_walk() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let apart = Apart::new("walk-swap");
+    let made = apart.run(
+        "0",
+        "cd /tt; chmod 777 .; mkdir shut; mkdir shut/a; echo SECRET > shut/a/secret; echo SECRET > shut/a/1; chmod 700 shut; \
+         chmod 777 shut/a",
+    );
+    assert_eq!(made, "");
+    let made = apart.run(
+        "1000",
+        "cd /tt; mkdir own from; mkdir from/a from/b; \
+         for i in {1..40}; do echo $i > from/a/$i; echo $i > from/b/$i; done",
+    );
+    assert_eq!(made, "");
+    let folder = apart.root().join("tt");
+    let done = AtomicBool::new(false);
+    let (found, moves) = std::thread::scope(|scope| {
+        let moves = scope.spawn(|| {
+            let at = |name: &str| folder.join(name);
+            // 걷는 쪽이 그 안을 떠날 때까지 기다린다.
+            let rename = |from: &Path, to: &Path| {
+                let begun = std::time::Instant::now();
+                while let Err(error) = std::fs::rename(from, to) {
+                    assert!(
+                        begun.elapsed().as_secs() < 20,
+                        "{}: {error}",
+                        from.display()
+                    );
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            };
+            let mut count = 0;
+            while !done.load(Ordering::Relaxed) {
+                // `own`이 한동안 닫힌 디렉터리의 이름이 되고, 원본의 디렉터리도 잠깐씩 사라진다.
+                for (one, two) in [("own", "shut"), ("from/a", "from/b")] {
+                    if std::fs::rename(at(one), at("aside")).is_err() {
+                        continue;
+                    }
+                    let swapped = std::fs::rename(at(two), at(one)).is_ok();
+                    std::thread::sleep(std::time::Duration::from_micros(300));
+                    if swapped {
+                        rename(&at(one), &at(two));
+                    }
+                    rename(&at("aside"), &at(one));
+                    count += 1;
+                }
+            }
+            count
+        });
+        let found = apart.run(
+            "1000",
+            "cd /tt; for i in {1..60}; do rm -r own/a own/b; cp -r from/a own/a; cp -r from/b own/b; \
+             cat own/a/secret; done 2> /dev/null | grep -c SECRET",
+        );
+        done.store(true, Ordering::Relaxed);
+        (found, moves.join().unwrap())
+    });
+    assert_eq!(found, "0\n");
+    assert!(moves > 5, "{moves}");
+    let shut = apart.run("0", "cd /tt/shut; find . | sort; cat a/*");
+    assert_eq!(shut, ".\n./a\n./a/1\n./a/secret\nSECRET\nSECRET\n");
+    let wrong = apart.run(
+        "0",
+        "cd /tt/own; for f in a/* b/*; do [ -f $f ] && [ ${f#*/} != secret ] && \
+         [ \"$(cat $f)\" != ${f#*/} ] && echo $f; done; true",
+    );
+    assert_eq!(wrong, "");
+}
+
 /// 도구가 만드는 혼자만 볼 것(파일, 디렉터리, 이름 붙은 파이프)도 주인 없이 있는 때가 없다.
 #[test]
 fn what_a_tool_makes_is_never_seen_without_its_owner() {

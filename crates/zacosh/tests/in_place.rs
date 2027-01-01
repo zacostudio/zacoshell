@@ -354,6 +354,11 @@ fn a_directory_is_not_copied_into_itself_through_a_link() {
         ("cp -r s up/deep", "s", "up/deep/s"),
         ("cp -r s/. up", "s/.", "up/."),
         ("cp -rL a o", "a/l", "o/a/l"),
+        ("cp -r t/ up", "t/", "up/t"),
+        ("cp -r t/ t", "t/", "t/t"),
+        ("cp -r t/. up", "t/.", "up/."),
+        ("cp -rT s up/", "s", "up/"),
+        ("cp -rT t/ up/.", "t/", "up/."),
     ] {
         let said = format!("cp: cannot copy a directory, '{source}', into itself, '{target}'");
         assert_eq!(run(command), (said, Some(1)), "{command}");
@@ -373,6 +378,179 @@ fn a_directory_is_not_copied_into_itself_through_a_link() {
         folder.run(0, "find s other s2 s3 | sort | tr '\\n' ' '"),
         "other other/s other/s/f other/s/in other/s/in/deep s s/f s/in s/in/deep s2 s2/f s2/in s2/in/deep s3 s3/f s3/in s3/in/deep "
     );
+}
+
+/// `링크/`와 `링크/.`은 링크가 아니라 그것이 가리키는 디렉터리다. 기대하는 값은 GNU `cp` 8.32의 것이다.
+#[test]
+fn a_link_with_a_slash_is_the_directory_it_leads_to() {
+    let folder = Folder::new("slash");
+    folder.run(0, "chmod 777 .");
+    const COPIED: &str = "f: X|in/|in/g: Y|l -> f";
+    // `to`는 복사한 것이 놓일 곳이다. 지우는 것은 이름을 적은 것뿐이다.
+    let case = |user: u32, command: &str, to: &str| {
+        folder.run(
+            user,
+            &format!(
+                "mkdir -p s/in real d; echo X > s/f; echo Y > s/in/g; ln -s f s/l; ln -s s link; ln -s real t; \
+                 ln -s nowhere dead; ln -s s/f file; {command}; echo $?; find link t -maxdepth 0 -printf '%p -> %l\\n'; \
+                 [ -L {to} ] && echo link; cd {to} 2> /dev/null && find . -mindepth 1 \\( -type l -printf '%P -> %l\\n' \
+                 -o -type d -printf '%P/\\n' -o -printf '%P: ' -exec cat {{}} \\; \\) | sort; \
+                 cd /work; rm -r s real d link t dead file; rm -rf new"
+            ),
+        )
+    };
+    for user in [0, 1000] {
+        for (command, to) in [
+            ("cp -r s/. t", "real"),
+            ("cp -a s/. t", "real"),
+            ("cp -r s/. t/", "real"),
+            ("cp -r s/. -t t", "real"),
+            ("cp -rT s t/", "real"),
+            ("cp -rT link/ t/", "real"),
+            ("cp -r s t/", "real/s"),
+            ("cp -r link/ new", "new"),
+            ("cp -a link/ new", "new"),
+            ("cp -rP link/ new", "new"),
+            ("cp -r link/. new", "new"),
+            ("cp -r link/ d", "d/link"),
+            ("cp -r link/. d", "d"),
+            ("cd link; cp -r . ../new; cd ..", "new"),
+            ("cp -r link/ file t", "real/link"),
+        ] {
+            assert_eq!(
+                case(user, command, to),
+                format!("0|link -> s|t -> real|{COPIED}"),
+                "{user}: {command}"
+            );
+        }
+        // 빗금이 없으면 링크를 복사한다.
+        assert_eq!(
+            case(user, "cp -r link new", "new"),
+            format!("0|link -> s|t -> real|link|{COPIED}")
+        );
+        for (command, said) in [
+            (
+                "cp -r dead/ new",
+                "cannot stat 'dead/': No such file or directory",
+            ),
+            ("cp -r file/ new", "cannot stat 'file/': Not a directory"),
+            (
+                "cp s/f dead/",
+                "cannot create regular file 'dead/': Not a directory",
+            ),
+            (
+                "cp -rT link/ t",
+                "cannot overwrite non-directory 't' with directory 'link/'",
+            ),
+            (
+                "cp -rT file t/",
+                "cannot overwrite directory 't/' with non-directory",
+            ),
+        ] {
+            assert_eq!(
+                case(
+                    user,
+                    &format!("{command}; echo $?; ls -d new nowhere 2> /dev/null"),
+                    "real"
+                ),
+                format!("cp: {said}|1|2|link -> s|t -> real"),
+                "{user}: {command}"
+            );
+        }
+    }
+}
+
+/// 링크를 지나 들어간 디렉터리의 `.`은 링크가 아니라 그 디렉터리다. `이름/.`은 지우지도 옮기지도 못한다.
+#[test]
+fn a_dot_is_the_directory_and_not_the_link_to_it() {
+    let folder = Folder::new("dot");
+    folder.run(0, "chmod 777 .");
+    let case = |user: u32, command: &str| {
+        folder.run(
+            user,
+            &format!(
+                "mkdir -p real/in e; echo X > real/a; echo YY > real/in/b; ln -s real link; ln -s e le; ln -s real/a file; \
+                 (cd link; {command}); echo $?; \
+                 find . | sort | tr '\\n' ' '; rm -rf real link e le file new; ls"
+            ),
+        )
+    };
+    let whole = "./e ./file ./le ./link ./real ./real/a ./real/in ./real/in/b ";
+    for user in [0, 1000] {
+        for (command, said) in [
+            ("find . | sort | tr '\\n' ' '", ". ./a ./in ./in/b 0"),
+            ("find . -name b", "./in/b|0"),
+            ("ls -l | tail -n +2 | cut -c1", "-|d|0"),
+            ("ls -ld . | cut -c1", "d|0"),
+            ("du -a . | wc -l", "4|0"),
+            (
+                "stat -c %F . ../link ../link/.",
+                "directory|symbolic link|directory|0",
+            ),
+            ("[ -L . ]", "1"),
+            ("cd in; [ -L .. ]", "1"),
+            (
+                "cd in; find .. | sort | tr '\\n' ' '; ls -ld .. | cut -c1",
+                ".. ../a ../in ../in/b d|0",
+            ),
+            (
+                "cd in; rmdir ..",
+                "rmdir: failed to remove '..': Directory not empty|1",
+            ),
+            (
+                "cd ..; stat -c %F file/.",
+                "stat: cannot statx 'file/.': Not a directory|1",
+            ),
+            (
+                "cd ..; rmdir le/.",
+                "rmdir: failed to remove 'le/.': Invalid argument|1",
+            ),
+            (
+                "cd ../le; rmdir .",
+                "rmdir: failed to remove '.': Invalid argument|1",
+            ),
+            (
+                "cd ..; rmdir e/.",
+                "rmdir: failed to remove 'e/.': Invalid argument|1",
+            ),
+            (
+                "cd ..; find le/. -delete",
+                "find: cannot delete 'le/.': Invalid argument|1",
+            ),
+            ("cd ../le; find . -delete", "0"),
+            (
+                "cd ..; mv link/. new",
+                "mv: cannot move 'link/.' to 'new': Device or resource busy|1",
+            ),
+            (
+                "cd ..; mv real/. new",
+                "mv: cannot move 'real/.' to 'new': Device or resource busy|1",
+            ),
+        ] {
+            assert_eq!(
+                case(user, command),
+                format!("{said}|. {whole}"),
+                "{user}: {command}"
+            );
+        }
+        // `-H`는 명령에 적은 링크만 따라간다. 그 안의 링크는 링크로 남는다.
+        for (options, kinds) in [
+            ("-rH", "directory|symbolic link"),
+            ("-aH", "directory|symbolic link"),
+            ("-rHP", "symbolic link"),
+            ("-rLH", "directory|symbolic link"),
+            ("-rHL", "directory|regular file"),
+        ] {
+            let found = folder.run(
+                user,
+                &format!(
+                    "mkdir s; echo X > s/f; ln -s f s/l; ln -s s t; cp {options} t new; stat -c %F new; \
+                     [ -L new ] || stat -c %F new/l; rm -rf s t new; ls"
+                ),
+            );
+            assert_eq!(found, kinds, "{user}: {options}");
+        }
+    }
 }
 
 /// 대상의 다른 데이터 스트림은 원본의 것과 같아진다. 주인과 권한은 그대로다.

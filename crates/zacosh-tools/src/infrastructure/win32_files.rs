@@ -112,6 +112,12 @@ fn taken(native: &str, follow: bool) -> io::Result<Metadata> {
     const SPARSE: u32 = 0x200;
     let look = |follow| quietly(native, follow).and_then(|file| Ok((file.metadata()?, file)));
     let opened = look(follow);
+    // 없는 것은 다시 물어도 없다.
+    if let Err(error) = &opened
+        && error.kind() == io::ErrorKind::NotFound
+    {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     let Ok((metadata, file)) = opened else {
         // 다른 프로그램이 혼자 쓰는 파일도 디렉터리에 적힌 정보는 볼 수 있다.
         let metadata = if follow {
@@ -373,16 +379,26 @@ fn pour_streams(source: &File, target: &File, fresh: bool) -> io::Result<()> {
     result
 }
 
-/// 연 파일의 내용을 옮긴다. 다른 데이터 스트림과 수정 시각, Windows의 속성도 함께 옮긴다.
-fn pour(source: &mut File, target: &mut File, fresh: bool) -> io::Result<u64> {
+/// 연 파일의 내용을 옮긴다. 다른 데이터 스트림과 수정 시각, Windows의 속성도 함께 옮긴다. `now`가 있으면 수정 시각과 접근
+/// 시각은 그것이 준 때다.
+fn pour(
+    source: &mut File,
+    target: &mut File,
+    fresh: bool,
+    now: Option<&dyn Fn() -> SystemTime>,
+) -> io::Result<u64> {
     /// 읽기 전용, 숨김, 시스템.
     const KEPT: u32 = 0x1 | 0x2 | 0x4;
     let found = source.metadata()?;
     let copied = drain(source, target, found.len())?;
     // 본문이 먼저다. 스트림을 옮기지 못하면 그렇다고 알리되 본문은 이미 대상에 있다.
     pour_streams(source, target, fresh).map_err(|_| io::Error::from_raw_os_error(STREAMS_LEFT))?;
-    if let Ok(modified) = found.modified() {
-        let _ = target.set_times(FileTimes::new().set_modified(modified));
+    let times = match now.map(|now| now()) {
+        Some(now) => Ok(FileTimes::new().set_modified(now).set_accessed(now)),
+        None => (found.modified()).map(|modified| FileTimes::new().set_modified(modified)),
+    };
+    if let Ok(times) = times {
+        let _ = target.set_times(times);
     }
     if found.file_attributes() & KEPT != 0 {
         let _ = target.set_permissions(found.permissions());
@@ -892,7 +908,13 @@ impl Files for Win32Files {
         let path = match made(path) {
             Some(found) => match found? {
                 Ok(Node::Directory(names)) => {
-                    return Ok(names.into_iter().map(|(name, _)| Entry { name }).collect());
+                    return Ok(names
+                        .into_iter()
+                        .map(|(name, _)| Entry {
+                            name,
+                            is_file: false,
+                        })
+                        .collect());
                 }
                 Ok(_) => return Err(io::ErrorKind::NotADirectory.into()),
                 Err(target) => {
@@ -909,8 +931,13 @@ impl Files for Win32Files {
         let path = &real(shown);
         let mut entries = Vec::new();
         for entry in fs::read_dir(path)? {
+            /// 읽기 전용, 디렉터리, 재분석 지점.
+            const OTHER: u32 = 0x1 | 0x10 | REPARSE;
+            let entry = entry?;
             entries.push(Entry {
-                name: vpath::shown_name(&entry?.file_name().to_string_lossy()),
+                name: vpath::shown_name(&entry.file_name().to_string_lossy()),
+                // 목록에 든 것이라 파일을 열지 않는다.
+                is_file: (entry.metadata()).is_ok_and(|found| found.file_attributes() & OTHER == 0),
             });
         }
         // `/usr/bin`에는 쉘의 도구와 설치한 패키지의 프로그램이 함께 보인다.
@@ -923,7 +950,10 @@ impl Files for Win32Files {
                     .iter()
                     .any(|entry: &Entry| entry.name.eq_ignore_ascii_case(&name))
                 {
-                    entries.push(Entry { name });
+                    entries.push(Entry {
+                        name,
+                        is_file: false,
+                    });
                 }
             }
         }
@@ -944,7 +974,10 @@ impl Files for Win32Files {
                 .iter()
                 .any(|entry| entry.name.eq_ignore_ascii_case(&name))
             {
-                entries.push(Entry { name });
+                entries.push(Entry {
+                    name,
+                    is_file: false,
+                });
             }
         }
         if links::normalize(shown) == "/dev/pts" {
@@ -954,12 +987,16 @@ impl Files for Win32Files {
                 entries.retain(|entry| entry.name != name);
                 entries.push(Entry {
                     name: name.to_string(),
+                    is_file: false,
                 });
             }
         }
         // 가리키는 것이 없는 링크는 장부에만 있다.
         for name in links::unlisted(shown, |name| entries.iter().any(|entry| entry.name == name)) {
-            entries.push(Entry { name });
+            entries.push(Entry {
+                name,
+                is_file: false,
+            });
         }
         Ok(entries)
     }
@@ -1117,12 +1154,13 @@ impl Files for Win32Files {
         Ok(copied)
     }
 
-    fn copy_judged(
+    fn copy_judged_now(
         &self,
         from: &str,
         to: &str,
         judges: [Judge<'_>; 2],
         make: &dyn Fn() -> io::Result<Option<File>>,
+        now: Option<&dyn Fn() -> SystemTime>,
     ) -> io::Result<u64> {
         let (source, target) = (known(from), known(to));
         if [&source, &target]
@@ -1153,7 +1191,7 @@ impl Files for Win32Files {
                 target
             }
         };
-        pour(&mut source, &mut target, fresh)
+        pour(&mut source, &mut target, fresh, now)
     }
 
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()> {

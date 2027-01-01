@@ -54,6 +54,7 @@ The column layout when writing to a terminal, the quoting of names (`'sp ace'`, 
 | `cp` | `--sparse`, `--reflink`, `-x`, `-Z` | Present | Absent |
 | `rm` | Read-only files | Asks on a terminal, then removes | Same. The read-only attribute is cleared first when removing (Windows cannot remove a file that has that attribute) |
 | `rm` | Open files | Removes them | Fails with `Device or resource busy` (Windows blocks it) |
+| `rm -r`, `cp -r`, `mv` | Renaming the folder they are working in | Works | `Device or resource busy` until the work in that folder is done (one or two folders at a time) |
 | `mv` | Names that differ only in case | They are different files | Renames the file |
 | `ln -s` | Without developer mode or administrator rights | Anyone can create one | The link is kept in a list of ZacoShell. The shell, its tools and Linux programs see it as the link it is, with its own text, owner and times, also when the target is missing or replaced. Windows programs see a stand-in: a junction for a folder, a hard link (or a copy) for a file, nothing for a missing target |
 | `mkdir` | `-m` | Sets the permissions | Accepted and ignored |

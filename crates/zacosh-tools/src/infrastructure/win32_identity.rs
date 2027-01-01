@@ -272,6 +272,15 @@ impl Attributes for Ntfs {
         Ok(Some((file, Stored { user, group, mode })))
     }
 
+    fn is_firm(&self, folder: &std::fs::File) -> bool {
+        attributes::is_firm(folder.as_handle())
+    }
+
+    fn held_now(&self, folder: &std::fs::File) -> Option<Stored> {
+        let (user, group, mode) = attributes::read(folder.as_handle()).ok()?;
+        Some(Stored { user, group, mode })
+    }
+
     fn read_now(&self, folder: &str) -> Lookup {
         let stored = open(folder, false, attributes::READ_ACCESS)
             .ok()

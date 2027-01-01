@@ -9,6 +9,7 @@ use zacosh_kernel::domain::protected::Guard;
 use super::transfer::{self, CopyOptions};
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
+use crate::domain::path::normalize;
 
 pub(crate) const TOOL: Tool = Tool {
     name: "mv",
@@ -210,6 +211,7 @@ fn rename(
             recursive: true,
             preserve: true,
             follow_links: false,
+            follow_operands: false,
             force: true,
             interactive: false,
             no_clobber: false,
@@ -218,7 +220,10 @@ fn rename(
             hard_link: false,
             symbolic_link: false,
         };
-        if !transfer::copy(context, &copy, source, target)? {
+        // `링크/`라고 적었어도 옮기는 것은 링크다.
+        let link = metadata.is_link().then(|| normalize(&source_path));
+        context.files.stay();
+        if !transfer::copy(context, &copy, link.as_deref().unwrap_or(source), target)? {
             return Ok(false);
         }
         result = transfer::remove_tree(context, &source_path);
@@ -285,6 +290,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         Ok(split) => split,
         Err(error) => return Ok(transfer::report(context, error)),
     };
+    if sources.len() > 1 {
+        context.files.stay();
+    }
     let mut status = ExitStatus::SUCCESS;
     for source in sources {
         let destination = if into {

@@ -193,9 +193,10 @@ fn descriptor_test(op: &str, number: u32, state: &ShellState) -> bool {
     }
 }
 
-/// 끝에 `/`나 `/.`을 붙여 적은 이름은 디렉터리여야 하고, 링크면 가리키는 것이다.
+/// 끝에 `/`나 `/.`을 붙여 적은 이름은 디렉터리여야 하고, 링크면 가리키는 것이다. `.`과 `..`도 늘 디렉터리다.
 fn names_directory(operand: &str) -> bool {
-    operand.ends_with(['/', '\\']) || operand.ends_with("/.")
+    let last = operand.rsplit(['/', '\\']).next();
+    matches!(last, Some("" | "." | "..")) && !operand.is_empty()
 }
 
 /// 단항 검사. 모르는 연산자면 `None`.

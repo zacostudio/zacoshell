@@ -154,7 +154,19 @@ fn remove(context: &mut ToolContext<'_>, options: &Options, name: &str) -> io::R
             }
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             for entry in entries {
-                complete &= remove(context, options, &join(name, &entry.name))?;
+                let name = &join(name, &entry.name);
+                // 물을 것이 없는 파일은 무엇인지 다시 열어 보지 않고 지운다.
+                let silent = entry.is_file
+                    && options.ask == Ask::Never
+                    && (options.force
+                        || !context.stdin_terminal
+                        || transfer::closed_to_write(context, &context.resolve(name)).is_none());
+                complete &= if silent {
+                    context.check()?;
+                    unlink(context, options, name, false)?
+                } else {
+                    remove(context, options, name)?
+                };
             }
         }
         if !complete {
@@ -196,7 +208,23 @@ fn remove(context: &mut ToolContext<'_>, options: &Options, name: &str) -> io::R
     {
         return Ok(true);
     }
-    let result = if metadata.is_link() && metadata.directory_link {
+    unlink(
+        context,
+        options,
+        name,
+        metadata.is_link() && metadata.directory_link,
+    )
+}
+
+/// 디렉터리가 아닌 것 하나를 묻지 않고 지운다. `directory_link`는 디렉터리로 가는 링크인가이다.
+fn unlink(
+    context: &mut ToolContext<'_>,
+    options: &Options,
+    name: &str,
+    directory_link: bool,
+) -> io::Result<bool> {
+    let path = context.resolve(name);
+    let result = if directory_link {
         context.files.remove_directory(&path)
     } else {
         context.files.remove_file(&path)
@@ -208,6 +236,8 @@ fn remove(context: &mut ToolContext<'_>, options: &Options, name: &str) -> io::R
             }
             Ok(true)
         }
+        // 그사이에 다른 프로그램이 지웠다.
+        Err(error) if options.force && error.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(error) => {
             context.error(format_args!("cannot remove '{name}': {}", describe(&error)));
             Ok(false)
@@ -242,6 +272,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         if !context.confirm(format_args!("remove {count} {noun}{how}?"))? {
             return Ok(ExitStatus::SUCCESS);
         }
+    }
+    if options.recursive || count > 1 {
+        context.files.stay();
     }
     let mut status = ExitStatus::SUCCESS;
     for name in &parsed.operands {
@@ -340,6 +373,7 @@ mod tests {
             };
             let entry = |name: &&str| Entry {
                 name: name.to_string(),
+                is_file: false,
             };
             Ok(names.iter().map(entry).collect())
         }

@@ -3,6 +3,7 @@
 //! 검사와 기록은 `zacosh_kernel::domain::permission`이 한다. Windows가 따로 막는 것은 그대로 Windows가 막는다.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::time::SystemTime;
@@ -10,10 +11,11 @@ use std::time::SystemTime;
 use zacosh_kernel::domain::account::Identity;
 use zacosh_kernel::domain::descriptor::{self, Opened};
 use zacosh_kernel::domain::links;
-use zacosh_kernel::domain::permission::{self, Held, Intent, Judge, New, Stored, Wish};
+use zacosh_kernel::domain::permission::{self, Held, Intent, Judge, Kept, New, Stored, Wish};
 use zacosh_kernel::domain::procfs;
 use zacosh_kernel::domain::protected::Guard;
 
+use crate::domain::path::is_separator;
 use crate::domain::port::{
     Create, Descriptors, Entry, Fifo, FileIdentity, Files, Kind, Metadata, SAME_FILE, Space,
 };
@@ -26,6 +28,8 @@ pub(crate) struct Guarded<'a> {
     pub(crate) descriptors: &'a dyn Descriptors,
     /// 도구를 그만두게 할 신호가 왔는가. 이름 붙은 파이프 앞에서 기다릴 때 본다.
     pub(crate) interrupted: &'a dyn Fn() -> bool,
+    /// 놓지 않고 두는 디렉터리들. 그렇게 하라고 한 도구([`Files::stay`])만 둔다.
+    kept: RefCell<Option<Kept>>,
 }
 
 /// `ERROR_CANT_ACCESS_FILE`: 보통 파일로 열 수 없는 자리다.
@@ -92,6 +96,7 @@ impl<'a> Guarded<'a> {
             mask: permission::mask(environment),
             descriptors,
             interrupted,
+            kept: RefCell::default(),
         }
     }
 }
@@ -142,6 +147,7 @@ impl Guarded<'_> {
         let Some(fifo) = self.inner.open_fifo(path, read, judge)? else {
             return Err(error);
         };
+        self.let_go();
         if !fifo.meet(self.interrupted) {
             return Err(given_up());
         }
@@ -152,7 +158,7 @@ impl Guarded<'_> {
     }
 
     /// 읽어서 옮긴다. Windows가 베끼지 못하는 것에 쓴다.
-    fn pour(&self, from: &str, to: &str) -> io::Result<u64> {
+    fn pour(&self, from: &str, to: &str, now: Option<&dyn Fn() -> SystemTime>) -> io::Result<u64> {
         let mut source = self.open(from)?;
         let how = if self.exists(to) {
             Create::Over
@@ -162,7 +168,81 @@ impl Guarded<'_> {
         let mut file = self.create(to, how)?;
         let copied = io::copy(&mut source, &mut file)?;
         file.flush()?;
+        drop(file);
+        if let Some(now) = now.map(|now| now()) {
+            let _ = self.set_times(to, Some(now), Some(now));
+        }
         Ok(copied)
+    }
+
+    /// 원본의 내용과 속성을 옮긴다. `now`가 있으면 대상의 시각은 그것이 준 때다.
+    fn copy(&self, from: &str, to: &str, now: Option<&dyn Fn() -> SystemTime>) -> io::Result<u64> {
+        let (source, target) = (self.place_of(from, true)?, self.place_of(to, true)?);
+        if matches!(source, Place::Stream(..)) || matches!(target, Place::Stream(..)) {
+            return self.pour(from, to, now);
+        }
+        let names = (from, to);
+        let (from, to) = (&*source.path(from), &*target.path(to));
+        self.read(from)?;
+        self.visit(to, true)?;
+        let to = &*links::followed(to)?;
+        // Linux에서는 새 파일은 만든 사람의 것이고 원본의 권한을 얻으며, 있던 파일은 주인과 권한이 그대로다. 원본의 권한은
+        // 연 것에서 안다.
+        let wanted = std::cell::Cell::new(0o666);
+        let readable = self.judge(from, Intent::READ);
+        let read = |stored: Stored, file: Option<&File>| {
+            let readonly = || {
+                file.is_some_and(|file| {
+                    file.metadata()
+                        .is_ok_and(|found| found.permissions().readonly())
+                })
+            };
+            if let Some(mode) = stored.mode {
+                wanted.set(mode & if readonly() { 0o555 } else { 0o777 });
+            }
+            readable(stored, file)
+        };
+        let mut rounds = ROUNDS;
+        loop {
+            let existed = self.write_or_create(to)?;
+            // 그렇게 만들 수 없는 파일 시스템이면 만든 다음에 적는다.
+            let plain = std::cell::Cell::new(false);
+            let make = || {
+                if existed {
+                    return Ok(None);
+                }
+                match self.place(to, WRITTEN, wanted.get())? {
+                    Some(file) => Ok(Some(file)),
+                    None => {
+                        drop(self.inner.create(to, Create::New)?);
+                        plain.set(true);
+                        Ok(None)
+                    }
+                }
+            };
+            let judges: [Judge<'_>; 2] = [&read, &self.judge(to, Intent::WRITE)];
+            let copied = self.inner.copy_judged_now(from, to, judges, &make, now);
+            if plain.get() {
+                self.stamp(to, wanted.get(), false);
+            }
+            match copied {
+                // 이름 붙은 파이프와 장치는 읽어서 옮긴다.
+                Err(error) if error.raw_os_error() == Some(NODE) => {
+                    return self.pour(names.0, names.1, now);
+                }
+                // 그사이에 누가 만들었거나 지웠다.
+                Err(error)
+                    if rounds > 0
+                        && (!existed && error.kind() == io::ErrorKind::AlreadyExists
+                            || existed
+                                && error.kind() == io::ErrorKind::NotFound
+                                && self.exists(from)) =>
+                {
+                    rounds -= 1;
+                }
+                copied => return copied,
+            }
+        }
     }
 
     fn read(&self, path: &str) -> io::Result<()> {
@@ -189,7 +269,15 @@ impl Guarded<'_> {
 
     /// `path`라는 이름으로 일하는 동안 그것이 든 디렉터리를 붙들어 둔다. `change`면 그 이름을 만들거나 바꾸는 일이다.
     fn hold(&self, path: &str, change: bool) -> io::Result<Held> {
-        Ok(permission::world().hold(&self.who, "", path, change)?)
+        let mut kept = self.kept.borrow_mut();
+        Ok(permission::world().hold_on(&self.who, "", path, change, kept.as_mut())?)
+    }
+
+    /// `held`의 이름들을 지우거나 옮기려 한다. 그것이 놓지 않고 둔 디렉터리면 먼저 놓는다.
+    fn leave(&self, held: &[&Held]) {
+        if let Some(kept) = self.kept.borrow_mut().as_mut() {
+            kept.leave(held);
+        }
     }
 
     fn change_entry(&self, path: &str) -> io::Result<()> {
@@ -314,12 +402,29 @@ fn refused(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_none()
 }
 
+/// 마지막 이름이 `.`이나 `..`이면 그것. Linux에서 그런 이름은 늘 디렉터리이고 지우거나 옮길 수 없다. Windows는 그것을 풀어
+/// 그 앞의 이름을 다루므로, 그것이 링크면 링크를 다루게 된다.
+fn dots(path: &str) -> Option<&str> {
+    let last = path.rsplit(is_separator).next()?;
+    matches!(last, "." | "..").then_some(last)
+}
+
 const WRITTEN: New = New::File {
     read: false,
     write: true,
 };
 
 impl Files for Guarded<'_> {
+    fn stay(&self) {
+        self.kept.replace(Some(Kept::default()));
+    }
+
+    fn let_go(&self) {
+        if let Some(kept) = self.kept.borrow_mut().as_mut() {
+            *kept = Kept::default();
+        }
+    }
+
     fn opened_name<'p>(&self, path: &'p str, follow: bool) -> Cow<'p, str> {
         match self.place_of(path, follow) {
             Ok(place) if follow => place.path(path),
@@ -352,6 +457,15 @@ impl Files for Guarded<'_> {
     fn link_metadata(&self, path: &str) -> io::Result<Metadata> {
         if self.link(path)?.is_some() {
             return self.inner.link_metadata("/proc/self/cwd");
+        }
+        // `링크/.`은 그것이 가리키는 디렉터리다. 링크를 지나 들어간 현재 디렉터리도 이렇게 적힌다.
+        if dots(path).is_some() {
+            let found = self.metadata(path)?;
+            return if found.is_directory() {
+                Ok(found)
+            } else {
+                Err(io::ErrorKind::NotADirectory.into())
+            };
         }
         self.reach(path)?;
         self.inner.link_metadata(path)
@@ -494,6 +608,7 @@ impl Files for Guarded<'_> {
             return Ok(numbers
                 .map(|number| Entry {
                     name: number.to_string(),
+                    is_file: false,
                 })
                 .collect());
         }
@@ -558,85 +673,41 @@ impl Files for Guarded<'_> {
     }
 
     fn remove_directory(&self, path: &str) -> io::Result<()> {
+        match dots(path) {
+            Some(".") => return Err(io::ErrorKind::InvalidInput.into()),
+            Some(_) => return Err(io::ErrorKind::DirectoryNotEmpty.into()),
+            None => {}
+        }
         self.reach(path)?;
         if self.exists(path) {
             self.change_entry(path)?;
         }
         let held = self.hold(path, true)?;
+        self.leave(&[&held]);
         self.inner.remove_directory(&held.path)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        if dots(from).is_some() || dots(to).is_some() {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
         self.reach(from)?;
         self.reach(to)?;
         self.change_entry(from)?;
         self.change_entry(to)?;
         let (from, to) = (self.hold(from, true)?, self.hold(to, true)?);
+        self.leave(&[&from, &to]);
         let result = self.inner.rename(&from.path, &to.path);
         permission::forget();
         result
     }
 
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
-        let (source, target) = (self.place_of(from, true)?, self.place_of(to, true)?);
-        if matches!(source, Place::Stream(..)) || matches!(target, Place::Stream(..)) {
-            return self.pour(from, to);
-        }
-        let names = (from, to);
-        let (from, to) = (&*source.path(from), &*target.path(to));
-        self.read(from)?;
-        self.visit(to, true)?;
-        let to = &*links::followed(to)?;
-        let world = permission::world();
-        // Linux에서는 새 파일은 만든 사람의 것이고 원본의 권한을 얻으며, 있던 파일은 주인과 권한이 그대로다.
-        let wanted = match world.facts(from) {
-            Some(source) if source.exact => source.mode & 0o777,
-            _ => 0o666,
-        };
-        let mut rounds = ROUNDS;
-        loop {
-            let existed = self.write_or_create(to)?;
-            // 그렇게 만들 수 없는 파일 시스템이면 만든 다음에 적는다.
-            let plain = std::cell::Cell::new(false);
-            let make = || {
-                if existed {
-                    return Ok(None);
-                }
-                match self.place(to, WRITTEN, wanted)? {
-                    Some(file) => Ok(Some(file)),
-                    None => {
-                        drop(self.inner.create(to, Create::New)?);
-                        plain.set(true);
-                        Ok(None)
-                    }
-                }
-            };
-            let judges: [Judge<'_>; 2] = [
-                &self.judge(from, Intent::READ),
-                &self.judge(to, Intent::WRITE),
-            ];
-            let copied = self.inner.copy_judged(from, to, judges, &make);
-            if plain.get() {
-                self.stamp(to, wanted, false);
-            }
-            match copied {
-                // 이름 붙은 파이프와 장치는 읽어서 옮긴다.
-                Err(error) if error.raw_os_error() == Some(NODE) => {
-                    return self.pour(names.0, names.1);
-                }
-                // 그사이에 누가 만들었거나 지웠다.
-                Err(error)
-                    if rounds > 0
-                        && (!existed && error.kind() == io::ErrorKind::AlreadyExists
-                            || existed
-                                && error.kind() == io::ErrorKind::NotFound
-                                && self.exists(from)) =>
-                {
-                    rounds -= 1;
-                }
-                copied => return copied,
-            }
-        }
+        self.copy(from, to, None)
+    }
+
+    fn copy_file_now(&self, from: &str, to: &str, now: &dyn Fn() -> SystemTime) -> io::Result<u64> {
+        self.copy(from, to, Some(now))
     }
 
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()> {

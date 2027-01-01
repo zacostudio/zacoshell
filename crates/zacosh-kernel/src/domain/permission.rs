@@ -127,6 +127,14 @@ pub trait Attributes: Send + Sync {
     fn hold(&self, _folder: &str) -> io::Result<Option<(File, Stored)>> {
         Ok(None)
     }
+    /// [`Attributes::hold`]가 준 것이 그 디렉터리의 이름을 정말로 붙들고 있는가. 그 위의 것만 붙들었을 수도 있다.
+    fn is_firm(&self, _folder: &File) -> bool {
+        false
+    }
+    /// 붙들어 둔 디렉터리에 지금 적힌 것. 읽을 수 없으면 `None`이다.
+    fn held_now(&self, _folder: &File) -> Option<Stored> {
+        None
+    }
     /// 링크가 아닌 디렉터리에 지금 적힌 것. 기억해 둔 것을 쓰지 않는다.
     fn read_now(&self, folder: &str) -> Lookup {
         self.read(folder, false)
@@ -144,9 +152,47 @@ pub type Change<'a> = &'a dyn Fn(Lookup, Option<String>) -> io::Result<(u32, u32
 
 /// 이름으로 하는 일(지우기, 옮기기, 만들기)이 끝날 때까지 그 이름이 든 디렉터리를 붙들어 둔 것 ([`World::hold`]).
 pub struct Held {
-    _folder: Option<File>,
+    _folder: Option<Arc<File>>,
+    /// 붙든 디렉터리의 진짜 경로. 붙들지 않았거나 알 수 없으면 `None`이다.
+    real: Option<String>,
     /// 그 일을 할 경로.
     pub path: String,
+}
+
+/// 한 디렉터리의 이름들로 잇달아 일하는 동안(`rm -r`, `cp -r`) 놓지 않고 두는 디렉터리들 ([`World::hold_on`]).
+///
+/// 쥐고 있는 동안 그것과 그 위의 디렉터리들은 이름이 바뀌지 않으므로, 그 이름이 어느 디렉터리의 것인지는 한 번만 확인하면
+/// 된다. 권한은 그동안에도 바뀔 수 있어 번번이 다시 읽는다.
+#[derive(Default)]
+pub struct Kept(Vec<Keep>);
+
+struct Keep {
+    folder: Arc<File>,
+    /// 연 이름 (Windows 경로).
+    native: String,
+    real: String,
+    /// `real`에 든 이름은 모두 이 디렉터리에 있다. `/usr/bin`은 여러 디렉터리를 겹쳐 보인다.
+    whole: bool,
+}
+
+impl Kept {
+    /// 옮기는 일은 두 디렉터리를 번갈아 쓴다. 더 쥐지 않으므로 깊은 디렉터리에서도 핸들이 늘지 않는다.
+    const MOST: usize = 2;
+
+    /// `held`들의 이름을 지우거나 옮기기 전에, 그 이름들까지 가는 길에 있지 않은 것을 모두 놓는다. 쥐고 있는 디렉터리는 (그
+    /// 안의 것을 쥐고 있어도) 지우지도 옮기지도 못한다.
+    pub fn leave(&mut self, held: &[&Held]) {
+        let leads = |above: &str, below: &str| {
+            below
+                .strip_prefix(above.trim_end_matches('/'))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        self.0.retain(|keep| {
+            held.iter()
+                .filter_map(|held| held.real.as_deref())
+                .any(|folder| leads(&keep.real, folder))
+        });
+    }
 }
 
 struct Nothing;
@@ -676,8 +722,22 @@ impl World<'_> {
         path: &str,
         change: bool,
     ) -> Result<Held, Refusal> {
+        self.hold_on(who, start, path, change, None)
+    }
+
+    /// [`World::hold`]와 같되, 붙든 디렉터리를 `kept`에도 두어 다음에 다시 열지 않는다. `kept`에 있으면 그것이 그 이름의
+    /// 디렉터리인지는 다시 확인하지 않고, 권한은 똑같이 다시 본다.
+    pub fn hold_on(
+        &self,
+        who: &Identity,
+        start: &str,
+        path: &str,
+        change: bool,
+        kept: Option<&mut Kept>,
+    ) -> Result<Held, Refusal> {
         let free = |path: &str| Held {
             _folder: None,
+            real: None,
             path: path.to_string(),
         };
         let asked = &*self.plain(path);
@@ -692,36 +752,54 @@ impl World<'_> {
         }
         let above = joined(&parts[..parts.len() - 1]);
         let name = &parts[parts.len() - 1];
-        // 지나가는 디렉터리가 장부에만 있는 링크일 수도 있다.
-        let there = links::beyond(&above, true);
-        let folder = links::followed(there.as_deref().unwrap_or(&above))
-            .map_or_else(|_| above.clone(), Cow::into_owned);
-        let native = self
-            .mounts
-            .to_windows(&format!("{}/{name}", folder.trim_end_matches('/')));
-        let native = match native.rsplit_once('/') {
-            Some((drive, _)) if drive.ends_with(':') => format!("{drive}/"),
-            Some((folder, _)) => folder.to_string(),
-            None => return Ok(free(path)),
+        let reuse = |fits: &dyn Fn(&Keep) -> bool| {
+            let keep = kept.as_ref()?.0.iter().find(|keep| fits(keep))?;
+            let stored = self.store.held_now(&keep.folder)?;
+            Some((keep.folder.clone(), stored, keep.real.clone()))
         };
-        let (file, stored) = match self.store.hold(&native) {
-            Ok(Some(held)) => held,
-            Ok(None) => return Ok(free(path)),
-            Err(error) => {
-                return Err(match error.kind() {
-                    io::ErrorKind::PermissionDenied => Refusal::Denied,
-                    io::ErrorKind::ResourceBusy => Refusal::Busy,
-                    _ => Refusal::Missing,
+        // 진짜 이름으로 붙들려 있는 것까지 가는 길에는 링크가 없고, 그동안 생길 수도 없다.
+        let mut known = reuse(&|keep| keep.whole && keep.real == above);
+        let mut native = String::new();
+        if known.is_none() {
+            // 지나가는 디렉터리가 장부에만 있는 링크일 수도 있다.
+            let there = links::beyond(&above, true);
+            let folder = links::followed(there.as_deref().unwrap_or(&above))
+                .map_or_else(|_| above.clone(), Cow::into_owned);
+            native = self
+                .mounts
+                .to_windows(&format!("{}/{name}", folder.trim_end_matches('/')));
+            native = match native.rsplit_once('/') {
+                Some((drive, _)) if drive.ends_with(':') => format!("{drive}/"),
+                Some((folder, _)) => folder.to_string(),
+                None => return Ok(free(path)),
+            };
+            known = reuse(&|keep| keep.native == native);
+        }
+        let fresh = known.is_none();
+        let (file, stored, real) = if let Some(known) = known {
+            known
+        } else {
+            let (file, stored) = match self.store.hold(&native) {
+                Ok(Some(held)) => held,
+                Ok(None) => return Ok(free(path)),
+                Err(error) => {
+                    return Err(match error.kind() {
+                        io::ErrorKind::PermissionDenied => Refusal::Denied,
+                        io::ErrorKind::ResourceBusy => Refusal::Busy,
+                        _ => Refusal::Missing,
+                    });
+                }
+            };
+            // 경로로 적을 수 없는 볼륨이면 이름으로 검사한 것이 전부다.
+            let Some(real) = self.store.real(&file, &above) else {
+                self.still(&file, &above)?;
+                return Ok(Held {
+                    _folder: Some(Arc::new(file)),
+                    real: None,
+                    path: path.to_string(),
                 });
-            }
-        };
-        // 경로로 적을 수 없는 볼륨이면 이름으로 검사한 것이 전부다.
-        let Some(real) = self.store.real(&file, &above) else {
-            self.still(&file, &above)?;
-            return Ok(Held {
-                _folder: Some(file),
-                path: path.to_string(),
-            });
+            };
+            (Arc::new(file), stored, real)
         };
         let facts = if real.starts_with("/dev/") {
             self.look(&real, true)
@@ -761,9 +839,29 @@ impl World<'_> {
                 self.clear(who, start, &above, &real)?;
             }
         }
-        self.still(&file, &real)?;
+        if fresh {
+            self.still(&file, &real)?;
+            if let Some(Kept(kept)) = kept
+                && self.store.is_firm(&file)
+            {
+                kept.retain(|keep| keep.native != native);
+                kept.truncate(Kept::MOST - 1);
+                let (folder, real) = (file.clone(), real.clone());
+                let whole = self.mounts.overlay(&real).is_none();
+                kept.insert(
+                    0,
+                    Keep {
+                        folder,
+                        native,
+                        real,
+                        whole,
+                    },
+                );
+            }
+        }
         Ok(Held {
             _folder: Some(file),
+            real: Some(real),
             path,
         })
     }
@@ -951,10 +1049,15 @@ impl World<'_> {
         };
         let mut last = None;
         let now = coarse_clock::now();
+        let path = joined(&parts);
+        let mut end = 0;
         for depth in 0..parts.len() + usize::from(whole) {
+            if depth > 0 {
+                end += 1 + parts[depth - 1].len();
+            }
             // 없는 디렉터리는 그냥 지난다. 하려던 일이 "그런 파일이 없다"로 실패할 것이다.
-            let above = joined(&parts[..depth]);
-            let (facts, target) = self.passed(&above, now);
+            let above = &path[..end.max(1)];
+            let (facts, target) = self.passed(above, now);
             last = facts;
             // 지나가는 링크가 가리키는 곳까지도 갈 수 있어야 한다.
             if let Some(target) = target {
@@ -966,7 +1069,7 @@ impl World<'_> {
             }
             if let Some(facts) = last {
                 // 커널은 실행 권한보다 이것을 먼저 본다.
-                if !facts.directory && self.is_file(&above) {
+                if !facts.directory && self.is_file(above) {
                     return Err(Refusal::NotDirectory);
                 }
                 if !permits(who, &facts, Wish::Execute) {
@@ -1749,5 +1852,92 @@ mod tests {
             hold("/work/gone", "/work/mine/f", true),
             Err(Refusal::Missing)
         );
+    }
+
+    /// 있는 그대로 답하고, 디렉터리를 연 횟수를 세는 저장소.
+    struct Counting(Memory, Mutex<Vec<String>>, Mutex<String>);
+
+    impl Attributes for Counting {
+        fn read(&self, path: &str, follow: bool) -> Lookup {
+            self.0.read(path, follow)
+        }
+
+        fn write(&self, path: &str, follow: bool, a: u32, b: u32, c: u32) -> io::Result<()> {
+            self.0.write(path, follow, a, b, c)
+        }
+
+        fn real(&self, _: &File, asked: &str) -> Option<String> {
+            Some(asked.to_string())
+        }
+
+        fn hold(&self, folder: &str) -> io::Result<Option<(File, Stored)>> {
+            self.1.lock().unwrap().push(folder.to_string());
+            *self.2.lock().unwrap() = folder.to_string();
+            let file = File::open(std::env::current_exe()?)?;
+            let stored = self.held_now(&file).ok_or(io::ErrorKind::NotFound)?;
+            Ok(Some((file, stored)))
+        }
+
+        fn is_firm(&self, _: &File) -> bool {
+            true
+        }
+
+        fn held_now(&self, _: &File) -> Option<Stored> {
+            match self.0.read(&self.2.lock().unwrap(), true) {
+                Lookup::Found { stored, .. } => Some(stored),
+                _ => None,
+            }
+        }
+    }
+
+    /// 놓지 않고 둔 디렉터리는 다시 열지 않되 권한은 다시 보고, 그것을 지우거나 옮기기 전에는 놓는다.
+    #[test]
+    fn a_kept_folder_is_opened_once_and_judged_each_time() {
+        let memory = Memory::default();
+        for folder in ["", "/top", "/top/in", "/top/inner"] {
+            let path = format!("C:/root{folder}");
+            memory.add(&path, true);
+            memory.write(&path, true, ME, ME, 0o755).unwrap();
+        }
+        let (store, mounts) = (
+            Counting(memory, Mutex::default(), Mutex::default()),
+            mounts(),
+        );
+        let world = World {
+            store: &store,
+            mounts: &mounts,
+            cached: false,
+        };
+        let me = identity(ME, &[ME]);
+        let mut kept = Kept::default();
+        let mut hold = |path: &str, leave: bool| {
+            let held = world.hold_on(&me, "", path, true, Some(&mut kept));
+            if leave {
+                kept.leave(&[held.as_ref().unwrap()]);
+            }
+            let opened = std::mem::take(&mut *store.1.lock().unwrap()).len();
+            (held.map(|held| held.path), opened)
+        };
+        let held = |path: &str| Ok(path.to_string());
+        assert_eq!(hold("/top/in/1", false), (held("/top/in/1"), 1));
+        assert_eq!(hold("/top/in/2", false), (held("/top/in/2"), 0));
+        // 그사이에 권한이 바뀌었다.
+        let change = |mode| store.write("C:/root/top/in", true, ME, ME, mode).unwrap();
+        change(0o555);
+        assert_eq!(hold("/top/in/3", false), (Err(Refusal::Denied), 0));
+        change(0o755);
+        assert_eq!(hold("/top/in/3", false), (held("/top/in/3"), 0));
+        // `/top/in`을 지우려면 그것은 놓고, 그것이 든 `/top`은 쥔다.
+        assert_eq!(hold("/top/in", true), (held("/top/in"), 1));
+        assert_eq!(hold("/top/x", false), (held("/top/x"), 0));
+        assert_eq!(hold("/top/in/4", false), (held("/top/in/4"), 1));
+        // 이름의 앞부분만 같은 것은 그 위의 디렉터리가 아니다.
+        assert_eq!(hold("/top/inner/1", true), (held("/top/inner/1"), 1));
+        assert_eq!(hold("/top/in/5", false), (held("/top/in/5"), 1));
+        // 둘까지만 둔다.
+        assert_eq!(hold("/top/inner/2", false), (held("/top/inner/2"), 0));
+        assert_eq!(hold("/top/y", false), (held("/top/y"), 1));
+        assert_eq!(hold("/top/in/6", false), (held("/top/in/6"), 0));
+        assert_eq!(hold("/top/inner/3", false), (held("/top/inner/3"), 1));
     }
 }

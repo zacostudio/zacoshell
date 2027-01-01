@@ -2,6 +2,15 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
+## 0.1.29 (2027-01-02)
+
+- Faster: `rm -r` and `cp -r` of folders with many files, and `cp` and `mv` of many files at once. Against 0.1.28, as an ordinary user with 2,000 small files, `rm -r` takes half the time and `cp -r` 40% less. Both are now faster than before the checks that made 0.1.28 slower. While `rm -r`, `cp -r` or `mv` works in a folder, another program cannot rename or remove that folder ("Device or resource busy") until the work there is done; before, the rename went through and the copy or removal broke off half way.
+- Fixed: in a folder entered through a link (`ln -s real link; cd link`), `find .`, `ls -l`, `du`, `stat .` and `cp -r .` saw only the link and not the contents. `find . -name ...` found nothing there and gave no error. All earlier versions have this problem.
+- Fixed: `cp -r dir/. link`, where `link` leads to a folder, was refused. It now copies into that folder, as GNU does.
+- Fixed: `cp -r link/ new` and `cp -rH link new` copied the link instead of the contents of the folder, without an error. `cp -r link new` still copies the link, as in GNU.
+- Fixed: `rmdir dir/.`, `find link/. -delete` and `mv dir/. new` removed or moved the folder or the link. They are refused now, as on Linux.
+- Fixed: `cp file name/`, where `name` is a link to a missing file, made that file. It now says "Not a directory".
+
 ## 0.1.28 (2027-01-02)
 
 - Fixed: `date` took a local time that does not exist, the hour skipped when daylight saving time starts (`TZ=America/New_York date -d '2026-03-08 02:30'`). It now says "invalid date", as GNU `date` does. Reaching such a time with `tomorrow` or `1 month` moves it forward by the skipped hour, also as in GNU.

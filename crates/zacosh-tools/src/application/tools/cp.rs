@@ -22,6 +22,7 @@ Copy SOURCE to DEST, or multiple SOURCE(s) to DIRECTORY.
   -f, --force                  if an existing destination file cannot be
                                  opened, remove it and try again
   -i, --interactive            prompt before overwrite
+  -H                           follow command-line symbolic links in SOURCE
   -l, --link                   hard link files instead of copying
   -L, --dereference            always follow symbolic links in SOURCE
   -n, --no-clobber             do not overwrite an existing file
@@ -76,6 +77,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         recursive: false,
         preserve: false,
         follow_links: true,
+        follow_operands: false,
         force: false,
         interactive: false,
         no_clobber: false,
@@ -86,13 +88,21 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     };
     // 링크를 따라갈지를 따로 정하지 않았으면, 디렉터리째 복사할 때는 따라가지 않는다.
     let mut follow: Option<bool> = None;
+    let mut operands = false;
     for (key, _) in &parsed.options {
+        // 링크를 어떻게 할지 적은 것 가운데 마지막 것을 따른다.
+        if matches!(
+            *key,
+            "archive" | "d" | "no-dereference" | "dereference" | "H"
+        ) {
+            operands = *key == "H";
+        }
         match *key {
             "archive" => {
                 (options.recursive, options.preserve) = (true, true);
                 follow = Some(false);
             }
-            "d" | "no-dereference" => follow = Some(false),
+            "d" | "no-dereference" | "H" => follow = Some(false),
             "dereference" => follow = Some(true),
             "force" => options.force = true,
             "interactive" => (options.interactive, options.no_clobber) = (true, false),
@@ -107,6 +117,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         }
     }
     options.follow_links = follow.unwrap_or(!options.recursive);
+    options.follow_operands = operands;
 
     let (sources, target, into) = match transfer::split_operands(
         context,
@@ -117,6 +128,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         Ok(split) => split,
         Err(error) => return Ok(transfer::report(context, error)),
     };
+    if options.recursive || sources.len() > 1 {
+        context.files.stay();
+    }
     let mut status = ExitStatus::SUCCESS;
     for source in sources {
         let destination = if into {

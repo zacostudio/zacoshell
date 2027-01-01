@@ -392,6 +392,7 @@ impl ToolContext<'_> {
 
     /// `도구: 질문 `을 표준 오류에 쓰고 표준 입력에서 한 줄을 읽는다. `y`나 `Y`로 시작하면 참이다.
     pub fn confirm(&mut self, question: fmt::Arguments<'_>) -> io::Result<bool> {
+        self.files.let_go();
         let _ = self.stdout.flush();
         let _ = write!(self.stderr, "{}: {question} ", self.tool.name);
         let _ = self.stderr.flush();

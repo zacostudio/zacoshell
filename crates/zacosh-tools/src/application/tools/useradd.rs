@@ -783,6 +783,7 @@ mod tests {
                 let name = node.strip_prefix(path)?.strip_prefix('/')?;
                 (!name.contains('/')).then(|| Entry {
                     name: name.to_string(),
+                    is_file: false,
                 })
             });
             Ok(names.collect())

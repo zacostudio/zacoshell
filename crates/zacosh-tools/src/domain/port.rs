@@ -101,6 +101,8 @@ pub struct Space {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
+    /// 목록을 읽을 때 쓸 수 있는 보통 파일이었다. 거짓이면 그 밖의 것이거나 모르는 것이다.
+    pub is_file: bool,
 }
 
 /// 파일을 쓰려고 여는 방식.
@@ -150,6 +152,10 @@ pub trait Fifo {
 }
 
 pub trait Files {
+    /// 이제부터 몇 안 되는 디렉터리의 이름들로 잇달아 일한다 (`rm`, `cp`, `mv`). 디렉터리를 붙들어 둔 채로 일해도 된다.
+    fn stay(&self) {}
+    /// 붙들어 둔 디렉터리를 모두 놓는다. 사람의 답처럼 오래 걸릴 수 있는 것을 기다리기 전에 부른다.
+    fn let_go(&self) {}
     /// `path`가 열려 있는 fd를 가리키는 이름이고 그 fd가 파일이나 장치면 그것의 경로, 아니면 `path` 그대로.
     fn opened_name<'p>(&self, path: &'p str, _follow: bool) -> Cow<'p, str> {
         path.into()
@@ -267,16 +273,37 @@ pub trait Files {
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     /// 파일의 내용과 속성, 수정 시각을 복사한다. 복사한 바이트 수를 돌려준다.
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64>;
+    /// [`Files::copy_file`]과 같되, 대상의 시각은 원본의 것이 아니라 다 옮긴 때에 `now`가 준 것이다.
+    fn copy_file_now(&self, from: &str, to: &str, now: &dyn Fn() -> SystemTime) -> io::Result<u64> {
+        let copied = self.copy_file(from, to)?;
+        let now = now();
+        let _ = self.set_times(to, Some(now), Some(now));
+        Ok(copied)
+    }
     /// [`Files::copy_file`]과 같되, `judges`가 원본과 (있던) 대상을 연 것에 적힌 것을 보고 된다고 해야 한다. 원본을 연
     /// 다음에 `make`가 대상을 새로 만들어 준다. 있는 파일에 쓸 것이면 `None`을 준다.
     fn copy_judged(
         &self,
         from: &str,
         to: &str,
+        judges: [Judge<'_>; 2],
+        make: &dyn Fn() -> io::Result<Option<std::fs::File>>,
+    ) -> io::Result<u64> {
+        self.copy_judged_now(from, to, judges, make, None)
+    }
+    /// [`Files::copy_judged`]와 같다. `now`가 있으면 대상의 시각은 [`Files::copy_file_now`]의 것이다.
+    fn copy_judged_now(
+        &self,
+        from: &str,
+        to: &str,
         _judges: [Judge<'_>; 2],
         _make: &dyn Fn() -> io::Result<Option<std::fs::File>>,
+        now: Option<&dyn Fn() -> SystemTime>,
     ) -> io::Result<u64> {
-        self.copy_file(from, to)
+        match now {
+            Some(now) => self.copy_file_now(from, to, now),
+            None => self.copy_file(from, to),
+        }
     }
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()>;
     /// `target`은 적힌 그대로 링크에 들어간다. `directory`는 디렉터리를 가리키는 링크로 만들라는 뜻이다.

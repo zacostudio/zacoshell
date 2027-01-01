@@ -222,13 +222,19 @@ fn unread(kind: crate::io::HandleKind, code: u32) -> Option<Stored> {
     (kind == crate::io::HandleKind::Disk && !UNABLE.contains(&code)).then_some(SEALED)
 }
 
+/// `FILE_LIST_DIRECTORY`. 디렉터리를 이런 권한으로 열어야 `FILE_SHARE_DELETE`를 주지 않은 것이 듣는다.
+const LIST: u32 = 0x1;
+
+/// [`hold`]가 준 `folder`가 그 위의 것들만이 아니라 그 디렉터리의 이름도 붙들고 있는가.
+pub fn is_firm(folder: BorrowedHandle<'_>) -> bool {
+    crate::io::access_of(folder).is_some_and(|access| access & LIST != 0)
+}
+
 /// 디렉터리를 열고 거기 적힌 것을 준다. 쥐고 있는 동안 그것과 그 위의 디렉터리들은 이름이 바뀌지도 지워지지도 않는다.
 ///
 /// Windows가 목록을 보여 주지 않는 디렉터리면 그 위의 것들만 붙든다.
 pub fn hold(folder: &std::path::Path) -> std::io::Result<(std::fs::File, Stored)> {
     use std::os::windows::fs::OpenOptionsExt;
-    /// `FILE_LIST_DIRECTORY`. 이런 권한으로 열어야 `FILE_SHARE_DELETE`를 주지 않은 것이 듣는다.
-    const LIST: u32 = 0x1;
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const ACCESS_DENIED: i32 = 5;
     const SHARING_VIOLATION: i32 = 32;

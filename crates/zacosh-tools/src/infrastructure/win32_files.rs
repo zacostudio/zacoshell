@@ -21,7 +21,8 @@ use zacosh_win32::attributes::{self, Purpose};
 use zacosh_win32::named::{CANNOT_ACCESS, Named};
 
 use crate::domain::port::{
-    Create, DIRECTORY_SIZE, Entry, Fifo, FileIdentity, Files, Kind, Marks, Metadata, Space,
+    Create, DIRECTORY_SIZE, Entry, Fifo, FileIdentity, Files, Kind, Marks, Metadata, SAME_FILE,
+    Space,
 };
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
@@ -460,6 +461,24 @@ fn quietly(native: &str, follow: bool) -> io::Result<File> {
 fn facts(path: &str, follow: bool) -> io::Result<zacosh_win32::io::FileFacts> {
     let file = look_at(path, follow)?;
     zacosh_win32::io::file_facts(file.as_handle()).map_err(io::Error::from)
+}
+
+/// 디스크의 파일이면 볼륨의 번호와 그 안에서의 번호.
+fn number(path: &str, follow: bool) -> Option<(u64, u64)> {
+    let path = &*named(path, follow);
+    if devices::at(path).is_some() || zacosh_kernel::domain::procfs::covers(path) {
+        return None;
+    }
+    if !follow && let Some((link, _)) = links::described(path) {
+        return Some((link.volume?, link.number));
+    }
+    numbered(&look_at(path, follow).ok()?)
+}
+
+/// 연 파일의 볼륨의 번호와 그 안에서의 번호. 번호가 없는 파일 시스템이면 `None`이다.
+fn numbered(file: &File) -> Option<(u64, u64)> {
+    let facts = zacosh_win32::io::file_facts(file.as_handle()).ok()?;
+    (facts.index != 0).then_some((facts.volume, facts.index))
 }
 
 /// 볼륨의 번호를 Linux의 장치 번호로 바꾼다. `/dev`는 메모리에 있는 파일 시스템이라 폴더가 자리를 차지하지 않는다.
@@ -1092,9 +1111,16 @@ impl Files for Win32Files {
         let mut target = match make()? {
             Some(file) => file,
             None => {
-                attributes::open_judged(names[1].as_ref(), Purpose::Truncate, &|stored, file| {
-                    judges[1](as_stored(stored), Some(file))
-                })?
+                let target =
+                    attributes::open_judged(names[1].as_ref(), Purpose::Write, &|stored, file| {
+                        judges[1](as_stored(stored), Some(file))
+                    })?;
+                // 비우면 원본도 비는 것이면 그만둔다. 이름을 볼 때는 달랐어도 그사이에 같은 것이 되었을 수 있다.
+                if numbered(&target).is_some_and(|target| numbered(&source) == Some(target)) {
+                    return Err(io::Error::from_raw_os_error(SAME_FILE));
+                }
+                attributes::empty(&target)?;
+                target
             }
         };
         pour(&mut source, &mut target, names)
@@ -1242,7 +1268,15 @@ impl Files for Win32Files {
         fs::canonicalize(path).map(|path| vpath::mounts().to_virtual(&plain(&path)))
     }
 
-    fn same_file(&self, first: &str, second: &str) -> bool {
+    fn same_file(&self, first: &str, second: &str, follow: [bool; 2]) -> bool {
+        // 가리키는 것이 없는 링크는 링크 자체로 본다.
+        let number = |path, follow| {
+            number(path, follow).or_else(|| follow.then(|| number(path, false)).flatten())
+        };
+        if let (Some(first), Some(second)) = (number(first, follow[0]), number(second, follow[1])) {
+            return first == second;
+        }
+        // 번호가 없는 파일 시스템에서는 이름으로 본다.
         let whole = |path| reached(path).and_then(fs::canonicalize);
         match (whole(first), whole(second)) {
             (Ok(first), Ok(second)) => {
@@ -1250,6 +1284,14 @@ impl Files for Win32Files {
             }
             _ => false,
         }
+    }
+
+    fn file_number(&self, path: &str) -> Option<(u64, u64)> {
+        number(path, true)
+    }
+
+    fn number_of(&self, file: &File) -> Option<(u64, u64)> {
+        numbered(file)
     }
 }
 
@@ -1355,4 +1397,32 @@ fn rename(from: &str, to: &str) -> io::Result<()> {
     }
     links::renamed(&from, &to);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 이름을 보는 검사를 지나온 뒤에도 원본과 같은 파일은 비우지 않는다.
+    #[test]
+    fn a_copy_never_empties_its_own_source() {
+        let folder = std::env::temp_dir().join(format!("zacosh-copy-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let [source, other, free] = ["a", "b", "c"].map(|name| folder.join(name));
+        fs::write(&source, "text").unwrap();
+        fs::write(&free, "longer text").unwrap();
+        fs::hard_link(&source, &other).unwrap();
+        let name = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let copy = |to: &Path| {
+            let judges: [Judge<'_>; 2] = [&|_, _| Ok(()), &|_, _| Ok(())];
+            Win32Files.copy_judged(&name(&source), &name(to), judges, &|| Ok(None))
+        };
+        for to in [&other, &source] {
+            assert_eq!(copy(to).unwrap_err().raw_os_error(), Some(SAME_FILE));
+            assert_eq!(fs::read(&source).unwrap(), b"text");
+        }
+        assert_eq!(copy(&free).unwrap(), 4);
+        assert_eq!(fs::read(&free).unwrap(), b"text");
+        fs::remove_dir_all(&folder).unwrap();
+    }
 }

@@ -236,6 +236,17 @@ impl Attributes for Ntfs {
         Some(settled_mounts().to_virtual(&path))
     }
 
+    fn leads(&self, file: &std::fs::File, real: &str) -> bool {
+        let identity = |file: &std::fs::File| zacosh_win32::io::file_identity(file.as_handle());
+        let Ok(known) = identity(file) else {
+            return true;
+        };
+        // 번호가 없는 파일 시스템에서는 견줄 것이 없다.
+        known.1 == 0
+            || open(&settled_mounts().to_windows(real), false, 0)
+                .is_ok_and(|named| identity(&named).is_ok_and(|named| named == known))
+    }
+
     fn hold(&self, folder: &str) -> io::Result<Option<(std::fs::File, Stored)>> {
         let (file, (user, group, mode)) = attributes::hold(&long(folder))?;
         Ok(Some((file, Stored { user, group, mode })))

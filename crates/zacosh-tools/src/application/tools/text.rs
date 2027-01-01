@@ -24,9 +24,18 @@ impl Read for Guarded<'_> {
 
 /// 이름으로 파일을 연다. 현재 디렉터리는 도구가 넘겨받은 것이다.
 pub(crate) fn open<'a>(context: &ToolContext<'a>, name: &str) -> io::Result<Guarded<'a>> {
+    open_apart(context, name, None)
+}
+
+/// [`open`]과 같되, 번호가 `output`이고 읽을 것이 있는 파일이면 `SAME_FILE` 오류다.
+pub(crate) fn open_apart<'a>(
+    context: &ToolContext<'a>,
+    name: &str,
+    output: Option<(u64, u64)>,
+) -> io::Result<Guarded<'a>> {
     let inner = context
         .files
-        .open(&context.resolve(name))
+        .open_apart(&context.resolve(name), output)
         .map_err(missing_when_unnameable)?;
     // `파일/`은 디렉터리만 뜻한다. 열렸다면 디렉터리가 아니다.
     if name.len() > 1 && name.ends_with('/') {

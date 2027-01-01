@@ -102,7 +102,20 @@ fn rename(
         context.files.link_metadata(&target_path).ok()
     };
     if let Some(existing) = &existing {
-        if context.files.same_file(&source_path, &target_path) {
+        // 링크는 그것이 가리키는 파일로 덮을 수 있고, 링크를 그 파일의 다른 이름 위로 옮길 수도 있다. 두 이름이 같은
+        // 파일인 것(하드 링크)은 GNU처럼 그대로 둔다.
+        let files = context.files;
+        let same = if existing.is_link() {
+            transfer::same_name(context, &source_path, &target_path)
+        } else {
+            files.same_file(&source_path, &target_path, [true, true])
+                && (!metadata.is_link()
+                    || match (files.canonical(&source_path), files.canonical(&target_path)) {
+                        (Ok(source), Ok(target)) => source.to_lowercase() == target.to_lowercase(),
+                        _ => true,
+                    })
+        };
+        if same && !options.no_clobber {
             context.error(format_args!("'{source}' and '{target}' are the same file"));
             return Ok(false);
         }

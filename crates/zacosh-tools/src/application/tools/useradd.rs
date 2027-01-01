@@ -829,7 +829,7 @@ mod tests {
         fn canonical(&self, path: &str) -> io::Result<String> {
             Unavailable.canonical(path)
         }
-        fn same_file(&self, _: &str, _: &str) -> bool {
+        fn same_file(&self, _: &str, _: &str, _: [bool; 2]) -> bool {
             false
         }
         fn guard(&self, path: &str, follow: bool) -> Guard {

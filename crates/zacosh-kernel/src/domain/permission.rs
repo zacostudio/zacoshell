@@ -117,6 +117,11 @@ pub trait Attributes: Send + Sync {
     fn real(&self, _file: &File, _asked: &str) -> Option<String> {
         None
     }
+    /// 가상 경로 `real`이 지금도 연 `file`의 이름인가. [`Attributes::real`]은 이름이 바뀌는 중인 디렉터리에 든 것이면 옛
+    /// 이름을 준다.
+    fn leads(&self, _file: &File, _real: &str) -> bool {
+        true
+    }
     /// 디렉터리를 연다. 쥐고 있는 동안 그것과 그 위의 디렉터리들은 이름이 바뀌지도 지워지지도 않는다. 적힌 것도 준다.
     /// 그럴 수 없는 저장소면 `None`이다.
     fn hold(&self, _folder: &str) -> io::Result<Option<(File, Stored)>> {
@@ -586,7 +591,17 @@ impl World<'_> {
         if stored.user.is_none() && account::owner(self.mounts, &real) == who.user {
             return Ok(());
         }
-        self.clear(who, start, asked, &real)
+        self.clear(who, start, asked, &real)?;
+        self.still(file, &real)
+    }
+
+    /// `real`이라는 이름으로 검사한 것이 연 `file`의 것이었는가. 열려 있는 것이 든 디렉터리는 이름을 바꿀 수 없지만, 열기
+    /// 전에 시작된 일은 연 뒤에 끝난다. 그사이에 그 이름은 다른 디렉터리의 것일 수 있다.
+    fn still(&self, file: &File, real: &str) -> Result<(), Refusal> {
+        if normal(self.mounts, real).is_some() && !self.store.leads(file, real) {
+            return Err(Refusal::Denied);
+        }
+        Ok(())
     }
 
     /// `path`가 `root`만 고칠 수 있는 디렉터리들만 지나는가. 그런 이름은 남이 다른 것으로 바꾸지 못한다 (`/usr` 아래 같은 곳).
@@ -632,8 +647,11 @@ impl World<'_> {
             } else {
                 self.directory(&folder, now)
             };
-            let Some(facts) = facts else {
-                continue;
+            let facts = match facts {
+                Some(facts) => facts,
+                // 방금 그 안에 있던 것을 보았는데 없다: 이름이 바뀌는 중이다.
+                None if loose => return Err(Refusal::Denied),
+                None => continue,
             };
             if !permits(who, &facts, Wish::Execute) {
                 let folder = folder.to_lowercase();
@@ -741,6 +759,7 @@ impl World<'_> {
                 self.clear(who, start, &above, &real)?;
             }
         }
+        self.still(&file, &real)?;
         Ok(Held {
             _folder: Some(file),
             path,
@@ -1571,6 +1590,8 @@ mod tests {
     }
 
     /// 연 것과 붙든 것이 물은 이름이 아니라 `.1`에 있는 저장소.
+    ///
+    /// `.1`을 `가|나`로 적으면 이름이 바뀌는 중이다: 연 것은 `가`에 있다고 하지만 그것으로 가는 이름은 `나`다.
     struct Moved(Memory, String);
 
     impl Attributes for Moved {
@@ -1583,12 +1604,18 @@ mod tests {
         }
 
         fn real(&self, _: &File, _: &str) -> Option<String> {
-            Some(self.1.clone())
+            self.1.split('|').next().map(str::to_string)
+        }
+
+        fn leads(&self, _: &File, real: &str) -> bool {
+            self.1.split('|').next_back() == Some(real)
         }
 
         fn hold(&self, _: &str) -> io::Result<Option<(File, Stored)>> {
-            let Lookup::Found { stored, .. } = self.0.read(&mounts().to_windows(&self.1), true)
-            else {
+            let Lookup::Found { stored, .. } = self.0.read(
+                &mounts().to_windows(self.1.split('|').next().unwrap()),
+                true,
+            ) else {
                 return Err(io::ErrorKind::NotFound.into());
             };
             Ok(Some((File::open(std::env::current_exe()?)?, stored)))
@@ -1640,6 +1667,18 @@ mod tests {
             Err(Refusal::Denied)
         );
         assert_eq!(stands("/work/readable/f", "", "/work/mine/f", ROOT), Ok(()));
+        // 여는 사이에 시작된 일이 아직 끝나지 않았다: 보던 이름이 없어졌거나 다른 폴더의 것이 되었다.
+        for passing in ["/work/gone/f", "/work/mine/f", "/work/readable/f"] {
+            let moving = format!("{passing}|/work/shut/f");
+            assert_eq!(
+                stands(&moving, "", "/work/mine/f", ROOT),
+                Err(Refusal::Denied)
+            );
+        }
+        assert_eq!(
+            stands("/work/gone/f", "", "/work/gone/f", ROOT),
+            Err(Refusal::Denied)
+        );
         assert_eq!(stands("/work/shut/f", "", "/work/mine/f", ME), Ok(()));
         // 닫힌 폴더의 아래에서 시작한 상대 경로.
         assert_eq!(
@@ -1668,6 +1707,11 @@ mod tests {
         assert_eq!(
             hold("/work/mine", "/work/mine/f", true),
             held("/work/mine/f")
+        );
+        // 붙든 것이 더는 그 이름이 아니면 그 이름으로 일하지 않는다.
+        assert_eq!(
+            hold("/work/mine|/work/shut", "/work/mine/f", true),
+            Err(Refusal::Denied)
         );
         // 다른 폴더가 붙들렸으면 그 폴더의 이름으로 일한다.
         assert_eq!(

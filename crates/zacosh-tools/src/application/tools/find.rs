@@ -1726,7 +1726,14 @@ impl Finder<'_> {
                     book.user_by_id(seen.user).is_none()
                 }
             }
-            Expr::SameFile(other) => context.files.same_file(&context.resolve(entry.path), other),
+            Expr::SameFile(other) => context.files.same_file(
+                &context.resolve(entry.path),
+                other,
+                [
+                    self.follows(entry.depth),
+                    self.settings.follow != Follow::Never,
+                ],
+            ),
             Expr::Prune => {
                 self.prune = true;
                 true

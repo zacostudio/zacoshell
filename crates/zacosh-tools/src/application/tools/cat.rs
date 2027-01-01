@@ -7,6 +7,7 @@ use zacosh_kernel::domain::ExitStatus;
 use super::text;
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
+use crate::domain::port::SAME_FILE;
 
 pub(crate) const TOOL: Tool = Tool {
     name: "cat",
@@ -168,17 +169,26 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         &parsed.operands[..]
     };
     let mut status = ExitStatus::SUCCESS;
+    let output = context.output_number();
     for name in names {
-        let mut file = if context.is_standard_input(name) {
-            None
+        let opened = if !context.is_standard_input(name) {
+            text::open_apart(context, name, output).map(Some)
+        } else if context.input_is(output) {
+            Err(io::Error::from_raw_os_error(SAME_FILE))
         } else {
-            match text::open(context, name) {
-                Ok(file) => Some(file),
-                Err(error) => {
-                    context.settle(name, Err(error))?;
-                    status = FAILURE;
-                    continue;
-                }
+            Ok(None)
+        };
+        let mut file = match opened {
+            Ok(file) => file,
+            Err(error) if error.raw_os_error() == Some(SAME_FILE) => {
+                context.error(format_args!("{name}: input file is output file"));
+                status = FAILURE;
+                continue;
+            }
+            Err(error) => {
+                context.settle(name, Err(error))?;
+                status = FAILURE;
+                continue;
             }
         };
         let reader: &mut dyn Read = match &mut file {

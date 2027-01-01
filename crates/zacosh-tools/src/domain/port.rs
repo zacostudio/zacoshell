@@ -3,6 +3,7 @@
 //! 경로는 모두 절대 경로다. 도구가 받은 이름을 `ToolContext::resolve`로 바꿔서 넘긴다.
 
 use std::borrow::Cow;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::time::{Duration, SystemTime};
 
@@ -329,9 +330,30 @@ pub trait Files {
     fn set_readonly(&self, path: &str, readonly: bool) -> io::Result<()>;
     /// 링크를 모두 따라간 절대 경로. `/`로 적는다.
     fn canonical(&self, path: &str) -> io::Result<String>;
-    /// 두 경로가 같은 파일을 가리키는가. 알 수 없으면 `false`다.
-    fn same_file(&self, first: &str, second: &str) -> bool;
+    /// 두 경로가 같은 파일인가. 이름이 여럿인 파일(하드 링크)이면 어느 이름으로 물어도 같다. `follow`는 저마다 링크를
+    /// 따라가는가다. 알 수 없으면 `false`다.
+    fn same_file(&self, first: &str, second: &str, follow: [bool; 2]) -> bool;
+    /// 디스크의 파일이면 볼륨의 번호와 그 안에서의 번호. 링크를 따라간다. [`Files::identity`]와 달리 어느 마운트를
+    /// 거친 이름인지는 상관없다.
+    fn file_number(&self, _path: &str) -> Option<(u64, u64)> {
+        None
+    }
+    /// 연 파일의 [`Files::file_number`].
+    fn number_of(&self, _file: &File) -> Option<(u64, u64)> {
+        None
+    }
+    /// [`Files::open`]과 같되, 번호가 `output`이고 읽을 것이 있는 파일이면 [`SAME_FILE`] 오류다.
+    fn open_apart(
+        &self,
+        path: &str,
+        _output: Option<(u64, u64)>,
+    ) -> io::Result<Box<dyn Read + '_>> {
+        self.open(path)
+    }
 }
+
+/// 읽을 파일과 쓸 파일이 같다는 오류의 번호. Windows가 쓰지 않는 자리(29번째 비트)의 것이다.
+pub const SAME_FILE: i32 = 0x2000_0001;
 
 pub trait Clock {
     fn now(&self) -> SystemTime;
@@ -598,7 +620,7 @@ impl Files for Unavailable {
     fn canonical(&self, _: &str) -> io::Result<String> {
         unavailable()
     }
-    fn same_file(&self, _: &str, _: &str) -> bool {
+    fn same_file(&self, _: &str, _: &str, _: [bool; 2]) -> bool {
         false
     }
 }

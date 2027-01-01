@@ -245,3 +245,83 @@ os.wait(); os.chdir('/'); subprocess.run([shell, '-c', 'rm -rf ' + top])
 "
     );
 }
+
+#[test]
+fn a_file_is_not_emptied_by_its_other_name() {
+    let folder = Folder::new("names");
+    // `l`은 `a`로 가는 링크, `b`와 `d/a`는 `a`의 다른 이름이다.
+    let case = |command: &str| {
+        folder.run(
+            0,
+            &format!(
+                "mkdir d; printf 'X\\n' > a; ln a b; ln a d/a; ln -s a l; {command}; echo $?; cat a b d/a; cd /work; rm -r a b d l"
+            ),
+        )
+    };
+    let same = |source: &str, target: &str| {
+        format!("cp: '{source}' and '{target}' are the same file|1|X|X|X")
+    };
+    for options in ["", "-f", "-p", "-r", "-a", "-u", "-L"] {
+        assert_eq!(case(&format!("cp {options} a b")), same("a", "b"));
+        assert_eq!(case(&format!("cp {options} a d")), same("a", "d/a"));
+    }
+    assert_eq!(case("cp l b"), same("l", "b"));
+    assert_eq!(case("cp a l"), same("a", "l"));
+    assert_eq!(case("cp -r d/. ."), same("d/./a", "././a"));
+    assert_eq!(case("cp /dev/stdin b < a"), same("/dev/stdin", "b"));
+    assert_eq!(case("cp -l a b"), "0|X|X|X");
+    assert_eq!(case("cp -n a b"), "0|X|X|X");
+    assert_eq!(case("mv a b"), "mv: 'a' and 'b' are the same file|1|X|X|X");
+    assert_eq!(case("ln -f a b"), "0|X|X|X");
+    assert_eq!(case("sort -o b a"), "0|X|X|X");
+    // 읽는 파일에 읽은 것을 덧붙이면 끝나지 않는다.
+    for name in ["a", "b", "l"] {
+        assert_eq!(
+            case(&format!("cat {name} >> b")),
+            format!("cat: {name}: input file is output file|1|X|X|X")
+        );
+    }
+    assert_eq!(
+        case("grep X a >> b"),
+        "grep: a: input file is also the output|2|X|X|X"
+    );
+    assert_eq!(
+        case("find . -samefile a | sort | tr '\\n' ' '; echo"),
+        "./a ./b ./d/a |0|X|X|X"
+    );
+    assert_eq!(
+        case("find -L . -samefile a | sort | tr '\\n' ' '; echo"),
+        "./a ./b ./d/a ./l |0|X|X|X"
+    );
+}
+
+#[test]
+fn tools_write_to_devices() {
+    let folder = Folder::new("devices");
+    let run = |command: &str| {
+        folder.run(
+            0,
+            &format!("echo X > a; ln -sf /dev/null l; {command}; echo $?; find l -printf '%l\\n'"),
+        )
+    };
+    for device in ["/dev/null", "l", "/dev/zero"] {
+        for command in [
+            format!("cp a {device}"),
+            format!("cp -f a {device}"),
+            format!("sort -o {device} a"),
+            format!("sed -n 'w {device}' a"),
+            format!("tee {device} < a > /dev/null"),
+            format!("tee -a {device} < a > /dev/null"),
+        ] {
+            assert_eq!(run(&command), "0|/dev/null", "{command}");
+        }
+    }
+    for device in ["/dev/stdout", "/dev/stderr", "/dev/fd/1"] {
+        assert_eq!(run(&format!("cp a {device}")), "X|0|/dev/null", "{device}");
+    }
+    assert_eq!(
+        run("cp a /dev/full"),
+        "cp: error writing '/dev/full': No space left on device|1|/dev/null"
+    );
+    assert_eq!(run("cp /dev/null b; stat -c %s b"), "0|0|/dev/null");
+}

@@ -258,6 +258,8 @@ pub enum Purpose {
     Read,
     /// 비우고 쓴다.
     Truncate,
+    /// 쓴다. 비우는 것은 부른 쪽이 한다.
+    Write,
     Append,
     ReadWrite,
 }
@@ -280,7 +282,7 @@ pub fn open_judged(
     let access = match purpose {
         Purpose::Read => 0,
         Purpose::ReadWrite => 0,
-        Purpose::Truncate => WRITE,
+        Purpose::Truncate | Purpose::Write => WRITE,
         Purpose::Append => APPEND,
     };
     let opened = if access == 0 {
@@ -308,9 +310,17 @@ pub fn open_judged(
         judge(stored, &file)?;
     }
     if purpose == Purpose::Truncate {
-        file.set_len(0)?;
+        empty(&file)?;
     }
     Ok(file)
+}
+
+/// 연 파일을 비운다. `NUL` 같은 장치는 비울 것이 없다.
+pub fn empty(file: &std::fs::File) -> std::io::Result<()> {
+    match file.set_len(0) {
+        Err(_) if crate::io::handle_kind(file.as_handle()) != crate::io::HandleKind::Disk => Ok(()),
+        emptied => emptied,
+    }
 }
 
 /// 파일에 적힌 봉인. 봉인할 수 있는 파일이 아니면 `None`이다.

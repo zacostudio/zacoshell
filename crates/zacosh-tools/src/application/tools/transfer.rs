@@ -7,8 +7,8 @@ use zacosh_kernel::domain::io_text::describe;
 use zacosh_kernel::domain::protected::Guard;
 
 use crate::application::{FAILURE, ToolContext};
-use crate::domain::path::{base_name, is_separator, join, normalize};
-use crate::domain::port::{Create, Kind, Metadata};
+use crate::domain::path::{base_name, directory_name, is_separator, join, normalize};
+use crate::domain::port::{Create, Kind, Metadata, SAME_FILE};
 
 pub(crate) struct CopyOptions {
     pub recursive: bool,
@@ -185,6 +185,24 @@ pub(crate) fn is_within(outer: &str, inner: &str) -> bool {
     inner == outer || inner.starts_with(&format!("{}/", outer.trim_end_matches('/')))
 }
 
+/// 두 경로가 한 디렉터리의 같은 이름인가. 하드 링크의 다른 이름은 아니다.
+pub(crate) fn same_name(context: &ToolContext<'_>, first: &str, second: &str) -> bool {
+    let (first, second) = (normalize(first), normalize(second));
+    if first.to_lowercase() == second.to_lowercase() {
+        return true;
+    }
+    let files = context.files;
+    // 이름이 하나뿐인 파일이면 다르게 적었어도(Windows의 짧은 이름) 같은 이름이다.
+    files.same_file(&first, &second, [false, false])
+        && (files.links(&first, false).is_ok_and(|names| names <= 1)
+            || base_name(&first).to_lowercase() == base_name(&second).to_lowercase()
+                && files.same_file(
+                    &directory_name(&first),
+                    &directory_name(&second),
+                    [true, true],
+                ))
+}
+
 /// 대상이 이미 있을 때 덮어써도 되는지 본다. 건너뛰어야 하면 `false`다.
 fn may_replace(
     context: &mut ToolContext<'_>,
@@ -227,7 +245,35 @@ pub(crate) fn copy(
         }
     };
     let existing = context.files.link_metadata(&target_path).ok();
-    if existing.is_some() && context.files.same_file(&source_path, &target_path) {
+    let same = |follow| {
+        context
+            .files
+            .same_file(&source_path, &target_path, [follow, follow])
+    };
+    // 이미 같은 파일의 이름이면 이름을 더 만들 것이 없다.
+    if options.hard_link
+        && !metadata.is_directory()
+        && existing
+            .as_ref()
+            .is_some_and(|existing| !existing.is_link())
+        && same(true)
+    {
+        return Ok(true);
+    }
+    let itself = match &existing {
+        None => false,
+        Some(_) if options.no_clobber => false,
+        // 링크를 링크로 바꾸는 것은 둘이 같은 것을 가리켜도 된다.
+        Some(existing)
+            if existing.is_link()
+                && (metadata.is_link()
+                    || options.force && (options.hard_link || options.symbolic_link)) =>
+        {
+            same_name(context, &source_path, &target_path)
+        }
+        Some(_) => same(true),
+    };
+    if itself {
         context.error(format_args!("'{source}' and '{target}' are the same file"));
         return Ok(false);
     }
@@ -399,6 +445,13 @@ pub(crate) fn copy(
     } else {
         make()
     };
+    // 이름을 볼 때는 달랐는데 여는 사이에 같은 파일이 되었다. 지우면 원본을 잃을 수 있다.
+    if let Err(error) = &result
+        && error.raw_os_error() == Some(SAME_FILE)
+    {
+        context.error(format_args!("'{source}' and '{target}' are the same file"));
+        return Ok(false);
+    }
     // 읽기 전용인 대상에는 쓸 수 없다. `-f`면 지우고 다시 만든다.
     if !from_input
         && result.is_err()

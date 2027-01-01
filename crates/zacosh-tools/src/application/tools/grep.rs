@@ -12,6 +12,7 @@ use super::text;
 use crate::application::{Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
 use crate::domain::path::{base_name, join};
+use crate::domain::port::SAME_FILE;
 
 pub(crate) const TOOL: Tool = Tool {
     name: "grep",
@@ -591,6 +592,8 @@ struct Session<'s> {
     settings: &'s Settings,
     walk: &'s Walk,
     label: &'s str,
+    /// 표준 출력이 디스크의 파일이면 그 번호.
+    output: Option<(u64, u64)>,
     progress: Progress,
 }
 
@@ -606,7 +609,15 @@ impl Session<'_> {
     fn one(&mut self, context: &mut ToolContext<'_>, name: &str) -> io::Result<()> {
         let settings = self.settings;
         let shown = if name == "-" { self.label } else { name };
-        let result = if context.is_standard_input(name) {
+        // 찾은 줄을 찾고 있는 파일에 쓰면 끝나지 않는다.
+        let output = self.output.filter(|_| {
+            !settings.quiet
+                && matches!(settings.listing, Listing::Lines)
+                && settings.max.is_none_or(|max| max > 1)
+        });
+        let result = if name == "-" && context.input_is(output) {
+            Err(io::Error::from_raw_os_error(SAME_FILE))
+        } else if context.is_standard_input(name) {
             search(
                 settings,
                 shown,
@@ -616,7 +627,7 @@ impl Session<'_> {
                 &mut self.progress,
             )
         } else {
-            match text::open(context, name) {
+            match text::open_apart(context, name, output) {
                 Ok(mut file) => search(
                     settings,
                     shown,
@@ -640,6 +651,13 @@ impl Session<'_> {
             }
             Err(error) if context.output_failed.get() || (context.interrupted)() => {
                 return Err(error);
+            }
+            Err(error) if error.raw_os_error() == Some(SAME_FILE) => {
+                self.progress.trouble = true;
+                if !settings.quiet_errors {
+                    context.error(format_args!("{shown}: input file is also the output"));
+                }
+                return Ok(());
             }
             Err(error) => {
                 self.complain(context, shown, &error);
@@ -983,10 +1001,12 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         colors: colored.then(|| Colors::new(context.variable("GREP_COLORS"))),
         quiet_errors,
     };
+    let output = context.output_number();
     let mut session = Session {
         settings: &settings,
         walk: &walk,
         label: &label,
+        output,
         progress: Progress::default(),
     };
     if settings.max != Some(0) {

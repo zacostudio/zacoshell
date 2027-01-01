@@ -381,7 +381,7 @@ mod tests {
         fn canonical(&self, path: &str) -> io::Result<String> {
             Unavailable.canonical(path)
         }
-        fn same_file(&self, _: &str, _: &str) -> bool {
+        fn same_file(&self, _: &str, _: &str, _: [bool; 2]) -> bool {
             false
         }
         /// `C:/work/kept`은 안까지, `C:/work/own/me`는 자신만 지킬 폴더다.

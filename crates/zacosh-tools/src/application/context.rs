@@ -188,6 +188,22 @@ impl ToolContext<'_> {
                 && !matches!(self.descriptors.opened(0), None | Some(Opened::File(_))))
     }
 
+    /// 표준 출력이 디스크의 파일이면 그 번호. 읽은 것을 읽는 파일에 쓰면 끝나지 않는다.
+    pub fn output_number(&self) -> Option<(u64, u64)> {
+        match self.descriptors.opened(1)? {
+            Opened::File(name) => self.files.file_number(&name),
+            _ => None,
+        }
+    }
+
+    /// 표준 입력이 번호가 `output`인 파일이고 읽을 것이 있는가.
+    pub fn input_is(&self, output: Option<(u64, u64)>) -> bool {
+        output.is_some()
+            && matches!(self.descriptors.opened(0), Some(Opened::File(name))
+                if self.files.file_number(&name) == output
+                    && self.files.metadata(&name).is_ok_and(|found| found.size > 0))
+    }
+
     /// 그만두라는 요청이 왔으면 오류를 돌려준다. 파일을 많이 다루는 반복문에서 `?`와 함께 쓴다.
     pub fn check(&self) -> io::Result<()> {
         if (self.interrupted)() {

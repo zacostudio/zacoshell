@@ -15,7 +15,7 @@ use zacosh_kernel::domain::procfs;
 use zacosh_kernel::domain::protected::Guard;
 
 use crate::domain::port::{
-    Create, Descriptors, Entry, Fifo, FileIdentity, Files, Kind, Metadata, Space,
+    Create, Descriptors, Entry, Fifo, FileIdentity, Files, Kind, Metadata, SAME_FILE, Space,
 };
 
 pub(crate) struct Guarded<'a> {
@@ -264,13 +264,25 @@ impl Guarded<'_> {
         move |stored, file| Ok(permission::world().judge(&self.who, &path, stored, file, intent)?)
     }
 
-    /// `offset`부터 읽게 연다.
-    fn open_at(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read + '_>> {
+    /// `offset`부터 읽게 연다. 번호가 `output`이고 읽을 것이 있는 파일이면 열지 않는다.
+    fn open_at(
+        &self,
+        path: &str,
+        offset: u64,
+        output: Option<(u64, u64)>,
+    ) -> io::Result<Box<dyn Read + '_>> {
         let path = match self.place_of(path, true)? {
             Place::Path(path) => path,
             Place::Stream(number, _) => return self.descriptors.reader(number),
         };
-        let judge = self.judge(&path, Intent::READ);
+        let seen = std::cell::Cell::new(None);
+        let may = self.judge(&path, Intent::READ);
+        let judge = |stored: Stored, file: Option<&File>| {
+            if output.is_some() {
+                seen.set(file.and_then(|file| self.inner.number_of(file)));
+            }
+            may(stored, file)
+        };
         let mut rounds = ROUNDS;
         loop {
             self.read(&path)?;
@@ -281,6 +293,13 @@ impl Guarded<'_> {
                     rounds -= 1;
                 }
                 Err(error) => return Ok(Box::new(self.join(&path, true, error, &judge)?)),
+                Ok(_)
+                    if output.is_some()
+                        && seen.get().or_else(|| self.inner.file_number(&path)) == output
+                        && self.inner.metadata(&path)?.size > 0 =>
+                {
+                    return Err(io::Error::from_raw_os_error(SAME_FILE));
+                }
                 opened => return opened,
             }
         }
@@ -339,7 +358,11 @@ impl Files for Guarded<'_> {
     }
 
     fn open(&self, path: &str) -> io::Result<Box<dyn Read + '_>> {
-        self.open_at(path, 0)
+        self.open_at(path, 0, None)
+    }
+
+    fn open_apart(&self, path: &str, output: Option<(u64, u64)>) -> io::Result<Box<dyn Read + '_>> {
+        self.open_at(path, 0, output)
     }
 
     fn head(&self, path: &str, buffer: &mut [u8]) -> io::Result<usize> {
@@ -377,7 +400,7 @@ impl Files for Guarded<'_> {
     }
 
     fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read + '_>> {
-        self.open_at(path, offset)
+        self.open_at(path, offset, None)
     }
 
     fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write + '_>> {
@@ -721,10 +744,17 @@ impl Files for Guarded<'_> {
         self.inner.canonical(path)
     }
 
-    fn same_file(&self, first: &str, second: &str) -> bool {
+    fn same_file(&self, first: &str, second: &str, follow: [bool; 2]) -> bool {
         self.inner.same_file(
-            &self.opened_name(first, true),
-            &self.opened_name(second, true),
+            &self.opened_name(first, follow[0]),
+            &self.opened_name(second, follow[1]),
+            follow,
         )
+    }
+
+    fn file_number(&self, path: &str) -> Option<(u64, u64)> {
+        let path = &*self.path(path, true).ok()?;
+        self.visit(path, true).ok()?;
+        self.inner.file_number(path)
     }
 }

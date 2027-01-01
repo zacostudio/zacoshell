@@ -164,7 +164,8 @@ fn link(
             ));
             return Ok(false);
         }
-        if !options.symbolic && context.files.same_file(&target_path, &link_path) {
+        // 이미 같은 파일의 다른 이름이면 지우고 다시 만들어도 된다.
+        if !options.symbolic && transfer::same_name(context, &target_path, &link_path) {
             context.error(format_args!("'{target}' and '{name}' are the same file"));
             return Ok(false);
         }

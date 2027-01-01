@@ -317,7 +317,7 @@ fn lay_out(again: bool) {
     // 환경 변수가 없으면 Windows는 엉뚱한 폴더(Windows 폴더)를 임시 폴더로 준다. 그때는 `/tmp`를 잇지 않는다.
     let temp = variable("TEMP")
         .or_else(|| variable("TMP"))
-        .map(|temp| plain(Path::new(&temp)))
+        .map(|temp| plain(&straight(Path::new(&temp))))
         .unwrap_or_default();
     let tools = tools_folder()
         .map(|folder| plain(&folder))
@@ -333,19 +333,21 @@ fn lay_out(again: bool) {
             Some(name.to_string_lossy().into_owned())
         })
         .unwrap_or_default();
-    let root = variable("ZACOSH_ROOT").map(PathBuf::from).or_else(|| {
-        let local = PathBuf::from(variable("LOCALAPPDATA")?);
-        let folder = local.join("zacosh");
-        // 이름을 바꾸기 전(`zbsh`)에 쓰던 데이터 폴더가 있으면 새 이름으로 옮긴다.
-        let before = local.join("zbsh");
-        if !folder.exists() && before.join("root").is_dir() {
-            // 옛 이름의 캐시는 가져오지 않는다. 새 이름의 폴더에 다시 만들어진다.
-            if std::fs::rename(&before, &folder).is_ok() {
-                let _ = std::fs::remove_dir_all(folder.join("root/var/cache/zbsh"));
+    let root = variable("ZACOSH_ROOT")
+        .map(|root| straight(Path::new(&root)))
+        .or_else(|| {
+            let local = PathBuf::from(variable("LOCALAPPDATA")?);
+            let folder = local.join("zacosh");
+            // 이름을 바꾸기 전(`zbsh`)에 쓰던 데이터 폴더가 있으면 새 이름으로 옮긴다.
+            let before = local.join("zbsh");
+            if !folder.exists() && before.join("root").is_dir() {
+                // 옛 이름의 캐시는 가져오지 않는다. 새 이름의 폴더에 다시 만들어진다.
+                if std::fs::rename(&before, &folder).is_ok() {
+                    let _ = std::fs::remove_dir_all(folder.join("root/var/cache/zbsh"));
+                }
             }
-        }
-        Some(folder.join("root"))
-    });
+            Some(folder.join("root"))
+        });
     let fresh = again
         && root
             .as_deref()
@@ -629,6 +631,12 @@ fn lay_out(again: bool) {
             done.mark();
         }
     }
+}
+
+/// 환경 변수에 적힌 폴더를 `.`과 `..`, 겹친 구분자가 없는 온전한 경로로. 연 파일의 진짜 경로와 견주고, Windows가 그런 것을
+/// 풀지 않는 꼴(`\\?\`)로도 연다.
+fn straight(path: &std::path::Path) -> std::path::PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// 루트 폴더 `root`의 계정 파일(`passwd`, 내용은 `text`)에 적힌 자기 홈을 맞추고, 비어 있는 두 홈에 시작 파일을 넣는다. `name`은

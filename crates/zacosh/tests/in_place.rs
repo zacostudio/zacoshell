@@ -325,3 +325,31 @@ fn tools_write_to_devices() {
     );
     assert_eq!(run("cp /dev/null b; stat -c %s b"), "0|0|/dev/null");
 }
+
+/// `ZACOSH_ROOT`에 `..`이나 `.`이 들어 있어도 보통 사용자가 자기 파일을 만들고 지운다.
+#[test]
+fn a_root_written_in_a_roundabout_way_works() {
+    let folder = Folder::new("roundabout");
+    assert_eq!(folder.run(0, "chmod 777 ."), "");
+    let plain = folder.0.to_string_lossy().into_owned();
+    let name = folder.0.file_name().unwrap().to_string_lossy().into_owned();
+    for root in [
+        format!(r"{plain}\work\.."),
+        format!(r"{plain}\..\{name}"),
+        format!(r"{plain}\."),
+        plain.replace('\\', "/") + "//work/..",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+            .args([
+                "-c",
+                "{ cd /work; echo x > f; cp f g; mkdir d; mv g d; cat d/g; rm -r f d; ls; } 2>&1",
+            ])
+            .env("ZACOSH_ROOT", &root)
+            .env("ZACOSH_EUID", "1000")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+        assert_eq!(said, "x\n", "{root}");
+    }
+}

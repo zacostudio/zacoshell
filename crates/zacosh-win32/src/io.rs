@@ -1003,7 +1003,7 @@ pub fn current_path(file: BorrowedHandle<'_>) -> Option<String> {
 }
 
 /// 열린 파일이 지금도 `path`(`C:/폴더/파일`, 링크가 없는 이름)에 있는가. [`current_path`]보다 훨씬 빠르다. 짧은 이름처럼 다른
-/// 꼴로 적은 같은 곳이면 아니라고 할 수 있다.
+/// 꼴로 적은 같은 곳이면 아니라고 할 수 있다. 대소문자를 가리는 디렉터리가 있으므로 대소문자만 달라도 아니라고 한다.
 pub fn is_at(file: BorrowedHandle<'_>, path: &str) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{FileNameInfo, GetFileInformationByHandleEx};
     let Some((drive, rest)) = path.split_at_checked(2) else {
@@ -1030,8 +1030,7 @@ pub fn is_at(file: BorrowedHandle<'_>, path: &str) -> bool {
     let same = char::decode_utf16(units)
         .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
         .map(|unit| if unit == '\\' { '/' } else { unit })
-        .flat_map(char::to_lowercase)
-        .eq(rest.chars().flat_map(char::to_lowercase));
+        .eq(rest.chars());
     same && file_identity(file).is_ok_and(|(volume, _)| volume_of(drive) == Some(volume))
 }
 
@@ -1624,5 +1623,20 @@ mod tests {
         assert!(failed.is_err() && readonly());
         without_readonly(&path, &found, || std::fs::remove_file(&path)).unwrap();
         assert!(!path.exists());
+    }
+
+    /// 대소문자를 가리는 디렉터리에서는 대소문자만 다른 이름이 다른 것이다.
+    #[test]
+    fn a_name_in_another_case_is_another_name() {
+        let folder = std::env::temp_dir().join(format!("zacosh-case-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        std::fs::write(folder.join("Name"), "").unwrap();
+        let file = std::fs::File::open(folder.join("Name")).unwrap();
+        let path = current_path(file.as_handle()).unwrap();
+        assert!(is_at(file.as_handle(), &path));
+        assert!(!is_at(file.as_handle(), &path.replace("Name", "name")));
+        drop(file);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

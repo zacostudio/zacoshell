@@ -585,8 +585,9 @@ impl World<'_> {
         if self.is_settled(asked) {
             return Ok(());
         }
+        // 지워진 파일이 아니라 경로로 적을 수 없는 볼륨의 것이면 이름으로 검사한 것이 전부다.
         let Some(real) = self.store.real(file, asked) else {
-            return Ok(());
+            return self.still(file, asked);
         };
         if stored.user.is_none() && account::owner(self.mounts, &real) == who.user {
             return Ok(());
@@ -624,9 +625,9 @@ impl World<'_> {
         let Some(parts) = normal(self.mounts, real) else {
             return self.reach_outside(who, real);
         };
-        let lower =
-            |path: &str| normal(self.mounts, path).map(|parts| joined(&parts).to_lowercase());
-        let (start, asked) = (lower(start), lower(asked));
+        // 대소문자만 다른 이름은 다른 디렉터리일 수 있다.
+        let whole = |path: &str| normal(self.mounts, path).map(|parts| joined(&parts));
+        let (start, asked) = (whole(start), whole(asked));
         let holds = |above: &str, below: &Option<String>| {
             below.as_ref().is_some_and(|below| {
                 below.len() > above.len()
@@ -653,11 +654,10 @@ impl World<'_> {
                 None if loose => return Err(Refusal::Denied),
                 None => continue,
             };
-            if !permits(who, &facts, Wish::Execute) {
-                let folder = folder.to_lowercase();
-                if !holds(&folder, &start) || !holds(&folder, &asked) {
-                    return Err(Refusal::Denied);
-                }
+            if !permits(who, &facts, Wish::Execute)
+                && (!holds(&folder, &start) || !holds(&folder, &asked))
+            {
+                return Err(Refusal::Denied);
             }
             loose |= is_loose(&facts);
         }
@@ -717,6 +717,7 @@ impl World<'_> {
         };
         // 경로로 적을 수 없는 볼륨이면 이름으로 검사한 것이 전부다.
         let Some(real) = self.store.real(&file, &above) else {
+            self.still(&file, &above)?;
             return Ok(Held {
                 _folder: Some(file),
                 path: path.to_string(),
@@ -735,7 +736,8 @@ impl World<'_> {
                 },
             )
         };
-        let same = real.to_lowercase() == above.to_lowercase();
+        // 대소문자만 다른 이름은 다른 디렉터리일 수 있다.
+        let same = real == above;
         let path = if same {
             path.to_string()
         } else {
@@ -1685,6 +1687,10 @@ mod tests {
             stands("/work/shut/in/f", "/work/shut/in", "/work/shut/in/f", ROOT),
             Ok(())
         );
+        assert_eq!(
+            stands("/work/shut/in/f", "/work/Shut/in", "/work/Shut/in/f", ROOT),
+            Err(Refusal::Denied)
+        );
         // 시작한 폴더 자신이 닫혀 있거나, 물은 이름이 그 안의 것이 아니면 안 된다.
         assert_eq!(
             stands("/work/shut/f", "/work/shut", "/work/shut/f", ROOT),
@@ -1706,6 +1712,11 @@ mod tests {
         let held = |path: &str| Ok(path.to_string());
         assert_eq!(
             hold("/work/mine", "/work/mine/f", true),
+            held("/work/mine/f")
+        );
+        // 대소문자만 다른 폴더도 다른 폴더다.
+        assert_eq!(
+            hold("/work/mine", "/work/Mine/f", true),
             held("/work/mine/f")
         );
         // 붙든 것이 더는 그 이름이 아니면 그 이름으로 일하지 않는다.

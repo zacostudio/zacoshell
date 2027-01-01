@@ -265,6 +265,36 @@ fn tools_folder() -> Option<std::path::PathBuf> {
 ///
 /// Windows는 건드리지 않는다. 루트 폴더와 그 아래의 빈 폴더 몇 개만 처음에 만든다.
 pub fn install_mounts() {
+    lay_out(false);
+}
+
+/// [`install_mounts`]와 같되, 방금 다른 프로세스가 같은 루트 폴더를 챙겼으면 그 일(계정 파일과 빈 폴더, 홈의 시작 파일을
+/// 만들고 고치는 것)은 하지 않는다. 쉘이 잇달아 띄우는 Linux 프로그램마다 되풀이하면 뜨는 시간의 10분의 1이 든다.
+pub(crate) fn install_mounts_again() {
+    lay_out(true);
+}
+
+/// 루트 폴더 `root`를 챙긴 때. 판이 다르면 만드는 것도 다를 수 있으므로 따로 센다.
+fn tended(root: &std::path::Path) -> Option<&'static zacosh_linux::infrastructure::machine::Done> {
+    use std::hash::{Hash, Hasher};
+    static TENDED: std::sync::OnceLock<Option<zacosh_linux::infrastructure::machine::Done>> =
+        std::sync::OnceLock::new();
+    TENDED
+        .get_or_init(|| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            (env!("CARGO_PKG_VERSION"), root).hash(&mut hasher);
+            zacosh_linux::infrastructure::machine::Done::new(&format!(
+                "tended-{:016x}",
+                hasher.finish()
+            ))
+            .ok()
+        })
+        .as_ref()
+}
+
+fn lay_out(again: bool) {
+    /// 챙긴 것을 믿는 시간 (밀리초).
+    const TRUSTED: u64 = 2000;
     // 쉘과 도구가 `/proc`과 `/sys`를 볼 때 상태를 알아 오는 길.
     zacosh_linux::infrastructure::machine::install();
     zacosh_tools::infrastructure::win32_clock::install();
@@ -316,8 +346,17 @@ pub fn install_mounts() {
         }
         Some(folder.join("root"))
     });
+    let fresh = again
+        && root
+            .as_deref()
+            .and_then(tended)
+            .is_some_and(|done| done.is_within(TRUSTED));
+    let marked = root.clone();
     let root = root
         .filter(|root| {
+            if fresh {
+                return root.is_dir();
+            }
             // 처음 한 번만 만든다. Linux 스크립트가 있으리라 여기는 폴더들이다.
             if !root.join("usr/bin").is_dir() {
                 for name in [
@@ -558,36 +597,8 @@ pub fn install_mounts() {
             // 이 이름으로 폴더를 만든다. 경로를 벗어나게 하는 이름은 쓰지 않는다.
             .filter(|name| plain_name(name))
             .unwrap_or_else(|| user.clone());
-        // 홈은 루트 폴더 안의 `/home/<이름>`이다. 전에 만든 계정 파일에는 Windows의 사용자 폴더가 적혀 있을 수
-        // 있다. Linux 프로그램이 그 파일을 읽으므로 고쳐 둔다.
-        let wanted = format!("/home/{name}");
-        let fixed: Vec<String> = text
-            .lines()
-            .map(|line| {
-                let mut fields: Vec<&str> = line.split(':').collect();
-                if fields.len() >= 7 && fields[2] == "1000" && fields[5] != wanted {
-                    fields[5] = &wanted;
-                    fields.join(":")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect();
-        if !text.is_empty() && fixed.iter().map(String::as_str).ne(text.lines()) {
-            let _ = std::fs::write(&passwd, fixed.join("\n") + "\n");
-        }
-        // 두 홈(`/root`와 자기 홈)에 시작 파일이 하나도 없으면 `/etc/skel`의 것을 넣어 준다.
-        for home in [
-            Path::new(&root).join("root"),
-            Path::new(&root).join("home").join(&name),
-        ] {
-            let _ = std::fs::create_dir_all(&home);
-            let has = |file: &str| home.join(file).exists();
-            if home.is_dir() && !has(".bashrc") && !has(".bash_profile") && !has(".profile") {
-                for (file, text) in SKELETON {
-                    let _ = std::fs::write(home.join(file), text);
-                }
-            }
+        if !fresh {
+            tend_homes(&root, &passwd, &text, &name);
         }
         name
     };
@@ -612,7 +623,49 @@ pub fn install_mounts() {
         own_home,
     });
     zacosh_tools::infrastructure::win32_identity::install();
-    stamp_system_files();
+    if !fresh {
+        stamp_system_files();
+        if let Some(done) = marked.as_deref().and_then(tended) {
+            done.mark();
+        }
+    }
+}
+
+/// 루트 폴더 `root`의 계정 파일(`passwd`, 내용은 `text`)에 적힌 자기 홈을 맞추고, 비어 있는 두 홈에 시작 파일을 넣는다. `name`은
+/// 쉘을 쓰는 사람의 이름이다.
+fn tend_homes(root: &str, passwd: &std::path::Path, text: &str, name: &str) {
+    use std::path::Path;
+    // 홈은 루트 폴더 안의 `/home/<이름>`이다. 전에 만든 계정 파일에는 Windows의 사용자 폴더가 적혀 있을 수
+    // 있다. Linux 프로그램이 그 파일을 읽으므로 고쳐 둔다.
+    let wanted = format!("/home/{name}");
+    let fixed: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let mut fields: Vec<&str> = line.split(':').collect();
+            if fields.len() >= 7 && fields[2] == "1000" && fields[5] != wanted {
+                fields[5] = &wanted;
+                fields.join(":")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !text.is_empty() && fixed.iter().map(String::as_str).ne(text.lines()) {
+        let _ = std::fs::write(passwd, fixed.join("\n") + "\n");
+    }
+    // 두 홈(`/root`와 자기 홈)에 시작 파일이 하나도 없으면 `/etc/skel`의 것을 넣어 준다.
+    for home in [
+        Path::new(root).join("root"),
+        Path::new(root).join("home").join(name),
+    ] {
+        let _ = std::fs::create_dir_all(&home);
+        let has = |file: &str| home.join(file).exists();
+        if home.is_dir() && !has(".bashrc") && !has(".bash_profile") && !has(".profile") {
+            for (file, text) in SKELETON {
+                let _ = std::fs::write(home.join(file), text);
+            }
+        }
+    }
 }
 
 /// 쉘이 시작하면서 만든 시스템 폴더와 파일에 주인과 권한을 적어 둔다 (NTFS 확장 속성).

@@ -40,7 +40,7 @@ struct State {
     name: Option<String>,
     /// `connect`로 정해 둔 받는 곳.
     link: Option<Target>,
-    own: Credentials,
+    own: Option<Credentials>,
     /// 다음에 보낼 것에 딸려 보낼 글.
     letter: Option<Vec<u8>>,
     credentials: bool,
@@ -223,7 +223,7 @@ impl Datagram {
 impl Socket for Datagram {
     fn present(&self, me: Credentials, name: Option<&str>) {
         let mut state = self.state();
-        state.own = me;
+        state.own = Some(me);
         if let Some(name) = name {
             state.name = Some(name.to_string());
         }
@@ -240,6 +240,10 @@ impl Socket for Datagram {
                 ),
             );
         }
+    }
+
+    fn sign(&self, me: Credentials) {
+        self.state().own = Some(me);
     }
 
     fn signs(&self) -> bool {
@@ -300,7 +304,13 @@ impl Socket for Datagram {
             (None, None) => return Err(Errno::ENOTCONN),
         };
         let name = state.name.clone().unwrap_or_default();
-        let packet = wrap(&target.secret, state.own, &name, &letter, bytes);
+        let packet = wrap(
+            &target.secret,
+            state.own.unwrap_or(sockets::NOBODY),
+            &name,
+            &letter,
+            bytes,
+        );
         drop(state);
         if packet.len() > MOST {
             return Err(Errno::EMSGSIZE);
@@ -311,7 +321,7 @@ impl Socket for Datagram {
         Ok(bytes.len())
     }
 
-    fn attach(&self, letter: &[u8], _length: usize) -> Result<(), Errno> {
+    fn attach(&self, letter: &[u8]) -> Result<(), Errno> {
         self.state().letter = Some(letter.to_vec());
         Ok(())
     }
@@ -501,6 +511,22 @@ mod tests {
         let got = server.receive_with_letter(&mut buffer, false).unwrap();
         assert_eq!((got.count, got.whole, &buffer), (3, 5, b"hel"));
         assert_eq!((got.sender, got.from), (Some([4, 5, 6]), Address::None));
+        // 물려받은 소켓은 쓰는 이를 알리기 전에는 아무 권한도 없는 사용자의 것이고, 그 뒤에는 그 사람의 것이다.
+        let adopted = Datagram::adopt(&client.pass().unwrap()).unwrap();
+        for (me, expected) in [(None, sockets::NOBODY), (Some([7, 8, 9]), [7, 8, 9])] {
+            if let Some(me) = me {
+                adopted.sign(me);
+            }
+            assert_eq!(adopted.send(b"again", None), Ok(5));
+            for _ in 0..200 {
+                if server.poll() & READABLE != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let got = server.receive_with_letter(&mut buffer, false).unwrap();
+            assert_eq!(got.sender, Some(expected));
+        }
         drop(server);
         assert_eq!(client.send(b"x", None), Err(Errno::ECONNREFUSED));
     }

@@ -4,7 +4,7 @@ use std::io;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use zacosh_kernel::domain::{exit_status, vpath};
+use zacosh_kernel::domain::{account, exit_status, vpath};
 use zacosh_win32::job::JobObject;
 use zacosh_win32::registry::{self, Value};
 use zacosh_win32::{process, system};
@@ -58,6 +58,11 @@ fn quoted(argument: &str) -> String {
     } else {
         argument.to_string()
     }
+}
+
+/// 이 루트 폴더의 컴퓨터에 있는 프로세스인가. 여기서 신호를 보내는 도구(`systemctl`)는 `root`만 쓰므로 누구의 것인지는 가리지 않는다.
+fn is_here(process_id: u32, signal: u32) -> bool {
+    system::may_signal(account::ROOT, process_id, signal) == system::Verdict::Allowed
 }
 
 impl Machine for Win32Machine {
@@ -214,6 +219,9 @@ impl Machine for Win32Machine {
     }
 
     fn signal(&self, process_id: u32, signal: u32) -> bool {
+        if !is_here(process_id, signal) {
+            return false;
+        }
         let letter = exit_status::signal_letter(signal, std::process::id());
         let post =
             |name: String| zacosh_win32::mailbox::post_to(process_id, &name, &letter).is_ok();
@@ -222,7 +230,7 @@ impl Machine for Win32Machine {
     }
 
     fn terminate(&self, process_id: u32) -> bool {
-        process::terminate(process_id, exit_status::signaled(9)).is_ok()
+        is_here(process_id, 9) && process::terminate(process_id, exit_status::signaled(9)).is_ok()
     }
 
     fn autostart(&self, command: Option<&[String]>) -> io::Result<bool> {

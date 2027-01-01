@@ -451,6 +451,7 @@ impl Kernel {
             Passed::Made { path, position } => Box::new(self.open_made(path, *position).ok()?),
             socket @ Passed::Socket { .. } => {
                 let socket = self.host.adopt_socket(socket).ok()?;
+                socket.sign(self.credentials());
                 let opened = super::sockets::opened(&socket, passed.flags);
                 return Some((Arc::new(Mutex::new(opened)), Some(socket)));
             }
@@ -1112,8 +1113,10 @@ impl Kernel {
         // 남의 프로세스에게는 보내지 못한다. 같은 세션이면 다시 돌리는 신호는 보낼 수 있다.
         match self.courier.member(target as u32) {
             Some(other) if !self.member().may_signal(&other, signal) => return Err(Errno::EPERM),
-            None if self.courier.is_stranger(target as u32) => return Err(Errno::ESRCH),
-            _ => {}
+            Some(_) => {}
+            None => self
+                .courier
+                .may_reach(&self.member(), target as u32, signal)?,
         }
         self.send(target as u32, signal, &info)
     }
@@ -1169,7 +1172,11 @@ impl Kernel {
             return Ok(0);
         }
         if !self.children.has(id) {
-            return Err(Errno::ESRCH);
+            return if signal == 0 && self.courier.is_shell(id) {
+                Ok(0)
+            } else {
+                Err(Errno::ESRCH)
+            };
         }
         // 신호를 받지 못하는 자식(Windows 프로그램)은 밖에서 멈춘다.
         if (19..=22).contains(&signal) {

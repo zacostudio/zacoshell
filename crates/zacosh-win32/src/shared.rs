@@ -58,9 +58,8 @@ impl Holds {
     }
 
     fn of(process: u32) -> Option<Self> {
-        let [count, asked] = holds_names(process).map(|name| {
-            Block::open(&format!("Local\\zacosh-{name}"), size_of::<u64>()).map(Counter)
-        });
+        let [count, asked] = holds_names(process)
+            .map(|name| Block::seen_everywhere(&name, size_of::<u64>()).map(Counter));
         Some(Self {
             count: count?,
             asked: asked?,
@@ -248,6 +247,11 @@ impl Block {
         Self::open(&path(name), size)
     }
 
+    /// [`Block::everywhere`]로 만든 것을 연다. 없으면 `None`이다.
+    pub fn seen_everywhere(name: &str, size: usize) -> Option<Self> {
+        Self::open(&format!("Local\\zacosh-{name}"), size)
+    }
+
     fn open(path: &str, size: usize) -> Option<Self> {
         let wide = wide(&format!("{path}-s"));
         // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다.
@@ -346,6 +350,58 @@ impl Counter {
     pub fn raise(&self) {
         self.value()
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 여러 프로세스가 함께 보는 수 여럿. 읽고 쓰는 데 잠금도 시스템 호출도 들지 않는다. 여럿을 함께 고칠 때는 [`Words::hold`]로
+/// 차례를 지킨다.
+#[derive(Debug)]
+pub struct Words(Block);
+
+impl Words {
+    /// 범위를 가리지 않고 모두가 보는 것을 연다. 없으면 만들고, 모두 0이다.
+    pub fn everywhere(name: &str, count: usize) -> io::Result<Self> {
+        Ok(Self(
+            Block::everywhere(name, count * size_of::<std::sync::atomic::AtomicU64>())?.0,
+        ))
+    }
+
+    /// [`Words::everywhere`]로 만든 것을 연다. 없으면 `None`이다.
+    pub fn existing(name: &str, count: usize) -> Option<Self> {
+        Block::seen_everywhere(name, count * size_of::<std::sync::atomic::AtomicU64>()).map(Self)
+    }
+
+    /// `index`번째 수.
+    pub fn at(&self, index: usize) -> &std::sync::atomic::AtomicU64 {
+        assert!(index < self.0.size / size_of::<u64>(), "없는 수다");
+        // SAFETY: 범위를 방금 확인했고, 덩이는 쪽의 처음에서 시작하므로 정렬이 맞는다. `self`가 살아 있는 동안 붙어 있다. 이
+        // 덩이는 모든 프로세스가 이 원자 값으로만 만진다.
+        unsafe { std::sync::atomic::AtomicU64::from_ptr(self.0.view.cast::<u64>().add(index)) }
+    }
+
+    pub fn hold(&self) -> io::Result<Grip<'_>> {
+        self.0.hold()
+    }
+}
+
+/// 여러 프로세스가 번갈아 하는 일을 마지막으로 마친 때. 누군가 쥐고 있는 동안만 남는다.
+pub struct Done(Counter);
+
+impl Done {
+    /// 그 이름의 때를 연다. 처음이면 한 적이 없는 것이다.
+    pub fn new(name: &str) -> io::Result<Self> {
+        Ok(Self(Counter(Block::everywhere(name, size_of::<u64>())?.0)))
+    }
+
+    /// 지금 마쳤다고 적는다.
+    pub fn mark(&self) {
+        self.0.value().store(ticks().max(1), Ordering::SeqCst);
+    }
+
+    /// `limit`밀리초 안에 마친 적이 있는가.
+    pub fn is_within(&self, limit: u64) -> bool {
+        let at = self.0.get();
+        at != 0 && ticks().checked_sub(at).is_some_and(|past| past < limit)
     }
 }
 
@@ -505,6 +561,19 @@ mod tests {
     fn nothing_outside_a_block_is_touched() {
         let (block, _) = Block::create(&name("range"), 64).unwrap();
         block.hold().unwrap().read(61, &mut [0; 4]);
+    }
+
+    #[test]
+    fn what_was_done_is_remembered_for_a_while() {
+        let name = name("done");
+        let one = Done::new(&name).unwrap();
+        assert!(!one.is_within(u64::MAX));
+        one.mark();
+        let two = Done::new(&name).unwrap();
+        assert!(two.is_within(60_000));
+        assert!(!two.is_within(0));
+        drop((one, two));
+        assert!(!Done::new(&name).unwrap().is_within(u64::MAX));
     }
 
     #[test]

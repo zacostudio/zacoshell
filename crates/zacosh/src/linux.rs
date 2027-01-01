@@ -31,7 +31,7 @@ pub fn execute(name: &str, arguments: &[String]) -> u8 {
             return 126;
         }
     };
-    crate::install_mounts();
+    crate::install_mounts_again();
     let mounts = vpath::mounts();
     let directory = std::env::current_dir()
         .map(|path| mounts.to_virtual(&path.to_string_lossy()))
@@ -76,7 +76,10 @@ pub fn execute(name: &str, arguments: &[String]) -> u8 {
     kernel.set_trace(std::env::var_os("ZACOSH_LINUX_TRACE").is_some());
     kernel.set_kicker(std::sync::Arc::new(infrastructure::NativeKicker));
     // 쉘이 전해 준 사용자. 다른 Linux 프로그램이 시작한 것이면 아래에서 그 프로그램의 것으로 바뀐다.
-    kernel.set_user(zacosh_kernel::domain::account::effective(&environment));
+    let user = zacosh_kernel::domain::account::effective(&environment);
+    kernel.set_user(user);
+    // 명부에 오르기 전에 오는 신호도 가릴 수 있게 한다.
+    infrastructure::machine::publish(user);
     kernel.set_mask(zacosh_kernel::domain::permission::mask(&environment));
     // 띄운 쪽이 무시하던 신호 (`trap '' HUP; 프로그램`). 프로그램에는 이 변수를 보이지 않는다.
     kernel.ignore_signals(zacosh_kernel::domain::exit_status::ignored(&environment));
@@ -172,7 +175,7 @@ pub fn resume(arguments: &[String]) -> u8 {
             return 126;
         }
     };
-    crate::install_mounts();
+    crate::install_mounts_again();
     let process = std::process::id();
     let revived = Kernel::revive(
         Box::new(memory),

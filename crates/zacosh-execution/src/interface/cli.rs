@@ -83,6 +83,7 @@ pub fn start(args: &[String], startup: Startup, host: Host) -> Start {
     } else {
         user
     };
+    host.launcher.publish(state.uid);
     state.umask = mask;
     // 쉘이 백그라운드 서브쉘을 돌리라고 자기 자신을 띄웠다 (`{ a; b; } &`, `함수 &`).
     if let [option, places @ ..] = args

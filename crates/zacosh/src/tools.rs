@@ -277,6 +277,9 @@ pub fn run_standalone(
     let environment: Vec<(String, String)> = std::env::vars_os()
         .map(|(name, value)| (lossy(name), lossy(value)))
         .collect();
+    zacosh_linux::infrastructure::machine::publish(zacosh_kernel::domain::account::effective(
+        &environment,
+    ));
     run_named(name, arguments, &environment, descriptors)
 }
 

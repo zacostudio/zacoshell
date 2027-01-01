@@ -505,6 +505,9 @@ pub trait Socket: Send + Sync {
     /// 이 소켓을 쓰는 프로세스를 알린다. 잇거나(`connect`) 연결을 받기 시작하기(`listen`) 전에 부르고, 그때의 것이 상대에게
     /// 보인다 (`SO_PEERCRED`). `name`은 프로그램이 묶으면서 준 경로 그대로다.
     fn present(&self, _me: Credentials, _name: Option<&str>) {}
+    /// 이제부터 이 소켓으로 보내는 것은 `me`가 보내는 것이다 (`SCM_CREDENTIALS`). 상대에게 보일 이 소켓의 임자
+    /// (`SO_PEERCRED`)는 그대로다.
+    fn sign(&self, _me: Credentials) {}
     fn bind(&self, address: &Address) -> Result<(), Errno>;
     /// 연결을 시작한다. 아직 끝나지 않았으면 `EINPROGRESS`(다시 부르면 `EALREADY`)이고, 쓸 수 있게 되면
     /// 다시 불러 결과를 받는다.
@@ -516,12 +519,12 @@ pub trait Socket: Send + Sync {
     fn send(&self, bytes: &[u8], to: Option<&Address>) -> Result<usize, Errno>;
     /// 받는다. `peek`이면 꺼내지 않고 보기만 한다. 보낸 쪽을 모르면 [`Address::None`]이다.
     fn receive(&self, buffer: &mut [u8], peek: bool) -> Result<(usize, Address), Errno>;
-    /// 다음에 보낼 `length`바이트에 딸려 보낼 글을 적어 둔다 (`SCM_RIGHTS`). 받는 쪽은 그 자리의 것을
+    /// 다음에 보낼 것에 딸려 보낼 글을 적어 둔다 (`SCM_RIGHTS`). 받는 쪽은 그 자리의 것을
     /// 받을 때 [`Socket::receive_with_letter`]로 함께 받는다. 그렇게 할 수 없는 소켓이면 `EINVAL`이다.
-    fn attach(&self, _letter: &[u8], _length: usize) -> Result<(), Errno> {
+    fn attach(&self, _letter: &[u8]) -> Result<(), Errno> {
         Err(Errno::EINVAL)
     }
-    /// 보내는 덩어리마다 보낸 이를 적는가. 그러면 보내기 전마다 [`Socket::present`]를 부른다.
+    /// 받는 쪽이 묻지 않아도 보내는 덩어리마다 보낸 이를 적는가.
     fn signs(&self) -> bool {
         false
     }
@@ -529,7 +532,7 @@ pub trait Socket: Send + Sync {
     fn is_bound_to_ours(&self) -> bool {
         false
     }
-    /// 방금 [`Socket::attach`]로 적어 둔 것을 무른다 (보내지 못했다). 이미 받아 갔으면 `false`다.
+    /// [`Socket::attach`]로 적어 둔 것을 무른다 (보내지 못했다). 이미 보냈으면 `false`다.
     fn detach(&self) -> bool {
         false
     }
@@ -780,6 +783,16 @@ pub trait Courier: Send + Sync {
         _sender: Option<&Member>,
     ) -> Result<(), Errno> {
         Err(Errno::ESRCH)
+    }
+
+    /// 명부에 없는 프로세스 `target`에 `me`가 신호를 보내도 되는가. 쉘과 그 도구는 저를 띄운 사용자의 것이다.
+    fn may_reach(&self, _me: &Member, _target: u32, _signal: u32) -> Result<(), Errno> {
+        Ok(())
+    }
+
+    /// 명부에는 없지만 지금 도는 쉘이나 그 도구인가.
+    fn is_shell(&self, _process: u32) -> bool {
+        false
     }
 
     /// 다른 루트 폴더에서 도는 Linux 프로세스인가. 이 컴퓨터에는 없는 것이다.

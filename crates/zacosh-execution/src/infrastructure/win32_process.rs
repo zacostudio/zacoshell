@@ -19,7 +19,7 @@ use zacosh_win32::process::{Child, SpawnRequest, spawn};
 use crate::domain::port::{
     CommandLine, Descriptor, Process, ProcessGroup, ProcessLauncher, ProcessRequest,
 };
-use crate::domain::port::{OpenMode, Streams};
+use crate::domain::port::{OpenMode, Reach, Streams};
 use crate::infrastructure::win32_stream::{Lending, Win32Stream, Win32Streams};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use zacosh_kernel::domain::descriptor::{self, Lent};
@@ -123,6 +123,19 @@ impl ProcessLauncher for Win32ProcessLauncher {
 
     fn is_running(&self, process_id: u32) -> bool {
         zacosh_win32::process::is_running(process_id)
+    }
+
+    fn publish(&self, user: u32) {
+        zacosh_win32::system::publish(user);
+    }
+
+    fn reach(&self, user: u32, process_id: u32, signal: u8) -> Reach {
+        use zacosh_win32::system::Verdict;
+        match zacosh_win32::system::may_signal(user, process_id, u32::from(signal)) {
+            Verdict::Allowed => Reach::Allowed,
+            Verdict::Denied => Reach::Denied,
+            Verdict::Absent => Reach::Absent,
+        }
     }
 
     fn terminate(&self, process_id: u32, exit_code: u32) -> io::Result<()> {

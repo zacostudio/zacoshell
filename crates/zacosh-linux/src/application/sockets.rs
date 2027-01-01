@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use zacosh_kernel::domain::account::{Identity, ROOT};
+use zacosh_kernel::domain::account::ROOT;
 use zacosh_kernel::domain::permission;
 
 use super::kernel::{Descriptor, Kernel, Opened, Outcome};
@@ -149,6 +149,10 @@ impl Kernel {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .flags;
+        // 보낸 이는 보낼 때의 것이다: 만들거나 물려받은 뒤에 사용자를 바꿨을 수 있다.
+        if socket.shape().0 == UNIX {
+            socket.sign(self.credentials());
+        }
         Ok((socket, flags & NON_BLOCKING == 0))
     }
 
@@ -333,9 +337,16 @@ impl Kernel {
     }
 
     /// 소켓의 상대에게 보일 이 프로세스.
-    fn credentials(&self) -> Credentials {
-        let who = self.who();
-        [self.process, who.user, who.group]
+    pub(crate) fn credentials(&self) -> Credentials {
+        let (user, group) = match self.signature.get() {
+            Some(known) if known.0 == self.user => known,
+            _ => {
+                let who = self.who();
+                self.signature.set(Some((who.user, who.group)));
+                (who.user, who.group)
+            }
+        };
+        [self.process, user, group]
     }
 
     /// 주소를 Linux의 `sockaddr`로 적는다. 주소가 없으면 유닉스 소켓은 이름 없는 주소, 그 밖은 빈 것이다.
@@ -720,9 +731,6 @@ impl Kernel {
         let stream = socket.shape().1 == STREAM;
         // 이어져 있는 소켓이 끊겼으면 `SIGPIPE`도 온다.
         let connected = socket.shape().1 != DATAGRAM;
-        if socket.signs() {
-            socket.present(self.credentials(), None);
-        }
         let quiet = flags & NO_SIGNAL != 0;
         let limit = socket.limit(true);
         let done = Arc::new(AtomicUsize::new(0));
@@ -930,9 +938,6 @@ impl Kernel {
     pub(crate) fn send_message(&mut self, number: u64, message: u64, flags: u64) -> Outcome {
         let (socket, waits) = self.socket_of(number)?;
         let (bytes, to, rights, signed) = self.outgoing(message)?;
-        if socket.signs() {
-            socket.present(self.credentials(), None);
-        }
         // 보낸 이는 파일처럼 딸려 간다. 상대가 Linux 프로그램이 아니면 적을 곳이 없다.
         if rights.is_empty()
             && (!signed || bytes.is_empty() || socket.signs() || !socket.is_bound_to_ours())
@@ -952,7 +957,7 @@ impl Kernel {
             }
         }
         let letter = super::handover::encode_letter(self.id, &files);
-        if let Err(errno) = socket.attach(&letter, bytes.len()) {
+        if let Err(errno) = socket.attach(&letter) {
             self.release_files(&files);
             return Err(errno);
         }
@@ -1014,13 +1019,12 @@ impl Kernel {
         numbers
     }
 
-    /// 보낸 이를 메시지의 딸린 자료 칸에 적는다 (`SO_PASSCRED`). 적은 길이와, 잘렸는가를 돌려준다. 보낸 이가 스스로 적어 보냈으면
-    /// 그 프로세스이고, 아니면 이어진 상대다.
+    /// 보낸 이를 메시지의 딸린 자료 칸에 적는다 (`SO_PASSCRED`). 적은 길이와, 잘렸는가를 돌려준다. 보낸 이가 적혀 있지
+    /// 않으면 (묻기 전에 보낸 것이다) 이어진 상대다.
     fn write_sender(
         &mut self,
         socket: &dyn Socket,
         message: &Message,
-        letter: Option<&[u8]>,
         known: Option<Credentials>,
     ) -> Result<(u64, bool), Errno> {
         /// 머리말 16바이트에 수 셋.
@@ -1039,23 +1043,12 @@ impl Kernel {
         if room < LENGTH {
             return Ok((0, true));
         }
-        let sender = letter
-            .and_then(super::handover::decode_letter)
-            .and_then(|(sender, _)| self.courier.member(sender));
         let mut bytes = LENGTH.to_le_bytes().to_vec();
         bytes.extend(SOL_SOCKET.to_le_bytes());
         bytes.extend(SCM_CREDENTIALS.to_le_bytes());
-        match (known, sender) {
-            (Some(sender), _) => {
-                bytes.extend(sender.iter().flat_map(|part| part.to_le_bytes()));
-            }
-            (None, Some(member)) => {
-                let group = Identity::of(member.user).group;
-                for part in [member.known_as, member.user, group] {
-                    bytes.extend(part.to_le_bytes());
-                }
-            }
-            (None, None) => bytes.extend(socket.option(SOL_SOCKET, SO_PEERCRED)?),
+        match known {
+            Some(sender) => bytes.extend(sender.iter().flat_map(|part| part.to_le_bytes())),
+            None => bytes.extend(socket.option(SOL_SOCKET, SO_PEERCRED)?),
         }
         bytes.resize(32.min(room as usize), 0);
         self.write_bytes(message.control, &bytes)?;
@@ -1314,12 +1307,7 @@ impl Kernel {
                 let (mut before, mut marks) = (0, 0u32);
                 if let Some(socket) = from_whom {
                     let cut;
-                    (before, cut) = kernel.write_sender(
-                        &*socket,
-                        &message,
-                        letter.as_deref(),
-                        received.sender,
-                    )?;
+                    (before, cut) = kernel.write_sender(&*socket, &message, received.sender)?;
                     message.control += before;
                     message.control_length -= before;
                     kernel.write_bytes(at + 40, &before.to_le_bytes())?;

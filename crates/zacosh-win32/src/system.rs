@@ -57,6 +57,68 @@ pub fn hide_by(ask: fn() -> Vec<u32>) {
     let _ = HIDDEN.set(ask);
 }
 
+/// 프로세스에 신호를 보내도 되는가.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Allowed,
+    /// 다른 사용자의 것이다.
+    Denied,
+    /// 이 루트 폴더의 컴퓨터에는 없는 것이다.
+    Absent,
+}
+
+/// 신호를 보내도 되는지 정하는 길 ([`judge_by`]).
+static JUDGE: OnceLock<fn(u32, u32, u32) -> Verdict> = OnceLock::new();
+
+/// [`may_signal`]이 답을 얻을 길을 정한다: 보내는 사용자, 받을 프로세스, 신호를 받는다.
+pub fn judge_by(ask: fn(u32, u32, u32) -> Verdict) {
+    let _ = JUDGE.set(ask);
+}
+
+/// 사용자 `user`가 프로세스 `process_id`에 신호 `signal`을 보내도 되는가. 길을 정하지 않았으면 언제나 된다.
+pub fn may_signal(user: u32, process_id: u32, signal: u32) -> Verdict {
+    JUDGE
+        .get()
+        .map_or(Verdict::Allowed, |ask| ask(user, process_id, signal))
+}
+
+const WHO: usize = 16;
+
+fn who(process_id: u32) -> String {
+    format!("who-{process_id}")
+}
+
+/// 이 프로세스가 누구로 도는지 내건다. 쉘과 그 도구는 Linux 프로세스의 명부에 없으므로, 신호를 보내려는 쪽이 이것을 본다
+/// ([`published`]). 프로세스가 끝나면 사라진다. 루트 폴더의 배치를 정한 뒤에 부른다. 다시 부르면 고쳐 적는다.
+pub fn publish(user: u32) {
+    use crate::shared::{Block, scope};
+    static OWN: OnceLock<Option<Block>> = OnceLock::new();
+    let own = OWN.get_or_init(|| {
+        Block::everywhere(&who(std::process::id()), WHO)
+            .ok()
+            .map(|(block, _)| block)
+    });
+    if let Some(grip) = own.as_ref().and_then(|block| block.hold().ok()) {
+        let mut bytes = [0; WHO];
+        bytes[..8].copy_from_slice(&scope().to_le_bytes());
+        bytes[8..12].copy_from_slice(&user.to_le_bytes());
+        // 적었다는 표시.
+        bytes[12] = 1;
+        grip.write(0, &bytes);
+    }
+}
+
+/// 프로세스 `process_id`가 내건 것([`publish`]): 사용자와, 어느 루트 폴더의 것인가. 내건 것이 없으면(Windows 프로그램, 옛 판의
+/// 쉘) `None`이다.
+pub fn published(process_id: u32) -> Option<(u32, u64)> {
+    let block = crate::shared::Block::seen_everywhere(&who(process_id), WHO)?;
+    let mut bytes = [0; WHO];
+    block.hold().ok()?.read(0, &mut bytes);
+    let user = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let scope = u64::from_le_bytes(bytes[..8].try_into().ok()?);
+    (bytes[12] == 1).then_some((user, scope))
+}
+
 /// 지금 돌고 있는 프로세스들. [`hide_by`]로 정한 것은 뺀다.
 pub fn processes() -> Vec<ProcessInfo> {
     let mut found = Vec::new();

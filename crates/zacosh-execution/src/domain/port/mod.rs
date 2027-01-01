@@ -528,6 +528,16 @@ pub trait Process: Send {
     fn id(&self) -> u32;
 }
 
+/// 프로세스에 신호를 보내도 되는가 ([`ProcessLauncher::reach`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Allowed,
+    /// 다른 사용자의 것이다.
+    Denied,
+    /// 다른 루트 폴더의 것이다. 이 쉘에는 없는 것이다.
+    Absent,
+}
+
 pub trait ProcessLauncher: Sync {
     /// 프로그램을 실행한다. `stdio`는 자식의 표준 입력, 표준 출력, 표준 오류다.
     /// `None`인 자리는 자식에게 열린 핸들을 주지 않는다. `extra`는 함께 물려줄 fd 3 이상이다
@@ -575,6 +585,14 @@ pub trait ProcessLauncher: Sync {
     /// 백그라운드 작업 하나가 쓸 프로세스 묶음을 만든다.
     fn new_group(&self) -> Option<Arc<dyn ProcessGroup>> {
         None
+    }
+
+    /// 이 프로세스가 누구로 도는지 내건다. 다른 프로그램이 신호를 보내도 되는지 이것으로 정한다.
+    fn publish(&self, _user: u32) {}
+
+    /// 사용자 `user`가 그 ID의 프로세스에 신호를 보내도 되는가 (`kill`).
+    fn reach(&self, _user: u32, _process_id: u32, _signal: u8) -> Reach {
+        Reach::Allowed
     }
 
     /// 그 ID의 프로세스가 지금 돌고 있는가 (`kill -0`).

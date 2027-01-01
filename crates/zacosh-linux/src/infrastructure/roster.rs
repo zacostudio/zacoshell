@@ -6,6 +6,7 @@
 use std::sync::OnceLock;
 
 use zacosh_win32::shared::{Block, Grip, scope};
+use zacosh_win32::system::{self, Verdict};
 use zacosh_win32::{jobstate, process};
 
 use crate::domain::errno::Errno;
@@ -328,6 +329,43 @@ pub(super) fn strangers(id: Option<u32>) -> Vec<u32> {
         .filter(|row| id.is_none_or(|id| row.is(id)) && row.is_alive())
         .flat_map(|row| [row.member.process, row.member.known_as])
         .collect()
+}
+
+/// 사용자 `user`가 프로세스 `id`에 신호를 보내도 되는가: 쉘의 `kill`과 도구가 쓰는, [`Member::may_signal`]과 같은 규칙. 명부에 없는
+/// 것은 그 프로세스가 내건 것([`system::publish`])을 보고, 그것도 없으면(Windows 프로그램, 옛 판의 쉘) 막지 않는다.
+pub(super) fn judge(user: u32, id: u32, signal: u32) -> Verdict {
+    let me = Member {
+        user,
+        ..Member::default()
+    };
+    weigh(&me, id, signal)
+}
+
+pub(super) fn weigh(me: &Member, id: u32, signal: u32) -> Verdict {
+    let rows = all_rows();
+    let mut found = rows
+        .iter()
+        .filter(|row| !row.gone && row.is(id) && row.is_alive());
+    let (user, session) = match found.clone().find(|row| row.is_near()) {
+        Some(row) => (row.member.user, row.member.session),
+        None if found.next().is_some() => return Verdict::Absent,
+        None => match system::published(id) {
+            Some((_, root)) if root != scope() => return Verdict::Absent,
+            // 세션은 적지 않으므로, 저 혼자인 세션으로 본다.
+            Some((user, _)) => (user, id),
+            None => return Verdict::Allowed,
+        },
+    };
+    let target = Member {
+        user,
+        session,
+        ..Member::default()
+    };
+    if me.may_signal(&target, signal) {
+        Verdict::Allowed
+    } else {
+        Verdict::Denied
+    }
 }
 
 pub(super) fn member(id: u32) -> Option<Member> {
@@ -861,6 +899,20 @@ mod tests {
         assert_eq!(take_pending(new), [(15, Some(info))]);
         assert_eq!(take_pending(new), []);
         edit(|rows| rows.retain(|row| !row.is(old)));
+    }
+
+    #[test]
+    fn a_program_outside_the_table_is_judged_by_what_it_published() {
+        let own = process::own_id();
+        system::publish(0);
+        assert_eq!(judge(1000, own, 15), Verdict::Denied);
+        assert_eq!(judge(1000, own, 0), Verdict::Denied);
+        assert_eq!(judge(0, own, 15), Verdict::Allowed);
+        system::publish(1000);
+        assert_eq!(judge(1000, own, 15), Verdict::Allowed);
+        assert_eq!(judge(1001, own, 9), Verdict::Denied);
+        // 아무것도 내걸지 않은 것은 막지 않는다. 프로세스의 번호는 4의 배수다.
+        assert_eq!(judge(1000, 0x7fff_fff3, 15), Verdict::Allowed);
     }
 
     #[test]

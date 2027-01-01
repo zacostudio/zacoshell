@@ -2,7 +2,7 @@
 
 use super::kernel::{Kernel, Outcome};
 use crate::domain::errno::Errno;
-use crate::domain::port::{Kind, Open};
+use crate::domain::port::{File, Kind, Open};
 use crate::domain::seals::{EXEC as SEAL_EXEC, FUTURE_WRITE, GROW, SEAL, SHRINK, WRITE};
 use zacosh_kernel::domain::permission;
 
@@ -31,18 +31,8 @@ impl Kernel {
         if name.len() > LONGEST {
             return Err(Errno::EINVAL);
         }
-        self.shared_count += 1;
-        let place = format!("/dev/shm/.memfd-{}-{}", self.id, self.shared_count);
-        let options = Open {
-            read: true,
-            write: true,
-            create: true,
-            exclusive: true,
-            ..Open::default()
-        };
         let mode = if flags & NO_EXEC != 0 { 0o666 } else { 0o777 };
-        let mut file = self.host.open(&place, options, mode)?;
-        let _ = self.host.unlink(&place);
+        let mut file = self.nameless()?;
         let who = self.who();
         file.set_marks(who.user, who.group, permission::REGULAR | mode);
         // 봉인을 허락하지 않은 것은 더 봉인하지 못하게 봉인한 것이다.
@@ -58,6 +48,33 @@ impl Kernel {
             0
         };
         self.install_opened(file, format!("{PREFIX}{name}"), 2 | close)
+    }
+
+    /// 이름을 곧바로 지운 빈 파일. 잠깐 보이는 동안에도 남이 맞힐 수 없는 이름이고 남에게는 아무 권한도 없다. 그래도 겹치면
+    /// 다른 이름으로 다시 한다: 여기서 `EEXIST`는 나지 않는다.
+    fn nameless(&mut self) -> Result<Box<dyn File + Send>, Errno> {
+        const TRIES: usize = 16;
+        let options = Open {
+            read: true,
+            write: true,
+            create: true,
+            exclusive: true,
+            ..Open::default()
+        };
+        for _ in 0..TRIES {
+            let mut random = [0; 16];
+            self.host.random(&mut random);
+            let place = format!("/dev/shm/.memfd-{:032x}", u128::from_le_bytes(random));
+            match self.host.open(&place, options, 0o600) {
+                Ok(file) => {
+                    let _ = self.host.unlink(&place);
+                    return Ok(file);
+                }
+                Err(Errno::EEXIST) => {}
+                Err(errno) => return Err(errno),
+            }
+        }
+        Err(Errno::ENOMEM)
     }
 
     /// `F_GET_SEALS`.

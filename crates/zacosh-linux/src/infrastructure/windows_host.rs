@@ -345,6 +345,19 @@ impl Courier for Mailman {
         roster::signal_group(group, signal, info, except, sender)
     }
 
+    fn may_reach(&self, me: &Member, target: u32, signal: u32) -> Result<(), Errno> {
+        use zacosh_win32::system::Verdict;
+        match roster::weigh(me, target, signal) {
+            Verdict::Allowed => Ok(()),
+            Verdict::Denied => Err(Errno::EPERM),
+            Verdict::Absent => Err(Errno::ESRCH),
+        }
+    }
+
+    fn is_shell(&self, process: u32) -> bool {
+        zacosh_win32::system::published(process).is_some()
+    }
+
     fn is_stranger(&self, process: u32) -> bool {
         !roster::strangers(Some(process)).is_empty()
     }

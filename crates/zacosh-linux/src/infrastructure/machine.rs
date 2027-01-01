@@ -6,6 +6,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+/// 루트 폴더를 챙긴 때를 적는 데 쓴다.
+pub use zacosh_win32::shared::Done;
+/// 이 프로세스가 누구로 도는지 내건다.
+pub use zacosh_win32::system::publish;
 
 use zacosh_kernel::domain::mounts::{self, Mount};
 use zacosh_kernel::domain::procfs::{self, Interface, Machine, Own, Running, Traffic};
@@ -371,6 +375,7 @@ pub fn install() {
     // 함께 보는 표들의 이름은 루트 폴더마다 다르다.
     zacosh_win32::shared::scope_by(scope);
     system::hide_by(|| super::roster::strangers(None));
+    system::judge_by(super::roster::judge);
     procfs::install(procfs::Source {
         machine,
         mounts,

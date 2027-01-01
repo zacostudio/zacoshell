@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use zacosh_kernel::domain::{account, vpath};
 use zacosh_win32::queue::SharedQueue;
+use zacosh_win32::shared::Words;
 use zacosh_win32::socket as win;
 
 use crate::domain::errno::Errno;
@@ -126,6 +127,61 @@ struct Bond {
 
 const CALLER: u32 = 1;
 const ANSWERER: u32 = 2;
+
+/// 두 끝을 쥔 모든 프로세스가 함께 보는 수들. 한 끝을 여러 프로세스가 나누어 쥐고 저마다 보낼 수 있으므로, 글이 딸린 자리는 함께
+/// 세어야 맞는다. 어느 끝의 것인지는 `side`(0이나 1)로 가린다.
+///
+/// 만드는 값이 싸지 않아서 쓸 일이 생길 때 만든다: 끝을 다른 프로세스에 넘기거나, 받는 쪽이 보낸 이를 물을 때다. 그 전에는 쥔
+/// 프로세스가 하나뿐이므로 저 혼자 센다.
+struct Tally {
+    words: Words,
+    side: usize,
+}
+
+impl Tally {
+    /// 받을 때마다 보낸 이를 알려 달라고 했는가의 값들. 0이면 아니다.
+    const YES: u64 = 2;
+    /// 연결을 받기 시작한 소켓이 물었다. 연결은 아직 받지 않았다.
+    const SOON: u64 = 1;
+
+    /// 이 끝이 보낸 양: 흐름 소켓은 바이트, 덩어리로 보내는 것은 개수.
+    fn sent(&self) -> &AtomicU64 {
+        self.words.at(self.side)
+    }
+
+    /// 이 끝이 받은 양.
+    fn received(&self) -> &AtomicU64 {
+        self.words.at(2 + self.side)
+    }
+
+    /// 이 끝이 보낸 이를 묻는가.
+    fn asks(&self) -> &AtomicU64 {
+        self.words.at(4 + self.side)
+    }
+
+    /// 상대가 보낸 이를 묻는가.
+    fn is_asked(&self) -> &AtomicU64 {
+        self.words.at(5 - self.side)
+    }
+}
+
+/// 누가 보낸 이를 묻기 시작할 때마다 오르는 수. 보내는 쪽은 이것이 달라졌을 때만 제 상대가 물었는지 알아본다.
+fn asking() -> Option<&'static AtomicU64> {
+    static COUNT: OnceLock<Option<Words>> = OnceLock::new();
+    COUNT
+        .get_or_init(|| Words::everywhere("asking", 1).ok())
+        .as_ref()
+        .map(|words| words.at(0))
+}
+
+/// 문 앞에 "보낸 이를 묻는다"고 적어 두는 열쇠. 아래쪽은 소켓의 종류다.
+const ASKS: u64 = 1 << 8;
+
+/// 보낸 이를 모를 때: 아무 권한도 없는 사용자.
+pub(super) const NOBODY: Credentials = [0, 65534, 65534];
+
+/// 대기열의 글 앞에 붙는, 보낸 이의 길이.
+const SIGNATURE: usize = 12;
 
 /// 연결을 받는 소켓의 문 앞: 잇는 쪽이 이으면서 저를 알리는 대기열. Windows의 유닉스 소켓은 상대의 프로세스 번호밖에 알려
 /// 주지 않으므로, 받는 쪽은 그 번호로 여기에 적힌 것을 찾는다. 받는 쪽이 살아 있는 동안만 있다.
@@ -293,11 +349,18 @@ pub(crate) struct WinSocket {
     /// `socketpair`로 만든 것: 안은 이 컴퓨터 안의 TCP/UDP 연결이고, 손님에게는 이름 없는 유닉스 소켓이다.
     paired: bool,
     state: Mutex<State>,
-    /// 이 끝으로 보내고 받은 양 (`bond`가 있는 것만 센다): 흐름 소켓은 바이트, 데이터그램은 개수.
-    sent: AtomicU64,
-    received: AtomicU64,
     /// 상대와 아는 사이인가. 상대가 Windows 프로그램이면 없고, 그러면 파일을 딸려 보내지 못한다.
     bond: OnceLock<Bond>,
+    /// 이 끝으로 보내고 받은 양 (`bond`가 있는 것만 센다). `tally`가 생기면 거기에 이어서 센다.
+    sent: AtomicU64,
+    received: AtomicU64,
+    tally: OnceLock<Tally>,
+    /// 세는 곳을 옮기는 동안 세지 못하게 한다.
+    counting: Mutex<()>,
+    /// 상대가 묻는지 마지막으로 알아본 때의 [`asking`].
+    seen: AtomicU64,
+    /// 이 소켓으로 보내는 프로세스.
+    signer: Mutex<Option<Credentials>>,
     /// 연결을 받는 소켓이면 그 문 앞.
     gate: OnceLock<(String, SharedQueue)>,
     rights: Mutex<Rights>,
@@ -308,8 +371,12 @@ pub(crate) struct WinSocket {
 struct Rights {
     outbox: Option<SharedQueue>,
     inbox: Option<SharedQueue>,
-    /// 마지막으로 적은 것의 표 ([`SharedQueue::withdraw`]).
-    last: Option<u32>,
+    /// 다음에 보낼 것에 딸려 보낼 글.
+    ready: Option<Vec<u8>>,
+    /// 글을 꺼낸 덩어리가 끝나는 자리와 그것을 보낸 이. 나머지를 읽을 때 쓴다.
+    rest: Option<(u64, Credentials)>,
+    /// 받는 쪽이 가져갈 때까지 대기열이 남아 있어야 하는가.
+    kept: bool,
     /// 받는 방향 대기열의 이름. 한 번만 알아본다 (알 수 없으면 빈 글).
     inbox_name: Option<String>,
 }
@@ -320,8 +387,12 @@ static LINGERING: Mutex<Vec<SharedQueue>> = Mutex::new(Vec::new());
 
 impl Drop for WinSocket {
     fn drop(&mut self) {
-        let outbox = self.rights().outbox.take();
+        let (outbox, kept) = {
+            let mut rights = self.rights();
+            (rights.outbox.take(), rights.kept)
+        };
         if let Some(outbox) = outbox
+            && kept
             && outbox.front().is_some()
             && let Ok(mut lingering) = LINGERING.lock()
         {
@@ -439,7 +510,7 @@ pub(crate) fn pair(kind: u32) -> Result<crate::domain::port::SocketPair, Errno> 
     let wrap = |socket| -> Arc<dyn Socket> {
         let socket = WinSocket::new(socket, UNIX, kind, 0, true);
         if let Some(secret) = secret.clone() {
-            let _ = socket.bond.set(Bond { secret, end: 0 });
+            socket.join(secret, 0);
         }
         Arc::new(socket)
     };
@@ -474,10 +545,10 @@ pub(crate) fn adopt(passed: &Passed) -> Result<Arc<dyn Socket>, Errno> {
     let socket = win::Socket::inherited(*handle).ok_or(Errno::EBADF)?;
     let mut adopted = WinSocket::new(socket, *domain, *kind, *protocol, *paired);
     if is_secret(secret) {
-        let _ = adopted.bond.set(Bond {
-            secret: secret.clone(),
-            end: *end,
-        });
+        adopted.sent.store(*sent, Ordering::SeqCst);
+        adopted.received.store(*received, Ordering::SeqCst);
+        adopted.join(secret.clone(), *end);
+        adopted.share();
     }
     if !gate.is_empty()
         && let Some(queue) = SharedQueue::open(gate, GATE_ROOM)
@@ -489,13 +560,14 @@ pub(crate) fn adopt(passed: &Passed) -> Result<Arc<dyn Socket>, Errno> {
         }
     }
     adopted.inode = *inode;
-    adopted.sent.store(*sent, Ordering::SeqCst);
-    adopted.received.store(*received, Ordering::SeqCst);
     {
         let mut state = adopted.state();
         state.name = (!name.is_empty()).then(|| name.clone());
         state.other = (other[0] != 0).then_some(*other);
         state.credentials = *credentials;
+    }
+    if *credentials {
+        adopted.ask();
     }
     Ok(Arc::new(adopted))
 }
@@ -655,18 +727,238 @@ impl WinSocket {
             protocol,
             paired,
             state: Mutex::new(State::default()),
+            bond: OnceLock::new(),
             sent: AtomicU64::new(0),
             received: AtomicU64::new(0),
-            bond: OnceLock::new(),
+            tally: OnceLock::new(),
+            counting: Mutex::new(()),
+            seen: AtomicU64::new(u64::MAX),
+            signer: Mutex::new(None),
             gate: OnceLock::new(),
             rights: Mutex::new(Rights::default()),
         }
+    }
+
+    fn counting(&self) -> MutexGuard<'_, ()> {
+        self.counting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn rights(&self) -> MutexGuard<'_, Rights> {
         self.rights
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 상대와 아는 사이가 된다.
+    fn join(&self, secret: String, end: u32) {
+        // 상대가 묻기 전부터 쥐고 있어야 달라진 것을 안다.
+        let _ = asking();
+        let _ = self.bond.set(Bond { secret, end });
+    }
+
+    /// 함께 셀 것의 이름과 이 끝의 번호.
+    fn tally_name(&self) -> Option<(String, usize)> {
+        let Bond { secret, end } = self.bond.get()?;
+        let side = match *end {
+            CALLER => 0,
+            ANSWERER => 1,
+            _ => {
+                let port = |address: io::Result<Vec<u8>>| {
+                    let address = address.ok()?;
+                    Some(u16::from_be_bytes([*address.get(2)?, *address.get(3)?]))
+                };
+                let own = port(self.socket.local_address());
+                usize::from(own > port(self.socket.peer_address()))
+            }
+        };
+        Some((format!("bond-{secret}"), side))
+    }
+
+    /// 이제부터 함께 센다. 여태 센 것을 옮겨 적는다.
+    fn settle(&self, words: Words, side: usize) -> Option<&Tally> {
+        // 그사이 다른 스레드가 저 혼자 세지 못하게 한다.
+        let _counting = self.counting();
+        self.tally.get_or_init(|| {
+            let tally = Tally { words, side };
+            for (shared, own) in [
+                (tally.sent(), &self.sent),
+                (tally.received(), &self.received),
+            ] {
+                shared.fetch_max(own.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            tally
+        });
+        self.tally.get()
+    }
+
+    /// 함께 셀 것을 만들거나 연다.
+    fn share(&self) -> Option<&Tally> {
+        if let Some(tally) = self.tally.get() {
+            return Some(tally);
+        }
+        let (name, side) = self.tally_name()?;
+        self.settle(Words::everywhere(&name, 6).ok()?, side)
+    }
+
+    /// 함께 셀 것이 있으면 그것. 상대가 그사이 물었으면 이때 안다.
+    fn shared(&self) -> Option<&Tally> {
+        if let Some(tally) = self.tally.get() {
+            return Some(tally);
+        }
+        let now = asking()?.load(Ordering::SeqCst);
+        if self.seen.swap(now, Ordering::SeqCst) == now {
+            return None;
+        }
+        let (name, side) = self.tally_name()?;
+        self.settle(Words::existing(&name, 6)?, side)
+    }
+
+    /// 보내거나 받은 양을 적는다: 흐름 소켓은 바이트, 덩어리로 보내는 것은 개수.
+    fn count(&self, bytes: usize, sending: bool) {
+        if self.bond.get().is_none() {
+            return;
+        }
+        let amount = if self.kind == STREAM { bytes as u64 } else { 1 };
+        let _counting = self.counting();
+        let counter = match (self.tally.get(), sending) {
+            (Some(tally), true) => tally.sent(),
+            (Some(tally), false) => tally.received(),
+            (None, true) => &self.sent,
+            (None, false) => &self.received,
+        };
+        counter.fetch_add(amount, Ordering::SeqCst);
+    }
+
+    /// 여태 보내고 받은 양.
+    fn totals(&self) -> [u64; 2] {
+        let counters = match self.tally.get() {
+            Some(tally) => [tally.sent(), tally.received()],
+            None => [&self.sent, &self.received],
+        };
+        counters.map(|counter| counter.load(Ordering::SeqCst))
+    }
+
+    /// 받을 때마다 보낸 이를 알려 달라고 했는지를 상대에게 알린다. 물으면 보내는 쪽이 먼저 끝나도 적은 것이 남도록 대기열을
+    /// 쥐어 둔다.
+    fn ask(&self) {
+        let asks = self.state().credentials;
+        if let Some((_, gate)) = self.gate.get() {
+            self.ask_at(gate, asks);
+        }
+        if !asks {
+            if let Some(tally) = self.shared() {
+                tally.asks().store(0, Ordering::SeqCst);
+            }
+            return;
+        }
+        let (Some(tally), Some(name)) = (self.share(), self.rights_name(false)) else {
+            return;
+        };
+        let mut rights = self.rights();
+        if rights.inbox.is_none() {
+            rights.inbox = SharedQueue::create(&name, RIGHTS_ROOM).ok();
+        }
+        drop(rights);
+        if tally.asks().swap(Tally::YES, Ordering::SeqCst) != Tally::YES
+            && let Some(count) = asking()
+        {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// 연결을 받는 소켓이 묻는지를 문 앞에 적는다: 잇는 쪽은 받아 주기 전에도 보낼 수 있다.
+    fn ask_at(&self, gate: &SharedQueue, asks: bool) {
+        let key = ASKS | u64::from(self.kind);
+        gate.take(|other| other == key);
+        if asks {
+            gate.push(key, &[]);
+        }
+    }
+
+    /// 보내면서 그 자리에 적을 것이 있으면 적는다: 딸려 보낼 글과, 상대가 물으면 보낸 이. `send`는 보낸 바이트 수를 답한다.
+    fn send_signed(
+        &self,
+        bytes: &[u8],
+        send: impl Fn(&[u8]) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno> {
+        if self.bond.get().is_none() {
+            return send(bytes);
+        }
+        let asked = self
+            .shared()
+            .map_or(0, |tally| tally.is_asked().load(Ordering::SeqCst));
+        let ready = self.rights().ready.is_some();
+        if !ready && (asked == 0 || self.kind == STREAM && bytes.is_empty()) {
+            return send(bytes).inspect(|sent| self.count(*sent, true));
+        }
+        let tally = self.share().ok_or(Errno::ENOBUFS)?;
+        let mut rights = self.rights();
+        // 이 끝을 나누어 쥔 다른 프로세스가 적는 것과 보내는 것 사이에 끼어들지 못하게 한다.
+        let _held = tally.words.hold().map_err(errno)?;
+        if rights.outbox.is_none() {
+            let name = self.rights_name(true).ok_or(Errno::ENOTCONN)?;
+            rights.outbox = Some(SharedQueue::create(&name, RIGHTS_ROOM).map_err(errno)?);
+        }
+        // 길이를 적을 수 있는 만큼만 보낸다. 나머지는 이어서 보내면서 다시 적는다.
+        let bytes = if self.kind == STREAM && rights.ready.is_none() {
+            &bytes[..bytes.len().min(LENGTH_MASK as usize - 1)]
+        } else {
+            bytes
+        };
+        let signer = *self
+            .signer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut record = introduce(signer.unwrap_or(NOBODY), "");
+        record.extend(rights.ready.iter().flatten());
+        let at = tally.sent().load(Ordering::SeqCst);
+        let key = at << LENGTH_BITS | (bytes.len() as u64).min(LENGTH_MASK);
+        let token = rights
+            .outbox
+            .as_ref()
+            .and_then(|outbox| outbox.push(key, &record));
+        if token.is_none() {
+            if rights.ready.is_some() {
+                return Err(Errno::ENOBUFS);
+            }
+            // 받는 쪽이 읽어 자리가 날 때까지는 보내지 못한다.
+            return Err(Errno::EAGAIN);
+        }
+        match send(bytes) {
+            Ok(sent) => {
+                let amount = if self.kind == STREAM { sent as u64 } else { 1 };
+                tally.sent().fetch_add(amount, Ordering::SeqCst);
+                let passed = rights.ready.take().is_some();
+                rights.kept |= passed || asked == Tally::SOON;
+                Ok(sent)
+            }
+            Err(errno) => {
+                if let (Some(token), Some(outbox)) = (token, &rights.outbox) {
+                    outbox.withdraw(token);
+                }
+                Err(errno)
+            }
+        }
+    }
+
+    /// 보낸 이만 적힌 것 가운데 쓸모없는 것을 대기열 앞에서 치운다: 이미 지나간 것과, 이 소켓이 묻지 않으면 모두.
+    fn trim(&self, inbox: &SharedQueue, start: u64, asks: bool) {
+        while let Some(key) = inbox.front() {
+            let (at, length) = (key >> LENGTH_BITS, key & LENGTH_MASK);
+            let past = if self.kind == STREAM {
+                length != LENGTH_MASK && at + length <= start
+            } else {
+                at < start
+            };
+            let plain = inbox
+                .look(key)
+                .is_some_and(|record| record.len() == SIGNATURE);
+            if !plain || asks && !past || inbox.pop().is_none() {
+                break;
+            }
+        }
     }
 
     /// 한쪽 방향의 대기열 이름. `outgoing`이면 이 끝에서 저 끝으로 가는 방향이다. `socketpair`의 두 끝은 이 컴퓨터 안의 포트
@@ -679,7 +971,7 @@ impl WinSocket {
             } else {
                 CALLER + ANSWERER - *end
             };
-            return Some(format!("Local\\zacosh-rights-{secret}-named-{from}"));
+            return Some(format!("Local\\zacosh-signed-{secret}-named-{from}"));
         }
         let port = |address: io::Result<Vec<u8>>| {
             let address = address.ok()?;
@@ -692,25 +984,28 @@ impl WinSocket {
         );
         let (from, to) = if outgoing { (own, other) } else { (other, own) };
         Some(format!(
-            "Local\\zacosh-rights-{secret}-{}-{from}-{to}",
+            "Local\\zacosh-signed-{secret}-{}-{from}-{to}",
             self.kind
         ))
     }
 
-    /// 받은 것에 딸린 글을 꺼낸다: 맨 앞의 것이 `before`보다 앞자리의 것이면.
-    fn letter_before(inbox: &SharedQueue, before: u64) -> Option<Vec<u8>> {
-        (inbox.front()? >> LENGTH_BITS < before)
-            .then(|| inbox.pop())
-            .flatten()
-            .map(|(_, letter)| letter)
-    }
-
-    /// 보내거나 받은 양을 적는다.
-    fn count(&self, counter: &AtomicU64, bytes: usize) {
-        if self.bond.get().is_some() {
-            let amount = if self.kind == STREAM { bytes as u64 } else { 1 };
-            counter.fetch_add(amount, Ordering::SeqCst);
+    /// 받은 것에 딸린 글을 꺼낸다: 맨 앞의 것이 `start`까지에 시작한 것이면. 보낸 이만 적힌 것은 그것이 딸린 `count`바이트가 다
+    /// 읽힐 때까지 남겨 둔다: 나누어 읽어도 보낸 이는 같다.
+    fn letter_at(
+        &self,
+        inbox: &SharedQueue,
+        start: u64,
+        count: usize,
+        peek: bool,
+    ) -> Option<(u64, Vec<u8>)> {
+        let key = inbox.front().filter(|key| key >> LENGTH_BITS <= start)?;
+        let end = (key >> LENGTH_BITS) + (key & LENGTH_MASK);
+        let record = inbox.look(key)?;
+        let more = self.kind == STREAM && end > start + count as u64;
+        if !peek && !(more && record.len() == SIGNATURE) {
+            inbox.pop();
         }
+        Some((end, record))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -778,7 +1073,6 @@ impl WinSocket {
                 }
             }
         }
-        self.count(&self.sent, bytes.len());
         Ok(bytes.len())
     }
 
@@ -815,7 +1109,7 @@ impl WinSocket {
         let count = whole.min(buffer.len());
         buffer[..count].copy_from_slice(&packet[4..4 + count]);
         if !peek {
-            self.count(&self.received, whole);
+            self.count(whole, false);
         }
         Ok((count, whole))
     }
@@ -853,10 +1147,14 @@ impl WinSocket {
         };
         let key = u64::from(std::process::id()) << 32 | fresh_inode() & 0xffff_ffff;
         gate.push(key, &introduce(state.own?, &secret))?;
-        let _ = self.bond.set(Bond {
-            secret,
-            end: CALLER,
-        });
+        if self.bond.get().is_none() {
+            self.join(secret, CALLER);
+        }
+        if gate.look(ASKS | u64::from(self.kind)).is_some()
+            && let Some(tally) = self.share()
+        {
+            tally.is_asked().store(Tally::SOON, Ordering::SeqCst);
+        }
         state.other = Some(host);
         state.peer = Some(name);
         Some((gate, key))
@@ -877,6 +1175,15 @@ impl Socket for WinSocket {
         }
         if let Some(name) = name {
             state.name = Some(name.to_string());
+        }
+    }
+
+    fn sign(&self, me: Credentials) {
+        if self.domain == UNIX {
+            *self
+                .signer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(me);
         }
     }
 
@@ -990,6 +1297,7 @@ impl Socket for WinSocket {
                 &introduce(own, state.name.as_deref().unwrap_or_default()),
             );
             state.other = Some(own);
+            self.ask_at(gate, state.credentials);
         }
         drop(state);
         self.socket.listen(backlog.max(1)).map_err(errno)
@@ -1011,15 +1319,17 @@ impl Socket for WinSocket {
             state.other = match known {
                 Some((who, secret)) => {
                     if is_secret(&secret) {
-                        let _ = accepted.bond.set(Bond {
-                            secret,
-                            end: ANSWERER,
-                        });
+                        accepted.join(secret, ANSWERER);
                     }
                     Some(who)
                 }
                 None => process.map(stranger),
             };
+            let asks = state.credentials;
+            drop(state);
+            if asks {
+                accepted.ask();
+            }
         }
         Ok((Arc::new(accepted), linux(&address)))
     }
@@ -1035,41 +1345,27 @@ impl Socket for WinSocket {
             }
             _ => None,
         };
-        if self.kind == SEQUENCED {
-            return self.send_whole(bytes);
-        }
-        self.socket
-            .send(bytes, 0, to.as_deref())
-            .inspect(|sent| self.count(&self.sent, *sent))
-            .map_err(|error| match error.raw_os_error() {
-                // 끊긴 연결에 쓰는 것은 Linux에서는 `EPIPE`다.
-                Some(10053 | 10058) if self.kind == STREAM => Errno::EPIPE,
-                Some(10054) if self.kind == STREAM && self.domain == UNIX => Errno::EPIPE,
-                _ => errno(error),
-            })
+        self.send_signed(bytes, |bytes| {
+            if self.kind == SEQUENCED {
+                return self.send_whole(bytes);
+            }
+            self.socket
+                .send(bytes, 0, to.as_deref())
+                .map_err(|error| match error.raw_os_error() {
+                    // 끊긴 연결에 쓰는 것은 Linux에서는 `EPIPE`다.
+                    Some(10053 | 10058) if self.kind == STREAM => Errno::EPIPE,
+                    Some(10054) if self.kind == STREAM && self.domain == UNIX => Errno::EPIPE,
+                    _ => errno(error),
+                })
+        })
     }
 
-    fn attach(&self, letter: &[u8], length: usize) -> Result<(), Errno> {
+    fn attach(&self, letter: &[u8]) -> Result<(), Errno> {
         if self.bond.get().is_none() {
             return Err(Errno::EINVAL);
         }
-        let mut rights = self.rights();
-        if rights.outbox.is_none() {
-            let name = self.rights_name(true).ok_or(Errno::ENOTCONN)?;
-            rights.outbox = Some(SharedQueue::create(&name, RIGHTS_ROOM).map_err(errno)?);
-        }
-        let token = rights
-            .outbox
-            .as_ref()
-            .and_then(|outbox| {
-                let length = (length as u64).min(LENGTH_MASK);
-                outbox.push(
-                    self.sent.load(Ordering::SeqCst) << LENGTH_BITS | length,
-                    letter,
-                )
-            })
-            .ok_or(Errno::ENOBUFS)?;
-        rights.last = Some(token);
+        self.rights_name(true).ok_or(Errno::ENOTCONN)?;
+        self.rights().ready = Some(letter.to_vec());
         Ok(())
     }
 
@@ -1078,44 +1374,46 @@ impl Socket for WinSocket {
     }
 
     fn detach(&self) -> bool {
-        let mut rights = self.rights();
-        match (rights.last.take(), &rights.outbox) {
-            (Some(token), Some(outbox)) => outbox.withdraw(token),
-            _ => false,
-        }
+        self.rights().ready.take().is_some()
     }
 
     fn receive_with_letter(&self, buffer: &mut [u8], peek: bool) -> Result<Received, Errno> {
-        if self.kind == SEQUENCED && (self.bond.get().is_none() || peek) {
-            let (count, whole) = self.receive_whole(buffer, peek)?;
+        // 덩어리를 받는다: (받은 길이, 온전한 길이, 보낸 곳).
+        let take = |buffer: &mut [u8], peek: bool| {
+            if self.kind == SEQUENCED {
+                let (count, whole) = self.receive_whole(buffer, peek)?;
+                return Ok((count, whole, Address::None));
+            }
+            let (count, from) = self.receive(buffer, peek)?;
+            Ok((count, count, from))
+        };
+        if self.bond.get().is_none() {
+            let (count, whole, from) = take(buffer, peek)?;
             return Ok(Received {
                 count,
+                from,
                 whole,
                 ..Received::default()
             });
         }
-        if self.bond.get().is_none() || peek {
-            let (count, from) = self.receive(buffer, peek)?;
-            return Ok(Received {
-                count,
-                from,
-                ..Received::default()
-            });
-        }
+        let asks = self.state().credentials;
+        let [_, start] = self.totals();
         let mut rights = self.rights();
-        let start = self.received.load(Ordering::SeqCst);
         if rights.inbox_name.is_none() {
             rights.inbox_name = Some(self.rights_name(false).unwrap_or_default());
         }
-        // 보내는 쪽이 처음으로 파일을 딸려 보낼 때 대기열이 생긴다. 생겼는지 받을 때마다 알아본다.
+        // 보내는 쪽이 처음으로 무엇을 딸려 보낼 때 대기열이 생긴다. 생겼는지 받을 때마다 알아본다.
         let find = |rights: &mut Rights| {
             if rights.inbox.is_none()
                 && let Some(name) = rights.inbox_name.as_deref().filter(|name| !name.is_empty())
             {
                 rights.inbox = SharedQueue::open(name, RIGHTS_ROOM);
             }
+            if let Some(inbox) = &rights.inbox {
+                self.trim(inbox, start, asks);
+            }
         };
-        // 흐름 소켓은 먼저 들여다보기만 한다: 파일이 딸린 것은 앞뒤의 다른 것과 섞어 받지 않아야 한다.
+        // 흐름 소켓은 먼저 들여다보기만 한다: 무엇이 딸린 것은 앞뒤의 다른 것과 섞어 받지 않아야 한다.
         // 보내는 쪽은 글을 적은 다음에 보내므로, 들여다본 것에 딸린 글은 이미 적혀 있다.
         let mut limit = buffer.len();
         if self.kind == STREAM {
@@ -1128,40 +1426,49 @@ impl Socket for WinSocket {
                 .and_then(SharedQueue::front)
                 .map(|key| (key >> LENGTH_BITS, key & LENGTH_MASK));
             limit = match boundary {
-                // 파일이 딸린 것이 뒤에 있다: 그 앞까지만 받는다.
+                // 무엇이 딸린 것이 뒤에 있다: 그 앞까지만 받는다.
                 Some((at, _)) if at > start => seen.min((at - start).min(1 << 30) as usize),
-                // 지금 받을 것에 파일이 딸려 있다: 그것까지만 받는다 (아주 긴 것은 길이를 적지 않는다).
+                // 지금 받을 것에 딸려 있다: 그것까지만 받는다 (아주 긴 것은 길이를 적지 않는다).
                 Some((at, length)) if length != LENGTH_MASK => {
                     seen.min(length.saturating_sub(start - at).max(1) as usize)
                 }
                 _ => seen,
             };
         }
-        let (count, whole, from) = if self.kind == SEQUENCED {
-            let (count, whole) = self.receive_whole(buffer, false)?;
-            (count, whole, Address::None)
-        } else {
-            let (count, from) = self.receive(&mut buffer[..limit], false)?;
-            (count, count, from)
-        };
+        let (count, whole, from) = take(&mut buffer[..limit], peek)?;
         if self.kind != STREAM {
             find(&mut rights);
         }
-        let end = self.received.load(Ordering::SeqCst).max(start + 1);
         // 끝(0바이트)에는 딸린 것이 없다.
-        let letter = if self.kind != STREAM || count > 0 {
+        let record = if self.kind != STREAM || count > 0 {
             rights
                 .inbox
                 .as_ref()
-                .and_then(|inbox| Self::letter_before(inbox, end))
+                .and_then(|inbox| self.letter_at(inbox, start, count, peek))
         } else {
             None
         };
+        let Some((end, record)) = record else {
+            // 파일과 함께 온 것의 나머지다.
+            let rest = rights.rest.filter(|(end, _)| start < *end);
+            return Ok(Received {
+                count,
+                from,
+                sender: rest.map(|(_, sender)| sender),
+                whole,
+                ..Received::default()
+            });
+        };
+        let sender = introduced(&record[..SIGNATURE.min(record.len())]).map(|(sender, _)| sender);
+        if self.kind == STREAM && !peek {
+            rights.rest = sender.map(|sender| (end, sender));
+        }
+        let letter = record.get(SIGNATURE..).filter(|letter| !letter.is_empty());
         Ok(Received {
             count,
             from,
-            letter,
-            sender: None,
+            letter: letter.filter(|_| !peek).map(<[u8]>::to_vec),
+            sender,
             whole,
         })
     }
@@ -1177,7 +1484,7 @@ impl Socket for WinSocket {
         match self.socket.receive(buffer, flags, with_address) {
             Ok((count, address)) => {
                 if !peek && (count > 0 || self.kind != STREAM) {
-                    self.count(&self.received, count);
+                    self.count(count, false);
                 }
                 Ok((count, linux(&address)))
             }
@@ -1304,6 +1611,7 @@ impl Socket for WinSocket {
             }
             (SOL_SOCKET, SO_PASSCRED) if self.domain == UNIX => {
                 self.state().credentials = number(value) != 0;
+                self.ask();
                 return Ok(());
             }
             (SOL_SOCKET, 32 | 33) => return Err(Errno::EPERM),
@@ -1368,6 +1676,9 @@ impl Socket for WinSocket {
 
     fn pass(&self) -> Result<Passed, Errno> {
         let state = self.state();
+        // 이제 쥔 프로세스가 둘이다.
+        let _ = self.share();
+        let [sent, received] = self.totals();
         Ok(Passed::Socket {
             handle: self.socket.inheritable().map_err(errno)?,
             domain: self.domain,
@@ -1376,8 +1687,8 @@ impl Socket for WinSocket {
             paired: self.paired,
             name: state.name.clone().unwrap_or_default(),
             inode: self.inode,
-            sent: self.sent.load(Ordering::SeqCst),
-            received: self.received.load(Ordering::SeqCst),
+            sent,
+            received,
             secret: self
                 .bond
                 .get()
@@ -1558,6 +1869,71 @@ mod tests {
                 (3, Address::None)
             );
         }
+    }
+
+    fn ask_who(socket: &dyn Socket) {
+        socket
+            .set_option(SOL_SOCKET, SO_PASSCRED, &1u32.to_le_bytes())
+            .unwrap();
+    }
+
+    fn next(socket: &dyn Socket, room: usize, peek: bool) -> (Vec<u8>, Option<Credentials>) {
+        WinWaiter.wait(&[(socket.token(), READABLE)], Duration::from_secs(2));
+        let mut buffer = vec![0; room];
+        let got = socket.receive_with_letter(&mut buffer, peek).unwrap();
+        (buffer[..got.count].to_vec(), got.sender)
+    }
+
+    #[test]
+    fn the_sender_is_who_sends_and_not_who_made_the_socket() {
+        let (root, user) = ([7, 0, 0], [8, 1000, 1000]);
+        for kind in [STREAM, DATAGRAM, SEQUENCED] {
+            let (first, second) = pair(kind).unwrap();
+            for socket in [&first, &second] {
+                socket.present(root, None);
+            }
+            ask_who(&*second);
+            // 같은 끝을 나누어 쥔 다른 프로세스. 세는 것은 함께 센다.
+            let shared = adopt(&first.pass().unwrap()).unwrap();
+            first.sign(root);
+            shared.sign(user);
+            first.send(b"one", None).unwrap();
+            shared.send(b"two", None).unwrap();
+            first.send(b"three", None).unwrap();
+            assert_eq!(next(&*second, 20, true), (b"one".to_vec(), Some(root)));
+            assert_eq!(next(&*second, 20, false), (b"one".to_vec(), Some(root)));
+            assert_eq!(next(&*second, 20, false), (b"two".to_vec(), Some(user)));
+            assert_eq!(next(&*second, 20, false), (b"three".to_vec(), Some(root)));
+            // 이어진 상대는 만든 이 그대로다.
+            let peer = second.option(SOL_SOCKET, SO_PEERCRED).unwrap();
+            assert_eq!(peer[..4], root[0].to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn a_message_read_in_parts_keeps_its_sender() {
+        let (first, second) = pair(STREAM).unwrap();
+        second.present([7, 0, 0], None);
+        ask_who(&*second);
+        first.sign([8, 1000, 1000]);
+        first.send(b"abcdef", None).unwrap();
+        first.attach(b"files").unwrap();
+        first.send(b"ghi", None).unwrap();
+        for part in [b"ab", b"cd", b"ef", b"gh"] {
+            assert_eq!(
+                next(&*second, 2, false),
+                (part.to_vec(), Some([8, 1000, 1000]))
+            );
+        }
+        assert_eq!(
+            next(&*second, 2, false),
+            (b"i".to_vec(), Some([8, 1000, 1000]))
+        );
+        // 누가 보내는지 알리지 않은 것은 아무 권한도 없는 사용자의 것이다.
+        let (first, second) = pair(STREAM).unwrap();
+        ask_who(&*second);
+        first.send(b"x", None).unwrap();
+        assert_eq!(next(&*second, 2, false), (b"x".to_vec(), Some(NOBODY)));
     }
 
     #[test]

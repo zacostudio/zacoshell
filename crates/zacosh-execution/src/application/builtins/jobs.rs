@@ -11,6 +11,7 @@ use super::{BuiltinContext, BuiltinResult, FAILURE};
 use crate::application::context::Interrupt;
 use crate::domain::model::traps::{SIGNALS, signal_name, signal_number};
 use crate::domain::model::{Job, JobTable, is_variable_name};
+use crate::domain::port::Reach;
 
 /// 모르는 작업이나 프로세스를 기다리려 했다.
 const NOT_A_CHILD: ExitStatus = ExitStatus::new(127);
@@ -474,6 +475,11 @@ pub fn kill(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
             status = FAILURE;
             continue;
         };
+        // 쉘 자신도 본다: `sudo -u`는 이 프로세스 안에서 다른 사용자로 돈다.
+        if !may_reach(context, process_id, signal) {
+            status = FAILURE;
+            continue;
+        }
         if process_id == context.state.real_process_id {
             // 쉘 자신에게 보낸 신호. 0번은 살아 있는지만 묻는다. SIGKILL은 잡을 수 없다.
             match signal {
@@ -510,6 +516,20 @@ pub fn kill(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
         }
     }
     Ok(status)
+}
+
+/// 이 쉘의 사용자가 작업이 아닌 프로세스 `process_id`에 신호를 보내도 되는가. 안 되면 bash의 말로 알린다.
+fn may_reach(context: &mut BuiltinContext<'_>, process_id: u32, signal: u8) -> bool {
+    let reason = match context
+        .launcher
+        .reach(context.state.uid, process_id, signal)
+    {
+        Reach::Allowed => return true,
+        Reach::Denied => "Operation not permitted",
+        Reach::Absent => "No such process",
+    };
+    context.error("kill", format_args!("({process_id}) - {reason}"));
+    false
 }
 
 /// `kill -l`: 신호의 목록, 또는 번호와 이름의 바꿈.
@@ -669,6 +689,10 @@ fn stop_or_continue(
             status = FAILURE;
             continue;
         };
+        if !may_reach(context, process_id, signal) {
+            status = FAILURE;
+            continue;
+        }
         if process_id == context.state.real_process_id {
             // 쉘 자신은 멈추지 않는다 (대화형 bash도 SIGTSTP을 무시한다).
             continue;

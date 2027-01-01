@@ -102,6 +102,8 @@ pub struct Kernel {
     pub(crate) wakers: HashMap<String, Arc<dyn Signal>>,
     /// 이름 없는 함께 보는 메모리에 붙일 번호.
     pub(crate) shared_count: u64,
+    /// 소켓에 적는 이 프로세스의 (사용자, 그룹). 보낼 때마다 계정 장부를 찾지 않게 기억한다.
+    pub(crate) signature: std::cell::Cell<Option<(u32, u32)>>,
     pub(crate) memory: Box<dyn Memory + Send>,
     pub(crate) host: Box<dyn Host + Send>,
     pub(crate) layout: Layout,
@@ -277,6 +279,7 @@ impl Kernel {
             wakers: HashMap::new(),
             locked: HashSet::new(),
             shared_count: 0,
+            signature: std::cell::Cell::new(None),
             pending: None,
             parent: 1,
             user: account::USER,

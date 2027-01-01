@@ -103,6 +103,17 @@ fn links_and_files_of_others_in_a_shared_folder_are_left_alone() {
 }
 
 #[test]
+fn a_redirection_does_not_reuse_a_file_of_another_user() {
+    let root = Root::new("reused");
+    for command in ["echo x > sticky/reg", "echo x >> sticky/reg"] {
+        assert_eq!(root.run(1000, command), DENIED, "{command}");
+        assert_eq!(root.run(0, command), DENIED, "{command}");
+    }
+    let mine = "cat sticky/reg; echo a > sticky/mine; echo b >> sticky/mine; cat sticky/mine; rm sticky/mine";
+    assert_eq!(root.run(1000, mine), "theirs|a|b");
+}
+
+#[test]
 fn a_link_is_made_where_a_file_can_be_made() {
     let root = Root::new("links");
     let script = "ln -s ../pub open/l && cat open/l; ln -s pub l; mkdir d; ln target open/hard && cat open/hard";

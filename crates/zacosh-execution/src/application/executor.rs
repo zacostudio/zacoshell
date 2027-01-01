@@ -2674,6 +2674,14 @@ impl<'e> Executor<'e> {
                     .reach(&who, &path)
                     .and_then(|()| world.entry(&who, &path)),
             };
+            // 쓰려고 여는 것은 모두 `O_CREAT`다: 남이 `/tmp` 같은 곳에 미리 놓은 파일에는 쓰지 않는다.
+            let allowed = allowed.and_then(|()| {
+                if exists && mode != OpenMode::Read {
+                    world.reuse(&who, &path)
+                } else {
+                    Ok(())
+                }
+            });
             if let Err(refusal) = allowed {
                 return Err(failure(if self.host.files.is_directory(&path) {
                     "Is a directory".to_string()

@@ -1154,7 +1154,8 @@ fn extract(
                 };
                 let mut digest = algorithm.map(Digest::new);
                 let written = (|| -> io::Result<()> {
-                    let mut out = files.create(&destination, Create::Truncate)?;
+                    let mut out =
+                        files.create_mode(&destination, Create::Truncate, file.mode & 0o777)?;
                     loop {
                         let count = archive.read(&mut buffer)?;
                         if count == 0 {

@@ -4,7 +4,7 @@
 //! 확장 속성은 파일을 복사하거나 옮겨도 따라가고, 적는 데 관리자 권한이 필요 없다.
 //! NTFS가 아닌 파일 시스템(FAT, 일부 네트워크 드라이브)에는 적을 수 없다.
 
-use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 
 use crate::Win32Error;
 
@@ -184,6 +184,82 @@ pub const DELETED: u32 = 303;
 pub fn read(file: BorrowedHandle<'_>) -> Result<Stored, Win32Error> {
     let [user, group, mode] = look(file, NAMES)?;
     Ok((user, group, mode))
+}
+
+/// 연 파일에 적힌 것. 쓰기만 하려고 연 것도 된다. 그사이에 지워진 파일이면 [`io::ErrorKind::NotFound`]고, 적힌 것을 볼 수
+/// 없으면 `None`이다.
+///
+/// [`io::ErrorKind::NotFound`]: std::io::ErrorKind::NotFound
+pub fn recorded(file: BorrowedHandle<'_>) -> std::io::Result<Option<Stored>> {
+    let gone = || Err(std::io::ErrorKind::NotFound.into());
+    let stored = read(file).or_else(|error| {
+        if error.code() == DELETED {
+            return Err(error);
+        }
+        // 쓰기만 하려고 연 것으로는 읽지 못한다.
+        crate::io::reopen(file, READ_ACCESS).and_then(|file| read(file.as_handle()))
+    });
+    match stored {
+        Ok(stored) => Ok(Some(stored)),
+        Err(error) if error.code() == DELETED => gone(),
+        // 지워진 파일은 다시 열지 못한다.
+        Err(_) if crate::io::file_facts(file).is_ok_and(|facts| facts.links == 0) => gone(),
+        Err(_) => Ok(None),
+    }
+}
+
+/// [`open_judged`]로 하려는 일.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Purpose {
+    Read,
+    /// 비우고 쓴다.
+    Truncate,
+    Append,
+    ReadWrite,
+}
+
+/// 있는 파일 `path`를 열고, 거기 적힌 것을 보고 `judge`가 된다고 한 것만 준다. 비우는 것은 그다음이다.
+///
+/// 이름으로 권한을 본 뒤에 그 이름이 다른 파일의 것이 되었을 수 있다. 없는 파일은 만들지 않는다.
+pub fn open_judged(
+    path: &std::path::Path,
+    purpose: Purpose,
+    judge: &dyn Fn(Stored) -> std::io::Result<()>,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ACCESS_DENIED: i32 = 5;
+    /// `GENERIC_WRITE`.
+    const WRITE: u32 = 0x4000_0000;
+    /// `FILE_GENERIC_WRITE`에서 `FILE_WRITE_DATA`를 뺀 것: 늘 끝에 쓴다.
+    const APPEND: u32 = 0x0012_0114;
+    let mut options = std::fs::OpenOptions::new();
+    let access = match purpose {
+        Purpose::Read => 0,
+        Purpose::ReadWrite => 0,
+        Purpose::Truncate => WRITE,
+        Purpose::Append => APPEND,
+    };
+    let file = if access == 0 {
+        options
+            .read(true)
+            .write(purpose == Purpose::ReadWrite)
+            .open(path)?
+    } else {
+        // 적힌 것까지 읽을 권한이 없는 파일이면 쓰기만 한다.
+        match options.access_mode(access | READ_ACCESS).open(path) {
+            Err(error) if error.raw_os_error() == Some(ACCESS_DENIED) => {
+                options.access_mode(access).open(path)?
+            }
+            opened => opened?,
+        }
+    };
+    if let Some(stored) = recorded(file.as_handle())? {
+        judge(stored)?;
+    }
+    if purpose == Purpose::Truncate {
+        file.set_len(0)?;
+    }
+    Ok(file)
 }
 
 /// 파일에 적힌 봉인. 봉인할 수 있는 파일이 아니면 `None`이다.

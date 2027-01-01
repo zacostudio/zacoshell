@@ -2207,6 +2207,31 @@ impl Kernel {
             }
             return self.write_slow(opened, bytes);
         }
+        // 덧붙이는 것은 한 번에 쓴다. 다른 프로세스가 덧붙인 것이 조각들 사이에 끼지 않는다.
+        let appends = opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .flags
+            & 0x400
+            != 0;
+        if appends {
+            let parts = self.vectors(address, count)?;
+            let whole = parts
+                .iter()
+                .fold(0u64, |sum, (_, length)| sum.saturating_add(*length));
+            if whole > 0 && whole <= CHUNK as u64 {
+                let mut bytes = Vec::with_capacity(whole as usize);
+                for (base, length) in parts {
+                    bytes.extend(self.read_bytes(base, length as usize)?);
+                }
+                return opened
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .file
+                    .write(&bytes)
+                    .map(|count| count as u64);
+            }
+        }
         let mut total = 0;
         for (base, length) in self.vectors(address, count)? {
             if length == 0 {
@@ -2335,6 +2360,33 @@ impl Kernel {
 
     /// 이미 연 `file`을 지금 사용자가 그렇게 열어도 되는가. 이름이 아니라 연 파일 자신에 적힌 것을 본다.
     fn may_keep(&mut self, path: &str, file: &mut dyn File, options: Open) -> Result<(), Errno> {
+        self.judge(
+            path,
+            file,
+            permission::Intent {
+                read: options.read,
+                write: options.write,
+                create: options.create,
+                execute: false,
+            },
+        )
+    }
+
+    /// 이미 연 프로그램을 지금 사용자가 실행해도 되는가.
+    pub(super) fn may_run(&mut self, path: &str, file: &mut dyn File) -> Result<(), Errno> {
+        let execute = permission::Intent {
+            execute: true,
+            ..permission::Intent::default()
+        };
+        self.judge(path, file, execute)
+    }
+
+    fn judge(
+        &mut self,
+        path: &str,
+        file: &mut dyn File,
+        intent: permission::Intent,
+    ) -> Result<(), Errno> {
         let Some((user, group, mode)) = file.recorded()? else {
             return Ok(());
         };
@@ -2343,14 +2395,16 @@ impl Kernel {
             return Ok(());
         };
         let who = self.who();
-        if options.read && !permission::permits(&who, &facts, permission::Wish::Read)
-            || options.write && !permission::permits(&who, &facts, permission::Wish::Write)
+        let refused = |wish| !permission::permits(&who, &facts, wish);
+        if intent.read && refused(permission::Wish::Read)
+            || intent.write && refused(permission::Wish::Write)
+            || intent.execute && facts.exact && refused(permission::Wish::Execute)
         {
             // 그사이에 지워진 파일은 적힌 것이 없다고 나온다.
             let gone = file.status_but_mode().is_ok_and(|status| status.links == 0);
             return Err(if gone { Errno::ENOENT } else { Errno::EACCES });
         }
-        if options.create && facts.user != self.user {
+        if intent.create && facts.user != self.user {
             self.may_reuse_of(path, |_| facts.user)?;
         }
         Ok(())
@@ -2492,6 +2546,16 @@ impl Kernel {
     fn newborn(&self, path: &str, wanted: u32, directory: bool) -> Birth {
         let mode = permission::creation_mode(path, wanted, self.mask as u32, directory);
         Self::birth(&self.who(), path, mode, directory)
+    }
+
+    /// `path`에 새로 만드는 이름 붙은 파이프나 소켓의 주인과 `st_mode`. `kind`는 종류 비트다.
+    pub(super) fn node_birth(&self, path: &str, wanted: u32, kind: u32) -> Birth {
+        let mode = permission::creation_mode("", wanted, self.mask as u32, false);
+        let birth = Self::birth(&self.who(), path, mode, false);
+        Birth {
+            mode: birth.mode & 0o7777 | kind,
+            ..birth
+        }
     }
 
     fn birth(who: &Identity, path: &str, mode: u32, directory: bool) -> Birth {
@@ -3280,10 +3344,8 @@ impl Kernel {
             _ => return Err(Errno::EPERM),
         };
         if let Some(node) = node {
-            self.host.make_node(&path, node)?;
-            let owner = self.new_owner(&path);
-            let mode = permission::creation_mode("", mode as u32, self.mask as u32, false);
-            self.mark_node(&path, owner, mode | kind as u32);
+            let birth = self.node_birth(&path, mode as u32, kind as u32);
+            self.host.make_node(&path, node, birth)?;
             return Ok(0);
         }
         let options = Open {

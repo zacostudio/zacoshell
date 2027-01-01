@@ -82,7 +82,9 @@ fn wanted(context: &mut ToolContext<'_>, parsed: &Parsed) -> Result<Option<u32>,
 
 fn make(context: &ToolContext<'_>, name: &str, mode: Option<u32>) -> io::Result<()> {
     let path = context.resolve(name);
-    context.files.create_node(&path, Kind::Pipe)?;
+    context
+        .files
+        .create_node(&path, Kind::Pipe, mode.unwrap_or(0o666))?;
     if let Some(mode) = mode {
         let _ = zacosh_kernel::domain::permission::world().set_mode(&path, mode);
     }

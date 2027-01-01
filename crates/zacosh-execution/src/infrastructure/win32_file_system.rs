@@ -3,7 +3,7 @@
 //! 쉘이 주는 경로는 가상 경로다. 여기서 Windows 경로로 바꾼다.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsHandle;
 
@@ -12,6 +12,10 @@ use zacosh_kernel::domain::procfs::{Kind, Node};
 use zacosh_kernel::domain::raw_bytes;
 use zacosh_kernel::domain::vpath;
 
+use zacosh_kernel::domain::permission::Judge;
+use zacosh_win32::attributes::{self, Purpose};
+
+use super::win32_stream::as_stored;
 use crate::domain::port::{DirectoryEntry, FileInfo, FileSystem, Special};
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -178,6 +182,26 @@ impl FileSystem for Win32FileSystem {
         }
         links::adopt_along(path);
         fs::read(real(path))
+    }
+
+    fn read_judged(&self, path: &str, judge: Judge<'_>) -> io::Result<Vec<u8>> {
+        if let Some(Some(Ok(Node::Text(text)))) = made(path) {
+            return Ok(text.into_bytes());
+        }
+        links::adopt_along(path);
+        let mut bytes = Vec::new();
+        attributes::open_judged(real(path).as_ref(), Purpose::Read, &|stored| {
+            judge(as_stored(stored))
+        })?
+        .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn write_judged(&self, path: &str, bytes: &[u8], judge: Judge<'_>) -> io::Result<()> {
+        attributes::open_judged(real(path).as_ref(), Purpose::Truncate, &|stored| {
+            judge(as_stored(stored))
+        })?
+        .write_all(bytes)
     }
 
     fn read_prefix(&self, path: &str, limit: usize) -> io::Result<Vec<u8>> {

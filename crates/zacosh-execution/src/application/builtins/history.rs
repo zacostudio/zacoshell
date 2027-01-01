@@ -5,7 +5,7 @@ use std::io;
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::account::ROOT;
 use zacosh_kernel::domain::io_text::describe;
-use zacosh_kernel::domain::permission;
+use zacosh_kernel::domain::permission::{self, Intent};
 
 use super::{BuiltinContext, BuiltinResult, FAILURE};
 use crate::application::executor::{private_file, temporary_name};
@@ -29,7 +29,7 @@ pub(crate) fn load(
     state: &ShellState,
     files: &dyn FileSystem,
     name: &str,
-    read: impl FnOnce(&str) -> io::Result<()>,
+    take: impl FnOnce(&str),
 ) -> io::Result<()> {
     let (world, who) = (permission::world(), state.identity());
     let target = world.readable(&who, &path::resolve(state.directory(), name))?;
@@ -43,7 +43,13 @@ pub(crate) fn load(
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    read(&target)
+    let judge = |stored| Ok(world.judge(&who, &target, stored, Intent::READ)?);
+    match files.read_judged(&target, &judge) {
+        Ok(bytes) => take(&String::from_utf8_lossy(&bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 /// 히스토리를 `name`에 쓴다. 리디렉션처럼 그 사람이 쓸 수 있는 곳이어야 하고, 새로 만든 것은 그 사람만 읽는다.
@@ -51,17 +57,25 @@ pub(crate) fn save(
     state: &ShellState,
     files: &dyn FileSystem,
     name: &str,
-    write: impl FnOnce(&str) -> io::Result<()>,
+    text: &str,
 ) -> io::Result<()> {
     let name = path::resolve(state.directory(), name);
     match permission::world().writable(&state.identity(), &name) {
-        Ok((target, true)) => write(&target),
-        Ok((_, false)) => write(&private_file(state, files, &name)?),
+        Ok((target, true)) => write(state, files, &target, text),
+        Ok((_, false)) => write(state, files, &private_file(state, files, &name)?, text),
         Err(refusal) => match old_file(state, files, &name) {
-            Some(target) => replace(state, files, &target, write),
+            Some(target) => replace(state, files, &target, text),
             None => Err(refusal.into()),
         },
     }
+}
+
+/// 있는 파일 `target`에 쓴다. 그 이름이 그사이에 남의 파일의 것이 되었으면 쓰지 않는다.
+fn write(state: &ShellState, files: &dyn FileSystem, target: &str, text: &str) -> io::Result<()> {
+    let (world, who) = (permission::world(), state.identity());
+    files.write_judged(target, text.as_bytes(), &|stored| {
+        Ok(world.judge(&who, target, stored, Intent::CREATE)?)
+    })
 }
 
 /// 쓰기를 거절당한 `name`이 예전 판(0.1.27까지)이 주인을 적지 않고 만든 히스토리면 그것이 있는 곳.
@@ -80,19 +94,14 @@ fn old_file(state: &ShellState, files: &dyn FileSystem, name: &str) -> Option<St
 }
 
 /// 새 파일에 쓰고 `target`의 이름을 넘겨받는다. 있던 파일에는 쓰지 않는다.
-fn replace(
-    state: &ShellState,
-    files: &dyn FileSystem,
-    target: &str,
-    write: impl FnOnce(&str) -> io::Result<()>,
-) -> io::Result<()> {
+fn replace(state: &ShellState, files: &dyn FileSystem, target: &str, text: &str) -> io::Result<()> {
     let fresh = loop {
         match private_file(state, files, &temporary_name(target, state)) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             result => break result?,
         }
     };
-    let result = write(&fresh).and_then(|()| files.rename(&fresh, target));
+    let result = write(state, files, &fresh, text).and_then(|()| files.rename(&fresh, target));
     if result.is_err() {
         let _ = files.remove(&fresh);
     }
@@ -147,13 +156,11 @@ pub fn history(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builti
                 return Ok(ExitStatus::SUCCESS);
             };
             let result = if matches!(option, "-r" | "-n") {
-                load(context.state, context.files, &name, |target| {
-                    context.history.read_file(target)
+                load(context.state, context.files, &name, |text| {
+                    context.history.load(text);
                 })
             } else {
-                save(context.state, context.files, &name, |target| {
-                    context.history.write_file(target)
-                })
+                save(context.state, context.files, &name, &context.history.dump())
             };
             Ok(report(context, result, &name))
         }

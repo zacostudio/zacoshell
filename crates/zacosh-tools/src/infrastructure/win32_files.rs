@@ -11,12 +11,13 @@ use zacosh_kernel::domain::account;
 use zacosh_kernel::domain::devices;
 use zacosh_kernel::domain::links::{self, State};
 use zacosh_kernel::domain::mounts::{self, filesystem};
-use zacosh_kernel::domain::permission::Refusal;
+use zacosh_kernel::domain::permission::{Judge, Refusal, Stored};
 use zacosh_kernel::domain::procfs::Node;
 use zacosh_kernel::domain::protected::Guard;
 use zacosh_kernel::domain::vpath;
 
 use super::win32_protected;
+use zacosh_win32::attributes::{self, Purpose};
 use zacosh_win32::named::{CANNOT_ACCESS, Named};
 
 use crate::domain::port::{
@@ -141,6 +142,221 @@ fn taken(native: &str, follow: bool) -> io::Result<Metadata> {
         described.room = room.min(described.size);
     }
     Ok(described)
+}
+
+/// 이미 연 `file`에 적힌 것을 보고 `judge`가 된다고 해야 준다.
+fn judged(file: File, judge: Option<Judge<'_>>) -> io::Result<File> {
+    if let Some(judge) = judge
+        && let Some(stored) = attributes::recorded(file.as_handle())?
+    {
+        judge(as_stored(stored))?;
+    }
+    Ok(file)
+}
+
+/// 파일에서 읽은 것을 커널이 아는 꼴로.
+fn as_stored((user, group, mode): attributes::Stored) -> Stored {
+    Stored { user, group, mode }
+}
+
+/// `path`를 읽게 연다. 처음 `offset` 바이트는 건너뛴다.
+fn open_read(
+    path: &str,
+    offset: u64,
+    judge: Option<Judge<'_>>,
+) -> io::Result<Box<dyn Read + 'static>> {
+    let path = &*known(path);
+    if crate::domain::path::is_endless_device(path) {
+        return Ok(Box::new(Endless {
+            random: devices::is_random(path),
+        }));
+    }
+    // 표준 입력은 도구가 따로 받는다 (`is_standard_input`). 여기까지 온 것은 읽으려는 것이 아니다.
+    if standard_number(path).is_some() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if devices::is_closed(path) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // 이 프로세스의 터미널.
+    if path == "/dev/tty" || path == "/dev/pts/0" {
+        return Ok(Box::new(File::open("CONIN$")?));
+    }
+    let outside;
+    let path = match made(path) {
+        Some(found) => match found? {
+            Ok(Node::Text(text)) => {
+                let mut text = io::Cursor::new(text.into_bytes());
+                text.set_position(offset);
+                return Ok(Box::new(text));
+            }
+            Ok(_) => return Err(io::ErrorKind::IsADirectory.into()),
+            Err(target) => {
+                outside = target;
+                outside.as_str()
+            }
+        },
+        None => path,
+    };
+    let name = path;
+    let path = &reached(path)?;
+    match opened(path) {
+        Ok(Some(file)) => {
+            let mut file = judged(file, judge)?;
+            if offset > 0 {
+                file.seek(SeekFrom::Start(offset))?;
+            }
+            Ok(Box::new(file))
+        }
+        Ok(None) | Err(_) if links::adopt(name) => open_read(name, offset, judge),
+        Ok(None) => {
+            let mut file = judged(File::open(path)?, judge)?;
+            file.seek(SeekFrom::Start(offset))?;
+            Ok(Box::new(file))
+        }
+        // 디렉터리를 열면 Windows는 접근 거부라고만 한다.
+        Err(error) if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) => {
+            let _ = error;
+            Err(io::ErrorKind::IsADirectory.into())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// 파일의 첫머리를 읽는다. 접근 시각을 바꾸지 않는다.
+fn read_head(path: &str, buffer: &mut [u8], judge: Option<Judge<'_>>) -> io::Result<usize> {
+    /// `FILE_READ_DATA`, `FILE_READ_ATTRIBUTES`, `FILE_WRITE_ATTRIBUTES`.
+    const QUIET: u32 = 0x1 | 0x80 | 0x100;
+    if zacosh_kernel::domain::procfs::covers(path) || is_character_device(path) {
+        return open_read(path, 0, judge)?.read(buffer);
+    }
+    let native = reached(path)?;
+    let quiet = OpenOptions::new()
+        .access_mode(QUIET)
+        .custom_flags(ITSELF)
+        .open(&native)
+        .and_then(|file| {
+            // 링크면 따라간 것을 연다.
+            if !file
+                .metadata()
+                .is_ok_and(|found| found.file_attributes() & REPARSE != 0)
+            {
+                return Ok(file);
+            }
+            links::adopt(path);
+            OpenOptions::new().access_mode(QUIET).open(reached(path)?)
+        });
+    let file = match quiet {
+        Ok(file) => {
+            let _ = zacosh_win32::io::keep_access_time(file.as_handle());
+            file
+        }
+        // 속성을 고칠 권한이 없는 파일은 그냥 읽는다.
+        Err(_) => File::open(&native)?,
+    };
+    judged(file, judge)?.read(buffer)
+}
+
+/// `path`에 쓰게 연다. `judge`가 있으면 있는 파일만 연다.
+fn open_write(path: &str, how: Create, judge: Option<Judge<'_>>) -> io::Result<Box<dyn Write>> {
+    // 장치로 가는 진짜 링크를 Windows가 따라가면 진짜 폴더에 파일이 생긴다.
+    if how != Create::New {
+        links::adopt(path);
+    }
+    // 없을 때만 만드는 것은 링크를 따라가지 않는다.
+    let path = &*named(path, how != Create::New);
+    if crate::domain::path::is_endless_device(path) {
+        if path == devices::FULL {
+            return Ok(Box::new(Full));
+        }
+        // 이 장치에 쓴 것은 버려진다.
+        return Ok(Box::new(io::sink()));
+    }
+    match standard_number(path) {
+        Some(1) => return Ok(Box::new(io::stdout())),
+        Some(2) => return Ok(Box::new(io::stderr())),
+        Some(_) => return Err(io::ErrorKind::PermissionDenied.into()),
+        None => {}
+    }
+    if devices::is_closed(path) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    if path == "/dev/tty" || path == "/dev/pts/0" {
+        return Ok(Box::new(OpenOptions::new().write(true).open("CONOUT$")?));
+    }
+    if zacosh_kernel::domain::procfs::covers(path) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    // 있는 링크 위에는 새로 만들지 못한다. 그 밖에는 링크가 가리키는 것에 쓰고, 없으면 거기에 만든다.
+    if matches!(how, Create::New) && links::entry(path).is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let shown = links::followed(path)?;
+    let path = &real(&shown);
+    let mut options = OpenOptions::new();
+    match how {
+        Create::Truncate | Create::Over => options.write(true).create(true).truncate(true),
+        Create::Append => options.append(true).create(true),
+        Create::New => options.write(true).create_new(true),
+    };
+    let opened = match judge {
+        Some(judge) if how != Create::New => {
+            let purpose = if how == Create::Append {
+                Purpose::Append
+            } else {
+                Purpose::Truncate
+            };
+            attributes::open_judged(path.as_ref(), purpose, &|stored| judge(as_stored(stored)))
+        }
+        _ => options.open(path),
+    };
+    match opened {
+        Ok(file) => {
+            links::settle_new(&shown);
+            Ok(Box::new(file))
+        }
+        Err(_) if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) => {
+            Err(io::ErrorKind::IsADirectory.into())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// 내려받은 파일이라는 표시. Windows가 그런 프로그램을 띄울 때 묻는다.
+const ORIGIN: &str = ":Zone.Identifier";
+
+/// 연 파일의 내용을 옮긴다. 수정 시각과 Windows의 속성, 내려받았다는 표시도 함께 옮긴다.
+fn pour(source: &mut File, target: &mut File, names: [&str; 2]) -> io::Result<u64> {
+    const LARGE: u64 = 1 << 20;
+    /// 읽기 전용, 숨김, 시스템.
+    const KEPT: u32 = 0x1 | 0x2 | 0x4;
+    let found = source.metadata()?;
+    // 한 바이트 더 큰 버퍼면 작은 파일은 두 번의 읽기로 끝을 본다.
+    let mut buffer = vec![0; found.len().clamp(4095, LARGE) as usize + 1];
+    let mut copied = 0;
+    loop {
+        match source.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                target.write_all(&buffer[..count])?;
+                copied += count as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if let Ok(mut origin) = File::open(format!("{}{ORIGIN}", names[0]))
+        && let Ok(mut kept) = File::create(format!("{}{ORIGIN}", names[1]))
+    {
+        io::copy(&mut origin, &mut kept)?;
+    }
+    if let Ok(modified) = found.modified() {
+        let _ = target.set_times(FileTimes::new().set_modified(modified));
+    }
+    if found.file_attributes() & KEPT != 0 {
+        let _ = target.set_permissions(found.permissions());
+    }
+    Ok(copied)
 }
 
 /// 이름 붙은 파이프.
@@ -450,53 +666,31 @@ impl Files for Win32Files {
     }
 
     fn open(&self, path: &str) -> io::Result<Box<dyn Read>> {
-        let path = &*known(path);
-        if crate::domain::path::is_endless_device(path) {
-            return Ok(Box::new(Endless {
-                random: devices::is_random(path),
-            }));
-        }
-        // 표준 입력은 도구가 따로 받는다 (`is_standard_input`). 여기까지 온 것은 읽으려는 것이 아니다.
-        if standard_number(path).is_some() {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        if devices::is_closed(path) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        // 이 프로세스의 터미널.
-        if path == "/dev/tty" || path == "/dev/pts/0" {
-            return Ok(Box::new(File::open("CONIN$")?));
-        }
-        let outside;
-        let path = match made(path) {
-            Some(found) => match found? {
-                Ok(Node::Text(text)) => return Ok(Box::new(io::Cursor::new(text.into_bytes()))),
-                Ok(_) => return Err(io::ErrorKind::IsADirectory.into()),
-                Err(target) => {
-                    outside = target;
-                    outside.as_str()
-                }
-            },
-            None => path,
-        };
-        let name = path;
-        let path = &reached(path)?;
-        match opened(path) {
-            Ok(Some(file)) => Ok(Box::new(file)),
-            Ok(None) | Err(_) if links::adopt(name) => Win32Files.open(name),
-            Ok(None) => Ok(Box::new(File::open(path)?)),
-            // 디렉터리를 열면 Windows는 접근 거부라고만 한다.
-            Err(error) if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) => {
-                let _ = error;
-                Err(io::ErrorKind::IsADirectory.into())
-            }
-            Err(error) => Err(error),
-        }
+        open_read(path, 0, None)
     }
 
-    fn open_fifo(&self, path: &str, read: bool) -> io::Result<Option<Box<dyn Fifo>>> {
+    fn open_judged(
+        &self,
+        path: &str,
+        offset: u64,
+        judge: Judge<'_>,
+    ) -> io::Result<Box<dyn Read + '_>> {
+        open_read(path, offset, Some(judge))
+    }
+
+    fn open_fifo(
+        &self,
+        path: &str,
+        read: bool,
+        judge: Judge<'_>,
+    ) -> io::Result<Option<Box<dyn Fifo>>> {
         match Named::open(&reached(&known(path))?, read, !read) {
-            Ok(named) => Ok(Some(Box::new(Pipe(named)))),
+            Ok(named) => {
+                if let Some(stored) = attributes::recorded(named.node().as_handle())? {
+                    judge(as_stored(stored))?;
+                }
+                Ok(Some(Box::new(Pipe(named))))
+            }
             Err(error) if error.raw_os_error() == Some(CANNOT_ACCESS) => Ok(None),
             Err(error) => Err(error),
         }
@@ -590,36 +784,11 @@ impl Files for Win32Files {
     }
 
     fn head(&self, path: &str, buffer: &mut [u8]) -> io::Result<usize> {
-        /// `FILE_READ_DATA`, `FILE_READ_ATTRIBUTES`, `FILE_WRITE_ATTRIBUTES`.
-        const QUIET: u32 = 0x1 | 0x80 | 0x100;
-        if zacosh_kernel::domain::procfs::covers(path) || is_character_device(path) {
-            return self.open(path)?.read(buffer);
-        }
-        let native = reached(path)?;
-        let quiet = OpenOptions::new()
-            .access_mode(QUIET)
-            .custom_flags(ITSELF)
-            .open(&native)
-            .and_then(|file| {
-                // 링크면 따라간 것을 연다.
-                if !file
-                    .metadata()
-                    .is_ok_and(|found| found.file_attributes() & REPARSE != 0)
-                {
-                    return Ok(file);
-                }
-                links::adopt(path);
-                OpenOptions::new().access_mode(QUIET).open(reached(path)?)
-            });
-        let mut file = match quiet {
-            Ok(file) => {
-                let _ = zacosh_win32::io::keep_access_time(file.as_handle());
-                file
-            }
-            // 속성을 고칠 권한이 없는 파일은 그냥 읽는다.
-            Err(_) => File::open(&native)?,
-        };
-        file.read(buffer)
+        read_head(path, buffer, None)
+    }
+
+    fn head_judged(&self, path: &str, buffer: &mut [u8], judge: Judge<'_>) -> io::Result<usize> {
+        read_head(path, buffer, Some(judge))
     }
 
     fn links(&self, path: &str, follow: bool) -> io::Result<u64> {
@@ -656,56 +825,16 @@ impl Files for Win32Files {
     }
 
     fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write>> {
-        // 장치로 가는 진짜 링크를 Windows가 따라가면 진짜 폴더에 파일이 생긴다.
-        if how != Create::New {
-            links::adopt(path);
-        }
-        // 없을 때만 만드는 것은 링크를 따라가지 않는다.
-        let path = &*named(path, how != Create::New);
-        if crate::domain::path::is_endless_device(path) {
-            if path == devices::FULL {
-                return Ok(Box::new(Full));
-            }
-            // 이 장치에 쓴 것은 버려진다.
-            return Ok(Box::new(io::sink()));
-        }
-        match standard_number(path) {
-            Some(1) => return Ok(Box::new(io::stdout())),
-            Some(2) => return Ok(Box::new(io::stderr())),
-            Some(_) => return Err(io::ErrorKind::PermissionDenied.into()),
-            None => {}
-        }
-        if devices::is_closed(path) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        if path == "/dev/tty" || path == "/dev/pts/0" {
-            return Ok(Box::new(OpenOptions::new().write(true).open("CONOUT$")?));
-        }
-        if zacosh_kernel::domain::procfs::covers(path) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        // 있는 링크 위에는 새로 만들지 못한다. 그 밖에는 링크가 가리키는 것에 쓰고, 없으면 거기에 만든다.
-        if matches!(how, Create::New) && links::entry(path).is_some() {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        let shown = links::followed(path)?;
-        let path = &real(&shown);
-        let mut options = OpenOptions::new();
-        match how {
-            Create::Truncate | Create::Over => options.write(true).create(true).truncate(true),
-            Create::Append => options.append(true).create(true),
-            Create::New => options.write(true).create_new(true),
-        };
-        match options.open(path) {
-            Ok(file) => {
-                links::settle_new(&shown);
-                Ok(Box::new(file))
-            }
-            Err(_) if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) => {
-                Err(io::ErrorKind::IsADirectory.into())
-            }
-            Err(error) => Err(error),
-        }
+        open_write(path, how, None)
+    }
+
+    fn create_judged(
+        &self,
+        path: &str,
+        how: Create,
+        judge: Judge<'_>,
+    ) -> io::Result<Box<dyn Write + '_>> {
+        open_write(path, how, Some(judge))
     }
 
     fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>> {
@@ -804,7 +933,12 @@ impl Files for Win32Files {
         Ok(())
     }
 
-    fn create_node(&self, path: &str, kind: Kind) -> io::Result<()> {
+    fn turn_into_node(
+        &self,
+        path: &str,
+        kind: Kind,
+        make: &dyn Fn() -> io::Result<Option<File>>,
+    ) -> io::Result<()> {
         if zacosh_kernel::domain::procfs::covers(path) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -813,21 +947,25 @@ impl Files for Win32Files {
         }
         let tag = match kind {
             Kind::Pipe => zacosh_win32::io::FIFO_TAG,
+            Kind::Socket => zacosh_win32::io::SOCKET_TAG,
             _ => return Err(Refusal::NotPermitted.into()),
         };
         let native = real(path);
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&native)
-            .map_err(|error| {
-                // 있는 폴더를 만들려 하면 Windows는 접근 거부라고 한다.
-                if fs::symlink_metadata(&native).is_ok() {
-                    io::ErrorKind::AlreadyExists.into()
-                } else {
-                    error
-                }
-            })?;
+        let made = || match make()? {
+            Some(file) => Ok(file),
+            None => OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&native),
+        };
+        let file = made().map_err(|error: io::Error| {
+            // 있는 폴더를 만들려 하면 Windows는 접근 거부라고 한다.
+            if fs::symlink_metadata(&native).is_ok() {
+                io::ErrorKind::AlreadyExists.into()
+            } else {
+                error
+            }
+        })?;
         if zacosh_win32::io::make_node(file.as_handle(), tag).is_err() {
             // 재분석 지점이 없는 파일 시스템(FAT)이다. 방금 만든 빈 파일을 치운다.
             drop(file);
@@ -928,6 +1066,34 @@ impl Files for Win32Files {
         let copied = fs::copy(reached(from)?, real(&target))?;
         links::settle_new(&target);
         Ok(copied)
+    }
+
+    fn copy_judged(
+        &self,
+        from: &str,
+        to: &str,
+        judges: [Judge<'_>; 2],
+        make: &dyn Fn() -> io::Result<Option<File>>,
+    ) -> io::Result<u64> {
+        let (source, target) = (known(from), known(to));
+        if [&source, &target]
+            .iter()
+            .any(|path| devices::at(path).is_some() || zacosh_kernel::domain::procfs::covers(path))
+        {
+            return Err(io::Error::from_raw_os_error(CANNOT_ACCESS));
+        }
+        links::adopt(from);
+        links::adopt(to);
+        let names = [&*reached(from)?, &*reached(to)?];
+        let read = |stored| judges[0](as_stored(stored));
+        let mut source = attributes::open_judged(names[0].as_ref(), Purpose::Read, &read)?;
+        let mut target = match make()? {
+            Some(file) => file,
+            None => attributes::open_judged(names[1].as_ref(), Purpose::Truncate, &|stored| {
+                judges[1](as_stored(stored))
+            })?,
+        };
+        pour(&mut source, &mut target, names)
     }
 
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()> {

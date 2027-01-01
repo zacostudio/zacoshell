@@ -319,6 +319,14 @@ mod tests {
         fn open(&self, _: &str, _: OpenMode) -> io::Result<Descriptor> {
             Err(io::ErrorKind::NotFound.into())
         }
+        fn open_judged(
+            &self,
+            _: &str,
+            _: OpenMode,
+            _: zacosh_kernel::domain::permission::Judge<'_>,
+        ) -> io::Result<Descriptor> {
+            Err(io::ErrorKind::NotFound.into())
+        }
         fn pipe(&self) -> io::Result<(Descriptor, Descriptor)> {
             Err(io::ErrorKind::Unsupported.into())
         }

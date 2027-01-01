@@ -3,13 +3,15 @@
 //! 검사와 기록은 `zacosh_kernel::domain::permission`이 한다. Windows가 따로 막는 것은 그대로 Windows가 막는다.
 
 use std::borrow::Cow;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::time::SystemTime;
 
 use zacosh_kernel::domain::account::Identity;
 use zacosh_kernel::domain::descriptor::{self, Opened};
 use zacosh_kernel::domain::links;
-use zacosh_kernel::domain::permission::{self, Wish};
+use zacosh_kernel::domain::permission::{self, Intent, Judge, New, Stored, Wish};
+use zacosh_kernel::domain::procfs;
 use zacosh_kernel::domain::protected::Guard;
 
 use crate::domain::port::{
@@ -96,7 +98,7 @@ impl<'a> Guarded<'a> {
 
 impl Guarded<'_> {
     /// `/dev/stdin`, `/dev/fd/3`처럼 fd를 가리키는 이름이면 그 fd가 가리키는 것.
-    fn place<'p>(&self, path: &'p str, follow: bool) -> io::Result<Place<'p>> {
+    fn place_of<'p>(&self, path: &'p str, follow: bool) -> io::Result<Place<'p>> {
         let Some(number) = descriptor::number(path, follow) else {
             return Ok(Place::Path(path.into()));
         };
@@ -112,7 +114,7 @@ impl Guarded<'_> {
     }
 
     fn path<'p>(&self, path: &'p str, follow: bool) -> io::Result<Cow<'p, str>> {
-        Ok(self.place(path, follow)?.path(path))
+        Ok(self.place_of(path, follow)?.path(path))
     }
 
     /// `/proc/self/fd/3`이라는 링크 자체를 묻는 이름이면 그것이 가리키는 것.
@@ -127,11 +129,17 @@ impl Guarded<'_> {
     }
 
     /// 보통 파일로 열다가 난 오류 `error`가 이름 붙은 파이프라서 난 것이면, 그것을 열고 상대 쪽을 기다린다.
-    fn join(&self, path: &str, read: bool, error: io::Error) -> io::Result<Joined<'_>> {
+    fn join(
+        &self,
+        path: &str,
+        read: bool,
+        error: io::Error,
+        judge: Judge<'_>,
+    ) -> io::Result<Joined<'_>> {
         if error.raw_os_error() != Some(NODE) {
             return Err(error);
         }
-        let Some(fifo) = self.inner.open_fifo(path, read)? else {
+        let Some(fifo) = self.inner.open_fifo(path, read, judge)? else {
             return Err(error);
         };
         if !fifo.meet(self.interrupted) {
@@ -207,18 +215,78 @@ impl Guarded<'_> {
         let mode = permission::creation_mode(path, wanted, self.mask, directory);
         permission::world().created(&self.who, path, mode, directory);
     }
+
+    /// `path`에 새로 만드는 것의 주인, 그룹과 `st_mode`.
+    fn birth(&self, path: &str, wanted: u32, directory: bool) -> ((u32, u32), u32) {
+        let mode = permission::creation_mode(path, wanted, self.mask, directory);
+        let (group, mode) = permission::world().inherited(&self.who, path, mode, directory);
+        ((self.who.user, group), mode)
+    }
+
+    /// 빈 파일이나 디렉터리를 주인과 권한이 적힌 채로 새로 만든다. 적히지 않은 채로 있는 사이에 남이 열지 못한다. 그렇게 만들 수
+    /// 없는 곳(확장 속성이 없는 파일 시스템)이면 `None`이다.
+    fn place(&self, path: &str, new: New, wanted: u32) -> io::Result<Option<File>> {
+        if procfs::covers(path) || path.starts_with("/dev/") && !path.starts_with("/dev/shm/") {
+            return Ok(None);
+        }
+        // 장부에만 있는 링크의 자리, 링크를 거쳐 만들어 보여 주는 곳에 이르는 이름.
+        if links::beyond(path, false).is_some() {
+            return Ok(None);
+        }
+        if links::entry(path).is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let (owner, mode) = self.birth(path, wanted, new == New::Directory);
+        match permission::world().place(path, new, owner, mode) {
+            Ok(file) => {
+                links::settle_new(path);
+                Ok(Some(file))
+            }
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `path`를 그렇게 쓰려고 연 것에 적힌 것을 보고 다시 검사한다. 이름으로 검사한 뒤에 그 이름이 다른 파일의 것이 되었을
+    /// 수 있다.
+    fn judge(&self, path: &str, intent: Intent) -> impl Fn(Stored) -> io::Result<()> + '_ {
+        let path = path.to_string();
+        move |stored| Ok(permission::world().judge(&self.who, &path, stored, intent)?)
+    }
+
+    /// `offset`부터 읽게 연다.
+    fn open_at(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read + '_>> {
+        let path = match self.place_of(path, true)? {
+            Place::Path(path) => path,
+            Place::Stream(number, _) => return self.descriptors.reader(number),
+        };
+        self.read(&path)?;
+        let judge = self.judge(&path, Intent::READ);
+        match self.inner.open_judged(&path, offset, &judge) {
+            Err(error) => Ok(Box::new(self.join(&path, true, error, &judge)?)),
+            opened => opened,
+        }
+    }
 }
+
+/// 없던 이름을 만들려는데 그사이에 누가 만들었을 때(또는 그 반대일 때) 처음부터 다시 보는 횟수.
+const ROUNDS: usize = 40;
+
+const WRITTEN: New = New::File {
+    read: false,
+    write: true,
+};
 
 impl Files for Guarded<'_> {
     fn opened_name<'p>(&self, path: &'p str, follow: bool) -> Cow<'p, str> {
-        match self.place(path, follow) {
+        match self.place_of(path, follow) {
             Ok(place) if follow => place.path(path),
             _ => path.into(),
         }
     }
 
     fn metadata(&self, path: &str) -> io::Result<Metadata> {
-        let path = match self.place(path, true)? {
+        let path = match self.place_of(path, true)? {
             Place::Path(path) => path,
             Place::Stream(_, opened) => {
                 // 파이프는 늘 비어 보인다.
@@ -248,21 +316,14 @@ impl Files for Guarded<'_> {
     }
 
     fn open(&self, path: &str) -> io::Result<Box<dyn Read + '_>> {
-        let path = match self.place(path, true)? {
-            Place::Path(path) => path,
-            Place::Stream(number, _) => return self.descriptors.reader(number),
-        };
-        self.read(&path)?;
-        match self.inner.open(&path) {
-            Err(error) => Ok(Box::new(self.join(&path, true, error)?)),
-            opened => opened,
-        }
+        self.open_at(path, 0)
     }
 
     fn head(&self, path: &str, buffer: &mut [u8]) -> io::Result<usize> {
         let path = &*self.path(path, true)?;
         self.read(path)?;
-        self.inner.head(path, buffer)
+        self.inner
+            .head_judged(path, buffer, &self.judge(path, Intent::READ))
     }
 
     fn change_time(&self, path: &str, follow: bool) -> io::Result<SystemTime> {
@@ -293,40 +354,86 @@ impl Files for Guarded<'_> {
     }
 
     fn open_from(&self, path: &str, offset: u64) -> io::Result<Box<dyn Read + '_>> {
-        let path = match self.place(path, true)? {
-            Place::Path(path) => path,
-            Place::Stream(number, _) => return self.descriptors.reader(number),
-        };
-        self.read(&path)?;
-        match self.inner.open_from(&path, offset) {
-            Err(error) => Ok(Box::new(self.join(&path, true, error)?)),
-            opened => opened,
-        }
+        self.open_at(path, offset)
     }
 
     fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write + '_>> {
-        let path = match self.place(path, how != Create::New)? {
+        self.create_mode(path, how, 0o666)
+    }
+
+    fn create_mode(&self, path: &str, how: Create, mode: u32) -> io::Result<Box<dyn Write + '_>> {
+        let path = match self.place_of(path, how != Create::New)? {
             Place::Path(path) => path,
             Place::Stream(number, _) => return self.descriptors.writer(number),
         };
         let path = &*path;
-        // 링크에 쓰면 가리키는 파일에 쓴다. 없으면 거기에 만든다.
-        if how != Create::New {
-            self.visit(path, true)?;
+        let mut rounds = ROUNDS;
+        loop {
+            // 링크에 쓰면 가리키는 파일에 쓴다. 없으면 거기에 만든다.
+            if how != Create::New {
+                self.visit(path, true)?;
+            }
+            let target = links::followed(path)?;
+            let existed = self.write_or_create(&target)?;
+            if existed && matches!(how, Create::Truncate | Create::Append) {
+                permission::world().reuse(&self.who, &target)?;
+            }
+            let opened: io::Result<Box<dyn Write + '_>> = if existed {
+                if how == Create::New {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                let intent = Intent {
+                    create: how != Create::Over,
+                    ..Intent::WRITE
+                };
+                let judge = self.judge(&target, intent);
+                match self.inner.create_judged(path, how, &judge) {
+                    Err(error) if error.raw_os_error() == Some(NODE) => {
+                        return Ok(Box::new(self.join(path, false, error, &judge)?));
+                    }
+                    opened => opened,
+                }
+            } else {
+                match self.place(&target, WRITTEN, mode) {
+                    // 여럿이 함께 덧붙일 수 있게, 늘 끝에 쓰는 것으로 다시 연다. 그사이에 이름이 바뀌지 않았는가도 본다.
+                    Ok(Some(_)) if how == Create::Append => {
+                        let (owner, mode) = self.birth(&target, mode, false);
+                        let made = Stored {
+                            user: Some(owner.0),
+                            group: Some(owner.1),
+                            mode: Some(mode),
+                        };
+                        self.inner.create_judged(path, how, &|stored| {
+                            if stored == made {
+                                Ok(())
+                            } else {
+                                Err(io::ErrorKind::NotFound.into())
+                            }
+                        })
+                    }
+                    Ok(Some(file)) => Ok(Box::new(file)),
+                    Ok(None) => {
+                        let file = self.inner.create(path, how)?;
+                        self.stamp(&target, mode, false);
+                        return Ok(file);
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            // 그사이에 누가 만들었거나 지웠다. 처음부터 다시 본다.
+            let again = match &opened {
+                Err(error) if existed => error.kind() == io::ErrorKind::NotFound,
+                Err(error) => {
+                    error.kind() == io::ErrorKind::AlreadyExists && how != Create::New
+                        || error.kind() == io::ErrorKind::NotFound && how == Create::Append
+                }
+                Ok(_) => false,
+            };
+            if !again || rounds == 0 {
+                return opened;
+            }
+            rounds -= 1;
         }
-        let target = links::followed(path)?;
-        let existed = self.write_or_create(&target)?;
-        if existed && matches!(how, Create::Truncate | Create::Append) {
-            permission::world().reuse(&self.who, &target)?;
-        }
-        let file = match self.inner.create(path, how) {
-            Ok(file) => file,
-            Err(error) => Box::new(self.join(path, false, error)?),
-        };
-        if !existed {
-            self.stamp(&target, 0o666, false);
-        }
-        Ok(file)
     }
 
     fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>> {
@@ -343,6 +450,10 @@ impl Files for Guarded<'_> {
     }
 
     fn create_directory(&self, path: &str) -> io::Result<()> {
+        self.create_directory_mode(path, 0o777)
+    }
+
+    fn create_directory_mode(&self, path: &str, mode: u32) -> io::Result<()> {
         // 이미 있는 것을 또 만들려 하면 권한보다 `File exists`가 먼저다.
         if self.exists(path) {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -352,19 +463,28 @@ impl Files for Guarded<'_> {
         if !path.starts_with("/proc/") {
             self.change_entry(path)?;
         }
-        self.inner.create_directory(path)?;
-        self.stamp(path, 0o777, true);
+        if self.place(path, New::Directory, mode)?.is_none() {
+            self.inner.create_directory(path)?;
+            self.stamp(path, mode, true);
+        }
         Ok(())
     }
 
-    fn create_node(&self, path: &str, kind: Kind) -> io::Result<()> {
+    fn create_node(&self, path: &str, kind: Kind, mode: u32) -> io::Result<()> {
         let existed = self.exists(path);
         if !existed {
             self.reach(path)?;
             self.change_entry(path)?;
         }
-        self.inner.create_node(path, kind)?;
-        self.stamp(path, 0o666, false);
+        let placed = std::cell::Cell::new(false);
+        self.inner.turn_into_node(path, kind, &|| {
+            let file = self.place(path, WRITTEN, mode)?;
+            placed.set(file.is_some());
+            Ok(file)
+        })?;
+        if !placed.get() {
+            self.stamp(path, mode, false);
+        }
         Ok(())
     }
 
@@ -402,7 +522,7 @@ impl Files for Guarded<'_> {
     }
 
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
-        let (source, target) = (self.place(from, true)?, self.place(to, true)?);
+        let (source, target) = (self.place_of(from, true)?, self.place_of(to, true)?);
         if matches!(source, Place::Stream(..)) || matches!(target, Place::Stream(..)) {
             return self.pour(from, to);
         }
@@ -411,34 +531,56 @@ impl Files for Guarded<'_> {
         self.read(from)?;
         self.visit(to, true)?;
         let to = &*links::followed(to)?;
-        let existed = self.write_or_create(to)?;
-        // Windows는 복사하면서 원본에 적힌 주인과 권한도 옮긴다. Linux에서는 새 파일은 만든 사람의 것이고,
-        // 있던 파일은 주인과 권한이 그대로다.
         let world = permission::world();
-        let source = world.facts(from);
-        let before = if existed { world.facts(to) } else { None };
-        let copied = match self.inner.copy_file(from, to) {
-            // 이름 붙은 파이프는 읽어서 옮긴다.
-            Err(error) if error.raw_os_error() == Some(NODE) => {
-                return self.pour(names.0, names.1);
-            }
-            copied => copied?,
+        // Linux에서는 새 파일은 만든 사람의 것이고 원본의 권한을 얻으며, 있던 파일은 주인과 권한이 그대로다.
+        let wanted = match world.facts(from) {
+            Some(source) if source.exact => source.mode & 0o777,
+            _ => 0o666,
         };
-        match (before, source) {
-            (Some(before), _) if before.exact => {
-                let _ = world.set_owner(to, Some(before.user), Some(before.group), true);
-                let _ = world.set_mode(to, before.mode);
+        let mut rounds = ROUNDS;
+        loop {
+            let existed = self.write_or_create(to)?;
+            // 그렇게 만들 수 없는 파일 시스템이면 만든 다음에 적는다.
+            let plain = std::cell::Cell::new(false);
+            let make = || {
+                if existed {
+                    return Ok(None);
+                }
+                match self.place(to, WRITTEN, wanted)? {
+                    Some(file) => Ok(Some(file)),
+                    None => {
+                        drop(self.inner.create(to, Create::New)?);
+                        plain.set(true);
+                        Ok(None)
+                    }
+                }
+            };
+            let judges: [Judge<'_>; 2] = [
+                &self.judge(from, Intent::READ),
+                &self.judge(to, Intent::WRITE),
+            ];
+            let copied = self.inner.copy_judged(from, to, judges, &make);
+            if plain.get() {
+                self.stamp(to, wanted, false);
             }
-            (Some(_), Some(source)) if !source.exact => {}
-            (Some(before), _) => {
-                // 적힌 것이 없던 파일이다. 원본의 것이 옮겨 왔으니 기본값을 적어 덮는다.
-                let _ = world.set_owner(to, Some(before.user), Some(before.group), true);
-                let _ = world.set_mode(to, before.mode);
+            match copied {
+                // 이름 붙은 파이프와 장치는 읽어서 옮긴다.
+                Err(error) if error.raw_os_error() == Some(NODE) => {
+                    return self.pour(names.0, names.1);
+                }
+                // 그사이에 누가 만들었거나 지웠다.
+                Err(error)
+                    if rounds > 0
+                        && (!existed && error.kind() == io::ErrorKind::AlreadyExists
+                            || existed
+                                && error.kind() == io::ErrorKind::NotFound
+                                && self.exists(from)) =>
+                {
+                    rounds -= 1;
+                }
+                copied => return copied,
             }
-            (None, Some(source)) if source.exact => self.stamp(to, source.mode & 0o777, false),
-            (None, _) => self.stamp(to, 0o666, false),
         }
-        Ok(copied)
     }
 
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()> {

@@ -35,6 +35,40 @@ pub struct Stored {
     pub mode: Option<u32>,
 }
 
+/// 연 파일에 적힌 것을 보고 그 파일을 써도 되는지 답하는 것 ([`World::judge`]).
+pub type Judge<'a> = &'a dyn Fn(Stored) -> io::Result<()>;
+
+/// 연 파일로 하려는 일.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Intent {
+    pub read: bool,
+    pub write: bool,
+    /// 없으면 만들라고 연 것이다 (`O_CREAT`). 남이 누구나 쓰는 폴더에 놓은 것에는 쓰지 않는다.
+    pub create: bool,
+    pub execute: bool,
+}
+
+impl Intent {
+    pub const READ: Self = Self {
+        read: true,
+        write: false,
+        create: false,
+        execute: false,
+    };
+    pub const WRITE: Self = Self {
+        read: false,
+        write: true,
+        create: false,
+        execute: false,
+    };
+    pub const CREATE: Self = Self {
+        read: false,
+        write: true,
+        create: true,
+        execute: false,
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lookup {
     /// 파일 시스템을 볼 수 없다 (저장소가 없다). 경로만으로 정한다.
@@ -443,6 +477,42 @@ impl World<'_> {
                 link: false,
             },
         )
+    }
+
+    /// 이미 연 파일을 `who`가 그렇게 써도 되는가. 이름으로 검사한 뒤에 그 이름이 다른 파일의 것이 되었을 수 있으므로, 연
+    /// 것에 적힌 `stored`를 한 번 더 본다. 거기까지 갈 수 있는지는 이름으로 이미 보았다.
+    pub fn judge(
+        &self,
+        who: &Identity,
+        path: &str,
+        stored: Stored,
+        intent: Intent,
+    ) -> Result<(), Refusal> {
+        if who.user == ROOT && !intent.create && !intent.execute {
+            return Ok(());
+        }
+        let path = self.landing(path);
+        let Some(facts) = self.recorded(&path, stored) else {
+            return Ok(());
+        };
+        let refused = |wish| !permits(who, &facts, wish);
+        // 실행 권한은 적혀 있을 때만 따진다. 적히지 않은 것은 Windows처럼 실행할 수 있다고 본다.
+        if intent.read && refused(Wish::Read)
+            || intent.write && refused(Wish::Write)
+            || intent.execute && facts.exact && refused(Wish::Execute)
+        {
+            return Err(Refusal::Denied);
+        }
+        if intent.create
+            && facts.user != who.user
+            && self
+                .walk(who, &path)?
+                .filter(is_shared)
+                .is_some_and(|above| is_planted(&above, facts.user, who.user))
+        {
+            return Err(Refusal::Denied);
+        }
+        Ok(())
     }
 
     fn found(&self, path: &str, lookup: Lookup) -> Option<Facts> {

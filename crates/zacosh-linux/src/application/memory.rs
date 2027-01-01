@@ -394,6 +394,8 @@ impl Kernel {
                 0,
             )
             .map_err(LoadError::Open)?;
+        self.may_run(&real, file.as_mut())
+            .map_err(LoadError::Open)?;
         let mut head = vec![0; elf::HEADER_SPAN];
         let count = Self::fill(file.as_mut(), 0, &mut head).map_err(LoadError::Open)?;
         head.truncate(count);
@@ -424,6 +426,7 @@ impl Kernel {
                     0,
                 )
                 .map_err(missing)?;
+            self.may_run(&real, linker_file.as_mut()).map_err(missing)?;
             let mut head = vec![0; elf::HEADER_SPAN];
             let count = Self::fill(linker_file.as_mut(), 0, &mut head).map_err(missing)?;
             head.truncate(count);

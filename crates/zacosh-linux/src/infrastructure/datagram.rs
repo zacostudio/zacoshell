@@ -13,7 +13,9 @@ use zacosh_win32::socket as win;
 
 use super::sockets::{self, GATE_ROOM};
 use crate::domain::errno::Errno;
-use crate::domain::port::{Address, Credentials, Passed, READABLE, Received, Socket, WRITABLE};
+use crate::domain::port::{
+    Address, Birth, Credentials, Passed, READABLE, Received, Socket, WRITABLE,
+};
 
 const UNIX: u32 = 1;
 const DATAGRAM: u32 = 2;
@@ -250,13 +252,13 @@ impl Socket for Datagram {
         true
     }
 
-    fn bind(&self, address: &Address) -> Result<(), Errno> {
+    fn bind(&self, address: &Address, birth: Option<Birth>) -> Result<(), Errno> {
         if self.gate.get().is_some() {
             return Err(Errno::EINVAL);
         }
         match address {
             Address::Path(path) => {
-                sockets::make_file(path)?;
+                sockets::make_file(path, birth.ok_or(Errno::EINVAL)?)?;
                 let name = sockets::gate_name(address).ok_or(Errno::EIO)?;
                 let queue = SharedQueue::create(&name, GATE_ROOM).map_err(sockets::errno)?;
                 let _ = self.gate.set((name, queue));
@@ -491,10 +493,10 @@ mod tests {
         let address = Address::Abstract(name);
         let (server, client) = (Datagram::create().unwrap(), Datagram::create().unwrap());
         assert_eq!(client.connect(&address), Err(Errno::ECONNREFUSED));
-        server.bind(&address).unwrap();
+        server.bind(&address, None).unwrap();
         server.present([1, 2, 3], Some(&sockets::text_of(&address)));
         assert_eq!(
-            Datagram::create().unwrap().bind(&address),
+            Datagram::create().unwrap().bind(&address, None),
             Err(Errno::EADDRINUSE)
         );
         client.present([4, 5, 6], None);

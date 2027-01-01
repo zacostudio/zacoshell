@@ -105,19 +105,36 @@ impl Executor<'_> {
             return Ok(FAILURE);
         }
         // `. /dev/stdin`은 쉘이 받은 입력을 읽는다.
+        let (world, who) = (
+            zacosh_kernel::domain::permission::world(),
+            self.state.identity(),
+        );
+        let read = |path: &str| {
+            files.read_judged(path, &|stored| {
+                let intent = zacosh_kernel::domain::permission::Intent::READ;
+                Ok(world.judge(&who, path, stored, intent)?)
+            })
+        };
         let bytes = match conditional::descriptor_named(file, self.state) {
             Some(number) => match self.state.descriptors.get(number) {
                 Some(stream) => match stream.opened() {
-                    Opened::File(name) => files.read(&name),
+                    Opened::File(name) => read(&name),
                     _ => read_to_end(&**stream),
                 },
                 None => Err(std::io::ErrorKind::NotFound.into()),
             },
-            None => files.read(&found),
+            None => read(&found),
         };
-        let Ok(bytes) = bytes else {
-            self.report(line, format_args!("{file}: No such file or directory"));
-            return Ok(FAILURE);
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let reason = match error.kind() {
+                    std::io::ErrorKind::PermissionDenied => "Permission denied",
+                    _ => "No such file or directory",
+                };
+                self.report(line, format_args!("{file}: {reason}"));
+                return Ok(FAILURE);
+            }
         };
         let source = run_source::decode(&bytes);
         self.state.frames.push(CallFrame {

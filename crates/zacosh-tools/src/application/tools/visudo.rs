@@ -116,10 +116,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     };
     let original = accounts::read(context.all_files, &file).unwrap_or_default();
     let draft = format!("{file}.tmp");
-    // 내용을 쓰기 전에 남이 읽지 못하게 한다.
-    accounts::write(context.all_files, &draft, "")?;
-    let _ = permission::world().set_mode(&draft, 0o600);
-    accounts::write(context.all_files, &draft, &original)?;
+    accounts::write_private(context.all_files, &draft, &original)?;
     let editor = ["SUDO_EDITOR", "VISUAL", "EDITOR"]
         .into_iter()
         .find_map(|name| context.variable(name).filter(|value| !value.is_empty()))

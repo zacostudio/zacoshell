@@ -322,6 +322,16 @@ pub(crate) fn copy(
         return Ok(false);
     }
 
+    // 소켓은 읽으려고 열 수 없다.
+    if metadata.kind == Kind::Socket
+        && !(options.recursive || options.hard_link || options.symbolic_link)
+    {
+        context.error(format_args!(
+            "cannot open '{source}' for reading: No such device or address"
+        ));
+        return Ok(false);
+    }
+
     let files = context.files;
     let make = || -> io::Result<()> {
         if metadata.is_link() {
@@ -331,8 +341,16 @@ pub(crate) fn copy(
             files.hard_link(&source_path, &target_path)
         } else if options.symbolic_link {
             files.symbolic_link(&source_path, &target_path, false)
-        } else if metadata.kind == Kind::Pipe && !options.recursive {
-            // Windows는 파이프의 자리를 베낀다. `-r`이면 그것이 맞고, 아니면 지나가는 내용을 옮긴다.
+        } else if options.recursive && matches!(metadata.kind, Kind::Pipe | Kind::Socket) {
+            // `-r`이면 그런 자리를 새로 만든다. 있던 것은 GNU의 `cp`처럼 치운다.
+            if existing.is_some() {
+                files.remove_file(&target_path)?;
+            }
+            let facts = zacosh_kernel::domain::permission::world().facts(&source_path);
+            let mode = facts.map_or(0o666, |facts| facts.mode & 0o777);
+            files.create_node(&target_path, metadata.kind, mode)
+        } else if metadata.kind == Kind::Pipe {
+            // 파이프를 지나가는 내용을 옮긴다.
             let mut source = files.open(&source_path)?;
             let mut target = files.create(&target_path, over(existing.is_some()))?;
             io::copy(&mut source, &mut target)?;

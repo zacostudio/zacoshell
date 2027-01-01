@@ -520,7 +520,8 @@ pub trait Socket: Send + Sync {
     /// 이제부터 이 소켓으로 보내는 것은 `me`가 보내는 것이다 (`SCM_CREDENTIALS`). 상대에게 보일 이 소켓의 임자
     /// (`SO_PEERCRED`)는 그대로다.
     fn sign(&self, _me: Credentials) {}
-    fn bind(&self, address: &Address) -> Result<(), Errno>;
+    /// 이름을 붙인다. 파일이 생기는 이름([`Address::Path`])이면 그 파일은 처음부터 `birth`대로다.
+    fn bind(&self, address: &Address, birth: Option<Birth>) -> Result<(), Errno>;
     /// 연결을 시작한다. 아직 끝나지 않았으면 `EINPROGRESS`(다시 부르면 `EALREADY`)이고, 쓸 수 있게 되면
     /// 다시 불러 결과를 받는다.
     fn connect(&self, address: &Address) -> Result<(), Errno>;
@@ -1184,8 +1185,8 @@ pub trait Host {
     fn set_link_owner(&mut self, _path: &str, _owner: (u32, u32)) -> bool {
         false
     }
-    /// 이름 붙은 파이프나 소켓이 있는 자리를 만든다.
-    fn make_node(&mut self, _path: &str, _kind: Kind) -> Result<(), Errno> {
+    /// 이름 붙은 파이프나 소켓이 있는 자리를 만든다. 처음부터 `birth`대로다.
+    fn make_node(&mut self, _path: &str, _kind: Kind, _birth: Birth) -> Result<(), Errno> {
         Err(Errno::EPERM)
     }
     /// 이름 붙은 파이프를 연다. 상대를 기다리지는 않는다 ([`File::is_met`]). `needs_reader`면 읽는 쪽이 없을 때

@@ -4,6 +4,6 @@ pub mod read_line;
 
 pub use crate::domain::history::{History, HistoryControl};
 pub use crate::domain::key::Key;
-pub use crate::domain::port::{Candidate, CandidateSource, HistoryStore, Terminal};
+pub use crate::domain::port::{Candidate, CandidateSource, Terminal};
 pub use crate::domain::render::{INVISIBLE_END, INVISIBLE_START};
 pub use read_line::{Read, read_line};

@@ -194,10 +194,13 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 Err(_) => Ok(()),
             }
         } else if directory {
-            context.files.create_directory(&resolved)
+            context.files.create_directory_mode(&resolved, 0o700)
         } else {
             // 없을 때만 만든다. 이미 있는 이름(남이 미리 놓아 둔 링크도)에는 쓰지 않는다.
-            context.files.create(&resolved, Create::New).map(drop)
+            context
+                .files
+                .create_mode(&resolved, Create::New, 0o600)
+                .map(drop)
         };
         match result {
             Ok(()) => {

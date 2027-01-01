@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use zacosh_kernel::domain::calendar::DateTime;
 use zacosh_kernel::domain::io_text::describe;
-use zacosh_kernel::domain::{ExitStatus, account, permission};
+use zacosh_kernel::domain::{ExitStatus, account};
 
 use super::{accounts, unix};
 use crate::application::{FAILURE, Tool, ToolContext};
@@ -1792,12 +1792,9 @@ fn arrange_boot(context: &mut ToolContext<'_>) {
                 return;
             }
             let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            // `root`만 읽는다: 이 표를 아는 것이 서비스를 `root`로 띄워도 된다는 증거다. 빈 파일의 권한을
-            // 먼저 줄이고 나서 적는다.
-            if accounts::write(context.all_files, BOOT_TOKEN, "").is_err()
-                || permission::world().set_mode(BOOT_TOKEN, 0o600).is_err()
-                || accounts::write(context.all_files, BOOT_TOKEN, &format!("{token}\n")).is_err()
-            {
+            // `root`만 읽는다: 이 표를 아는 것이 서비스를 `root`로 띄워도 된다는 증거다.
+            let text = format!("{token}\n");
+            if accounts::write_private(context.all_files, BOOT_TOKEN, &text).is_err() {
                 let _ = context.all_files.remove_file(BOOT_TOKEN);
                 return;
             }

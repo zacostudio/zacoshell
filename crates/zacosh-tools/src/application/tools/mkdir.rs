@@ -97,12 +97,15 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
             {
                 continue;
             }
-            match context.files.create_directory(&path) {
+            // 권한은 마지막 디렉터리에만 준다. 중간 것들은 `umask`대로다.
+            let wanted = mode.filter(|_| index == last);
+            match context
+                .files
+                .create_directory_mode(&path, wanted.unwrap_or(0o777))
+            {
                 Ok(()) => {
-                    // 권한은 마지막 디렉터리에만 준다. 중간 것들은 `umask`대로다.
-                    if let Some(mode) = mode
-                        && index == last
-                    {
+                    // `-m`에는 `umask`가 듣지 않는다.
+                    if let Some(mode) = wanted {
                         let _ = zacosh_kernel::domain::permission::world().set_mode(&path, mode);
                     }
                     if verbose {

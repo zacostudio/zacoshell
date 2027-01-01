@@ -1363,6 +1363,207 @@ impl Drop for Apart {
     }
 }
 
+/// 이름 `names[0]`이 가리키는 파일을 `names[1]`과 `names[2]`의 것으로 번갈아 바꾸면서 `work`를 한다.
+fn while_swapping<T>(names: [std::path::PathBuf; 3], work: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let fresh = names[0].with_extension("fresh");
+            while !done.load(Ordering::Relaxed) {
+                for from in &names[1..] {
+                    let _ = std::fs::hard_link(from, &fresh);
+                    let _ = std::fs::rename(&fresh, &names[0]);
+                }
+            }
+        });
+        let result = work();
+        done.store(true, Ordering::Relaxed);
+        result
+    })
+}
+
+/// 권한을 본 뒤에 이름이 `root`의 파일의 것이 되어도, 쉘은 그것을 읽지도 쓰지도 비우지도 않는다.
+#[test]
+fn a_name_that_becomes_a_file_of_root_is_not_used() {
+    let apart = Apart::new("swap");
+    let folder = apart.root().join("tt");
+    let made = apart.run(
+        "0",
+        "cd /tt; chmod 777 .; printf 'got=SECRET\\n' > secret; chmod 600 secret",
+    );
+    assert_eq!(made, "");
+    let made = apart.run(
+        "1000",
+        "cd /tt; echo got=own > own; cp own name; cp own again",
+    );
+    assert_eq!(made, "");
+    let names = ["name", "secret", "own"].map(|name| folder.join(name));
+    let script = r#"cd /tt; n=0 own=0
+see() { ((n++)); case $2 in *SECRET*) echo "$1 got it";; *own*) ((own++)); esac; }
+for i in {1..700}; do
+  x=; read -r x < name; see read "$x"
+  x=; read -r x <> name; see readwrite "$x"
+  got=; . ./name; see source "$got"
+  history -c; history -r name; see history "$(history)"
+  echo APPENDED=1 >> name
+  history -w name
+  : > name
+  echo got=own > name
+done 2> /dev/null
+echo "n=$n enough=$((own > n / 20))""#;
+    let found = while_swapping(names, || apart.feed("1000", script));
+    let found: Vec<&str> = found
+        .lines()
+        .filter(|line| line.contains("got it") || line.contains("n="))
+        .collect();
+    assert_eq!(found, ["n=2800 enough=1"], "{}", found.len());
+    let secret = std::fs::read_to_string(folder.join("secret")).unwrap();
+    assert_eq!(secret, "got=SECRET\n");
+    // 없는 것을 만드는 것, 덮어쓰지 않는 것, 쓸 수 없는 권한으로 만드는 것은 그대로다.
+    let found = apart.run(
+        "1000",
+        "cd /tt; mkdir new; cd new; cat < none; umask 777; echo a > a; stat -c '%a %s' a; umask 022; \
+         set -C; echo b > b; echo c > b; echo d >| b; cat b; ls | wc -l",
+    );
+    assert!(found.contains("none: No such file or directory"), "{found}");
+    assert!(found.contains("0 2\nd\n2\n"), "{found}");
+    assert!(
+        found.contains("b: cannot overwrite existing file"),
+        "{found}"
+    );
+}
+
+/// 도구들도 마찬가지다: 이름이 `root`의 파일의 것이 되면 읽지도 베끼지도 쓰지도 않는다.
+#[test]
+fn a_tool_does_not_use_a_name_that_becomes_a_file_of_root() {
+    let apart = Apart::new("swap-tools");
+    let folder = apart.root().join("tt");
+    let made = apart.run(
+        "0",
+        "cd /tt; chmod 777 .; echo SECRET > secret; chmod 600 secret",
+    );
+    assert_eq!(made, "");
+    let made = apart.run("1000", "cd /tt; echo own > own; cp own name; cp own again");
+    assert_eq!(made, "");
+    let names = ["name", "secret", "own"].map(|name| folder.join(name));
+    let script = r#"cd /tt; n=0 own=0
+see() { ((n++)); case $2 in *SECRET*) echo "$1 got it";; *own*) ((own++)); esac; }
+for i in {1..500}; do
+  see cat "$(cat name)"
+  see tail "$(tail -n 1 name)"
+  see sort "$(sort name)"
+  rm -f copy; cp name copy; see cp "$(cat copy)"
+  echo own | tee -a name
+  cp own name
+  touch name
+  echo own | tee name
+done 2> /dev/null > /dev/null
+echo "n=$n enough=$((own > n / 20))""#
+        .replace("echo \"$1 got it\"", "echo \"$1 got it\" >&3")
+        .replace("cd /tt; n=0", "exec 3>&1; cd /tt; n=0");
+    let found = while_swapping(names, || apart.feed("1000", &script));
+    let found: Vec<&str> = found
+        .lines()
+        .filter(|line| line.contains("got it") || line.contains("n="))
+        .collect();
+    assert_eq!(found, ["n=2000 enough=1"], "{}", found.len());
+    let secret = std::fs::read_to_string(folder.join("secret")).unwrap();
+    assert_eq!(secret, "SECRET\n");
+}
+
+/// 도구가 만드는 혼자만 볼 것(파일, 디렉터리, 이름 붙은 파이프)도 주인 없이 있는 때가 없다.
+#[test]
+fn what_a_tool_makes_is_never_seen_without_its_owner() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsHandle;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let apart = Apart::new("owned-tools");
+    assert_eq!(apart.run("0", "chmod 1777 /tt"), "");
+    let folder = apart.root().join("tt");
+    // 디렉터리와 이름 붙은 파이프도, 그것 자체를 연다.
+    let look = |path: &std::path::Path| {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(zacosh_win32::attributes::READ_ACCESS)
+            .custom_flags(0x0220_0000)
+            .open(path)
+            .ok()?;
+        zacosh_win32::attributes::read(file.as_handle()).ok()
+    };
+    let script = r#"umask 077; echo text > /home/from; chmod 600 /home/from; sleep 0.3; n=0
+for i in {1..250}; do
+  echo text | tee /tt/n$((++n)) > /dev/null
+  touch /tt/n$((++n))
+  cp /home/from /tt/n$((++n))
+  sort -o /tt/n$((++n)) /home/from
+  mkdir /tt/n$((++n))
+  mkdir -m 700 /tt/n$((++n))
+  mkfifo /tt/n$((++n))
+  mkfifo -m 600 /tt/n$((++n))
+done
+umask 022; cd /tt
+for i in {1..150}; do mktemp t.XXXXXXXX; mktemp -d d.XXXXXXXX; done > /dev/null"#;
+    let mut child = apart.command("0").args(["-c", script]).spawn().unwrap();
+    let over = AtomicBool::new(false);
+    let private = |(user, group, mode): zacosh_win32::attributes::Stored| {
+        user == Some(0) && group == Some(0) && mode.is_some_and(|mode| mode & 0o077 == 0)
+    };
+    let (seen, bare) = std::thread::scope(|scope| {
+        let guess = scope.spawn(|| {
+            let (mut next, mut seen, mut bare) = (1, 0, Vec::new());
+            while !over.load(Ordering::Relaxed) && next <= 2000 {
+                for number in next..next + 2 {
+                    if let Some(found) = look(&folder.join(format!("n{number}"))) {
+                        seen += 1;
+                        if !private(found) {
+                            bare.push((format!("n{number}"), found));
+                        }
+                        next = number + 1;
+                        break;
+                    }
+                }
+            }
+            (seen, bare)
+        });
+        // `mktemp`의 이름은 미리 알 수 없다. 폴더를 보다가 바로 연다.
+        let watch = scope.spawn(|| {
+            let (mut seen, mut bare) = (0, Vec::new());
+            let mut known = std::collections::HashSet::new();
+            while !over.load(Ordering::Relaxed) {
+                for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('n') || known.contains(&name) {
+                        continue;
+                    }
+                    if let Some(found) = look(&entry.path()) {
+                        seen += 1;
+                        if !private(found) {
+                            bare.push((name.clone(), found));
+                        }
+                        known.insert(name);
+                    }
+                }
+            }
+            (seen, bare)
+        });
+        let status = child.wait().unwrap();
+        over.store(true, Ordering::Relaxed);
+        assert!(status.success());
+        let (mut all, more) = (guess.join().unwrap(), watch.join().unwrap());
+        all.0 += more.0;
+        all.1.extend(more.1);
+        all
+    });
+    assert!(seen > 1000, "{seen}");
+    assert!(
+        bare.is_empty(),
+        "{} of {seen}: {:?}",
+        bare.len(),
+        &bare[..bare.len().min(8)]
+    );
+}
+
 /// 프로세스 치환의 임시 파일은 만든 사람만 읽고 쓴다.
 #[test]
 fn the_file_of_a_process_substitution_is_private() {

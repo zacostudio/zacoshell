@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use zacosh_kernel::domain::{account, vpath};
+use zacosh_kernel::domain::{account, permission, vpath};
 use zacosh_win32::queue::SharedQueue;
 use zacosh_win32::shared::Words;
 use zacosh_win32::socket as win;
 
 use crate::domain::errno::Errno;
 use crate::domain::port::{
-    Address, Credentials, FAILED, Passed, READABLE, Received, Socket, WRITABLE, Waiter,
+    Address, Birth, Credentials, FAILED, Passed, READABLE, Received, Socket, WRITABLE, Waiter,
 };
 
 // Linux의 번호.
@@ -237,14 +237,12 @@ pub(super) fn other_kind(gate: &SharedQueue, kind: u32) -> Errno {
 }
 
 /// 소켓 파일을 만든다.
-pub(super) fn make_file(path: &str) -> Result<(), Errno> {
+pub(super) fn make_file(path: &str, birth: Birth) -> Result<(), Errno> {
     use crate::domain::port::Kind;
-    super::fifo::make(&vpath::mounts().to_windows(path), Kind::Socket).map_err(
-        |errno| match errno {
-            Errno::EEXIST => Errno::EADDRINUSE,
-            errno => errno,
-        },
-    )
+    super::fifo::make(path, Kind::Socket, birth).map_err(|errno| match errno {
+        Errno::EEXIST => Errno::EADDRINUSE,
+        errno => errno,
+    })
 }
 
 /// 이름을 글로 적은 것. 파일이 아닌 이름은 0으로 시작하고 바이트마다 한 글자다.
@@ -265,6 +263,14 @@ pub(super) fn named(text: &str) -> Address {
         None if text.is_empty() => Address::None,
         None => Address::Path(text.to_string()),
     }
+}
+
+/// 소켓의 파일 `native`를 가리키는, Windows의 `sockaddr_un`. 길이는 부른 쪽이 살폈다.
+fn file_address(native: &str) -> Vec<u8> {
+    let mut bytes = vec![0; 2 + PATH_ROOM];
+    bytes[0] = 1;
+    bytes[2..2 + native.len()].copy_from_slice(native.replace('/', "\\").as_bytes());
+    bytes
 }
 
 /// 파일이 아닌 이름의 흐름 소켓을 Windows에서 묶을 파일. Windows의 유닉스 소켓에는 파일이 있어야 한다.
@@ -612,10 +618,7 @@ pub(super) fn windows(address: &Address) -> Result<Vec<u8>, Errno> {
             if native.len() >= PATH_ROOM {
                 return Err(Errno::ENAMETOOLONG);
             }
-            let mut bytes = vec![0; 2 + PATH_ROOM];
-            bytes[0] = 1;
-            bytes[2..2 + native.len()].copy_from_slice(native.as_bytes());
-            bytes
+            file_address(&native)
         }
     })
 }
@@ -1165,6 +1168,39 @@ impl WinSocket {
     }
 }
 
+impl WinSocket {
+    /// 파일이 있는 이름에 묶는다. 소켓의 파일은 Windows가 만들어서 만들 때 주인을 줄 수 없다: 같은 폴더의 아무도 모르는
+    /// 이름에 묶고, 주인과 권한을 적은 다음에 제 이름으로 바꾼다. 묶인 소켓은 바뀐 이름으로 닿는다.
+    fn bind_file(&self, path: &str, address: &[u8], birth: Birth) -> Result<(), Errno> {
+        let world = permission::world();
+        let native = world.mounts.to_windows(path);
+        let mark = |native: &str| {
+            let (user, group) = birth.owner;
+            // 적을 수 없는 파일 시스템이면 기본값으로 보일 뿐이다.
+            let _ = world.store.write(native, false, user, group, birth.mode);
+        };
+        let aside = fresh_secret()
+            .zip(native.rsplit_once('/'))
+            .map(|(secret, (folder, _))| format!("{folder}/.{}", &secret[..12]))
+            // 소켓의 경로에는 길이의 한계가 있다. 넘으면 제 이름에 바로 묶는다.
+            .filter(|aside| aside.len() < PATH_ROOM);
+        let Some(aside) = aside else {
+            self.socket.bind(address).map_err(errno)?;
+            mark(&native);
+            return Ok(());
+        };
+        self.socket.bind(&file_address(&aside)).map_err(errno)?;
+        mark(&aside);
+        zacosh_win32::io::rename_new(aside.as_ref(), native.as_ref()).map_err(|error| {
+            let _ = std::fs::remove_file(&aside);
+            match error.kind() {
+                std::io::ErrorKind::AlreadyExists => Errno::EADDRINUSE,
+                _ => errno(error),
+            }
+        })
+    }
+}
+
 impl Socket for WinSocket {
     fn present(&self, me: Credentials, name: Option<&str>) {
         let mut state = self.state();
@@ -1187,7 +1223,7 @@ impl Socket for WinSocket {
         }
     }
 
-    fn bind(&self, address: &Address) -> Result<(), Errno> {
+    fn bind(&self, address: &Address, birth: Option<Birth>) -> Result<(), Errno> {
         if self.paired {
             return Err(Errno::EINVAL);
         }
@@ -1203,7 +1239,12 @@ impl Socket for WinSocket {
             }
             _ => None,
         };
-        self.socket.bind(&windows(address)?).map_err(errno)?;
+        match (address, birth) {
+            (Address::Path(path), Some(birth)) => {
+                self.bind_file(path, &windows(address)?, birth)?
+            }
+            _ => self.socket.bind(&windows(address)?).map_err(errno)?,
+        }
         if let Some(claimed) = claimed {
             let _ = self.gate.set(claimed);
         }
@@ -1789,7 +1830,7 @@ mod tests {
             .set_option(SOL_SOCKET, 2, &1u32.to_le_bytes())
             .unwrap();
         assert_eq!(listener.option(SOL_SOCKET, 2).unwrap(), [1, 0, 0, 0]);
-        listener.bind(&loopback).unwrap();
+        listener.bind(&loopback, None).unwrap();
         listener.listen(4).unwrap();
         assert_eq!(listener.accept().err(), Some(Errno::EAGAIN));
         let at = listener.local().unwrap();
@@ -1835,10 +1876,13 @@ mod tests {
         // 묶기만 하고 듣지 않는 포트.
         let closed = create(INET, STREAM, 0).unwrap();
         closed
-            .bind(&Address::V4 {
-                ip: [127, 0, 0, 1],
-                port: 0,
-            })
+            .bind(
+                &Address::V4 {
+                    ip: [127, 0, 0, 1],
+                    port: 0,
+                },
+                None,
+            )
             .unwrap();
         let at = closed.local().unwrap();
         let client = create(INET, STREAM, 0).unwrap();

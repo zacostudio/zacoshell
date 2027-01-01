@@ -13,7 +13,9 @@ use std::time::{Duration, Instant, SystemTime};
 use zacosh_kernel::domain::descriptor::Opened;
 use zacosh_kernel::domain::devices;
 use zacosh_kernel::domain::links;
+use zacosh_kernel::domain::permission::{Judge, Stored};
 use zacosh_kernel::domain::vpath;
+use zacosh_win32::attributes::{self, Purpose};
 use zacosh_win32::named::{CANNOT_ACCESS, Named, Relay};
 use zacosh_win32::shared::LockOwner;
 
@@ -463,65 +465,97 @@ impl Streams for Win32Streams {
     }
 
     fn open(&self, path: &str, mode: OpenMode) -> io::Result<Descriptor> {
-        let path = &*zacosh_kernel::domain::raw_bytes::shown(path);
-        if path == devices::FULL && mode != OpenMode::Read {
-            return Win32Stream::full();
-        }
-        if devices::is_endless(path) {
-            return endless(devices::is_random(path));
-        }
-        // 만들어 보여 주는 파일(`/proc/meminfo`). 읽기만 한다.
-        let outside;
-        let path = if zacosh_kernel::domain::procfs::covers(path) {
-            match zacosh_kernel::domain::procfs::shown_through(path) {
-                None => return Err(io::ErrorKind::NotFound.into()),
-                Some(Err(target)) => {
-                    outside = target;
-                    outside.as_str()
-                }
-                Some(Ok(_)) if mode != OpenMode::Read => {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                Some(Ok(zacosh_kernel::domain::procfs::Node::Text(text))) => {
-                    return made(text.into_bytes());
-                }
-                Some(Ok(_)) => return Err(io::ErrorKind::IsADirectory.into()),
-            }
-        } else {
-            path
-        };
-        let mut options = OpenOptions::new();
-        match mode {
-            OpenMode::Read => options.read(true),
-            OpenMode::Truncate => options.write(true).create(true).truncate(true),
-            OpenMode::Append => options.append(true).create(true),
-            OpenMode::ReadWrite => options.read(true).write(true).create(true),
-        };
-        // 쉘이 주는 경로는 가상 경로다.
-        let path = links::followed(path)?;
-        let native = zacosh_kernel::domain::vpath::mounts().to_windows(&path);
-        let file = match options.open(&native) {
-            Ok(file) => file,
-            Err(error) if error.raw_os_error() == Some(CANNOT_ACCESS) => {
-                let (read, write) = match mode {
-                    OpenMode::Read => (true, false),
-                    OpenMode::Truncate | OpenMode::Append => (false, true),
-                    OpenMode::ReadWrite => (true, true),
-                };
-                return Win32Stream::from_named(Named::open(&native, read, write)?);
-            }
-            Err(error) => return Err(error),
-        };
-        if mode != OpenMode::Read {
-            // 방금 만든 것을 가리키던 링크가 있으면 대신할 것을 놓는다.
-            links::settle_new(&path);
-        }
-        Ok(Win32Stream::from_file(file))
+        open(path, mode, None)
+    }
+
+    fn open_judged(&self, path: &str, mode: OpenMode, judge: Judge<'_>) -> io::Result<Descriptor> {
+        open(path, mode, Some(judge))
     }
 
     fn pipe(&self) -> io::Result<(Descriptor, Descriptor)> {
         Win32Stream::pipe()
     }
+}
+
+/// `judge`가 있으면 있는 파일만, 그것이 된다고 한 것만 연다.
+fn open(path: &str, mode: OpenMode, judge: Option<Judge<'_>>) -> io::Result<Descriptor> {
+    let path = &*zacosh_kernel::domain::raw_bytes::shown(path);
+    if path == devices::FULL && mode != OpenMode::Read {
+        return Win32Stream::full();
+    }
+    if devices::is_endless(path) {
+        return endless(devices::is_random(path));
+    }
+    // 만들어 보여 주는 파일(`/proc/meminfo`). 읽기만 한다.
+    let outside;
+    let path = if zacosh_kernel::domain::procfs::covers(path) {
+        match zacosh_kernel::domain::procfs::shown_through(path) {
+            None => return Err(io::ErrorKind::NotFound.into()),
+            Some(Err(target)) => {
+                outside = target;
+                outside.as_str()
+            }
+            Some(Ok(_)) if mode != OpenMode::Read => {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Some(Ok(zacosh_kernel::domain::procfs::Node::Text(text))) => {
+                return made(text.into_bytes());
+            }
+            Some(Ok(_)) => return Err(io::ErrorKind::IsADirectory.into()),
+        }
+    } else {
+        path
+    };
+    // 쉘이 주는 경로는 가상 경로다.
+    let path = links::followed(path)?;
+    let native = zacosh_kernel::domain::vpath::mounts().to_windows(&path);
+    let mut options = OpenOptions::new();
+    match mode {
+        OpenMode::Read => options.read(true),
+        OpenMode::Truncate => options.write(true).create(true).truncate(true),
+        OpenMode::Append => options.append(true).create(true),
+        OpenMode::ReadWrite => options.read(true).write(true).create(true),
+    };
+    let opened = match judge {
+        Some(judge) => {
+            let purpose = match mode {
+                OpenMode::Read => Purpose::Read,
+                OpenMode::Truncate => Purpose::Truncate,
+                OpenMode::Append => Purpose::Append,
+                OpenMode::ReadWrite => Purpose::ReadWrite,
+            };
+            attributes::open_judged(native.as_ref(), purpose, &|stored| judge(as_stored(stored)))
+        }
+        None => options.open(&native),
+    };
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if error.raw_os_error() == Some(CANNOT_ACCESS) => {
+            let (read, write) = match mode {
+                OpenMode::Read => (true, false),
+                OpenMode::Truncate | OpenMode::Append => (false, true),
+                OpenMode::ReadWrite => (true, true),
+            };
+            let named = Named::open(&native, read, write)?;
+            if let Some(judge) = judge
+                && let Some(stored) = attributes::recorded(named.node().as_handle())?
+            {
+                judge(as_stored(stored))?;
+            }
+            return Win32Stream::from_named(named);
+        }
+        Err(error) => return Err(error),
+    };
+    if mode != OpenMode::Read {
+        // 방금 만든 것을 가리키던 링크가 있으면 대신할 것을 놓는다.
+        links::settle_new(&path);
+    }
+    Ok(Win32Stream::from_file(file))
+}
+
+/// 파일에서 읽은 것을 커널이 아는 꼴로.
+pub(super) fn as_stored((user, group, mode): attributes::Stored) -> Stored {
+    Stored { user, group, mode }
 }
 
 /// 끝없이 나오는 장치(`/dev/zero`, `/dev/urandom`)를 읽는 쪽.

@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::calendar::Zone;
 use zacosh_kernel::domain::descriptor::Opened;
+use zacosh_kernel::domain::permission::{Judge, Stored};
 use zacosh_kernel::domain::protected::Guard;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,8 +158,27 @@ pub trait Files {
     /// 링크를 따라가지 않고 본 정보.
     fn link_metadata(&self, path: &str) -> io::Result<Metadata>;
     fn open(&self, path: &str) -> io::Result<Box<dyn Read + '_>>;
+    /// [`Files::open_from`]과 같되, 연 것에 적힌 주인과 권한을 `judge`가 된다고 해야 준다.
+    fn open_judged(
+        &self,
+        path: &str,
+        offset: u64,
+        judge: Judge<'_>,
+    ) -> io::Result<Box<dyn Read + '_>> {
+        judge(Stored::default())?;
+        if offset == 0 {
+            self.open(path)
+        } else {
+            self.open_from(path, offset)
+        }
+    }
     /// 이름 붙은 파이프를 연다. 상대 쪽을 기다리지는 않는다. 그런 것이 아니면 `None`이다.
-    fn open_fifo(&self, _path: &str, _read: bool) -> io::Result<Option<Box<dyn Fifo>>> {
+    fn open_fifo(
+        &self,
+        _path: &str,
+        _read: bool,
+        _judge: Judge<'_>,
+    ) -> io::Result<Option<Box<dyn Fifo>>> {
         Ok(None)
     }
     /// 그 경로의 파일이 누구인가. `follow`면 링크를 따라간다.
@@ -172,6 +192,11 @@ pub trait Files {
     /// 파일의 첫머리를 읽는다. 여느 읽기와 달리 접근 시각을 바꾸지 않는다: 종류를 알아보려고 읽는 것이다.
     fn head(&self, path: &str, buffer: &mut [u8]) -> io::Result<usize> {
         self.open(path)?.read(buffer)
+    }
+    /// [`Files::head`]와 같되, 연 것에 적힌 주인과 권한을 `judge`가 된다고 해야 읽는다.
+    fn head_judged(&self, path: &str, buffer: &mut [u8], judge: Judge<'_>) -> io::Result<usize> {
+        judge(Stored::default())?;
+        self.head(path, buffer)
     }
     /// 그 파일의 이름(하드 링크)이 몇 개인가. `follow`면 링크를 따라간다.
     fn links(&self, _path: &str, _follow: bool) -> io::Result<u64> {
@@ -193,11 +218,39 @@ pub trait Files {
         Ok(file)
     }
     fn create(&self, path: &str, how: Create) -> io::Result<Box<dyn Write + '_>>;
+    /// [`Files::create`]와 같되, 새로 만들면 처음부터 그 권한이다 (`umask`는 뺀다). 나중에 권한을 줄이면 그사이에 남이 연다.
+    fn create_mode(&self, path: &str, how: Create, _mode: u32) -> io::Result<Box<dyn Write + '_>> {
+        self.create(path, how)
+    }
+    /// 있는 파일을 쓰려고 연다. 연 것에 적힌 주인과 권한을 `judge`가 된다고 해야 하고, 비우는 것은 그다음이다.
+    fn create_judged(
+        &self,
+        path: &str,
+        how: Create,
+        judge: Judge<'_>,
+    ) -> io::Result<Box<dyn Write + '_>> {
+        judge(Stored::default())?;
+        self.create(path, how)
+    }
     /// 디렉터리에 든 것들. `.`과 `..`은 없다. 순서는 정해져 있지 않다.
     fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>>;
     fn create_directory(&self, path: &str) -> io::Result<()>;
+    /// [`Files::create_directory`]와 같되, 처음부터 그 권한이다 (`umask`는 뺀다).
+    fn create_directory_mode(&self, path: &str, _mode: u32) -> io::Result<()> {
+        self.create_directory(path)
+    }
     /// 이름 붙은 파이프가 있는 자리를 만든다. 이미 있는 이름이면 `AlreadyExists`다.
-    fn create_node(&self, _path: &str, _kind: Kind) -> io::Result<()> {
+    /// `mode`에서는 `umask`를 뺀다.
+    fn create_node(&self, path: &str, kind: Kind, _mode: u32) -> io::Result<()> {
+        self.turn_into_node(path, kind, &|| Ok(None))
+    }
+    /// [`Files::create_node`]와 같되, `make`가 빈 파일을 새로 만들어 주면 그것을 그 종류로 바꾼다. `None`이면 스스로 만든다.
+    fn turn_into_node(
+        &self,
+        _path: &str,
+        _kind: Kind,
+        _make: &dyn Fn() -> io::Result<Option<std::fs::File>>,
+    ) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
     /// 디렉터리 안에서 이름의 대소문자를 가리게 한다 (Linux의 디렉터리처럼). 그 뒤에 그 안에 만드는
@@ -213,6 +266,17 @@ pub trait Files {
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
     /// 파일의 내용과 속성, 수정 시각을 복사한다. 복사한 바이트 수를 돌려준다.
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64>;
+    /// [`Files::copy_file`]과 같되, `judges`가 원본과 (있던) 대상을 연 것에 적힌 것을 보고 된다고 해야 한다. 원본을 연
+    /// 다음에 `make`가 대상을 새로 만들어 준다. 있는 파일에 쓸 것이면 `None`을 준다.
+    fn copy_judged(
+        &self,
+        from: &str,
+        to: &str,
+        _judges: [Judge<'_>; 2],
+        _make: &dyn Fn() -> io::Result<Option<std::fs::File>>,
+    ) -> io::Result<u64> {
+        self.copy_file(from, to)
+    }
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()>;
     /// `target`은 적힌 그대로 링크에 들어간다. `directory`는 디렉터리를 가리키는 링크로 만들라는 뜻이다.
     fn symbolic_link(&self, target: &str, link: &str, directory: bool) -> io::Result<()>;

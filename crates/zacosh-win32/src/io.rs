@@ -187,10 +187,18 @@ fn without_readonly(
 
 /// 읽기 전용 속성을 무시하고 덮는다 (Windows 10 1809부터).
 fn rename_over_readonly(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    // FILE_RENAME_FLAG_REPLACE_IF_EXISTS, FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE.
+    rename_with(from, to, 0x1 | 0x2 | 0x40)
+}
+
+/// 이름을 바꾸되 `to`가 이미 있으면 [`std::io::ErrorKind::AlreadyExists`]다. 링크면 링크 자신의 이름을 바꾼다.
+pub fn rename_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    rename_with(from, to, 0)
+}
+
+fn rename_with(from: &std::path::Path, to: &std::path::Path, flags: u32) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
-    // FILE_RENAME_FLAG_REPLACE_IF_EXISTS, FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE.
-    const FLAGS: u32 = 0x1 | 0x2 | 0x40;
     // DELETE와 SYNCHRONIZE 권한으로, 링크면 링크 자신을 연다.
     let file = std::fs::OpenOptions::new()
         .access_mode(0x0011_0000)
@@ -206,7 +214,7 @@ fn rename_over_readonly(from: &std::path::Path, to: &std::path::Path) -> std::io
     // FILE_RENAME_INFO: 깃발(4바이트)과 빈 자리, 기준 폴더(없음), 이름의 길이(바이트), 이름과 끝의 0.
     let size = 20 + name.len() * 2 + 2;
     let mut bytes = Vec::with_capacity(size.next_multiple_of(8));
-    bytes.extend(FLAGS.to_le_bytes());
+    bytes.extend(flags.to_le_bytes());
     bytes.extend([0; 12]);
     bytes.extend(((name.len() * 2) as u32).to_le_bytes());
     bytes.extend(name.iter().flat_map(|unit| unit.to_le_bytes()));

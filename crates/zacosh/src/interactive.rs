@@ -3,14 +3,12 @@
 //! 두 컨텍스트는 서로를 모른다. 여기서 잇는다: 히스토리는 편집기의 것을 `history` 내장 명령에 보여 주고,
 //! 완성 후보는 세션에게 물어 편집기에 준다.
 
-use std::io;
 use std::sync::{Mutex, MutexGuard};
 
 use zacosh_execution::application::{Completion, Fed, HistoryLog, Session};
 use zacosh_interactive::application::{
-    Candidate, CandidateSource, History, HistoryControl, HistoryStore, Read, Terminal, read_line,
+    Candidate, CandidateSource, History, HistoryControl, Read, Terminal, read_line,
 };
-use zacosh_interactive::infrastructure::history_file::HistoryFile;
 use zacosh_interactive::infrastructure::win32_terminal::{self, Win32Terminal};
 use zacosh_kernel::domain::ExitStatus;
 
@@ -48,15 +46,12 @@ impl HistoryLog for SharedHistory {
         self.lock().add(line, HistoryControl::default());
     }
 
-    fn read_file(&self, path: &str) -> io::Result<()> {
-        let text = HistoryFile.read(path)?;
-        self.lock().load(&text);
-        Ok(())
+    fn load(&self, text: &str) {
+        self.lock().load(text);
     }
 
-    fn write_file(&self, path: &str) -> io::Result<()> {
-        let text = self.lock().dump(usize::MAX);
-        HistoryFile.write(path, &text)
+    fn dump(&self) -> String {
+        self.lock().dump(usize::MAX)
     }
 }
 
@@ -111,7 +106,7 @@ fn save_history(session: &Session) {
         .unwrap_or(History::DEFAULT_LIMIT);
     let text = HISTORY.lock().dump(limit);
     // 쓰지 못해도(읽기 전용 홈 등) 쉘을 끝내는 데는 지장이 없다.
-    let _ = session.save_history(&file, |target| HistoryFile.write(target, &text));
+    let _ = session.save_history(&file, &text);
 }
 
 /// 대화형 세션을 끝까지 돌린다.
@@ -177,7 +172,7 @@ fn run_session(mut session: Session) -> ExitStatus {
     }
     if let Some(file) = history_file(&mut session) {
         // 읽지 못하면 빈 히스토리로 시작한다.
-        let _ = session.load_history(&file, |target| HISTORY.read_file(target));
+        let _ = session.load_history(&file, |text| HISTORY.load(text));
     }
 
     // 여러 줄에 걸친 명령은 히스토리에 한 항목으로 넣는다.

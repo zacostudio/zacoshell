@@ -7,7 +7,7 @@ use std::io;
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
-use zacosh_kernel::domain::permission;
+use zacosh_kernel::domain::permission::{self, Intent};
 use zacosh_syntax::application::parse_lines_from;
 
 use crate::application::context::{Host, Interrupt, print_error};
@@ -127,8 +127,11 @@ pub fn run_command_string(script: &str, state: &mut ShellState, host: Host) -> E
 
 /// 쉘이 스스로 읽는 파일의 내용. 이 쉘의 사용자가 읽을 수 있는 것이어야 한다.
 pub(crate) fn read(path: &str, state: &ShellState, host: Host) -> io::Result<Vec<u8>> {
-    let target = permission::world().readable(&state.identity(), path)?;
-    host.files.read(&target)
+    let (world, who) = (permission::world(), state.identity());
+    let target = world.readable(&who, path)?;
+    host.files.read_judged(&target, &|stored| {
+        Ok(world.judge(&who, &target, stored, Intent::READ)?)
+    })
 }
 
 /// `zacosh script.sh`. 파일을 읽지 못하면 bash처럼 오류를 내고 127로, 읽을 권한이 없으면 126으로 끝낸다.

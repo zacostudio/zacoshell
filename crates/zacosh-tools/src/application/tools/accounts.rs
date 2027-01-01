@@ -3,11 +3,11 @@
 //! 이 도구들은 Linux에서 setuid 프로그램이다: 부른 사람이 읽지 못하는 `/etc/shadow`를 읽는다. 여기서는
 //! 권한을 따지지 않는 파일 시스템(`all_files`)으로 그 일을 하고, 누가 무엇을 할 수 있는지는 도구가 스스로 따진다.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::time::UNIX_EPOCH;
 
 use zacosh_kernel::domain::account::{self, Accounts};
-use zacosh_kernel::domain::{ExitStatus, vpath};
+use zacosh_kernel::domain::{ExitStatus, permission, vpath};
 
 use crate::application::ToolContext;
 use crate::domain::crypt::{self, Shadow};
@@ -38,6 +38,27 @@ pub(crate) fn write(files: &dyn Files, path: &str, text: &str) -> io::Result<()>
     let mut file = files.create(path, Create::Truncate)?;
     file.write_all(text.as_bytes())?;
     file.flush()
+}
+
+/// `root`만 볼 파일을 새로 만들어 적는다. 있던 것은 지운다. 처음부터 그 권한이라, 적기 전에 열어 둔 것으로 남이 읽지 못한다.
+pub(crate) fn write_private(files: &dyn Files, path: &str, text: &str) -> io::Result<()> {
+    const MODE: u32 = permission::REGULAR | 0o600;
+    let _ = files.remove_file(path);
+    let world = permission::world();
+    let new = permission::New::File {
+        read: false,
+        write: true,
+    };
+    match world.place(path, new, (account::ROOT, account::ROOT), MODE) {
+        Ok(mut file) => file.write_all(text.as_bytes()),
+        // 확장 속성이 없는 파일 시스템이면 빈 파일의 권한을 먼저 줄이고 나서 적는다.
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            write(files, path, "")?;
+            let _ = world.set_mode(path, MODE);
+            write(files, path, text)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// 디렉터리를 위쪽부터 만든다. 이미 있으면 그대로 둔다.

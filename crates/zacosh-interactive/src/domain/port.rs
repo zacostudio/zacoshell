@@ -34,10 +34,3 @@ pub trait CandidateSource {
     /// `word`로 시작하는 후보들. `command`는 명령 이름이 올 자리인가이다.
     fn candidates(&self, word: &str, command: bool) -> Vec<Candidate>;
 }
-
-/// 히스토리 파일을 읽고 쓰는 곳.
-pub trait HistoryStore {
-    /// 파일의 내용. 없으면 빈 글이다.
-    fn read(&self, path: &str) -> io::Result<String>;
-    fn write(&self, path: &str, text: &str) -> io::Result<()>;
-}

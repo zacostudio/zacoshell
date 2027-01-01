@@ -28,7 +28,7 @@ use zacosh_kernel::domain::io_text::describe;
 use zacosh_kernel::domain::links;
 use zacosh_kernel::domain::pack::{Packer, Unpacker};
 use zacosh_kernel::domain::pattern::Pattern;
-use zacosh_kernel::domain::permission::{self, Wish};
+use zacosh_kernel::domain::permission::{self, Intent, Wish};
 use zacosh_kernel::domain::raw_bytes;
 use zacosh_kernel::domain::vpath;
 use zacosh_syntax::application::parse_text;
@@ -574,6 +574,9 @@ pub(crate) fn private_file(
     }
     Ok(target)
 }
+
+/// 없던 이름을 만들려는데 그사이에 누가 만들었을 때, 처음부터 다시 보는 횟수.
+const ROUNDS: usize = 8;
 
 /// 미리 알 수 없는 임시 파일의 이름. 없는 이름을 기다리던 프로그램은 파일이 생기는 사이에 권한을 보지 않고 열 수 있고,
 /// 남이 그 이름에 링크를 놓아둘 수도 있다.
@@ -2554,8 +2557,9 @@ impl<'e> Executor<'e> {
                             _ => OpenMode::Truncate,
                         };
                         // `set -C`: `>`는 이미 있는 파일을 덮어쓰지 않는다. `>|`는 덮어쓴다.
-                        if matches!(op, RedirectOp::Output)
-                            && self.state.options.enabled("noclobber")
+                        let keeps = matches!(op, RedirectOp::Output)
+                            && self.state.options.enabled("noclobber");
+                        if keeps
                             && self
                                 .host
                                 .files
@@ -2566,7 +2570,9 @@ impl<'e> Executor<'e> {
                                 "{target}: cannot overwrite existing file"
                             )));
                         }
-                        let stream = self.open(target, mode)?;
+                        // 덮어쓰지 않을 것이면, 그사이에 생긴 파일을 다시 보고 열지 않는다.
+                        let rounds = if keeps { 0 } else { ROUNDS };
+                        let stream = self.open_within(target, mode, rounds)?;
                         self.state.descriptors.set(number, stream);
                     }
                 }
@@ -2637,8 +2643,6 @@ impl<'e> Executor<'e> {
     /// `/dev/null`은 `NUL`, `/dev/tty`는 콘솔, `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N`은
     /// 쉘의 해당 fd다.
     fn open(&mut self, target: &str, mode: OpenMode) -> Result<Descriptor, RedirectFailure> {
-        /// 없던 이름을 만들려는데 그사이에 누가 만들었을 때, 처음부터 다시 보는 횟수.
-        const ROUNDS: usize = 8;
         self.open_within(target, mode, ROUNDS)
     }
 
@@ -2703,6 +2707,7 @@ impl<'e> Executor<'e> {
         };
         // Linux의 권한 그대로다 (`echo x > /etc/hosts`는 `sudo` 없이 안 된다).
         let mut made = false;
+        let mut fresh = None;
         if device.is_none() {
             let (world, who) = (permission::world(), self.state.identity());
             // `x.exe`가 있어도 `x`에 쓰면 새 파일이 생긴다.
@@ -2711,6 +2716,13 @@ impl<'e> Executor<'e> {
             if links::meetings() != met {
                 // 보고 나서야 장부에 없는 진짜 링크인 줄 알았다. 장치로 갈 수도 있으므로 처음부터 다시 푼다.
                 return self.open(target, mode);
+            }
+            // 없는 것은 열어 보지 않는다: 그사이에 누가 만든 파일이면 권한을 보지 않은 것이다.
+            if info.is_none()
+                && mode == OpenMode::Read
+                && world.access(&who, &path, Wish::Read).is_ok()
+            {
+                return Err(failure("No such file or directory".to_string()));
             }
             let mut lands = None;
             let allowed = match mode {
@@ -2752,7 +2764,10 @@ impl<'e> Executor<'e> {
             // 주인과 권한이 적힌 빈 파일로 먼저 만든다. 적히지 않은 채로 있는 사이에 남이 열지 못한다.
             let wanted = permission::creation_mode(&path, 0o666, self.state.umask, false);
             match permission::world().create(&self.state.identity(), &path, wanted) {
-                Ok(()) => made = false,
+                Ok(()) => {
+                    made = false;
+                    fresh = Some(wanted);
+                }
                 // 그사이에 누가 만들었다. 이제 있는 파일이므로 처음부터 다시 본다.
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists && rounds > 0 => {
                     return self.open_within(target, mode, rounds - 1);
@@ -2764,7 +2779,41 @@ impl<'e> Executor<'e> {
                 Err(_) => {}
             }
         }
-        let opened = self.host.streams.open(&path, mode).map_err(|error| {
+        let opened = if device.is_some() || made {
+            self.host.streams.open(&path, mode)
+        } else {
+            let (world, who) = (permission::world(), self.state.identity());
+            let intent = Intent {
+                read: matches!(mode, OpenMode::Read | OpenMode::ReadWrite),
+                write: mode != OpenMode::Read,
+                create: mode != OpenMode::Read,
+                execute: false,
+            };
+            self.host.streams.open_judged(&path, mode, &|stored| {
+                // 방금 만든 것은 권한이 어떻든 쓴다 (`umask 777`). 그 이름이 아직 그 파일의 것인지만 본다.
+                if let Some(wanted) = fresh {
+                    let (group, mode) = world.inherited(&who, &path, wanted, false);
+                    return if stored.user == Some(who.user)
+                        && stored.group == Some(group)
+                        && stored.mode == Some(mode)
+                    {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::NotFound.into())
+                    };
+                }
+                Ok(world.judge(&who, &path, stored, intent)?)
+            })
+        };
+        // 쓰려던 파일이 그사이에 사라졌으면 새로 만들어야 한다.
+        if mode != OpenMode::Read
+            && device.is_none()
+            && rounds > 0
+            && matches!(&opened, Err(error) if error.kind() == io::ErrorKind::NotFound)
+        {
+            return self.open_within(target, mode, rounds - 1);
+        }
+        let opened = opened.map_err(|error| {
             if device.is_none() && self.host.files.is_directory(&path) {
                 failure("Is a directory".to_string())
             } else {

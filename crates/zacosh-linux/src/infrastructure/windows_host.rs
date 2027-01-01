@@ -1113,6 +1113,9 @@ impl Regular {
     }
 }
 
+/// 파일의 끝에 쓰라는 자리. Windows가 끝을 찾아 쓰기까지를 나눌 수 없는 하나로 한다.
+const AT_END: u64 = u64::MAX;
+
 /// 한 번에 적는 0의 양.
 const ZEROS: usize = 1 << 20;
 
@@ -1243,7 +1246,9 @@ impl File for Regular {
 
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
         if self.append {
-            self.file.seek(SeekFrom::End(0)).map_err(errno)?;
+            if self.sealable {
+                self.file.seek(SeekFrom::End(0)).map_err(errno)?;
+            }
         } else if let Some(at) = self.moved.take() {
             self.leave_hole(at);
         }
@@ -1251,7 +1256,13 @@ impl File for Regular {
             let at = self.file.stream_position().map_err(errno)?;
             self.check_seals(at, at + bytes.len() as u64)?;
         }
-        let count = self.file.write(bytes).map_err(misused)?;
+        let count = if self.append {
+            // 끝을 찾는 것과 쓰는 것이 하나여야, 여러 프로세스가 함께 덧붙여도 서로의 것을 덮지 않는다.
+            self.file.seek_write(bytes, AT_END)
+        } else {
+            self.file.write(bytes)
+        }
+        .map_err(misused)?;
         self.written()?;
         Ok(count)
     }
@@ -1395,27 +1406,11 @@ impl File for Regular {
     }
 
     fn recorded(&mut self) -> Result<Option<Recorded>, Errno> {
-        use zacosh_win32::attributes::{DELETED, READ_ACCESS, read};
-        let stored = read(self.file.as_handle()).or_else(|error| {
-            if error.code() == DELETED {
-                return Err(error);
-            }
-            // 쓰기만 하려고 연 것으로는 읽지 못한다.
-            zacosh_win32::io::reopen(self.file.as_handle(), READ_ACCESS)
-                .and_then(|file| read(file.as_handle()))
-        });
-        match stored {
-            Ok(stored) => {
-                if let (Some(user), Some(group), Some(mode)) = stored {
-                    self.known = Some((user, group, mode));
-                }
-                Ok(Some(stored))
-            }
-            Err(error) if error.code() == DELETED => Err(Errno::ENOENT),
-            // 지워진 파일은 다시 열지 못한다.
-            Err(_) if self.status().is_ok_and(|status| status.links == 0) => Err(Errno::ENOENT),
-            Err(_) => Ok(None),
+        let stored = zacosh_win32::attributes::recorded(self.file.as_handle()).map_err(errno)?;
+        if let Some((Some(user), Some(group), Some(mode))) = stored {
+            self.known = Some((user, group, mode));
         }
+        Ok(stored)
     }
 
     fn set_marks(&mut self, user: u32, group: u32, mode: u32) -> bool {
@@ -2837,8 +2832,8 @@ impl Host for WindowsHost {
         !links::is_empty() && links::amend(path, Some(owner), None, None)
     }
 
-    fn make_node(&mut self, path: &str, kind: Kind) -> Result<(), Errno> {
-        fifo::make(&windows(path), kind)?;
+    fn make_node(&mut self, path: &str, kind: Kind, birth: Birth) -> Result<(), Errno> {
+        fifo::make(path, kind, birth)?;
         if !links::is_empty() {
             links::settle_links(links::Which::To(path));
         }

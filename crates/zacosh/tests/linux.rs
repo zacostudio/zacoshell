@@ -1038,6 +1038,222 @@ fn a_file_of_root_is_not_opened_while_it_is_made() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// 시스템 콜에 넘길 것.
+enum Given<'a> {
+    Number(u32),
+    /// 프로그램에 담긴 바이트들의 주소.
+    Bytes(&'a [u8]),
+}
+
+/// 손으로 짠 기계어: `calls`(번호와 인자들)를 차례로 부르기를 `rounds`번 하고 0으로 끝난다. 여는 것이 하나뿐이면 그 번호는 늘 3이다.
+fn caller(rounds: u32, calls: &[(u32, &[Given])]) -> Vec<u8> {
+    // mov r12d, rounds
+    let mut code: Vec<u8> = vec![0x41, 0xBC];
+    code.extend_from_slice(&rounds.to_le_bytes());
+    let again = code.len();
+    let mut bytes = Vec::new();
+    for (number, arguments) in calls {
+        for (index, argument) in arguments.iter().enumerate() {
+            match argument {
+                // mov edi/esi/edx, 수
+                Given::Number(number) => {
+                    code.push([0xBF, 0xBE, 0xBA][index]);
+                    code.extend_from_slice(&number.to_le_bytes());
+                }
+                // lea rdi/rsi/rdx, [rip + 거리]
+                Given::Bytes(given) => {
+                    code.extend_from_slice(&[0x48, 0x8D, [0x3D, 0x35, 0x15][index], 0, 0, 0, 0]);
+                    bytes.push((code.len(), *given));
+                }
+            }
+        }
+        code.push(0xB8);
+        code.extend_from_slice(&number.to_le_bytes());
+        code.extend_from_slice(&[0x0F, 0x05]);
+    }
+    // dec r12d; jnz 처음(먼 거리); exit(0)
+    code.extend_from_slice(&[0x41, 0xFF, 0xCC, 0x0F, 0x85]);
+    let back = again as i32 - (code.len() as i32 + 4);
+    code.extend_from_slice(&back.to_le_bytes());
+    code.extend_from_slice(&[0x31, 0xFF, 0xB8, 231, 0, 0, 0, 0x0F, 0x05]);
+    for (at, given) in bytes {
+        let distance = (code.len() - at) as u32;
+        code[at - 4..at].copy_from_slice(&distance.to_le_bytes());
+        code.extend_from_slice(given);
+    }
+    zacosh_linux::domain::elf::minimal(&code)
+}
+
+/// 여러 프로세스가 한 파일에 함께 덧붙여도 쓴 것이 사라지지 않는다.
+#[test]
+fn nothing_is_lost_when_programs_append_to_one_file() {
+    use Given::{Bytes, Number};
+    const ROUNDS: u32 = 2000;
+    let folder = scratch("append");
+    let root = folder.join("root");
+    std::fs::create_dir_all(root.join("tt")).unwrap();
+    let (write, close) = (1, 3);
+    let program = caller(
+        ROUNDS,
+        &[
+            // open(이름, O_WRONLY | O_CREAT | O_APPEND, 0666)
+            (2, &[Bytes(b"/tt/log\0"), Number(0o2101), Number(0o666)]),
+            (write, &[Number(3), Bytes(b"0123456789abcde\n"), Number(16)]),
+            (write, &[Number(3), Bytes(b"0123456789abcde\n"), Number(16)]),
+            (close, &[Number(3)]),
+            // 쉘의 `>>`로 물려받은 것.
+            (write, &[Number(1), Bytes(b"0123456789abcde\n"), Number(16)]),
+        ],
+    );
+    std::fs::write(folder.join("add"), program).unwrap();
+    let writers: Vec<_> = (0..4)
+        .map(|_| {
+            Command::new(env!("CARGO_BIN_EXE_zacosh"))
+                .current_dir(&folder)
+                .env("ZACOSH_ROOT", &root)
+                .env("ZACOSH_EUID", "0")
+                .stdin(Stdio::null())
+                .args(["-c", "./add >> /tt/log"])
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut writer in writers {
+        assert!(writer.wait().unwrap().success());
+    }
+    let log = std::fs::read(root.join("tt/log")).unwrap();
+    let (lines, rest) = log.as_chunks::<16>();
+    assert_eq!((lines.len(), rest.len()), (4 * 3 * ROUNDS as usize, 0));
+    assert!(lines.iter().all(|line| line == b"0123456789abcde\n"));
+}
+
+/// Linux 프로그램이 만드는 이름 붙은 파이프와 소켓은 주인 없이 있는 때가 없다.
+#[test]
+fn a_pipe_or_a_socket_is_never_seen_without_its_owner() {
+    use Given::{Bytes, Number};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsHandle;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let folder = scratch("owned-nodes");
+    let root = folder.join("root");
+    std::fs::create_dir_all(root.join("tt")).unwrap();
+    let unlink = || (87, &[Bytes(b"/tt/node\0")] as &[Given]);
+    let mut address = vec![1, 0];
+    address.extend(b"/tt/node\0");
+    let bind = [Number(3), Bytes(&address), Number(11)];
+    let close = || (3, &[Number(3)] as &[Given]);
+    let pipe = [Bytes(b"/tt/node\0"), Number(0o010_600), Number(0)];
+    let socket = |kind| [Number(1), Number(kind), Number(0)];
+    let (stream, datagram) = (socket(1), socket(2));
+    for (case, rounds, mode, calls) in [
+        (
+            "pipe",
+            3000,
+            0o010_600,
+            vec![(133, &pipe as &[Given]), unlink()],
+        ),
+        (
+            "stream",
+            1000,
+            0o140_755,
+            vec![(41, &stream), (49, &bind), unlink(), close()],
+        ),
+        (
+            "datagram",
+            1000,
+            0o140_755,
+            vec![(41, &datagram), (49, &bind), unlink(), close()],
+        ),
+    ] {
+        std::fs::write(folder.join("make"), caller(rounds, &calls)).unwrap();
+        let over = AtomicBool::new(false);
+        let (seen, bare) = std::thread::scope(|scope| {
+            let watch = scope.spawn(|| {
+                let (mut seen, mut bare) = (0, Vec::new());
+                while !over.load(Ordering::Relaxed) {
+                    let found = std::fs::OpenOptions::new()
+                        .access_mode(zacosh_win32::attributes::READ_ACCESS)
+                        .custom_flags(0x0220_0000)
+                        .open(root.join("tt/node"))
+                        .ok()
+                        .and_then(|file| zacosh_win32::attributes::read(file.as_handle()).ok());
+                    if let Some(found) = found {
+                        seen += 1;
+                        if found != (Some(0), Some(0), Some(mode)) {
+                            bare.push(found);
+                        }
+                    }
+                }
+                (seen, bare)
+            });
+            let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+                .current_dir(&folder)
+                .env("ZACOSH_ROOT", &root)
+                .env("ZACOSH_EUID", "0")
+                .args(["-c", "umask 022; ./make"])
+                .output()
+                .unwrap();
+            over.store(true, Ordering::Relaxed);
+            assert!(output.status.success(), "{}", text(&output.stderr));
+            watch.join().unwrap()
+        });
+        assert!(seen > 200, "{case}: {seen}");
+        assert!(
+            bare.is_empty(),
+            "{case}: {} of {seen}: {:?}",
+            bare.len(),
+            bare[0]
+        );
+    }
+}
+
+/// 실행 권한을 본 뒤에 이름이 `root`만 실행하는 프로그램의 것이 되어도, 그것은 돌지 않는다.
+#[test]
+fn a_program_of_root_is_not_run_by_another_name() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let folder = scratch("swapped-program");
+    let root = folder.join("root");
+    for name in ["etc", "usr/bin", "tt"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let place = root.join("tt");
+    std::fs::write(place.join("secret"), tiny_program()).unwrap();
+    // xor edi, edi; mov eax, 231; syscall: 0으로 끝난다.
+    let own = zacosh_linux::domain::elf::minimal(&[0x31, 0xFF, 0xB8, 231, 0, 0, 0, 0x0F, 0x05]);
+    std::fs::write(place.join("own"), own).unwrap();
+    let shell = |user: &str, script: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+            .current_dir(&folder)
+            .env("ZACOSH_ROOT", &root)
+            .env("ZACOSH_EUID", user)
+            .args(["-c", script])
+            .output()
+            .unwrap();
+        text(&output.stdout) + &text(&output.stderr)
+    };
+    let script = "cd /tt; chmod 777 .; chmod 700 secret; chown 1000 own; chmod 755 own";
+    assert_eq!(shell("0", script), "");
+    let done = AtomicBool::new(false);
+    let found = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                for from in ["secret", "own"] {
+                    let _ = std::fs::hard_link(place.join(from), place.join("fresh"));
+                    let _ = std::fs::rename(place.join("fresh"), place.join("name"));
+                }
+            }
+        });
+        let found = shell(
+            "1000",
+            // 컴퓨터가 바쁘면 제 프로그램이 걸리는 때가 드물다. 넉넉히 걸릴 때까지 한다.
+            "cd /tt; own=0; for ((i = 0; i < 250 || own <= 20 && i < 4000; i++)); do ./name 2> /dev/null && ((own++)); done; echo \"enough=$((own > 20))\"",
+        );
+        done.store(true, Ordering::Relaxed);
+        found
+    });
+    assert_eq!(found.replace("\r\n", "\n"), "enough=1\n");
+}
+
 /// Linux 프로그램도 쉘과 같은 사용자로 돈다: 보통은 번호 1000, `sudo` 아래에서는 `root`.
 /// 시스템 폴더는 `root`의 것으로 보이고 `root`만 거기에 쓴다. 사용자를 전하는 환경 변수를 지우고 띄운 자식도 같은 사용자다.
 #[test]

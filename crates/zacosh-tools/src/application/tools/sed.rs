@@ -393,13 +393,9 @@ impl<'a> Sed<'_, 'a> {
                         &directory_name(&path),
                         &format!("sed{:06x}{:05x}", seconds & 0xff_ffff, nanos & 0xf_ffff),
                     );
-                    match context.files.create(&temporary, Create::New) {
+                    match context.files.create_mode(&temporary, Create::New, 0o600) {
                         Ok(writer) => {
-                            // 내용을 쓰기 전에 남이 읽지 못하게 한다.
                             let facts = permission::world().facts(&path);
-                            if facts.is_some() {
-                                let _ = permission::world().set_mode(&temporary, 0o600);
-                            }
                             self.editing = Some(Editing {
                                 writer,
                                 target: path,

@@ -118,21 +118,13 @@ impl Session {
     }
 
     /// 히스토리 파일 `name`을 `read`로 읽는다. 이 세션의 사용자가 읽을 수 없는 것이면 읽지 않는다.
-    pub fn load_history(
-        &self,
-        name: &str,
-        read: impl FnOnce(&str) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        crate::application::builtins::load_history(&self.state, self.host.files, name, read)
+    pub fn load_history(&self, name: &str, take: impl FnOnce(&str)) -> std::io::Result<()> {
+        crate::application::builtins::load_history(&self.state, self.host.files, name, take)
     }
 
-    /// 히스토리 파일 `name`을 `write`로 쓴다. 이 세션의 사용자가 쓸 수 없는 곳이면 쓰지 않는다.
-    pub fn save_history(
-        &self,
-        name: &str,
-        write: impl FnOnce(&str) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        crate::application::builtins::save_history(&self.state, self.host.files, name, write)
+    /// 히스토리 파일 `name`에 `text`를 쓴다. 이 세션의 사용자가 쓸 수 없는 곳이면 쓰지 않는다.
+    pub fn save_history(&self, name: &str, text: &str) -> std::io::Result<()> {
+        crate::application::builtins::save_history(&self.state, self.host.files, name, text)
     }
 
     /// 그 시각(UTC 초)의 현지 시각. 프롬프트처럼 `TZ`를 따른다.

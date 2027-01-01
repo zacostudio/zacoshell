@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::domain::errno::Errno;
 use crate::domain::netlink;
-use crate::domain::port::{Address, Passed, READABLE, Socket, WRITABLE};
+use crate::domain::port::{Address, Birth, Passed, READABLE, Socket, WRITABLE};
 
 /// `AF_NETLINK`, 그리고 길(`NETLINK_ROUTE`).
 pub(crate) const DOMAIN: u32 = 16;
@@ -60,7 +60,7 @@ impl Netlink {
 }
 
 impl Socket for Netlink {
-    fn bind(&self, address: &Address) -> Result<(), Errno> {
+    fn bind(&self, address: &Address, _birth: Option<Birth>) -> Result<(), Errno> {
         let Address::Netlink { port, .. } = address else {
             return Err(Errno::EINVAL);
         };

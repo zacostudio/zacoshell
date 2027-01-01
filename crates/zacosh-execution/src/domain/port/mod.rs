@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::descriptor::Opened;
+use zacosh_kernel::domain::permission::{Judge, Stored};
 use zacosh_kernel::domain::raw_bytes;
 
 use crate::domain::service::calendar::Zone;
@@ -435,6 +436,9 @@ pub enum OpenMode {
 pub trait Streams: Sync {
     /// 절대 경로의 파일을 연다. `NUL`, `CONIN$`, `CONOUT$` 같은 장치 이름도 받는다.
     fn open(&self, path: &str, mode: OpenMode) -> io::Result<Descriptor>;
+    /// 있는 파일을 연다. 연 것에 적힌 주인과 권한을 `judge`가 된다고 해야 주고, 비우는 것은 그다음이다. 없으면 만들지 않고
+    /// [`io::ErrorKind::NotFound`]다.
+    fn open_judged(&self, path: &str, mode: OpenMode, judge: Judge<'_>) -> io::Result<Descriptor>;
     /// 파이프를 만든다. (읽는 쪽, 쓰는 쪽)
     fn pipe(&self) -> io::Result<(Descriptor, Descriptor)>;
 
@@ -505,14 +509,12 @@ pub trait HistoryLog: Sync {
     /// 줄 하나를 끝에 넣는다 (`history -s`).
     fn add(&self, _line: &str) {}
 
-    /// 파일의 줄들을 읽어 뒤에 붙인다 (`history -r`).
-    fn read_file(&self, _path: &str) -> io::Result<()> {
-        Ok(())
-    }
+    /// 파일에서 읽은 줄들을 뒤에 붙인다 (`history -r`).
+    fn load(&self, _text: &str) {}
 
-    /// 히스토리를 파일에 쓴다 (`history -w`).
-    fn write_file(&self, _path: &str) -> io::Result<()> {
-        Ok(())
+    /// 파일에 쓸 글 (`history -w`).
+    fn dump(&self) -> String {
+        String::new()
     }
 }
 
@@ -761,6 +763,15 @@ pub trait FileSystem: Sync {
     }
     /// 파일 전체를 읽는다.
     fn read(&self, path: &str) -> io::Result<Vec<u8>>;
+    /// [`FileSystem::read`]와 같되, 연 것에 적힌 주인과 권한을 `judge`가 된다고 해야 읽는다.
+    fn read_judged(&self, path: &str, judge: Judge<'_>) -> io::Result<Vec<u8>> {
+        judge(Stored::default())?;
+        self.read(path)
+    }
+    /// 있는 파일의 내용을 `bytes`로 바꾼다. 연 것에 적힌 주인과 권한을 `judge`가 된다고 해야 한다.
+    fn write_judged(&self, _path: &str, _bytes: &[u8], _judge: Judge<'_>) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
     /// 파일의 앞부분을 최대 `limit`바이트 읽는다. `#!` 줄을 볼 때 쓴다.
     fn read_prefix(&self, path: &str, limit: usize) -> io::Result<Vec<u8>>;
     /// 디렉터리의 항목들. `.`과 `..`은 들어 있지 않다. 순서는 정해져 있지 않다.

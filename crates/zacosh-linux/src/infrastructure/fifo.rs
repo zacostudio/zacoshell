@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use zacosh_kernel::domain::permission;
 use zacosh_win32::fifo::{self, Blocked, Fifo, Waiter};
 use zacosh_win32::process;
 use zacosh_win32::shared::coarse_now;
@@ -16,7 +17,7 @@ use zacosh_win32::shared::coarse_now;
 use super::windows_host::{Look, errno, status};
 use super::{roster, tty};
 use crate::domain::errno::Errno;
-use crate::domain::port::{Entry, File, Kind, Passed, Pause, Ready, Status, Whence};
+use crate::domain::port::{Birth, Entry, File, Kind, Passed, Pause, Ready, Status, Whence};
 
 /// 연 FIFO.
 pub(super) struct Named {
@@ -307,22 +308,41 @@ impl Pause for Waiting {
 }
 
 /// FIFO 자리를 만든다. 이름이 이미 있으면 `EEXIST`다.
-pub(super) fn make(native: &str, kind: Kind) -> Result<(), Errno> {
+/// 종류만 나중에 바뀐다: 그 이름의 파일은 처음부터 `birth`대로다.
+pub(super) fn make(path: &str, kind: Kind, birth: Birth) -> Result<(), Errno> {
     let tag = match kind {
         Kind::Pipe => zacosh_win32::io::FIFO_TAG,
         Kind::Socket => zacosh_win32::io::SOCKET_TAG,
         _ => return Err(Errno::EPERM),
     };
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(native)
-        .map_err(errno)?;
+    let world = permission::world();
+    let native = &world.mounts.to_windows(path);
+    let new = permission::New::File {
+        read: false,
+        write: true,
+    };
+    let mut marked = true;
+    let file = match world.place(path, new, birth.owner, birth.mode) {
+        // 확장 속성이 없는 파일 시스템: 만든 다음에 적어 본다.
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            marked = false;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(native)
+        }
+        placed => placed,
+    }
+    .map_err(errno)?;
     if zacosh_win32::io::make_node(file.as_handle(), tag).is_err() {
         // 재분석 지점이 없는 파일 시스템(FAT)이다.
         drop(file);
         let _ = fs::remove_file(native);
         return Err(Errno::EPERM);
+    }
+    if !marked {
+        let ((user, group), mode) = (birth.owner, birth.mode);
+        let _ = world.store.write(native, false, user, group, mode);
     }
     Ok(())
 }

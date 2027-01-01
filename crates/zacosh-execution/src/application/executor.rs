@@ -10,6 +10,7 @@
 
 mod special;
 
+use std::borrow::Cow;
 use std::io;
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -519,21 +520,31 @@ pub(crate) fn process_substitution(
             || state.directory().to_string(),
             |directory| path::resolve(state.directory(), directory),
         );
-    let path = format!(
-        "{}/zacosh-{}-{}.tmp",
-        directory.trim_end_matches('/'),
-        state.real_process_id,
-        PROCESS_FILE_NUMBER.fetch_add(1, Ordering::Relaxed) + 1
-    );
-    let file = host
-        .streams
-        .open(&path, JobOpenMode::Truncate)
-        .map_err(|error| {
-            format!(
-                "cannot make a temporary file for process substitution: {path}: {}",
-                describe(&error)
-            )
-        })?;
+    let (path, file) = loop {
+        let path = format!(
+            "{}/zacosh-{}-{}.tmp",
+            directory.trim_end_matches('/'),
+            state.real_process_id,
+            PROCESS_FILE_NUMBER.fetch_add(1, Ordering::Relaxed) + 1
+        );
+        // 이름을 미리 알 수 있으므로, 남이 놓아 둔 파일이나 끊어진 링크에 쓰지 않는다.
+        if host.files.info(&path).is_some() || host.files.is_link(&path) {
+            continue;
+        }
+        match private_file(state, host.files, &path)
+            .and_then(|target| host.streams.open(&target, JobOpenMode::Truncate))
+        {
+            Ok(file) => break (path, file),
+            // 그 사이에 누가 만들었다.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot make a temporary file for process substitution: {path}: {}",
+                    describe(&error)
+                ));
+            }
+        }
+    };
     if output {
         drop(file);
         let consumer: FunctionBody = Arc::new(program.clone());
@@ -552,6 +563,19 @@ pub(crate) fn process_substitution(
     }
     // 가상 경로를 준다. Windows 프로그램에 인자로 넘어갈 때 `\\`로 쓴 Windows 경로로 바뀐다.
     Ok(path)
+}
+
+/// 이 쉘의 사용자만 읽고 쓰는 빈 파일을 `path`에 새로 만들고, 정말 만든 곳을 준다. 내용을 쓰기 전에 주인을 적는다.
+pub(crate) fn private_file(
+    state: &ShellState,
+    files: &dyn crate::domain::port::FileSystem,
+    path: &str,
+) -> io::Result<String> {
+    let (world, who) = (permission::world(), state.identity());
+    let target = world.creatable(&who, path)?;
+    files.create_new(&target)?;
+    world.created(&who, &target, 0o600, false);
+    Ok(target)
 }
 
 /// 도구가 부탁한 명령을 실행한다 (`env 명령`, `xargs 명령`). 그런 명령이 없으면 `None`이다.
@@ -2656,7 +2680,7 @@ impl<'e> Executor<'e> {
         } else {
             None
         };
-        let path = match device {
+        let mut path = match device {
             Some(device) => device.to_string(),
             None => path::resolve(self.state.directory(), &plain),
         };
@@ -2664,20 +2688,24 @@ impl<'e> Executor<'e> {
         let mut made = false;
         if device.is_none() {
             let (world, who) = (permission::world(), self.state.identity());
-            let exists = self.host.files.info(&path).is_some();
+            // `x.exe`가 있어도 `x`에 쓰면 새 파일이 생긴다.
+            let info = self.host.files.info(&path);
+            let exists = info.is_some_and(|info| !info.is_implied || mode == OpenMode::Read);
             if links::meetings() != met {
                 // 보고 나서야 장부에 없는 진짜 링크인 줄 알았다. 장치로 갈 수도 있으므로 처음부터 다시 푼다.
                 return self.open(target, mode);
             }
+            let mut lands = None;
             let allowed = match mode {
                 OpenMode::Read => world.access(&who, &path, Wish::Read),
                 OpenMode::ReadWrite if exists => world
                     .access(&who, &path, Wish::Read)
                     .and_then(|()| world.access(&who, &path, Wish::Write)),
                 _ if exists => world.access(&who, &path, Wish::Write),
+                // 끊어진 링크면 새 파일은 그것이 가리키는 곳에 생긴다. 물어본 바로 그곳을 연다.
                 _ => world
-                    .reach(&who, &path)
-                    .and_then(|()| world.entry(&who, &path)),
+                    .creatable(&who, &path)
+                    .map(|target| lands = Some(target)),
             };
             // 쓰려고 여는 것은 모두 `O_CREAT`다: 남이 `/tmp` 같은 곳에 미리 놓은 파일에는 쓰지 않는다.
             let allowed = allowed.and_then(|()| {
@@ -2697,6 +2725,11 @@ impl<'e> Executor<'e> {
                 }));
             }
             made = !exists && mode != OpenMode::Read;
+            if mode != OpenMode::Read {
+                path = lands
+                    .or_else(|| links::followed(&path).ok().map(Cow::into_owned))
+                    .unwrap_or(path);
+            }
         }
         let opened = self.host.streams.open(&path, mode).map_err(|error| {
             if device.is_none() && self.host.files.is_directory(&path) {
@@ -3595,10 +3628,10 @@ impl<'e> Executor<'e> {
         self.hand_over();
         let status = run_source::run_file(file, &mut child, self.host, self.depth + 1);
         Ok(match status {
-            Some(status) => status,
-            None => {
+            Ok(status) => status,
+            Err(error) => {
                 self.state.descriptors = child.descriptors.clone();
-                self.report(line, format_args!("{file}: cannot read the file"));
+                self.report(line, format_args!("{file}: {}", describe(&error)));
                 CANNOT_EXECUTE
             }
         })

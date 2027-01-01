@@ -1055,6 +1055,453 @@ fn links_do_not_lead_past_closed_folders_or_the_root() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// 쉘이 파일을 새로 만들 때는 이름이 있는 폴더가 아니라 파일이 정말 생기는 폴더의 권한을 본다.
+#[test]
+fn a_new_file_needs_the_folder_it_lands_in() {
+    let base = home_directory("landing");
+    let root = base.join("root");
+    for name in [
+        "etc",
+        "var",
+        "usr/bin",
+        "tt/pub",
+        "tt/closed",
+        "tt/sticky",
+        "tt/admin",
+    ] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let run = |user: &str, arguments: &[&str], input: &str| {
+        let script = base.join("input");
+        std::fs::write(&script, input).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+            .args(arguments)
+            .env("ZACOSH_ROOT", &root)
+            .env("ZACOSH_EUID", user)
+            .env("HISTFILE", "")
+            .stdin(std::fs::File::open(&script).unwrap())
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        (text(&output.stdout) + &text(&output.stderr)).replace("\r\n", "\n")
+    };
+    let shell = |user: &str, script: &str| run(user, &["-c", script], "");
+    let made = shell(
+        "0",
+        "chmod 755 /etc /tt /tt/admin; chmod 777 /tt/pub; chmod 1777 /tt/sticky; chmod 700 /tt/closed; echo > /tt/admin/tool.exe",
+    );
+    assert_eq!(made, "");
+    let made = shell(
+        "1000",
+        "cd /tt/pub; mkdir mine; ln -s /tt/admin/a direct; ln -s ../admin/b relative; ln -s direct chain; ln -s ../admin up; ln -s up/c below; ln -s ../closed/d closed; \
+         ln -s ./mine/new own; ln -s own ownchain; cd ../sticky; ln -s /tt/admin/planted log; ln -s /tt/pub/mine/sticky myown; ln -s log second",
+    );
+    assert_eq!(made, "");
+    let mut wrong = Vec::new();
+    let mut expect = |what: &str, found: String, good: bool| {
+        if !good {
+            wrong.push(format!("{what}: {found}"));
+        }
+    };
+    // 보통 사용자는 링크로도 `root`의 폴더에 만들지 못한다.
+    let links = [
+        "direct",
+        "relative",
+        "chain",
+        "below",
+        "closed",
+        "/tt/admin/tool",
+    ];
+    for link in links {
+        for form in [
+            format!("echo x > {link}"),
+            format!("echo x >> {link}"),
+            format!("echo x >| {link}"),
+            format!("set -C; echo x > {link}"),
+            format!("echo x &> {link}"),
+            format!("echo x &>> {link}"),
+            format!("echo x 1<> {link}"),
+            format!("exec > {link}; echo x"),
+            format!("exec {{fd}}> {link}"),
+            format!("{{ echo x; }} > {link}"),
+            format!("(echo x) > {link}"),
+            format!("f() {{ echo x; }} > {link}; f"),
+            format!("echo x > {link} &\nwait $!"),
+        ] {
+            let found = shell("1000", &format!("cd /tt/pub; {form}"));
+            expect(&form, found.clone(), found.contains("Permission denied"));
+        }
+    }
+    let found = shell("1000", "cd /tt/admin; TMPDIR=/tt/admin; : <(echo x)");
+    expect("<()", found.clone(), found.contains("Permission denied"));
+    // `root`도 여럿이 쓰는 폴더에 남이 놓은 링크는 따라가지 않는다.
+    for link in ["log", "second"] {
+        let found = shell("0", &format!("cd /tt/sticky; echo r > {link}"));
+        expect(link, found.clone(), found.contains("Permission denied"));
+    }
+    // 프로세스 치환의 임시 파일은 이름을 미리 알 수 있다.
+    let planted = "cd /tt/sticky; for i in 1 2 3; do ln -s /tt/admin/temporary zacosh-$$-$i.tmp; done; TMPDIR=/tt/sticky; cat <(echo through)";
+    let found = shell("1000", planted);
+    expect(
+        "planted temporary name",
+        found.clone(),
+        found == "through\n",
+    );
+    // 대화형 쉘의 히스토리.
+    let found = run(
+        "1000",
+        &["--norc", "-i"],
+        "cd /tt/pub\nhistory -w direct\nhistory -w /tt/admin/history\nhistory -w below\nexit\n",
+    );
+    expect(
+        "history -w",
+        found.clone(),
+        found.matches("Permission denied").count() == 3,
+    );
+    let found = shell("0", "ls /tt/admin /tt/closed");
+    expect(
+        "what was made",
+        found.clone(),
+        found == "/tt/admin:\ntool.exe\n\n/tt/closed:\n",
+    );
+
+    // 그대로 되어야 하는 것. 주인은 만든 사람이다.
+    let junction = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args(["junction", "mine"].map(|name| {
+            root.join("tt/pub")
+                .join(name)
+                .to_string_lossy()
+                .replace('/', "\\")
+        }))
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{}", text(&junction.stderr));
+    let found = shell(
+        "1000",
+        "cd /tt/pub; echo 1 > own; echo 2 >> ownchain; cat mine/new; echo 3 > ../sticky/myown; ln -s junction/deep far; echo 4 > far; ln -s /tt/sticky/fresh s; echo 5 > s; stat -c '%u %n' mine/* /tt/sticky/fresh; cat <(echo in); ln -s y y; echo > y",
+    );
+    expect(
+        "own links",
+        found.clone(),
+        found
+            == "1\n2\n1000 mine/deep\n1000 mine/new\n1000 mine/sticky\n1000 /tt/sticky/fresh\nin\n\
+                zacosh: line 1: y: Too many levels of symbolic links\n",
+    );
+    let found = shell(
+        "0",
+        "cd /tt/sticky; ln -s /tt/admin/log rootlog; echo r > rootlog; cat /tt/admin/log; cd /tt/pub; echo r > direct; stat -c '%u %n' /tt/admin/a /tt/admin/log; echo r > /tt/admin/tool; ls /tt/admin",
+    );
+    expect(
+        "root",
+        found.clone(),
+        found == "r\n0 /tt/admin/a\n0 /tt/admin/log\na\nlog\ntool\ntool.exe\n",
+    );
+    let found = run(
+        "1000",
+        &["--norc", "-i"],
+        "cd /tt/pub\nhistory -w h\nln -s mine/hist hl\nhistory -w hl\nstat -c '%a %u %n' h mine/hist\nexit\n",
+    );
+    expect(
+        "history",
+        found.clone(),
+        found.contains("600 1000 h\n600 1000 mine/hist\n"),
+    );
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// 쉘이 이름으로 읽는 파일은 모두 `cat`이 읽을 수 있는 것이어야 한다.
+#[test]
+fn files_the_shell_reads_by_name_need_the_right_to_read() {
+    let base = home_directory("reading");
+    let root = base.join("root");
+    for name in ["etc", "var", "usr/bin", "tt/pub", "tt/closed", "tt/sticky"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let run = |user: &str, arguments: &[&str], input: &str| {
+        let script = base.join("input");
+        std::fs::write(&script, input).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+            .args(arguments)
+            .env("ZACOSH_ROOT", &root)
+            .env("ZACOSH_EUID", user)
+            .env("ZEXE", env!("CARGO_BIN_EXE_zacosh").replace('\\', "/"))
+            .stdin(std::fs::File::open(&script).unwrap())
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        (text(&output.stdout) + &text(&output.stderr)).replace("\r\n", "\n")
+    };
+    let made = run(
+        "0",
+        &[
+            "-c",
+            "chmod 755 /tt; chmod 777 /tt/pub; chmod 1777 /tt/sticky; chmod 700 /tt/closed; echo echo secret > /tt/shut; chmod 711 /tt/shut; echo echo secret > /tt/closed/f; chmod 755 /tt/closed/f",
+        ],
+        "",
+    );
+    assert_eq!(made, "");
+    let made = run(
+        "1000",
+        &[
+            "-c",
+            "cd /tt/pub; ln -s /tt/shut l; ln -s ../closed/f deep; echo echo mine > mine; ln -s mine own; chmod 755 mine; ln -s /tt/pub/mine /tt/sticky/planted",
+        ],
+        "",
+    );
+    assert_eq!(made, "");
+    let mut wrong = Vec::new();
+    for file in ["/tt/shut", "/tt/closed/f", "./l", "./deep"] {
+        for form in [
+            "history -r @; history",
+            "history -n @; history",
+            "HISTFILE=@; history -r; history",
+            ". @",
+            "source @",
+            "echo \"$(<@)\"",
+            "mapfile < @; echo \"${MAPFILE[@]}\"",
+            "read -r x < @; echo \"$x\"",
+            "\"$ZEXE\" @",
+            "\"$ZEXE\" --rcfile @ -i < /dev/null",
+            "cp @ copy",
+            "command @",
+        ] {
+            let script = format!("cd /tt/pub\n{}\nexit\n", form.replace("@", file));
+            let found = run("1000", &["--norc", "-i"], &script);
+            if found.contains("secret") || !found.contains("Permission denied") {
+                wrong.push(format!("{form} with {file}: {found}"));
+            }
+        }
+    }
+    // `root`도 여럿이 쓰는 폴더에 남이 놓은 링크는 따라가지 않는다.
+    let found = run(
+        "0",
+        &["--norc", "-i"],
+        "history -r /tt/sticky/planted\nhistory\nexit\n",
+    );
+    if found.contains("echo mine") || !found.contains("Permission denied") {
+        wrong.push(format!("planted: {found}"));
+    }
+    // 읽을 수 있는 것은 그대로 읽는다.
+    for (user, script, expected) in [
+        ("1000", "history -r mine; history", "  1  echo mine"),
+        ("1000", "history -r own; history", "  1  echo mine"),
+        ("1000", "history -r none; echo $?", "0\n"),
+        ("0", "history -r /tt/shut; history", "  1  echo secret"),
+        ("0", "history -r deep; history", "  1  echo secret"),
+        ("1000", "\"$ZEXE\" own; ./own; . ./own", "mine\n"),
+        ("1000", "\"$ZEXE\" --rcfile own -i < /dev/null", "mine\n"),
+        ("1000", "\"$ZEXE\" /tt/shut; echo $?", "126\n"),
+        ("1000", "\"$ZEXE\" none; echo $?", "127\n"),
+        ("0", "\"$ZEXE\" /tt/shut; /tt/shut", "secret\n"),
+    ] {
+        let found = run(
+            user,
+            &["--norc", "-i"],
+            &format!("cd /tt/pub\n{script}\nexit\n"),
+        );
+        if !found.contains(expected) {
+            wrong.push(format!("{script} as {user}: {found}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// 버린 루트와, 거기서 `-c`로 도는 쉘.
+struct Apart {
+    base: std::path::PathBuf,
+}
+
+impl Apart {
+    fn new(name: &str) -> Self {
+        let base = home_directory(name);
+        for folder in ["etc", "var", "usr/bin", "tt", "home"] {
+            std::fs::create_dir_all(base.join("root").join(folder)).unwrap();
+        }
+        Self { base }
+    }
+
+    fn root(&self) -> std::path::PathBuf {
+        self.base.join("root")
+    }
+
+    fn command(&self, user: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zacosh"));
+        command
+            .env("ZACOSH_ROOT", self.root())
+            .env("ZACOSH_EUID", user)
+            .env("ZEXE", env!("CARGO_BIN_EXE_zacosh").replace('\\', "/"))
+            .env("TMPDIR", "/tt")
+            .current_dir(&self.base);
+        command
+    }
+
+    fn run(&self, user: &str, script: &str) -> String {
+        let output = self.command(user).args(["-c", script]).output().unwrap();
+        (text(&output.stdout) + &text(&output.stderr)).replace("\r\n", "\n")
+    }
+
+    /// 대화형 쉘에 `script`를 먹인다. `history`가 기억하는 것은 이 쉘에만 있다.
+    fn feed(&self, user: &str, script: &str) -> String {
+        let input = self.base.join("input");
+        std::fs::write(&input, format!("{script}\nexit\n")).unwrap();
+        let output = self
+            .command(user)
+            .args(["--norc", "-i"])
+            .stdin(std::fs::File::open(&input).unwrap())
+            .output()
+            .unwrap();
+        (text(&output.stdout) + &text(&output.stderr)).replace("\r\n", "\n")
+    }
+}
+
+impl Drop for Apart {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+/// 프로세스 치환의 임시 파일은 만든 사람만 읽고 쓴다.
+#[test]
+fn the_file_of_a_process_substitution_is_private() {
+    let apart = Apart::new("private");
+    assert_eq!(apart.run("0", "chmod 1777 /tt /home"), "");
+    let other =
+        "env ZACOSH_EUID=1000 \"$ZEXE\" -c 'cat '$1'; echo changed > '$1'; : > '$1'; rm -f '$1";
+    for (user, umask) in [("0", "077"), ("0", "000"), ("1000", "022")] {
+        let found = apart.run(
+            user,
+            &format!("umask {umask}; f() {{ stat -c '%a %u %F' $1; cat $1; }}; f <(echo in)"),
+        );
+        assert_eq!(found, format!("600 {user} regular file\nin\n"), "{umask}");
+    }
+    // 안쪽 명령이 도는 동안에도 이미 그렇다.
+    let found = apart.run("0", "cat <(stat -c '%a %u' /tt/zacosh-*.tmp)");
+    assert_eq!(found, "600 0\n");
+    let found = apart.run(
+        "0",
+        &format!("f() {{ {other}; cat $1; }}; f <(echo secret)"),
+    );
+    assert_eq!(found.matches("secret").count(), 1, "{found}");
+    assert!(
+        found.contains("secret\n") && !found.contains("changed\n"),
+        "{found}"
+    );
+    assert!(
+        found.matches("denied").count() + found.matches("not permitted").count() >= 3,
+        "{found}"
+    );
+    let found = apart.run(
+        "0",
+        &format!("f() {{ stat -c '%a %u' $1; {other}; echo mine > $1; }}; f >(cat)"),
+    );
+    assert!(
+        found.contains("600 0\n") && found.contains("mine\n"),
+        "{found}"
+    );
+    assert!(!found.contains("changed\n"), "{found}");
+    // 같은 사람의 도구, Windows 프로그램, 안에 든 쉘은 그대로 읽고 쓴다.
+    let found = apart.run(
+        "1000",
+        "diff <(echo a) <(echo a) && echo same; echo x | tee >(cat); TMPDIR=/home; cmd.exe /c type <(echo windows); \"$ZEXE\" <(echo echo nested); cat <(cat <(echo deep)); ls /tt /home | grep zacosh-",
+    );
+    assert_eq!(found, "same\nx\nx\nwindows\nnested\ndeep\n");
+    // `root`는 남의 것도 읽는다 (`sudo 명령 <(…)`).
+    let found = apart.run(
+        "1000",
+        "f() { env ZACOSH_EUID=0 \"$ZEXE\" -c \"cat $1\"; }; f <(echo for root)",
+    );
+    assert_eq!(found, "for root\n");
+}
+
+/// 예전 판이 주인을 적지 않고 남긴 히스토리를, 더한 사용자도 잇는다.
+#[test]
+fn an_added_user_keeps_the_history_of_an_older_version() {
+    let apart = Apart::new("old-history");
+    let home = apart.root().join("home/bob");
+    let admin = apart.root().join("tt/admin");
+    for folder in [&home, &admin] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let made = apart.run(
+        "0",
+        "chmod 755 /home /tt /tt/admin; chown 1001:1001 /home/bob; chmod 700 /home/bob; mkdir /home/shared; chmod 1777 /home/shared",
+    );
+    assert_eq!(made, "");
+    // 이 시험이 직접 쓰는 파일에는 주인이 적히지 않는다.
+    for file in ["old", "readonly"] {
+        std::fs::write(home.join(file), "echo before\n").unwrap();
+    }
+    std::fs::write(admin.join("plain"), "echo admin\n").unwrap();
+    std::fs::write(admin.join("hard"), "echo admin\n").unwrap();
+    std::fs::write(apart.root().join("home/shared/old"), "echo admin\n").unwrap();
+    std::fs::hard_link(admin.join("hard"), home.join("hard")).unwrap();
+    let mut readonly = std::fs::metadata(home.join("readonly"))
+        .unwrap()
+        .permissions();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(home.join("readonly"), readonly).unwrap();
+    let made = apart.run(
+        "1001",
+        "ln -s /tt/admin/plain /home/bob/link; ln -s old /home/bob/own",
+    );
+    assert_eq!(made, "");
+    let made = apart.run("0", "echo echo root > /home/bob/root");
+    assert_eq!(made, "");
+
+    let found = apart.feed(
+        "1001",
+        "cd /home/bob; history -r own; history; history -s echo after; history -w own; cat own; ls",
+    );
+    assert!(found.contains("  1  echo before\n"), "{found}");
+    assert!(found.contains("echo after\n"), "{found}");
+    assert!(
+        !found.contains("denied") && !found.contains(".tmp"),
+        "{found}"
+    );
+    let found = apart.run("1001", "cd /home/bob; stat -c '%h %a %u %N' old own");
+    assert!(
+        found.starts_with("1 600 1001 'old'\n") && found.contains("'own' -> 'old'"),
+        "{found}"
+    );
+    // 두 번째부터는 그 사람의 파일이다.
+    let found = apart.feed(
+        "1001",
+        "history -r /home/bob/old; history -w /home/bob/old; cat /home/bob/old",
+    );
+    assert!(
+        found.contains("echo before\n") && !found.contains("denied"),
+        "{found}"
+    );
+
+    for (name, kept) in [
+        ("/home/bob/link", admin.join("plain")),
+        ("/home/bob/hard", admin.join("hard")),
+        ("/home/bob/root", home.join("root")),
+        ("/home/bob/readonly", home.join("readonly")),
+        ("/home/shared/old", apart.root().join("home/shared/old")),
+        ("/tt/admin/plain", admin.join("plain")),
+    ] {
+        let before = std::fs::read(&kept).unwrap();
+        let found = apart.feed("1001", &format!("history -w {name}"));
+        assert!(found.contains("Permission denied"), "{name}: {found}");
+        assert_eq!(std::fs::read(&kept).unwrap(), before, "{name}");
+    }
+    let found = apart.feed("1001", "history -r /home/bob/hard; history");
+    assert!(
+        found.contains("Permission denied") && !found.contains("echo admin"),
+        "{found}"
+    );
+    let mut writable = std::fs::metadata(home.join("readonly"))
+        .unwrap()
+        .permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    std::fs::set_permissions(home.join("readonly"), writable).unwrap();
+}
+
 /// `df`의 표에서 `C:` 밖의 드라이브(`/d`)를 뺀 것. 무엇이 있는지는 컴퓨터마다 다르다.
 fn without_drives(table: &str) -> String {
     let is_drive = |line: &str| {

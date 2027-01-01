@@ -6,6 +6,7 @@
 use std::mem;
 
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::io_text::describe;
 use zacosh_syntax::application::parse_lines_from;
 
 use crate::application::builtins;
@@ -116,6 +117,24 @@ impl Session {
         self.state.value(name)
     }
 
+    /// 히스토리 파일 `name`을 `read`로 읽는다. 이 세션의 사용자가 읽을 수 없는 것이면 읽지 않는다.
+    pub fn load_history(
+        &self,
+        name: &str,
+        read: impl FnOnce(&str) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        crate::application::builtins::load_history(&self.state, self.host.files, name, read)
+    }
+
+    /// 히스토리 파일 `name`을 `write`로 쓴다. 이 세션의 사용자가 쓸 수 없는 곳이면 쓰지 않는다.
+    pub fn save_history(
+        &self,
+        name: &str,
+        write: impl FnOnce(&str) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        crate::application::builtins::save_history(&self.state, self.host.files, name, write)
+    }
+
     /// 그 시각(UTC 초)의 현지 시각. 프롬프트처럼 `TZ`를 따른다.
     pub fn local_time(&self, epoch: i64) -> DateTime {
         zone::local_time(&self.state, self.host.files, self.host.clock, epoch)
@@ -176,8 +195,16 @@ impl Session {
             }
         }
         for file in chosen {
-            let Ok(bytes) = self.host.files.read(&file) else {
-                continue;
+            let bytes = match run_source::read(&file, &self.state, self.host) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    // 없는 시작 파일은 말없이 넘어간다.
+                    if error.kind() == std::io::ErrorKind::PermissionDenied {
+                        let reason = describe(&error);
+                        print_error(&self.state, format_args!("zacosh: {file}: {reason}"));
+                    }
+                    continue;
+                }
             };
             let source = run_source::decode(&bytes);
             self.state.frames.push(CallFrame {

@@ -1,9 +1,16 @@
 //! `history`: 대화형 쉘이 기억하는 명령들을 보이고 고친다.
 
+use std::io;
+
 use zacosh_kernel::domain::ExitStatus;
+use zacosh_kernel::domain::account::ROOT;
 use zacosh_kernel::domain::io_text::describe;
+use zacosh_kernel::domain::permission;
 
 use super::{BuiltinContext, BuiltinResult, FAILURE};
+use crate::application::executor::private_file;
+use crate::domain::model::ShellState;
+use crate::domain::port::FileSystem;
 use crate::domain::service::path;
 
 const USAGE: &str = "history: usage: history [-c] [-d offset] [n] or history -anrw [filename] or history -ps arg [arg...]";
@@ -17,15 +24,92 @@ fn file(context: &BuiltinContext<'_>, argument: Option<&String>) -> Option<Strin
     (!name.is_empty()).then(|| path::resolve(context.state.directory(), &name))
 }
 
+/// 히스토리를 `name`에서 읽는다. `cat`처럼 그 사람이 읽을 수 있는 것이어야 한다.
+pub(crate) fn load(
+    state: &ShellState,
+    files: &dyn FileSystem,
+    name: &str,
+    read: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let (world, who) = (permission::world(), state.identity());
+    let target = world.readable(&who, &path::resolve(state.directory(), name))?;
+    // 주인이 적히지 않은 파일은 놓인 곳으로 주인을 정한다. 다른 곳에도 이름이 있으면 그곳의 것일 수 있다.
+    if who.user != ROOT
+        && world
+            .facts(&target)
+            .is_some_and(|facts| facts.user != who.user)
+        && world.is_unrecorded(&target)
+        && files.names(&target).is_some_and(|names| names > 1)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    read(&target)
+}
+
+/// 히스토리를 `name`에 쓴다. 리디렉션처럼 그 사람이 쓸 수 있는 곳이어야 하고, 새로 만든 것은 그 사람만 읽는다.
+pub(crate) fn save(
+    state: &ShellState,
+    files: &dyn FileSystem,
+    name: &str,
+    write: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let name = path::resolve(state.directory(), name);
+    match permission::world().writable(&state.identity(), &name) {
+        Ok((target, true)) => write(&target),
+        Ok((_, false)) => write(&private_file(state, files, &name)?),
+        Err(refusal) => match old_file(state, files, &name) {
+            Some(target) => replace(state, files, &target, write),
+            None => Err(refusal.into()),
+        },
+    }
+}
+
+/// 쓰기를 거절당한 `name`이 예전 판(0.1.27까지)이 주인을 적지 않고 만든 히스토리면 그것이 있는 곳.
+///
+/// 그런 파일은 `useradd`로 더한 사용자의 홈에서 `root`의 것으로 보인다. 그 폴더에 쓸 수 있는 사람은 Linux에서도 남의
+/// 파일을 지우고 제 것을 만들 수 있으므로, 새 파일로 바꾸는 것까지만 한다. 이름이 여럿인 파일은 다른 곳의 것일 수 있다.
+fn old_file(state: &ShellState, files: &dyn FileSystem, name: &str) -> Option<String> {
+    let world = permission::world();
+    let target = world.creatable(&state.identity(), name).ok()?;
+    (world.is_unrecorded(&target)
+        && world
+            .facts(&target)
+            .is_some_and(|facts| facts.mode & 0o200 != 0)
+        && files.names(&target) == Some(1))
+    .then_some(target)
+}
+
+/// 새 파일에 쓰고 `target`의 이름을 넘겨받는다. 있던 파일에는 쓰지 않는다.
+fn replace(
+    state: &ShellState,
+    files: &dyn FileSystem,
+    target: &str,
+    write: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut number = 0;
+    let fresh = loop {
+        let name = format!("{target}.{}-{number}.tmp", state.real_process_id);
+        match private_file(state, files, &name) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
+            result => break result?,
+        }
+    };
+    let result = write(&fresh).and_then(|()| files.rename(&fresh, target));
+    if result.is_err() {
+        let _ = files.remove(&fresh);
+    }
+    result
+}
+
 pub fn history(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinResult {
-    let report =
-        |context: &mut BuiltinContext<'_>, result: std::io::Result<()>, name: &str| match result {
-            Ok(()) => ExitStatus::SUCCESS,
-            Err(error) => {
-                context.error("history", format_args!("{name}: {}", describe(&error)));
-                FAILURE
-            }
-        };
+    let report = |context: &mut BuiltinContext<'_>, result: io::Result<()>, name: &str| match result
+    {
+        Ok(()) => ExitStatus::SUCCESS,
+        Err(error) => {
+            context.error("history", format_args!("{name}: {}", describe(&error)));
+            FAILURE
+        }
+    };
     match arguments.first().map(String::as_str) {
         Some("-c") => {
             context.history.clear();
@@ -65,9 +149,13 @@ pub fn history(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builti
                 return Ok(ExitStatus::SUCCESS);
             };
             let result = if matches!(option, "-r" | "-n") {
-                context.history.read_file(&name)
+                load(context.state, context.files, &name, |target| {
+                    context.history.read_file(target)
+                })
             } else {
-                context.history.write_file(&name)
+                save(context.state, context.files, &name, |target| {
+                    context.history.write_file(target)
+                })
             };
             Ok(report(context, result, &name))
         }

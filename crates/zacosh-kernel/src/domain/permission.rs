@@ -365,6 +365,49 @@ impl World<'_> {
         }
     }
 
+    /// 읽으려고 여는 `path`가 정말 닿는 곳. 읽을 수 없으면 거절한다. 부르는 쪽은 여기서 받은 경로를 연다.
+    pub fn readable(&self, who: &Identity, path: &str) -> Result<String, Refusal> {
+        self.access(who, path, Wish::Read)?;
+        Ok(self.landing(path))
+    }
+
+    /// 이름으로 쓰려고 여는(`O_CREAT`) `path`가 정말 닿는 곳과, 거기에 이미 있는가. 허락되지 않으면 거절한다.
+    ///
+    /// 링크는 끝까지 따라간다: 가리키는 것이 아직 없으면 새 파일은 링크가 든 폴더가 아니라 그곳에 생긴다. 부르는 쪽은
+    /// 여기서 받은 경로를 열고, 새로 만들었으면 [`World::created`]에도 그것을 준다.
+    pub fn writable(&self, who: &Identity, path: &str) -> Result<(String, bool), Refusal> {
+        self.access(who, path, Wish::Write)?;
+        self.reuse(who, path)?;
+        let target = self.landing(path);
+        let exists = self.facts(&target).is_some();
+        if !exists {
+            self.entry(who, &target)?;
+        }
+        Ok((target, exists))
+    }
+
+    /// [`World::writable`]과 같되, 거기에 아무것도 없는 것을 부르는 쪽이 이미 안다.
+    pub fn creatable(&self, who: &Identity, path: &str) -> Result<String, Refusal> {
+        self.visit(who, path, true)?;
+        let target = self.landing(path);
+        self.entry(who, &target)?;
+        Ok(target)
+    }
+
+    /// `path`가 닿는 파일에 주인도 권한도 적혀 있지 않은가 (이 쉘이 적어 두기 전의 판이나 Windows 프로그램이 만든 것).
+    pub fn is_unrecorded(&self, path: &str) -> bool {
+        matches!(
+            self.store.read(&self.windows(&self.landing(path)), true),
+            Lookup::Found { directory: false, stored, .. } if stored == Stored::default()
+        )
+    }
+
+    /// 링크를 끝까지 따라간 경로. 도는 링크는 여는 쪽이 알리므로 준 그대로다.
+    fn landing(&self, path: &str) -> String {
+        let path = self.plain(path);
+        links::followed(&path).map_or_else(|_| path.to_string(), Cow::into_owned)
+    }
+
     fn found(&self, path: &str, lookup: Lookup) -> Option<Facts> {
         let (directory, readonly, stored) = match lookup {
             Lookup::Missing => return None,

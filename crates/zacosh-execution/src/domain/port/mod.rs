@@ -727,6 +727,8 @@ pub struct FileInfo {
     pub is_directory: bool,
     /// 이름 붙은 파이프나 소켓이다: 있지만 보통 파일은 아니다.
     pub is_special: bool,
+    /// 그 이름에는 없고, `.exe`를 붙인 이름에 있는 프로그램이다.
+    pub is_implied: bool,
     pub size: u64,
     /// 읽기 전용 속성이 켜져 있다.
     pub readonly: bool,
@@ -766,6 +768,18 @@ pub trait FileSystem: Sync {
     /// 파일을 지운다 (프로세스 치환의 임시 파일).
     fn remove(&self, _path: &str) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// 빈 파일을 새로 만든다. 그 이름이 이미 있으면 [`io::ErrorKind::AlreadyExists`]다.
+    fn create_new(&self, _path: &str) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// `from`의 이름을 `to`로 바꾼다. `to`가 있으면 그 이름만 넘겨받고, 거기 있던 파일에는 쓰지 않는다.
+    fn rename(&self, _from: &str, _to: &str) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+    /// 파일의 이름(하드 링크)의 수. 심볼릭 링크는 세지 않는다. 알 수 없으면 `None`.
+    fn names(&self, _path: &str) -> Option<u64> {
+        None
     }
     /// 그 이름이 링크인가. 가리키는 것이 없어도 링크다.
     fn is_link(&self, _path: &str) -> bool {

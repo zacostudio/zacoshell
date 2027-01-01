@@ -111,7 +111,7 @@ fn save_history(session: &Session) {
         .unwrap_or(History::DEFAULT_LIMIT);
     let text = HISTORY.lock().dump(limit);
     // 쓰지 못해도(읽기 전용 홈 등) 쉘을 끝내는 데는 지장이 없다.
-    let _ = HistoryFile.write(&file, &text);
+    let _ = session.save_history(&file, |target| HistoryFile.write(target, &text));
 }
 
 /// 대화형 세션을 끝까지 돌린다.
@@ -175,10 +175,9 @@ fn run_session(mut session: Session) -> ExitStatus {
     if let Some(limit) = number(&session, "HISTSIZE") {
         HISTORY.lock().set_limit(limit);
     }
-    if let Some(file) = history_file(&mut session)
-        && let Ok(text) = HistoryFile.read(&file)
-    {
-        HISTORY.lock().load(&text);
+    if let Some(file) = history_file(&mut session) {
+        // 읽지 못하면 빈 히스토리로 시작한다.
+        let _ = session.load_history(&file, |target| HISTORY.read_file(target));
     }
 
     // 여러 줄에 걸친 명령은 히스토리에 한 항목으로 넣는다.

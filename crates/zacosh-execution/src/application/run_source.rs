@@ -3,8 +3,11 @@
 //! 소스 전체를 먼저 분석하지만 결과는 bash가 한 줄씩 읽으며 실행한 것과 같다.
 //! 뒤쪽에 구문 오류가 있어도 그 앞줄까지의 명령은 실행하고, 그 뒤에 오류를 알린다.
 
+use std::io;
+
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
+use zacosh_kernel::domain::permission;
 use zacosh_syntax::application::parse_lines_from;
 
 use crate::application::context::{Host, Interrupt, print_error};
@@ -122,28 +125,37 @@ pub fn run_command_string(script: &str, state: &mut ShellState, host: Host) -> E
     run(script, Origin::CommandString, state, host, 0)
 }
 
-/// `zacosh script.sh`. 파일을 읽지 못하면 bash처럼 오류를 내고 127로 끝낸다.
+/// 쉘이 스스로 읽는 파일의 내용. 이 쉘의 사용자가 읽을 수 있는 것이어야 한다.
+pub(crate) fn read(path: &str, state: &ShellState, host: Host) -> io::Result<Vec<u8>> {
+    let target = permission::world().readable(&state.identity(), path)?;
+    host.files.read(&target)
+}
+
+/// `zacosh script.sh`. 파일을 읽지 못하면 bash처럼 오류를 내고 127로, 읽을 권한이 없으면 126으로 끝낸다.
 pub fn run_script_file(path: &str, state: &mut ShellState, host: Host) -> ExitStatus {
     let file = path::resolve(state.directory(), path);
-    match host.files.read(&file) {
+    match read(&file, state, host) {
         Ok(bytes) => run(&decode(&bytes), Origin::Script(path), state, host, 0),
         Err(error) => {
             let reason = describe(&error);
             print_error(state, format_args!("zacosh: {path}: {reason}"));
-            ExitStatus::new(127)
+            ExitStatus::new(match error.kind() {
+                io::ErrorKind::PermissionDenied => 126,
+                _ => 127,
+            })
         }
     }
 }
 
-/// 명령으로 불린 스크립트 파일을 실행한다. 파일을 읽지 못하면 `None`.
+/// 명령으로 불린 스크립트 파일을 실행한다. 파일을 읽지 못하면 그 까닭을 준다.
 pub(crate) fn run_file(
     path: &str,
     state: &mut ShellState,
     host: Host,
     depth: usize,
-) -> Option<ExitStatus> {
-    let bytes = host.files.read(path).ok()?;
-    Some(run(
+) -> io::Result<ExitStatus> {
+    let bytes = read(path, state, host)?;
+    Ok(run(
         &decode(&bytes),
         Origin::Script(path),
         state,

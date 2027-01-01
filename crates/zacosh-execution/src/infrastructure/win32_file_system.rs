@@ -140,6 +140,29 @@ impl FileSystem for Win32FileSystem {
         fs::remove_file(vpath::mounts().to_windows(path))
     }
 
+    fn create_new(&self, path: &str) -> io::Result<()> {
+        File::create_new(vpath::mounts().to_windows(path)).map(drop)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let mounts = vpath::mounts();
+        zacosh_win32::io::rename(
+            mounts.to_windows(from).as_ref(),
+            mounts.to_windows(to).as_ref(),
+        )?;
+        // `to`를 대신해 놓은 링크들은 아직 덮인 파일이다.
+        links::renamed(from, to);
+        Ok(())
+    }
+
+    fn names(&self, path: &str) -> Option<u64> {
+        let file = quietly(&real(path)).ok()?;
+        let facts = zacosh_win32::io::file_facts(file.as_handle()).ok()?;
+        // 심볼릭 링크를 대신해 놓은 하드 링크는 이름이 아니다.
+        let stand_ins = links::stand_ins(facts.volume, facts.index);
+        Some(u64::from(facts.links).saturating_sub(stand_ins))
+    }
+
     fn is_directory(&self, path: &str) -> bool {
         if let Some(Some(Ok(node))) = made(path) {
             return matches!(node, Node::Directory(_));
@@ -308,6 +331,7 @@ impl FileSystem for Win32FileSystem {
             }
             found = fs::metadata(&real).ok();
         }
+        let is_implied = found.is_none();
         let found = found.or_else(|| {
             let program = (!real.ends_with('/')).then(|| format!("{real}.exe"))?;
             fs::metadata(program).ok().filter(fs::Metadata::is_file)
@@ -324,6 +348,7 @@ impl FileSystem for Win32FileSystem {
         };
         Some(FileInfo {
             is_directory: metadata.is_dir(),
+            is_implied,
             // 링크를 따라간 뒤에도 재분석 지점이면 Windows가 모르는 것이다.
             is_special: metadata.file_attributes() & REPARSE != 0 && special(&real).is_some(),
             size: metadata.len(),

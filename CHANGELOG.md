@@ -82,6 +82,9 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - Links work the same with Windows developer mode on and off. With it on, `ln -s` makes a real Windows link when its target exists and Windows can follow it, so Windows programs see it; a link to something that does not exist yet is seen by Windows programs once the target is there.
 - `df` passes over a mount point whose folder is missing, as GNU does.
 - The shell and its tools check the permission of every folder on the way of a link, as Linux does, also for links made by Windows programs. `chmod` and `chown` through such a link change the file it points at.
+- Fixed: `>` and the other redirections check the folder in which a new file really lands. A link to a file that did not exist yet, or a program `x.exe` beside the name `x`, let an ordinary user make files in folders closed to them.
+- Fixed: the shell reads and writes files it is given by name only with the right to do so: `history -r`, `-n`, `-a` and `-w`, the history file, `zacosh FILE`, `--rcfile` and the startup files. A script that may be run but not read is refused, as in bash. 0.1.27 has this problem.
+- Fixed: the temporary file behind `<(…)` and `>(…)` belongs to the user who runs the command and has mode 600, so the shell and the tools of other users can no longer read or change it. 0.1.27 has this problem.
 
 ## 0.1.27 (2026-12-31)
 

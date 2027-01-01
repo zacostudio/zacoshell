@@ -13,6 +13,7 @@ mod read;
 mod test;
 mod traps;
 mod variables;
+pub(crate) use history::{load as load_history, save as save_history};
 pub(crate) use variables::{attribute_flags, declaration};
 
 use std::io::Write;

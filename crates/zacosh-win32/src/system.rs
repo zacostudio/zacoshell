@@ -82,6 +82,35 @@ pub fn may_signal(user: u32, process_id: u32, signal: u32) -> Verdict {
         .map_or(Verdict::Allowed, |ask| ask(user, process_id, signal))
 }
 
+/// 프로세스 그룹에 신호를 보낸 결과 ([`signal_members`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Told {
+    /// 하나라도 받았다 (0번이면 받을 수 있다).
+    pub reached: bool,
+    /// 다른 사용자의 것이라 보내지 못한 것이 있다.
+    pub denied: bool,
+    /// 물은 프로세스 가운데 명부에 있는 것들. 보냈든 아니든 다시 보낼 것이 없다.
+    pub seen: Vec<u32>,
+}
+
+type SignalMembers = fn(u32, &[u32], &[u32], u32) -> Told;
+
+/// Linux 프로그램들의 그룹에 신호를 보내는 길 ([`group_by`]).
+static GROUP: OnceLock<SignalMembers> = OnceLock::new();
+
+/// [`signal_members`]가 쓸 길을 정한다.
+pub fn group_by(send: SignalMembers) {
+    let _ = GROUP.set(send);
+}
+
+/// 사용자 `user`가 이 루트의 Linux 프로그램들에게 신호를 보낸다: 그룹 `groups`에 든 것과, `processes` 가운데 제 그룹을 따로 만들어
+/// 나가지 않은 것. 하나하나 보낼 수 있는지 본다. 길을 정하지 않았으면 아무 일도 하지 않는다.
+pub fn signal_members(user: u32, groups: &[u32], processes: &[u32], signal: u32) -> Told {
+    GROUP
+        .get()
+        .map_or_else(Told::default, |send| send(user, groups, processes, signal))
+}
+
 const WHO: usize = 16;
 
 fn who(process_id: u32) -> String {

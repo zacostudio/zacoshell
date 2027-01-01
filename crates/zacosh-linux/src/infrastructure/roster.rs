@@ -832,20 +832,81 @@ pub(super) fn signal_group(
     if group == 0 {
         return Err(Errno::ESRCH);
     }
+    let (reached, denied) = signal_each(
+        &rows(),
+        |row| row.member.group == group,
+        signal,
+        info,
+        except,
+        sender,
+    );
+    match (reached, denied) {
+        (true, _) => Ok(()),
+        (_, true) => Err(Errno::EPERM),
+        _ => Err(Errno::ESRCH),
+    }
+}
+
+/// 쉘의 `kill`이 그룹에 보낸다 ([`system::signal_members`]).
+pub(super) fn signal_members(
+    user: u32,
+    groups: &[u32],
+    processes: &[u32],
+    signal: u32,
+) -> system::Told {
     let rows = rows();
+    let me = Member {
+        user,
+        ..Member::default()
+    };
+    let asked = |row: &Row| !row.gone && processes.iter().any(|id| row.is(*id));
+    // 쉘이 바로 띄운 것은 부모가 명부에 없다. 그런 것이 든 그룹이 곧 그 작업의 것이고, `setsid`나 `setpgid`로 나간 것은 그
+    // 그룹에 없다.
+    let homes: Vec<u32> = rows
+        .iter()
+        .filter(|row| asked(row) && !row.orphan)
+        .filter(|row| !rows.iter().any(|other| other.is(row.member.parent)))
+        .map(|row| row.member.group)
+        .collect();
+    let picked = |row: &Row| {
+        let group = row.member.group;
+        group != 0 && (groups.contains(&group) || asked(row) && homes.contains(&group))
+    };
+    let info = Info::sent_by(process::own_id(), user);
+    let (reached, denied) = signal_each(&rows, picked, signal, &info, 0, Some(&me));
+    system::Told {
+        reached,
+        denied,
+        seen: rows
+            .iter()
+            .filter(|row| asked(row))
+            .flat_map(|row| [row.member.process, row.member.known_as])
+            .collect(),
+    }
+}
+
+/// 고른 것들 하나하나에게 보낸다. 받은 것이 있는가와, 보낼 수 없어 지나친 것이 있는가를 돌려준다.
+fn signal_each(
+    rows: &[Row],
+    picked: impl Fn(&Row) -> bool,
+    signal: u32,
+    info: &Info,
+    except: u32,
+    sender: Option<&Member>,
+) -> (bool, bool) {
     let allowed = |row: &Row| sender.is_none_or(|sender| sender.may_signal(&row.member, signal));
-    let of_group = |row: &&Row| !row.gone && row.member.group == group && allowed(row);
-    let mut reached = Err(Errno::ESRCH);
-    for row in rows.iter().filter(|row| row.member.group == group) {
+    let of_group = |row: &&Row| !row.gone && picked(row) && allowed(row);
+    let (mut reached, mut denied) = (false, false);
+    for row in rows.iter().filter(|row| picked(row)) {
         // 끝났지만 거두지 않은 것도 그룹에 든다. 받지는 못한다.
         if row.is(except) || !(row.gone || row.is_alive()) {
             continue;
         }
         if !allowed(row) {
-            reached = reached.or(Err(Errno::EPERM));
+            denied = true;
             continue;
         }
-        reached = Ok(());
+        reached = true;
         if row.gone {
             continue;
         }
@@ -859,7 +920,7 @@ pub(super) fn signal_group(
             send(row, signal, info);
         }
     }
-    reached
+    (reached, denied)
 }
 
 /// 세션이 터미널을 잃었다.

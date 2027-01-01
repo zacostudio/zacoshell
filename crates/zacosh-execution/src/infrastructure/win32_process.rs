@@ -19,7 +19,7 @@ use zacosh_win32::process::{Child, SpawnRequest, spawn};
 use crate::domain::port::{
     CommandLine, Descriptor, Process, ProcessGroup, ProcessLauncher, ProcessRequest,
 };
-use crate::domain::port::{OpenMode, Reach, Streams};
+use crate::domain::port::{OpenMode, Reach, Streams, Told};
 use crate::infrastructure::win32_stream::{Lending, Win32Stream, Win32Streams};
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use zacosh_kernel::domain::descriptor::{self, Lent};
@@ -70,6 +70,10 @@ struct Win32ProcessGroup(JobObject);
 impl ProcessGroup for Win32ProcessGroup {
     fn terminate(&self, exit_code: u32) {
         let _ = self.0.terminate(exit_code);
+    }
+
+    fn members(&self) -> Vec<u32> {
+        self.0.members()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -150,6 +154,15 @@ impl ProcessLauncher for Win32ProcessLauncher {
         post(exit_status::signal_box(process_id))
             || (exit_status::shell_takes(u32::from(signal))
                 && post(exit_status::shell_box(process_id)))
+    }
+
+    fn signal_members(&self, user: u32, groups: &[u32], processes: &[u32], signal: u8) -> Told {
+        let told = zacosh_win32::system::signal_members(user, groups, processes, u32::from(signal));
+        Told {
+            reached: told.reached,
+            denied: told.denied,
+            seen: told.seen,
+        }
     }
 
     fn parent_id(&self) -> Option<u32> {

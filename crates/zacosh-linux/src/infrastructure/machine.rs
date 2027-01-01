@@ -376,6 +376,7 @@ pub fn install() {
     zacosh_win32::shared::scope_by(scope);
     system::hide_by(|| super::roster::strangers(None));
     system::judge_by(super::roster::judge);
+    system::group_by(super::roster::signal_members);
     procfs::install(procfs::Source {
         machine,
         mounts,

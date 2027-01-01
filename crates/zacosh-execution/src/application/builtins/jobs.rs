@@ -11,7 +11,7 @@ use super::{BuiltinContext, BuiltinResult, FAILURE};
 use crate::application::context::Interrupt;
 use crate::domain::model::traps::{SIGNALS, signal_name, signal_number};
 use crate::domain::model::{Job, JobTable, is_variable_name};
-use crate::domain::port::Reach;
+use crate::domain::port::{Reach, Told};
 
 /// 모르는 작업이나 프로세스를 기다리려 했다.
 const NOT_A_CHILD: ExitStatus = ExitStatus::new(127);
@@ -383,9 +383,15 @@ pub fn kill(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
         }
         Some("--") => index = 1,
         Some(option) if option.starts_with('-') && option.len() > 1 => {
-            match signal_number(&option[1..]) {
+            // `-sTERM`, `-n15`처럼 붙여 쓸 수도 있다.
+            let name = match option.as_bytes() {
+                [_, b's', next, ..] if next.is_ascii_alphabetic() => &option[2..],
+                [_, b'n', next, ..] if next.is_ascii_digit() => &option[2..],
+                _ => &option[1..],
+            };
+            match signal_number(name) {
                 Some(number) => signal = number,
-                None => return invalid(context, &option[1..]),
+                None => return invalid(context, name),
             }
             index = 1;
         }
@@ -399,123 +405,319 @@ pub fn kill(context: &mut BuiltinContext<'_>, arguments: &[String]) -> BuiltinRe
         context.raw(format_args!("kill: usage: {KILL_USAGE}"));
         return Ok(ExitStatus::SHELL_ERROR);
     }
-    // 멈추는 신호와 다시 돌리는 신호.
-    if matches!(signal, 18..=22) {
-        return Ok(stop_or_continue(context, signal, targets));
+    // bash처럼 하나라도 받았으면 성공이다.
+    let mut reached = false;
+    for target in targets {
+        reached |= if matches!(signal, 18..=22) {
+            stop_or_continue(context, signal, target)
+        } else {
+            send(context, signal, target)?
+        }
+        .is_success();
+    }
+    Ok(if reached {
+        ExitStatus::SUCCESS
+    } else {
+        FAILURE
+    })
+}
+
+/// 다른 프로세스에 보낼 수 있는 신호: "끝내라"는 뜻으로 옮길 수 있는 것.
+fn sendable(signal: u8) -> bool {
+    matches!(signal, 0 | 1 | 2 | 3 | 6 | 9 | 15)
+}
+
+fn unsendable(context: &mut BuiltinContext<'_>, signal: u8) -> ExitStatus {
+    let name = signal_name(signal).unwrap_or("?");
+    context.error(
+        "kill",
+        format_args!("SIG{name}: this signal cannot be sent to another process on Windows"),
+    );
+    FAILURE
+}
+
+/// 멈추고 다시 돌리는 것이 아닌 신호를 대상 하나에 보낸다.
+fn send(context: &mut BuiltinContext<'_>, signal: u8, target: &str) -> BuiltinResult {
+    if let Some(number) = negative(target) {
+        return send_to_group(context, signal, number);
     }
     // 다른 프로세스와 작업에는 "끝내라"는 뜻으로 옮길 수 있는 신호만 보낼 수 있다.
     // 쉘 자신에게는 어떤 신호든 보낼 수 있다: `trap`이 받는다.
-    let sendable = matches!(signal, 0 | 1 | 2 | 3 | 6 | 9 | 15);
-    let unsendable = |context: &mut BuiltinContext<'_>| {
-        let name = signal_name(signal).unwrap_or("?");
+    let sendable = sendable(signal);
+    let mut status = ExitStatus::SUCCESS;
+    if let Some(job) = find(context, target) {
+        // 이미 끝난 작업에는 보낼 곳이 없다. bash도 끝난 프로세스에는 오류를 낸다.
+        if job.status().is_some() {
+            context.error("kill", format_args!("({}) - No such process", job.pid));
+            status = FAILURE;
+        } else if signal != 9 && context.launcher.signal(job.pid, signal) {
+            // Linux 프로그램이거나 새 프로세스의 서브쉘이다: 그것이 신호를 받는다 (처리기나 `trap`이
+            // 있으면 그것이 돈다). 유닉스에서는 작업의 프로세스 모두가 그 신호를 받는다. 여기서는 받은
+            // 것이 그 신호로 끝나면, 그것이 띄워 둔 것들도 끝낸다 (`{ ping -t 호스트; … } &`의 `ping`).
+            if matches!(signal, 1 | 2 | 3 | 6 | 15)
+                && let Some(group) = job.control.group().cloned()
+            {
+                let job = job.clone();
+                // 신호를 무시했거나 `trap`으로 받아 제 일을 마친 작업은 건드리지 않는다: 그 신호로 끝난
+                // 것일 때만이다.
+                let follow = std::thread::Builder::new().spawn(move || {
+                    let ended = job.wait_for(std::time::Duration::from_secs(1));
+                    if ended == Some(ExitStatus::new(128 + signal)) {
+                        group.terminate(128 + u32::from(signal));
+                    }
+                });
+                if let Ok(follow) = follow {
+                    crate::application::follow_up(follow);
+                }
+            }
+            // 멈춘 작업은 bash처럼 다시 돌려서 그 신호를 받게 한다.
+            if job.is_stopped() && matches!(signal, 1 | 15) {
+                job.set_stopped(false);
+                for process in job.processes() {
+                    context.launcher.resume(process);
+                }
+            }
+        } else if !sendable {
+            status = unsendable(context, signal);
+        } else if signal != 0 {
+            job.control.kill(signal);
+            // 앞쪽에서 멈춘 작업에는 프로세스 묶음이 없다. 프로세스와 그것이 띄운 것들을 직접 끝낸다.
+            if job.control.group().is_none() {
+                for process in job.processes() {
+                    context.launcher.end(process);
+                }
+            }
+        }
+        return Ok(status);
+    }
+    if target.starts_with('%') {
+        context.error("kill", format_args!("{target}: no such job"));
+        return Ok(FAILURE);
+    }
+    let Ok(process_id) = target.parse::<u32>() else {
         context.error(
             "kill",
-            format_args!("SIG{name}: this signal cannot be sent to another process on Windows"),
+            format_args!("{target}: arguments must be process or job IDs"),
         );
-        FAILURE
+        return Ok(FAILURE);
     };
-
-    let mut status = ExitStatus::SUCCESS;
-    for target in targets {
-        if let Some(job) = find(context, target) {
-            // 이미 끝난 작업에는 보낼 곳이 없다. bash도 끝난 프로세스에는 오류를 낸다.
-            if job.status().is_some() {
-                context.error("kill", format_args!("({}) - No such process", job.pid));
-                status = FAILURE;
-            } else if signal != 9 && context.launcher.signal(job.pid, signal) {
-                // Linux 프로그램이거나 새 프로세스의 서브쉘이다: 그것이 신호를 받는다 (처리기나 `trap`이
-                // 있으면 그것이 돈다). 유닉스에서는 작업의 프로세스 모두가 그 신호를 받는다. 여기서는 받은
-                // 것이 그 신호로 끝나면, 그것이 띄워 둔 것들도 끝낸다 (`{ ping -t 호스트; … } &`의 `ping`).
-                if matches!(signal, 1 | 2 | 3 | 6 | 15)
-                    && let Some(group) = job.control.group().cloned()
-                {
-                    let job = job.clone();
-                    // 신호를 무시했거나 `trap`으로 받아 제 일을 마친 작업은 건드리지 않는다: 그 신호로 끝난
-                    // 것일 때만이다.
-                    let follow = std::thread::Builder::new().spawn(move || {
-                        let ended = job.wait_for(std::time::Duration::from_secs(1));
-                        if ended == Some(ExitStatus::new(128 + signal)) {
-                            group.terminate(128 + u32::from(signal));
-                        }
-                    });
-                    if let Ok(follow) = follow {
-                        crate::application::follow_up(follow);
-                    }
-                }
-                // 멈춘 작업은 bash처럼 다시 돌려서 그 신호를 받게 한다.
-                if job.is_stopped() && matches!(signal, 1 | 15) {
-                    job.set_stopped(false);
-                    for process in job.processes() {
-                        context.launcher.resume(process);
-                    }
-                }
-            } else if !sendable {
-                status = unsendable(context);
-            } else if signal != 0 {
-                job.control.kill(signal);
-                // 앞쪽에서 멈춘 작업에는 프로세스 묶음이 없다. 프로세스와 그것이 띄운 것들을 직접 끝낸다.
-                if job.control.group().is_none() {
-                    for process in job.processes() {
-                        context.launcher.end(process);
-                    }
-                }
-            }
-            continue;
+    // 쉘 자신도 본다: `sudo -u`는 이 프로세스 안에서 다른 사용자로 돈다.
+    if !may_reach(context, process_id, signal) {
+        return Ok(FAILURE);
+    }
+    if process_id == context.state.real_process_id {
+        // 쉘 자신에게 보낸 신호. 0번은 살아 있는지만 묻는다. SIGKILL은 잡을 수 없다.
+        match signal {
+            0 => {}
+            9 => return Err(Interrupt::Exit(ExitStatus::new(128 + signal))),
+            _ => context.state.signals.raise(signal),
         }
-        if target.starts_with('%') {
-            context.error("kill", format_args!("{target}: no such job"));
-            status = FAILURE;
-            continue;
-        }
-        let Ok(process_id) = target.parse::<u32>() else {
-            context.error(
-                "kill",
-                format_args!("{target}: arguments must be process or job IDs"),
-            );
-            status = FAILURE;
-            continue;
-        };
-        // 쉘 자신도 본다: `sudo -u`는 이 프로세스 안에서 다른 사용자로 돈다.
-        if !may_reach(context, process_id, signal) {
-            status = FAILURE;
-            continue;
-        }
-        if process_id == context.state.real_process_id {
-            // 쉘 자신에게 보낸 신호. 0번은 살아 있는지만 묻는다. SIGKILL은 잡을 수 없다.
-            match signal {
-                0 => {}
-                9 => return Err(Interrupt::Exit(ExitStatus::new(128 + signal))),
-                _ => context.state.signals.raise(signal),
-            }
-            continue;
-        }
-        // Linux 프로그램에게는 어떤 신호든 그대로 전한다.
-        if context.launcher.signal(process_id, signal) {
-            continue;
-        }
-        if !sendable {
-            status = unsendable(context);
-            continue;
-        }
-        if !context.launcher.is_running(process_id) {
-            context.error("kill", format_args!("({process_id}) - No such process"));
-            status = FAILURE;
-        } else if signal != 0
-            && let Err(error) = context
-                .launcher
-                .terminate(process_id, 128 + u32::from(signal))
-        {
-            context.error(
-                "kill",
-                format_args!(
-                    "({process_id}) - {}",
-                    zacosh_kernel::domain::io_text::describe(&error)
-                ),
-            );
-            status = FAILURE;
-        }
+        return Ok(status);
+    }
+    // Linux 프로그램에게는 어떤 신호든 그대로 전한다.
+    if context.launcher.signal(process_id, signal) {
+        return Ok(status);
+    }
+    if !sendable {
+        return Ok(unsendable(context, signal));
+    }
+    if !context.launcher.is_running(process_id) {
+        context.error("kill", format_args!("({process_id}) - No such process"));
+        status = FAILURE;
+    } else if signal != 0
+        && let Err(error) = context
+            .launcher
+            .terminate(process_id, 128 + u32::from(signal))
+    {
+        context.error(
+            "kill",
+            format_args!(
+                "({process_id}) - {}",
+                zacosh_kernel::domain::io_text::describe(&error)
+            ),
+        );
+        status = FAILURE;
     }
     Ok(status)
+}
+
+/// 음수로 쓴 대상. bash처럼 앞뒤의 공백은 넘기고 32비트를 넘는 수는 받지 않는다. `-0`은 0이다.
+fn negative(target: &str) -> Option<i32> {
+    let target = target.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    target.starts_with('-').then(|| target.parse().ok())?
+}
+
+/// 그룹을 이루는 이 쉘의 작업들과, 그것이 이 쉘 자신의 그룹인가. 작업 제어로 띄운 작업은 제 그룹을 이끌고, 나머지는 쉘의 그룹에 든다.
+fn group_jobs(context: &BuiltinContext<'_>, group: u32) -> (Vec<Job>, bool) {
+    let own = group == context.state.process_id && group == context.state.real_process_id;
+    let table = table(context);
+    let jobs = if own {
+        let jobs = table.all().filter(|job| !job.control.leads());
+        jobs.cloned().collect()
+    } else {
+        let job = table.by_pid(group).filter(|job| job.control.leads());
+        job.cloned().into_iter().collect()
+    };
+    (jobs, own)
+}
+
+/// 작업에 든 프로세스들. 작업의 첫 프로세스가 앞에 온다.
+fn members(job: &Job) -> Vec<u32> {
+    let mut found = job.processes();
+    for process in job.control.group().map_or(Vec::new(), |it| it.members()) {
+        if !found.contains(&process) {
+            found.push(process);
+        }
+    }
+    found
+}
+
+/// 그룹에 보낸 결과를 bash의 말로 알린다.
+fn group_told(context: &mut BuiltinContext<'_>, number: i32, told: &Told) -> ExitStatus {
+    if told.reached {
+        return ExitStatus::SUCCESS;
+    }
+    let reason = if told.denied {
+        "Operation not permitted"
+    } else {
+        "No such process"
+    };
+    context.error("kill", format_args!("({number}) - {reason}"));
+    FAILURE
+}
+
+/// 음수로 쓴 대상이 가리키는 그룹. 0과 -1은 받지 않는다: 이 쉘이 띄우지 않은 것까지 가리킬 수 있는 수다.
+fn group_of(context: &mut BuiltinContext<'_>, number: i32) -> Option<u32> {
+    match number {
+        0 => context.error("kill", "(0) - No such process"),
+        -1 => context.error("kill", "(-1) - Operation not permitted"),
+        _ => return Some(number.unsigned_abs()),
+    }
+    None
+}
+
+/// `kill -신호 -- -그룹`. 그룹에 든 것 하나하나에, 프로세스 하나에 보낼 때와 같은 규칙으로 보낸다.
+fn send_to_group(context: &mut BuiltinContext<'_>, signal: u8, number: i32) -> BuiltinResult {
+    let Some(group) = group_of(context, number) else {
+        return Ok(FAILURE);
+    };
+    let (jobs, own) = group_jobs(context, group);
+    let user = context.state.uid;
+    let lists: Vec<Vec<u32>> = jobs.iter().map(members).collect();
+    // 끝난 작업의 번호는 다른 프로세스가 쓰고 있을 수 있다.
+    let mut groups: Vec<u32> = jobs
+        .iter()
+        .filter(|job| job.status().is_none())
+        .map(|job| job.pid)
+        .collect();
+    groups.push(group);
+    let mut told = context
+        .launcher
+        .signal_members(user, &groups, &lists.concat(), signal);
+    let mut unsent = false;
+    for (job, list) in jobs.iter().zip(&lists) {
+        for &process in list.iter().filter(|process| !told.seen.contains(process)) {
+            match context.launcher.reach(user, process, signal) {
+                Reach::Allowed if context.launcher.is_running(process) => {}
+                Reach::Denied => {
+                    told.denied = true;
+                    continue;
+                }
+                _ => continue,
+            }
+            if signal == 0 || signal != 9 && context.launcher.signal(process, signal) {
+                told.reached = true;
+            } else if !sendable(signal) {
+                unsent = true;
+            } else if job.control.ignores(signal)
+                || context
+                    .launcher
+                    .terminate(process, 128 + u32::from(signal))
+                    .is_ok()
+            {
+                told.reached = true;
+            }
+        }
+        if job.status().is_none() && job.is_in_process() {
+            // 쉘 안에서 스레드로 돈다. 이 쉘과 같은 사용자의 것이다.
+            if sendable(signal) {
+                told.reached = true;
+                if signal != 0 && !job.control.ignores(signal) {
+                    job.control.mark(signal);
+                }
+            } else {
+                unsent = true;
+            }
+        }
+        // 멈춘 작업은 bash처럼 다시 돌려서 그 신호를 받게 한다.
+        if told.reached && job.is_stopped() && matches!(signal, 1 | 15) {
+            job.set_stopped(false);
+            for process in job.processes() {
+                if context.launcher.reach(user, process, signal) == Reach::Allowed {
+                    context.launcher.resume(process);
+                }
+            }
+        }
+    }
+    if own {
+        // 쉘 자신은 마지막이다: 다른 것들에게 보내기 전에 끝나면 안 된다.
+        match context.launcher.reach(user, group, signal) {
+            Reach::Allowed => {
+                told.reached = true;
+                match signal {
+                    0 => {}
+                    9 => return Err(Interrupt::Exit(ExitStatus::new(128 + signal))),
+                    _ => context.state.signals.raise(signal),
+                }
+            }
+            Reach::Denied => told.denied = true,
+            Reach::Absent => {}
+        }
+    }
+    if unsent && !told.reached {
+        return Ok(unsendable(context, signal));
+    }
+    Ok(group_told(context, number, &told))
+}
+
+/// `kill -STOP -- -그룹`과 `kill -CONT -- -그룹`.
+fn stop_or_continue_group(context: &mut BuiltinContext<'_>, signal: u8, number: i32) -> ExitStatus {
+    let Some(group) = group_of(context, number) else {
+        return FAILURE;
+    };
+    let (jobs, own) = group_jobs(context, group);
+    let user = context.state.uid;
+    let mut told = Told::default();
+    for job in jobs.iter().filter(|job| job.status().is_none()) {
+        // 작업을 멈추면 그 프로세스가 띄운 것이 모두 함께 멈춘다. 그래도 되는지 먼저 본다.
+        let list = members(job);
+        let asked = context.launcher.signal_members(user, &[job.pid], &list, 0);
+        let denied = asked.denied
+            || list
+                .iter()
+                .filter(|process| !asked.seen.contains(process))
+                .any(|process| context.launcher.reach(user, *process, signal) == Reach::Denied);
+        if denied {
+            told.denied = true;
+            let some = context
+                .launcher
+                .signal_members(user, &[job.pid], &list, signal);
+            told.reached |= some.reached;
+        } else {
+            told.reached |= stop_job(context, job, signal, &job.pid.to_string()).is_success();
+        }
+    }
+    if own {
+        // 쉘 자신은 멈추지 않는다 (대화형 bash도 SIGTSTP을 무시한다).
+        match context.launcher.reach(user, group, signal) {
+            Reach::Allowed => told.reached = true,
+            Reach::Denied => told.denied = true,
+            Reach::Absent => {}
+        }
+    } else if jobs.is_empty() {
+        told = context.launcher.signal_members(user, &[group], &[], signal);
+    }
+    group_told(context, number, &told)
 }
 
 /// 이 쉘의 사용자가 작업이 아닌 프로세스 `process_id`에 신호를 보내도 되는가. 안 되면 bash의 말로 알린다.
@@ -637,80 +839,77 @@ pub fn disown(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
 }
 
 /// `kill -STOP`, `-TSTP`, `-TTIN`, `-TTOU`(멈춘다)와 `-CONT`(다시 돌린다).
-fn stop_or_continue(
-    context: &mut BuiltinContext<'_>,
-    signal: u8,
-    targets: &[String],
-) -> ExitStatus {
-    const CONTINUE: u8 = 18;
-    let mut status = ExitStatus::SUCCESS;
-    for target in targets {
-        if let Some(job) = find(context, target) {
-            if job.status().is_some() {
-                context.error("kill", format_args!("({}) - No such process", job.pid));
-                status = FAILURE;
-                continue;
-            }
-            let processes = job.processes();
-            if processes.is_empty() {
-                // 쉘 안에서 스레드로 도는 작업은 멈출 수 없다.
-                context.error(
-                    "kill",
-                    format_args!("{target}: this job runs inside the shell and cannot be stopped"),
-                );
-                status = FAILURE;
-                continue;
-            }
-            for process in processes {
-                if signal == CONTINUE {
-                    context.launcher.resume(process);
-                } else {
-                    let _ = context.launcher.stop_one(process, signal);
-                }
-            }
-            job.set_stopped(signal != CONTINUE);
-            if signal != CONTINUE {
-                let (current, previous) = table(context).current();
-                let line = describe(&job, current, previous, false);
-                context.raw(format_args!("\n{line}"));
-            }
-            continue;
-        }
-        if target.starts_with('%') {
-            context.error("kill", format_args!("{target}: no such job"));
-            status = FAILURE;
-            continue;
-        }
-        let Ok(process_id) = target.parse::<u32>() else {
-            context.error(
-                "kill",
-                format_args!("{target}: arguments must be process or job IDs"),
-            );
-            status = FAILURE;
-            continue;
-        };
-        if !may_reach(context, process_id, signal) {
-            status = FAILURE;
-            continue;
-        }
-        if process_id == context.state.real_process_id {
-            // 쉘 자신은 멈추지 않는다 (대화형 bash도 SIGTSTP을 무시한다).
-            continue;
-        }
-        if !context.launcher.is_running(process_id) {
-            context.error("kill", format_args!("({process_id}) - No such process"));
-            status = FAILURE;
-        } else if signal == CONTINUE {
-            context.launcher.resume(process_id);
-        } else if !context.launcher.stop_one(process_id, signal) {
-            context.error(
-                "kill",
-                format_args!("({process_id}) - Operation not permitted"),
-            );
-            status = FAILURE;
+fn stop_or_continue(context: &mut BuiltinContext<'_>, signal: u8, target: &str) -> ExitStatus {
+    if let Some(number) = negative(target) {
+        return stop_or_continue_group(context, signal, number);
+    }
+    if let Some(job) = find(context, target) {
+        return stop_job(context, &job, signal, target);
+    }
+    if target.starts_with('%') {
+        context.error("kill", format_args!("{target}: no such job"));
+        return FAILURE;
+    }
+    let Ok(process_id) = target.parse::<u32>() else {
+        context.error(
+            "kill",
+            format_args!("{target}: arguments must be process or job IDs"),
+        );
+        return FAILURE;
+    };
+    if !may_reach(context, process_id, signal) {
+        return FAILURE;
+    }
+    if process_id == context.state.real_process_id {
+        // 쉘 자신은 멈추지 않는다 (대화형 bash도 SIGTSTP을 무시한다).
+        return ExitStatus::SUCCESS;
+    }
+    if !context.launcher.is_running(process_id) {
+        context.error("kill", format_args!("({process_id}) - No such process"));
+        return FAILURE;
+    } else if signal == CONTINUE {
+        context.launcher.resume(process_id);
+    } else if !context.launcher.stop_one(process_id, signal) {
+        context.error(
+            "kill",
+            format_args!("({process_id}) - Operation not permitted"),
+        );
+        return FAILURE;
+    }
+    ExitStatus::SUCCESS
+}
+
+const CONTINUE: u8 = 18;
+
+/// 작업 하나를 멈추거나 다시 돌린다.
+fn stop_job(context: &mut BuiltinContext<'_>, job: &Job, signal: u8, target: &str) -> ExitStatus {
+    if job.status().is_some() {
+        context.error("kill", format_args!("({}) - No such process", job.pid));
+        return FAILURE;
+    }
+    let processes = job.processes();
+    if processes.is_empty() {
+        // 쉘 안에서 스레드로 도는 작업은 멈출 수 없다.
+        context.error(
+            "kill",
+            format_args!("{target}: this job runs inside the shell and cannot be stopped"),
+        );
+        return FAILURE;
+    }
+    for process in processes {
+        if signal == CONTINUE {
+            context.launcher.resume(process);
+        } else {
+            let _ = context.launcher.stop_one(process, signal);
         }
     }
-    status
+    job.set_stopped(signal != CONTINUE);
+    if signal != CONTINUE {
+        let (current, previous) = table(context).current();
+        let line = describe(job, current, previous, false);
+        context.raw(format_args!("\n{line}"));
+    }
+    ExitStatus::SUCCESS
 }
 
 /// `fg`와 `bg`가 다룰 작업: 인자가 가리키는 것, 없으면 지금 작업(가장 최근에 멈춘 것 먼저).

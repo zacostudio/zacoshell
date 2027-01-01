@@ -28,6 +28,10 @@ pub enum CommandLine {
 pub trait ProcessGroup: Send + Sync {
     /// 묶음 안의 프로세스를 모두 끝낸다. 그 프로세스들의 종료 코드는 `exit_code`가 된다.
     fn terminate(&self, exit_code: u32);
+    /// 묶음 안에서 돌고 있는 프로세스들의 ID.
+    fn members(&self) -> Vec<u32> {
+        Vec::new()
+    }
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -538,6 +542,17 @@ pub enum Reach {
     Absent,
 }
 
+/// 그룹에 신호를 보낸 결과 ([`ProcessLauncher::signal_members`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Told {
+    /// 하나라도 받았다 (0번이면 받을 수 있다).
+    pub reached: bool,
+    /// 다른 사용자의 것이라 보내지 못한 것이 있다.
+    pub denied: bool,
+    /// 물은 프로세스 가운데 Linux 프로그램. 보냈든 아니든 다시 보낼 것이 없다.
+    pub seen: Vec<u32>,
+}
+
 pub trait ProcessLauncher: Sync {
     /// 프로그램을 실행한다. `stdio`는 자식의 표준 입력, 표준 출력, 표준 오류다.
     /// `None`인 자리는 자식에게 열린 핸들을 주지 않는다. `extra`는 함께 물려줄 fd 3 이상이다
@@ -609,6 +624,12 @@ pub trait ProcessLauncher: Sync {
     /// Linux 프로그램이 아니면 `false`다.
     fn signal(&self, _process_id: u32, _signal: u8) -> bool {
         false
+    }
+
+    /// 사용자 `user`가 Linux 프로그램들에게 신호를 보낸다: 프로세스 그룹 `groups`에 든 것과, `processes` 가운데 제 그룹을
+    /// 따로 만들어 나가지 않은 것. 하나하나 보낼 수 있는지 본다.
+    fn signal_members(&self, _user: u32, _groups: &[u32], _processes: &[u32], _signal: u8) -> Told {
+        Told::default()
     }
 
     /// 쉘을 띄운 프로세스의 ID (`PPID`).

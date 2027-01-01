@@ -28,6 +28,8 @@ pub struct JobControl {
     ignored: AtomicU64,
     /// 작업의 맨 바깥이 도는 서브쉘 깊이. 그 안의 서브쉘이 건 `trap`은 작업의 것이 아니다.
     depth: AtomicUsize,
+    /// 작업 제어(`set -m`, 대화형 쉘)로 띄워 제 프로세스 그룹을 이끈다. 아니면 쉘의 그룹에 든다.
+    leads: AtomicBool,
 }
 
 impl fmt::Debug for JobControl {
@@ -45,7 +47,17 @@ impl JobControl {
             group,
             ignored: AtomicU64::new(0),
             depth: AtomicUsize::new(usize::MAX),
+            leads: AtomicBool::new(false),
         }
+    }
+
+    /// 제 프로세스 그룹을 이끄는 작업인지 정한다.
+    pub fn lead(&self, leads: bool) {
+        self.leads.store(leads, Ordering::SeqCst);
+    }
+
+    pub fn leads(&self) -> bool {
+        self.leads.load(Ordering::SeqCst)
     }
 
     /// 이 작업이 무시하는 신호들을 정한다.
@@ -71,16 +83,25 @@ impl JobControl {
     ///
     /// 작업이 무시하기로 한 신호면 아무 일도 하지 않는다. `SIGKILL`은 무시할 수 없다.
     pub fn kill(&self, signal: u8) {
-        if !matches!(signal, 9 | 19)
-            && signal < 64
-            && self.ignored.load(Ordering::SeqCst) & 1 << signal != 0
-        {
+        if self.ignores(signal) {
             return;
         }
-        self.signal.store(signal, Ordering::SeqCst);
+        self.mark(signal);
         if let Some(group) = &self.group {
             group.terminate(128 + u32::from(signal));
         }
+    }
+
+    /// 이 작업이 무시하기로 한 신호인가.
+    pub fn ignores(&self, signal: u8) -> bool {
+        !matches!(signal, 9 | 19)
+            && signal < 64
+            && self.ignored.load(Ordering::SeqCst) & 1 << signal != 0
+    }
+
+    /// 쉘 쪽만 멈추게 한다. 작업의 외부 프로세스는 건드리지 않는다.
+    pub fn mark(&self, signal: u8) {
+        self.signal.store(signal, Ordering::SeqCst);
     }
 
     /// 받은 신호를 `trap`이 처리했다. 작업은 이어서 돈다.
@@ -342,7 +363,7 @@ const MAX_HIDDEN: usize = 16;
 #[derive(Debug)]
 pub struct JobTable {
     jobs: Vec<Job>,
-    /// 표에서 뺐지만(`disown`) 아직 쉘 안에서 돌고 있는 작업들. 쉘이 끝날 때 마저 기다린다.
+    /// 표에서 뺐지만(`disown`) 아직 돌고 있는 작업들. 쉘 안에서 도는 것은 쉘이 끝날 때 마저 기다린다.
     disowned: Vec<Job>,
     /// 작업 목록에 보이지 않는 작업들 (프로세스 치환). `wait $!`와 쉘의 종료가 기다린다.
     hidden: Vec<Job>,
@@ -483,7 +504,7 @@ impl JobTable {
     pub fn remove(&mut self, number: usize) {
         if let Some(index) = self.jobs.iter().position(|job| job.number == number) {
             let job = self.jobs.remove(index);
-            if job.status().is_none() && job.is_in_process() {
+            if job.status().is_none() {
                 self.disowned.retain(|job| job.status().is_none());
                 self.disowned.push(job);
             }
@@ -497,13 +518,15 @@ impl JobTable {
         owner
     }
 
+    /// 목록에서 뺀 것과 보이지 않는 것까지, 이 쉘이 띄운 작업 모두.
+    pub fn all(&self) -> impl Iterator<Item = &Job> {
+        self.jobs.iter().chain(&self.disowned).chain(&self.hidden)
+    }
+
     /// 아직 쉘 안에서 스레드로 돌고 있는 작업들. 쉘이 끝나기 전에 이들을 기다려야 한다:
     /// 프로세스가 끝나면 스레드도 사라지기 때문이다.
     pub fn in_process(&self) -> Vec<Job> {
-        self.jobs
-            .iter()
-            .chain(&self.disowned)
-            .chain(&self.hidden)
+        self.all()
             .filter(|job| job.status().is_none() && job.is_in_process())
             .cloned()
             .collect()

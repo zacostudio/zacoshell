@@ -1195,6 +1195,7 @@ impl<'e> Executor<'e> {
     fn run_background(&mut self, node: &AndOr) -> Exec {
         let control = Arc::new(JobControl::new(self.host.launcher.new_group()));
         control.ignore(self.state.traps.ignored());
+        control.lead(self.state.foreground.is_some() || self.state.options.enabled("monitor"));
         let (owner, job) = {
             let mut table = self.job_table();
             let owner = table.new_owner();
@@ -3119,6 +3120,7 @@ impl<'e> Executor<'e> {
             let (table, owner) = (Arc::clone(&self.state.jobs), self.state.job_owner);
             let (job, created) = front.job_for(pid, command, |label| {
                 let control = Arc::new(JobControl::new(None));
+                control.lead(true);
                 table
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())

@@ -17,6 +17,7 @@ const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const READONLY: u32 = 0x1;
 const DIRECTORY: u32 = 0x10;
+const REPARSE: u32 = 0x400;
 
 /// 긴 경로도 열리게 `\\?\` 꼴로 적는다.
 fn long(path: &str) -> PathBuf {
@@ -137,14 +138,30 @@ fn forget_unmarked(path: &str) {
 
 impl Attributes for Ntfs {
     fn read(&self, path: &str, follow: bool) -> Lookup {
-        if let Some(found) = known_unmarked(path) {
+        if let Some(found) = known_unmarked(path).filter(|found| found & REPARSE == 0) {
             return Lookup::Found {
                 directory: found & DIRECTORY != 0,
                 readonly: found & READONLY != 0,
                 stored: Stored::default(),
+                link: false,
             };
         }
-        let Ok(file) = open(path, follow, attributes::READ_ACCESS) else {
+        // 링크인지 먼저 본다. 거의 모든 파일은 아니므로 한 번만 연다.
+        let mut link = false;
+        let opened = open(path, false, attributes::READ_ACCESS).and_then(|file| {
+            let metadata = file.metadata()?;
+            link = follow && metadata.is_symlink();
+            if link {
+                // 가리키는 것이 Windows에게는 없을 수도 있다. 그때는 링크 자신을 보고 링크라고 알린다.
+                if let Ok(target) = open(path, true, attributes::READ_ACCESS)
+                    && let Ok(metadata) = target.metadata()
+                {
+                    return Ok((target, metadata));
+                }
+            }
+            Ok((file, metadata))
+        });
+        let Ok((file, metadata)) = opened else {
             // 확장 속성은 못 읽어도 파일은 있을 수 있다 (남의 폴더 등).
             let found = if follow {
                 std::fs::metadata(long(path))
@@ -156,18 +173,19 @@ impl Attributes for Ntfs {
                     directory: metadata.is_dir(),
                     readonly: metadata.file_attributes() & READONLY != 0,
                     stored: Stored::default(),
+                    link: follow
+                        && std::fs::symlink_metadata(long(path))
+                            .is_ok_and(|found| found.is_symlink()),
                 },
                 Err(_) => Lookup::Missing,
             };
-        };
-        let Ok(metadata) = file.metadata() else {
-            return Lookup::Missing;
         };
         let (user, group, mode) = attributes::read(file.as_handle()).unwrap_or_default();
         Lookup::Found {
             directory: metadata.file_attributes() & DIRECTORY != 0,
             readonly: metadata.file_attributes() & READONLY != 0,
             stored: Stored { user, group, mode },
+            link,
         }
     }
 

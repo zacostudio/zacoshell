@@ -2614,9 +2614,7 @@ impl<'e> Executor<'e> {
         };
         // `/dev`나 `/proc`으로 가는 링크를 거친 이름은 거기서의 이름으로 연다.
         let whole = path::resolve(self.state.directory(), target);
-        if mode != OpenMode::Read {
-            links::adopt_along(&whole);
-        }
+        let met = links::meetings();
         let there = links::beyond(&whole, true).filter(|_| !target.is_empty());
         let mut plain = there.unwrap_or(plain);
         // `/dev/stdin`과 `/dev/fd/N`은 Linux에서처럼 `/proc/self/fd/N`의 다른 이름이다.
@@ -2667,6 +2665,10 @@ impl<'e> Executor<'e> {
         if device.is_none() {
             let (world, who) = (permission::world(), self.state.identity());
             let exists = self.host.files.info(&path).is_some();
+            if links::meetings() != met {
+                // 보고 나서야 장부에 없는 진짜 링크인 줄 알았다. 장치로 갈 수도 있으므로 처음부터 다시 푼다.
+                return self.open(target, mode);
+            }
             let allowed = match mode {
                 OpenMode::Read => world.access(&who, &path, Wish::Read),
                 OpenMode::ReadWrite if exists => world

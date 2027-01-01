@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::domain::account::{self, Identity, ROOT, USER};
@@ -45,6 +45,8 @@ pub enum Lookup {
         /// Windows의 읽기 전용 속성.
         readonly: bool,
         stored: Stored,
+        /// 물은 이름은 Windows의 링크이고, 나머지는 그것을 따라가 본 것이다.
+        link: bool,
     },
 }
 
@@ -195,7 +197,9 @@ pub fn runs_by_name(path: &str) -> bool {
     })
 }
 
-type Cache = Mutex<HashMap<String, (Duration, Option<Facts>)>>;
+/// 지나가는 디렉터리의 권한과, 그것이 링크면 가리키는 곳.
+type Passed = (Option<Facts>, Option<Arc<str>>);
+type Cache = Mutex<HashMap<String, (Duration, Passed)>>;
 
 fn cache() -> &'static Cache {
     static CACHE: OnceLock<Cache> = OnceLock::new();
@@ -304,10 +308,10 @@ impl World<'_> {
         // 링크면 가리키는 곳까지도 갈 수 있어야 한다. 사이에 거치는 링크들도 본다.
         let mut at = Cow::Borrowed(path);
         for _ in 0..MOST {
-            let Some(link) = links::entry(&at) else {
+            let Some(next) = links::leads_to(&at) else {
                 break;
             };
-            at = links::pointed(&link.path, &link.target).into();
+            at = next.into();
             let above = self.walk(who, &at)?;
             if self.is_planted_link(who, &at, above) {
                 return Err(Refusal::Denied);
@@ -369,6 +373,7 @@ impl World<'_> {
                 directory,
                 readonly,
                 stored,
+                ..
             } => (directory, readonly, stored),
         };
         let user = stored
@@ -420,7 +425,12 @@ impl World<'_> {
             }
         }
         let windows = self.mounts.to_windows(&path);
-        let mut facts = self.found(&path, self.store.read(&windows, follow))?;
+        let found = self.store.read(&windows, follow);
+        // 장부에 없는 진짜 링크는 우리 규칙으로 따라간다. Windows는 다른 곳에 닿을 수 있다.
+        if matches!(found, Lookup::Found { link: true, .. }) && links::adopt(&path) {
+            return self.look(&links::followed(&path).ok()?, follow);
+        }
+        let mut facts = self.found(&path, found)?;
         if parts.is_empty() {
             facts.directory = true;
         }
@@ -429,10 +439,19 @@ impl World<'_> {
 
     /// 파일의 소유자와 권한. 링크면 가리키는 것을 본다. 없으면 `None`이다.
     pub fn facts(&self, path: &str) -> Option<Facts> {
+        self.seen(path).0
+    }
+
+    /// [`World::facts`]와, `path`가 링크를 거치지 않는 이름인가.
+    fn seen(&self, path: &str) -> (Option<Facts>, bool) {
         let path = &*self.plain(path);
         let there = links::beyond(path, true);
         let path = there.as_deref().unwrap_or(path);
-        self.look(&links::followed(path).ok()?, true)
+        let Ok(reached) = links::followed(path) else {
+            return (None, false);
+        };
+        let straight = there.is_none() && *reached == *path;
+        (self.look(&reached, true), straight)
     }
 
     /// 링크 자신의 소유자와 권한.
@@ -458,23 +477,36 @@ impl World<'_> {
 
     /// `now`는 이 검사를 시작한 때다.
     fn directory(&self, path: &str, now: Duration) -> Option<Facts> {
+        self.passed(path, now).0
+    }
+
+    fn passed(&self, path: &str, now: Duration) -> Passed {
+        let look = || {
+            let met = links::meetings();
+            let (facts, straight) = self.seen(path);
+            // 거의 모든 폴더는 링크가 아니다. 아무것도 없는 곳으로 가는 링크는 여는 쪽이 알린다.
+            let target = facts
+                .filter(|_| !straight || links::meetings() != met)
+                .and_then(|_| links::leads_to(path));
+            (facts, target.map(Arc::from))
+        };
         if !self.cached {
-            return self.facts(path);
+            return look();
         }
         if let Ok(cache) = cache().lock()
-            && let Some((at, facts)) = cache.get(path)
+            && let Some((at, passed)) = cache.get(path)
             && now.saturating_sub(*at) < REMEMBER
         {
-            return *facts;
+            return passed.clone();
         }
-        let facts = self.facts(path);
+        let passed = look();
         if let Ok(mut cache) = cache().lock() {
             if cache.len() > 4096 {
                 cache.clear();
             }
-            cache.insert(path.to_string(), (now, facts));
+            cache.insert(path.to_string(), (now, passed.clone()));
         }
-        facts
+        passed
     }
 
     /// 디렉터리가 아닌 것이 틀림없는가. 기억해 둔 것은 그 사이에 바뀌었을 수 있어 다시 읽는다.
@@ -498,15 +530,37 @@ impl World<'_> {
 
     /// [`World::reach`]와 같고, 그것이 든 디렉터리의 주인과 권한을 준다.
     fn walk(&self, who: &Identity, path: &str) -> Result<Option<Facts>, Refusal> {
+        self.walk_through(who, path, false, &mut 0)
+    }
+
+    /// `whole`이면 `path` 자신도 지나가는 디렉터리다. `links`는 지금까지 따라간 링크의 수다.
+    fn walk_through(
+        &self,
+        who: &Identity,
+        path: &str,
+        whole: bool,
+        links: &mut usize,
+    ) -> Result<Option<Facts>, Refusal> {
+        /// Linux의 `MAXSYMLINKS`.
+        const MOST: usize = 40;
         let Some(parts) = normal(self.mounts, path) else {
             return self.reach_outside(who, path).map(|()| None);
         };
         let mut last = None;
         let now = coarse_clock::now();
-        for depth in 0..parts.len() {
+        for depth in 0..parts.len() + usize::from(whole) {
             // 없는 디렉터리는 그냥 지난다. 하려던 일이 "그런 파일이 없다"로 실패할 것이다.
             let above = joined(&parts[..depth]);
-            last = self.directory(&above, now);
+            let (facts, target) = self.passed(&above, now);
+            last = facts;
+            // 지나가는 링크가 가리키는 곳까지도 갈 수 있어야 한다.
+            if let Some(target) = target {
+                *links += 1;
+                if *links > MOST {
+                    return Err(Refusal::Denied);
+                }
+                self.walk_through(who, &target, true, links)?;
+            }
             if let Some(facts) = last {
                 // 커널은 실행 권한보다 이것을 먼저 본다.
                 if !facts.directory && self.is_file(&above) {
@@ -527,7 +581,13 @@ impl World<'_> {
         if who.user == ROOT && wish != Wish::Execute {
             return Ok(());
         }
-        match self.look(path, true) {
+        let met = links::meetings();
+        let facts = self.look(path, true);
+        if links::meetings() != met {
+            // 보고 나서야 장부에 없는 진짜 링크인 줄 알았다. 가리키는 곳까지 갈 수 있는지 본다.
+            return self.access(who, path, wish);
+        }
+        match facts {
             Some(facts) if !permits(who, &facts, wish) => Err(Refusal::Denied),
             _ => Ok(()),
         }
@@ -638,10 +698,11 @@ impl World<'_> {
 
     /// 권한 비트를 바꾼다 (`chmod`). 주인은 그대로다.
     pub fn set_mode(&self, path: &str, mode: u32) -> io::Result<()> {
-        let path = &*links::followed(path)?;
+        // 먼저 본다: 진짜 링크인 것은 보면서 안다.
         let facts = self
             .facts(path)
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let path = &*links::followed(path)?;
         let kind = if facts.directory { DIRECTORY } else { REGULAR };
         let result = self.store.write(
             &self.windows(path),
@@ -670,14 +731,17 @@ impl World<'_> {
             links::amend(&link.path, Some(owner), None, None);
             return Ok(());
         }
+        let facts = if follow {
+            self.facts(path)
+        } else {
+            self.look(path, false)
+        };
+        let facts = facts.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         let path = &*if follow {
             links::followed(path)?
         } else {
             path.into()
         };
-        let facts = self
-            .look(path, follow)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         let mut mode = facts.mode;
         if !facts.directory {
             mode &= !(SET_USER | SET_GROUP);
@@ -719,6 +783,7 @@ mod tests {
                     directory: *directory,
                     readonly: false,
                     stored: *stored,
+                    link: false,
                 },
                 None => Lookup::Missing,
             }

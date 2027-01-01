@@ -668,6 +668,7 @@ mod tests {
                     user: Some(if rest.contains("/own") { JOE } else { 0 }),
                     ..Stored::default()
                 },
+                link: false,
             }
         }
         fn write(&self, _: &str, _: bool, _: u32, _: u32, _: u32) -> io::Result<()> {

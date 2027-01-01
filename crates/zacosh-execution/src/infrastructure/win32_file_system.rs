@@ -34,6 +34,19 @@ fn real_at(path: &str) -> String {
     }
 }
 
+/// `path`에 있는 것의 정보. 장부에 없는 진짜 링크면 우리 규칙으로 따라간다. `path`는 `/proc`에 이르지 않는 것이다.
+fn metadata(path: &str) -> io::Result<fs::Metadata> {
+    let native = real_at(path);
+    let found = fs::symlink_metadata(&native)?;
+    if !found.is_symlink() {
+        return Ok(found);
+    }
+    if links::adopt(path) {
+        return fs::metadata(real(path));
+    }
+    fs::metadata(native)
+}
+
 /// `path`가 `/proc`이나 `/sys` 안이면 거기서 보이는 것(링크는 따라가서)이고, 거기에 없으면 `Some(None)`이다.
 /// 링크가 진짜 파일을 가리키면 그 경로가 `Err`로 온다.
 fn made(path: &str) -> Option<Option<Result<Node, String>>> {
@@ -120,7 +133,7 @@ impl FileSystem for Win32FileSystem {
         if let Some(Some(Ok(node))) = made_at(path) {
             return matches!(node, Node::Text(_));
         }
-        fs::metadata(real_at(path)).is_ok_and(|metadata| metadata.is_file())
+        metadata(path).is_ok_and(|metadata| metadata.is_file())
     }
 
     fn remove(&self, path: &str) -> io::Result<()> {
@@ -132,13 +145,15 @@ impl FileSystem for Win32FileSystem {
             return matches!(node, Node::Directory(_));
         }
         virtual_children(path).is_some()
-            || fs::metadata(real(path)).is_ok_and(|metadata| metadata.is_dir())
+            || metadata(links::beyond(path, true).as_deref().unwrap_or(path))
+                .is_ok_and(|metadata| metadata.is_dir())
     }
 
     fn read(&self, path: &str) -> io::Result<Vec<u8>> {
         if let Some(Some(Ok(Node::Text(text)))) = made(path) {
             return Ok(text.into_bytes());
         }
+        links::adopt_along(path);
         fs::read(real(path))
     }
 
@@ -285,7 +300,15 @@ impl FileSystem for Win32FileSystem {
         let path = outside.as_deref().unwrap_or(path);
         let real = real(path);
         // Linux식으로 확장자 없이 적은 실행 파일(`/usr/bin/ls`)도 있는 것으로 본다.
-        let found = fs::metadata(&real).ok().or_else(|| {
+        let mut found = fs::symlink_metadata(&real).ok();
+        if found.as_ref().is_some_and(fs::Metadata::is_symlink) {
+            // 장부에 없는 진짜 링크. 장치로 갈 수도 있으므로 처음부터 다시 본다.
+            if links::adopt(path) {
+                return self.info(path);
+            }
+            found = fs::metadata(&real).ok();
+        }
+        let found = found.or_else(|| {
             let program = (!real.ends_with('/')).then(|| format!("{real}.exe"))?;
             fs::metadata(program).ok().filter(fs::Metadata::is_file)
         });

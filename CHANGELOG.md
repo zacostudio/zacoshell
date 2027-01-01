@@ -81,6 +81,7 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - `mv` asks before it overwrites a write-protected file, as GNU does. It asks only in a terminal and not with `-f`.
 - Links work the same with Windows developer mode on and off. With it on, `ln -s` makes a real Windows link when its target exists and Windows can follow it, so Windows programs see it; a link to something that does not exist yet is seen by Windows programs once the target is there.
 - `df` passes over a mount point whose folder is missing, as GNU does.
+- The shell and its tools check the permission of every folder on the way of a link, as Linux does, also for links made by Windows programs. `chmod` and `chown` through such a link change the file it points at.
 
 ## 0.1.27 (2026-12-31)
 

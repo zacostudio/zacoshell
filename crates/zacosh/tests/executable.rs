@@ -757,11 +757,11 @@ fn links_made_by_windows_programs_follow_the_rules_of_the_shell() {
     };
     let directories = r#"echo gone > dev/null; echo $?; [ -c dev/null ] && echo device; stat -c %N dev proc; read -r word rest < proc/version; echo $word
 cd y; echo $?; ls y/; cat h/l/x; (cd h/l/..; pwd | sed 's/.*[/]//'); find h | sort; find -L h | sort; cp -a h/l c; cat c/x; [ -L c ] && echo link
-chmod -R 700 h; chown -R 5 h; stat -c '%a %u' d/x; mv h g; cat g/l/x; mv g/l k; cat k/x; rm k; mkdir -p r; cp -a c r/c; rm -r r c g; cat d/x; rm dev proc y; ls
+chmod -R 700 h; chown -R 5 h; stat -c '%a %u' d/x; chmod 700 h/l; chown 7 h/l; stat -c '%a %u' d; chown 1000 d; mv h g; cat g/l/x; mv g/l k; cat k/x; rm k; mkdir -p r; cp -a c r/c; rm -r r c g; cat d/x; rm dev proc y; ls
 "#;
     let listed = "0\ndevice\n'dev' -> '/dev'\n'proc' -> '/proc'\nLinux\nzacosh: line 2: cd: y: Too many levels of symbolic links\n1\n\
          ls: cannot access 'y/': Too many levels of symbolic links\nx\nh\nh\nh/l\nh\nh/l\nh/l/x\nx\nlink\n\
-         644 1000\nx\nx\nx\nd\n";
+         644 1000\n700 7\nx\nx\nx\nd\n";
     for symbolic in [false, true] {
         let folder = base.join(format!("directories{symbolic}"));
         for name in ["d", "h"] {
@@ -809,13 +809,15 @@ chmod -R 700 h; chown -R 5 h; stat -c '%a %u' d/x; mv h g; cat g/l/x; mv g/l k; 
         .all(|(target, link)| symlink_file(target, folder.join(link)).is_ok())
     {
         let script = r#"stat -c %N l ll y x n; cat ll; cat y; cat x; echo new > x; cat none; echo gone > n; [ -c n ] && echo device
-cp -a ll c; stat -c %N c; echo more >> c; cat f; chmod 600 l; stat -c '%a %F' f l; mv l m; cat m; rm m ll c n x y none; ls"#;
+cp -a ll c; stat -c %N c; echo more >> c; cat f; chmod 600 l; stat -c '%a %F' f l
+chgrp 7 l; stat -c '%u %g' f; chown 5:6 ll; stat -c '%u %g' f; touch -d '2001-02-03 04:05:06' l; stat -c %y f | cut -c1-19; chown -h 9 l; stat -c '%u %F' l f
+chmod 000 f; chown 1000 f; [ -x l ] || echo closed; chmod 755 l; [ -x l ] && echo open; chmod 600 l; mv l m; cat m; rm m ll c n x y none; ls"#;
         expect(
             "symbolic links to files",
             run(&folder, script),
             "'l' -> 'f'\n'll' -> 'l'\n'y' -> 'y'\n'x' -> 'none'\n'n' -> '/dev/null'\nx\ncat: y: Too many levels of symbolic links\n\
              cat: x: No such file or directory\nnew\ndevice\n'c' -> 'l'\nx\nmore\n600 regular file\n\
-             777 symbolic link\nx\nmore\nf\n",
+             777 symbolic link\n0 7\n5 6\n2001-02-03 04:05:06\n9 symbolic link\n5 regular file\nclosed\nopen\nx\nmore\nf\n",
         );
     }
     let _ = std::fs::remove_dir_all(&base);
@@ -904,7 +906,7 @@ df --output=itotal,ipcent /dev; df -l --output=target; df -x ext4 -x tmpfs -T | 
 for p in / /dev/null /proc/version /sys; do stat -f -c '%n %T %t %c' $p; done; find / /dev /proc /sys -maxdepth 0 -printf '%p %F\n'; find /dev /etc -maxdepth 0 -fstype devtmpfs
 ln -s /dev d; ln -s d dd; ln -s /proc p; ln -s /dev/null n
 echo gone > dd/null; echo gone > n; echo $?; [ -c dd/null ] && [ -c n ] && [ -L n ] && [ -r p/version ] && echo device; read -r word rest < p/version; echo $word
-stat -c '%n %F %U %t %T' dd/zero n d; stat -L -c %F n; head -c 2 d/zero | wc -c; ls d/null; ls p/self/fd/ | head -n 1; df --output=target d/shm
+stat -c '%n %F %U %t %T' dd/zero n d | sed "s/ $(id -un) / me /"; stat -L -c %F n; head -c 2 d/zero | wc -c; ls d/null; ls p/self/fd/ | head -n 1; df --output=target d/shm
 cp p/sys/kernel/ostype kind; cat kind; cp d/null empty; wc -c < empty; mv n m; readlink=$(ls -l m); echo ${readlink##* }; mv d/null here 2>&1; rm -f d/null 2>&1; [ -c /dev/null ] && echo kept
 mkdir /proc/x /proc/self 2>&1; echo $(ls)
 umask 022; echo a > held; chmod 640 /dev/fd/3 3< held; stat -c %a held; ls -lL /dev/fd/3 3< held | cut -c1-10; [ $(realpath /dev/fd/3 3< held) = $PWD/held ] && echo real; ls -l /proc/self/fd/3 3< held | grep -c -- "-> $PWD/held"
@@ -917,10 +919,7 @@ umask 022; echo a > held; chmod 640 /dev/fd/3 3< held; stat -c %a held; ls -lL /
         .output()
         .unwrap();
     assert_eq!(
-        (
-            text(&output.stderr),
-            text(&output.stdout).replace("\r\n", "\n")
-        ),
+        (text(&output.stderr), without_drives(&text(&output.stdout))),
         (
             "df: no file systems processed\n".to_string(),
             "Type     Mounted on\next4     /\ndevtmpfs /dev\nproc     /proc\ntmpfs    /dev/shm\n\
@@ -929,8 +928,8 @@ umask 022; echo a > held; chmod 640 /dev/fd/3 3< held; stat -c %a held; ls -lL /
          Filesystem     Type     \ndevtmpfs       devtmpfs \n1\n/ ext2/ext3 ef53 16777216\n\
          /dev/null tmpfs 1021994 16777216\n/proc/version proc 9fa0 0\n/sys sysfs 62656572 0\n\
          / ext4\n/dev devtmpfs\n/proc proc\n/sys sysfs\n/dev\n0\ndevice\nLinux\n\
-         dd/zero character special file root 1 5\nn symbolic link zacostudio 0 0\n\
-         d symbolic link zacostudio 0 0\ncharacter special file\n2\nd/null\n0\nMounted on\n\
+         dd/zero character special file root 1 5\nn symbolic link me 0 0\n\
+         d symbolic link me 0 0\ncharacter special file\n2\nd/null\n0\nMounted on\n\
          /dev/shm\nLinux\n0\n/dev/null\nmv: cannot move 'd/null' to 'here': Permission denied\n\
          rm: cannot remove 'd/null': Permission denied\nkept\n\
          mkdir: cannot create directory '/proc/x': No such file or directory\n\
@@ -940,6 +939,130 @@ umask 022; echo a > held; chmod 640 /dev/fd/3 3< held; stat -c %a held; ls -lL /
         )
     );
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 링크를 거쳐도 닫힌 폴더 너머는 보이지 않고, `..`은 쉘의 최상위에서 멈춘다. 장부의 링크든 Windows의 링크든 같다.
+#[test]
+fn links_do_not_lead_past_closed_folders_or_the_root() {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let base = home_directory("closed");
+    let root = base.join("root");
+    for name in [
+        "etc",
+        "var",
+        "usr/bin",
+        "tt/pub",
+        "tt/private/sub",
+        "inside",
+    ] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::create_dir_all(base.join("inside")).unwrap();
+    std::fs::write(base.join("inside/f"), "outside\n").unwrap();
+    std::fs::write(root.join("inside/f"), "inside\n").unwrap();
+    std::fs::write(root.join("tt/private/sub/f"), "secret\n").unwrap();
+    let run = |user: &str, script: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+            .args(["-c", &format!("{{ {script}\n}} 2>&1")])
+            .env("ZACOSH_ROOT", &root)
+            .env("ZACOSH_EUID", user)
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        text(&output.stdout).replace("\r\n", "\n")
+    };
+    let made = run(
+        "0",
+        "chmod 755 /tt /tt/private/sub; chmod 644 /tt/private/sub/f; chmod 700 /tt/private; chmod 777 /tt/pub",
+    );
+    assert_eq!(made, "");
+    let made = run(
+        "1000",
+        "cd /tt/pub; ln -s ../private/sub ledger; ln -s ../private/sub/f ledgerf; ln -s ledger twice; ln -s later l; mkdir later; cd l && echo in; cd ..; mkdir x; ln -s /tt/pub/x abs; ln -s /mnt/c/none text; stat -c %N abs text",
+    );
+    assert_eq!(made, "in\n'abs' -> '/tt/pub/x'\n'text' -> '/mnt/c/none'\n");
+    let folder = root.join("tt/pub");
+    let private = root.join("tt/private/sub");
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args(
+            [folder.join("junction"), private.clone()]
+                .map(|path| path.to_string_lossy().replace('/', "\\")),
+        )
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let mut folders = vec!["ledger", "twice", "junction"];
+    let mut files = vec!["ledgerf"];
+    // 만들 권한이 있을 때만 본다.
+    let far = r"..\..\..\inside";
+    if symlink_dir(&private, folder.join("real")).is_ok()
+        && symlink_file(private.join("f"), folder.join("realf")).is_ok()
+        && symlink_dir(far, folder.join("far")).is_ok()
+        && symlink_file(format!(r"{far}\f"), folder.join("farf")).is_ok()
+    {
+        folders.push("real");
+        files.push("realf");
+        for user in ["0", "1000"] {
+            assert_eq!(
+                run(
+                    user,
+                    "cd /tt/pub; cat far/f farf; read x < farf; echo $x; ls far; stat -L -c %s farf; [ -f farf ] && echo file; realpath farf"
+                ),
+                "inside\ninside\ninside\nf\n7\nfile\n/inside/f\n"
+            );
+        }
+    }
+    if folders.contains(&"real") {
+        run("0", "cd /tt/pub; touch -d 2001-02-03 farf; chmod 640 farf");
+        let found = run("0", "stat -c '%a %y' /inside/f | cut -c1-14");
+        assert_eq!(found, "640 2001-02-03\n");
+    }
+    let mut wrong = Vec::new();
+    for folder in folders {
+        files.push(Box::leak(format!("{folder}/f").into_boxed_str()));
+        let found = run(
+            "1000",
+            &format!("cd /tt/pub; ls {folder}; cd {folder}; echo $?"),
+        );
+        if found.contains("f\n") && !found.contains("denied") || !found.ends_with("1\n") {
+            wrong.push(format!("{folder}: {found}"));
+        }
+    }
+    for file in files {
+        let found = run(
+            "1000",
+            &format!(
+                "cd /tt/pub; cat {file}; read x < {file} && echo $x; [ -r {file} ] && echo readable; stat -L {file}; cp {file} /tt/pub/c; echo no >> {file}; chmod 777 {file}; chown 1000 {file}"
+            ),
+        );
+        if found.contains("secret")
+            || found.contains("readable")
+            || found.matches("denied").count() < 5
+        {
+            wrong.push(format!("{file}: {found}"));
+        }
+        // `root`는 지나간다.
+        let found = run(
+            "0",
+            &format!("cd /tt/pub; cat {file}; stat -L -c %a {file}"),
+        );
+        if found != "secret\n644\n" {
+            wrong.push(format!("{file} for root: {found}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `df`의 표에서 `C:` 밖의 드라이브(`/d`)를 뺀 것. 무엇이 있는지는 컴퓨터마다 다르다.
+fn without_drives(table: &str) -> String {
+    let is_drive = |line: &str| {
+        let place = line.split_whitespace().last().unwrap_or("");
+        place.len() == 2 && place.starts_with('/') && place.as_bytes()[1].is_ascii_lowercase()
+    };
+    let kept = table.lines().filter(|line| !is_drive(line));
+    kept.map(|line| format!("{line}\n")).collect()
 }
 
 /// 표에 있는 자리의 폴더가 없어도 `df`는 말없이 넘어간다. 물어본 것이 없을 때만 알린다.
@@ -957,7 +1080,7 @@ fn df_passes_over_a_mount_point_that_is_not_there() {
         .current_dir(&base)
         .output()
         .unwrap();
-    let found = text(&output.stdout).replace("\r\n", "\n");
+    let found = without_drives(&text(&output.stdout));
     let lines: Vec<String> = found
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))

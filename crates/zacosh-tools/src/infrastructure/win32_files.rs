@@ -79,13 +79,34 @@ fn reached(path: &str) -> io::Result<String> {
     Ok(real(&links::followed(path)?))
 }
 
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: 링크를 따라가지 않고 링크 자체를 연다.
+const ITSELF: u32 = 0x0020_0000;
+/// `FILE_ATTRIBUTE_REPARSE_POINT`.
+const REPARSE: u32 = 0x400;
+
+/// `native`를 읽으려고 연다. 거기 있는 것이 다른 곳으로 가는 링크면 `None`이다: 따라가지 않는다.
+fn opened(native: &str) -> io::Result<Option<File>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(ITSELF)
+        .open(native)?;
+    // 장치(`NUL`)에는 물을 정보가 없다.
+    let special = |found: fs::Metadata| found.file_attributes() & REPARSE != 0;
+    if !file.metadata().is_ok_and(special) {
+        return Ok(Some(file));
+    }
+    // 클라우드의 파일처럼 링크가 아닌 재분석 지점은 Windows가 여는 대로 연다.
+    if fs::symlink_metadata(native)?.is_symlink() {
+        return Ok(None);
+    }
+    File::open(native).map(Some)
+}
+
 /// `native`의 정보. 여는 값이 묻는 값보다 훨씬 커서, 번호와 이름의 수, 바뀐 시각까지 한 번 열어 알아 둔다.
 /// 구멍이 있는 파일은 실제로 차지한 자리를 묻는다.
 fn taken(native: &str, follow: bool) -> io::Result<Metadata> {
     /// `FILE_ATTRIBUTE_SPARSE_FILE`.
     const SPARSE: u32 = 0x200;
-    /// `FILE_ATTRIBUTE_REPARSE_POINT`.
-    const REPARSE: u32 = 0x400;
     let look = |follow| quietly(native, follow).and_then(|file| Ok((file.metadata()?, file)));
     let opened = look(follow);
     let Ok((metadata, file)) = opened else {
@@ -373,11 +394,14 @@ impl Files for Win32Files {
             return Ok(made_metadata(Kind::Character));
         }
         let native = reached(path)?;
-        let mut metadata = match taken(&native, true) {
-            // 장치로 가는 진짜 링크는 Windows가 따라가지 못한다.
-            Err(_) if links::adopt(path) => return self.metadata(path),
-            found => found?,
-        };
+        let mut metadata = taken(&native, false)?;
+        if metadata.kind == Kind::Link {
+            // 장부에 없는 진짜 링크. 우리 규칙으로 푼 경로를 연다.
+            if links::adopt(path) {
+                return self.metadata(path);
+            }
+            metadata = taken(&native, true)?;
+        }
         settle(path, &mut metadata);
         Ok(metadata)
     }
@@ -457,9 +481,10 @@ impl Files for Win32Files {
         };
         let name = path;
         let path = &reached(path)?;
-        match File::open(path) {
-            Ok(file) => Ok(Box::new(file)),
-            Err(_) if links::adopt(name) => Win32Files.open(name),
+        match opened(path) {
+            Ok(Some(file)) => Ok(Box::new(file)),
+            Ok(None) | Err(_) if links::adopt(name) => Win32Files.open(name),
+            Ok(None) => Ok(Box::new(File::open(path)?)),
             // 디렉터리를 열면 Windows는 접근 거부라고만 한다.
             Err(error) if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) => {
                 let _ = error;
@@ -571,7 +596,21 @@ impl Files for Win32Files {
             return self.open(path)?.read(buffer);
         }
         let native = reached(path)?;
-        let quiet = OpenOptions::new().access_mode(QUIET).open(&native);
+        let quiet = OpenOptions::new()
+            .access_mode(QUIET)
+            .custom_flags(ITSELF)
+            .open(&native)
+            .and_then(|file| {
+                // 링크면 따라간 것을 연다.
+                if !file
+                    .metadata()
+                    .is_ok_and(|found| found.file_attributes() & REPARSE != 0)
+                {
+                    return Ok(file);
+                }
+                links::adopt(path);
+                OpenOptions::new().access_mode(QUIET).open(reached(path)?)
+            });
         let mut file = match quiet {
             Ok(file) => {
                 let _ = zacosh_win32::io::keep_access_time(file.as_handle());
@@ -610,6 +649,7 @@ impl Files for Win32Files {
             io::copy(&mut file.as_mut().take(offset), &mut io::sink())?;
             return Ok(file);
         }
+        links::adopt_along(path);
         let mut file = File::open(reached(path)?)?;
         file.seek(SeekFrom::Start(offset))?;
         Ok(Box::new(file))
@@ -684,6 +724,8 @@ impl Files for Win32Files {
             },
             None => path,
         };
+        // 안의 것을 볼 때마다 지나가는 폴더이므로 미리 보아 둔다.
+        links::adopt_along(path);
         let followed = links::followed(path)?;
         let shown = &*followed;
         let path = &real(shown);
@@ -880,6 +922,8 @@ impl Files for Win32Files {
         if zacosh_kernel::domain::procfs::covers(&target) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        links::adopt(from);
+        links::adopt(to);
         let target = links::followed(to)?;
         let copied = fs::copy(reached(from)?, real(&target))?;
         links::settle_new(&target);
@@ -1022,6 +1066,7 @@ impl Files for Win32Files {
     }
 
     fn canonical(&self, path: &str) -> io::Result<String> {
+        links::adopt_along(path);
         let path = &reached(path)?;
         // 도구가 보는 경로는 가상 경로다.
         fs::canonicalize(path).map(|path| vpath::mounts().to_virtual(&plain(&path)))
@@ -1068,7 +1113,12 @@ fn write_times(
         times = times.set_modified(modified);
     }
     // 속성만 쓰는 권한으로 연다. 읽기 전용 파일과 디렉터리의 시각도 바꿀 수 있다.
-    let native = if follow { reached(path)? } else { real(path) };
+    let native = if follow {
+        links::adopt_along(path);
+        reached(path)?
+    } else {
+        real(path)
+    };
     let open = |itself| {
         OpenOptions::new()
             .access_mode(FILE_WRITE_ATTRIBUTES)

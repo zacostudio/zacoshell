@@ -634,6 +634,9 @@ fn run_for_tool(
 
 /// 시간 제한을 지킨다: 때가 되면 작업에 신호를 보내고, 그래도 안 끝나면 강제로 끝낸다.
 /// 바깥에서 그만두라는 요청(Ctrl+C, 바깥 작업의 `kill`)이 와도 작업을 끝낸다.
+/// 트랩 안에서 트랩이 이만큼 겹치면 끝나지 않는 것으로 본다.
+const MAX_TRAP_DEPTH: u32 = 500;
+
 /// PATH가 없을 때 명령을 찾는 곳.
 const DEFAULT_SEARCH_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
@@ -954,7 +957,10 @@ impl<'e> Executor<'e> {
         // 마지막 명령이 도는 동안 온 신호도 여기서 처리한다. 다음 명령이 없으면 `trap`이 돌 기회가 없다
         // (서브쉘의 `trap`은 서브쉘이 끝나면 사라진다).
         self.job_signal()?;
-        self.check_signals()?;
+        // `trap 'kill 0' EXIT`: 이 신호는 다음 명령이 있을 때만 본다. 끝까지 남은 것은 `conclude`가 다룬다.
+        if !(self.state.leaving && self.state.signaled_itself(self.host.signals)) {
+            self.check_signals()?;
+        }
         Ok(status)
     }
 
@@ -1007,6 +1013,10 @@ impl<'e> Executor<'e> {
                 .map(|trap| trap.command.clone());
             match trap {
                 Some(command) if command.is_empty() => {}
+                // `trap 'kill 0' TERM`: 제 트랩이 끝없이 저를 부른다. bash는 스택이 넘쳐 죽는다.
+                Some(_) if self.state.in_trap > MAX_TRAP_DEPTH => {
+                    return Err(Interrupt::Exit(ExitStatus::new(128 + signal)));
+                }
                 Some(command) => {
                     self.run_trap(&command)?;
                 }
@@ -1177,7 +1187,32 @@ impl<'e> Executor<'e> {
             && !trap.command.is_empty()
         {
             self.state.last_status = status;
-            if let Err(Interrupt::Exit(code)) = self.run_trap(&trap.command) {
+            let outer = std::mem::replace(&mut self.state.leaving, true);
+            let mut result = self.run_trap(&trap.command);
+            // 트랩의 마지막 명령이 제게 보낸 신호: 그 신호의 트랩은 돌고, 기본 동작(끝내기)은 이미 끝나는 중이라 할 일이 없다.
+            // 걸었던 트랩을 푼 신호는 예외다 (`trap 'trap - TERM; kill 0' INT TERM EXIT`).
+            if let Ok(last) = result {
+                self.state.last_status = last;
+                for signal in self.state.take_signals(self.host.signals) {
+                    let key = u16::from(signal);
+                    let trap = self.state.traps.active(key, false);
+                    match trap.map(|trap| trap.command.clone()) {
+                        Some(command) if command.is_empty() => continue,
+                        Some(command) => result = self.run_trap(&command),
+                        None if self.state.traps.is_released(key)
+                            && !ignored_by_default(signal) =>
+                        {
+                            result = Err(Interrupt::Exit(ExitStatus::new(128 + signal)));
+                        }
+                        None => continue,
+                    }
+                    if result.is_err() {
+                        break;
+                    }
+                }
+            }
+            self.state.leaving = outer;
+            if let Err(Interrupt::Exit(code)) = result {
                 status = code;
             }
         }
@@ -1479,6 +1514,8 @@ impl<'e> Executor<'e> {
         let mut status = self.run_checked(&node.first, node.rest.is_empty())?;
         self.state.last_status = status;
         for (index, (op, pipeline)) in node.rest.iter().enumerate() {
+            // `kill $$ && echo 끝`: 이 쉘을 끝내는 신호면 뒤의 것을 실행하지 않는다.
+            self.check_signals()?;
             let run = match op {
                 AndOrOp::And => status.is_success(),
                 AndOrOp::Or => !status.is_success(),

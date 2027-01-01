@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 
 use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
+use zacosh_kernel::domain::permission::{self, Facts};
 use zacosh_kernel::domain::regex::Spans;
 
 use super::text::{self, Guarded, Lines};
@@ -133,6 +134,24 @@ struct Editing<'a> {
     writer: Box<dyn Write + 'a>,
     target: String,
     temporary: String,
+    /// 원본의 주인과 권한. 알 수 없으면 `None`이다.
+    facts: Option<Facts>,
+}
+
+/// 원본의 주인과 권한을 임시 파일에 옮긴다. GNU sed처럼 `root`는 주인과 그룹을 모두, 다른 사용자는 자기가 든 그룹만 옮긴다.
+/// 주인을 바꾸면 setuid와 setgid 비트가 지워지므로 권한은 그 뒤에 적는다.
+fn carry(context: &ToolContext<'_>, from: &Facts, temporary: &str) -> io::Result<()> {
+    let world = permission::world();
+    let who = super::unix::identity(context);
+    // GNU sed처럼 주인을 옮기지 못한 것은 넘어간다.
+    if who.is_root() {
+        let _ = world.set_owner(temporary, Some(from.user), Some(from.group), false);
+    } else if who.groups.contains(&from.group) {
+        let _ = world.set_owner(temporary, None, Some(from.group), false);
+    }
+    let result = world.set_mode(temporary, from.mode);
+    // 권한이 적혀 있지 않은 파일이면 적을 수 없는 파일 시스템(FAT 등)일 수 있다.
+    if from.exact { result } else { Ok(()) }
 }
 
 struct Sed<'s, 'a> {
@@ -292,6 +311,13 @@ impl<'a> Sed<'_, 'a> {
         self.main_missing = false;
         editing.writer.flush()?;
         drop(editing.writer);
+        // 이름을 바꾸기 전에 옮긴다: 바뀐 파일이 잠깐이라도 다른 권한으로 보이지 않는다.
+        if let Some(facts) = &editing.facts
+            && let Err(error) = carry(context, facts, &editing.temporary)
+        {
+            let _ = context.files.remove_file(&editing.temporary);
+            return Err(error);
+        }
         let suffix = self.in_place.clone().unwrap_or_default();
         if !suffix.is_empty() {
             let base = base_name(&editing.target);
@@ -369,10 +395,16 @@ impl<'a> Sed<'_, 'a> {
                     );
                     match context.files.create(&temporary, Create::New) {
                         Ok(writer) => {
+                            // 내용을 쓰기 전에 남이 읽지 못하게 한다.
+                            let facts = permission::world().facts(&path);
+                            if facts.is_some() {
+                                let _ = permission::world().set_mode(&temporary, 0o600);
+                            }
                             self.editing = Some(Editing {
                                 writer,
                                 target: path,
                                 temporary,
+                                facts,
                             });
                         }
                         Err(error) => {

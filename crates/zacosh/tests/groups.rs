@@ -99,7 +99,7 @@ kill $mine"
     );
     assert_eq!(
         run(None, 0, &folder, &script),
-        "143 gone gone up|143 gone gone up [0]"
+        "0 gone gone up|0 gone gone up [0]"
     );
 }
 
@@ -110,14 +110,13 @@ fn a_group_that_is_not_there_gets_nothing() {
     let script = "sleep 30 & a=$!
 kill -- -$a 2>/dev/null; echo $?
 kill -STOP -- -$a 2>/dev/null; echo $?
-for target in -4000001 -1 -0 -99999999999 -+5 --5 -; do kill -- $target 2>&1; echo $?; done
+for target in -4000001 -1 -99999999999 -+5 --5 -; do kill -- $target 2>&1; echo $?; done
 kill -4000001 2>&1; echo $?
 kill -0 $a -4000001 2>/dev/null; echo $?
 state $a; state $$; kill $a";
     assert_eq!(
         run(None, 0, &folder, script),
         "1|1|(-4000001) - No such process|1|(-1) - Operation not permitted|1\
-         |(0) - No such process|1\
          |-99999999999: arguments must be process or job IDs|1\
          |-+5: arguments must be process or job IDs|1\
          |--5: arguments must be process or job IDs|1\
@@ -190,4 +189,54 @@ until [ -s daemon ]; do sleep 0.05; done
 kill -- -$a; wait $a; echo $?
 state $(<daemon); kill -9 $(<daemon); ended $(<daemon)";
     assert_eq!(run(Some(&root), 0, &folder, script), "143|up|gone [0]");
+}
+
+/// `script`로 시작하는 스크립트를 돌리고, 종료 상태와 그것이 띄운 둘이 남았는지를 말한다.
+fn alone(folder: &Folder, script: &str) -> String {
+    let inner = format!(
+        "{script}\nsleep 30 & echo $! > a\ncmd.exe /c 'ping -n 30 127.0.0.1 > nul' & echo $! > b\n"
+    );
+    std::fs::write(folder.0.join("inner.sh"), inner).unwrap();
+    let zacosh = env!("CARGO_BIN_EXE_zacosh").replace('\\', "/");
+    let outer = format!(
+        "sleep 30 & mine=$!\n{zacosh} inner.sh; echo $? $(ended $(<a)) $(ended $(<b)) $(state $mine)\nkill $mine"
+    );
+    run(None, 0, folder, &outer)
+}
+
+#[test]
+fn kill_0_is_the_group_of_the_shell() {
+    let folder = Folder::new("zero");
+    // 트랩의 마지막 명령이 제게 보낸 신호는 종료 상태를 바꾸지 않는다. 뒤에 명령이 더 있거나 트랩을 푼 신호면 그 신호로 끝난다.
+    for (script, status) in [
+        ("trap 'kill 0' EXIT", "0"),
+        ("trap 'kill -- -0' EXIT", "0"),
+        ("trap 'kill -s TERM 0' EXIT", "0"),
+        ("trap 'kill 0; echo no' EXIT", "143"),
+        ("trap 'kill 0 && echo no' EXIT", "143"),
+        ("trap 'trap - TERM; kill 0' INT TERM EXIT", "143"),
+        ("trap exit INT TERM; trap 'kill 0' EXIT", "0"),
+        ("trap 'kill -9 0' EXIT", "137"),
+    ] {
+        let found = alone(&folder, script);
+        assert_eq!(found, format!("{status} gone gone up [0]"), "{script}");
+    }
+    let script = "kill -0 0; echo $?; kill -0 -- -0; echo $?
+(exit 3); trap 'echo again; kill 0' TERM; kill 0 > /dev/null; echo not here";
+    let found = run(None, 0, &folder, script);
+    assert!(found.starts_with("0|0|again|again|"), "{found}");
+    assert!(found.ends_with("|again [143]"), "{found}");
+}
+
+#[test]
+fn an_interactive_shell_outlives_kill_0() {
+    let folder = Folder::new("interactive");
+    std::fs::write(folder.0.join("typed"), "kill 0\necho alive $?\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+        .args(["--norc", "-i"])
+        .stdin(std::fs::File::open(folder.0.join("typed")).unwrap())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("alive 0"), "{text}");
 }

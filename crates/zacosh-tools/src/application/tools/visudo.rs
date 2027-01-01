@@ -106,6 +106,9 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     // 사본을 편집기로 고치게 하고, 문법이 맞을 때만 제자리에 놓는다.
     let original = accounts::read(context.all_files, &file).unwrap_or_default();
     let draft = format!("{file}.tmp");
+    // 내용을 쓰기 전에 남이 읽지 못하게 한다.
+    accounts::write(context.all_files, &draft, "")?;
+    let _ = zacosh_kernel::domain::permission::world().set_mode(&draft, 0o600);
     accounts::write(context.all_files, &draft, &original)?;
     let editor = ["SUDO_EDITOR", "VISUAL", "EDITOR"]
         .into_iter()

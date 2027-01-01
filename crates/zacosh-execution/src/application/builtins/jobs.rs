@@ -438,7 +438,7 @@ fn unsendable(context: &mut BuiltinContext<'_>, signal: u8) -> ExitStatus {
 
 /// 멈추고 다시 돌리는 것이 아닌 신호를 대상 하나에 보낸다.
 fn send(context: &mut BuiltinContext<'_>, signal: u8, target: &str) -> BuiltinResult {
-    if let Some(number) = negative(target) {
+    if let Some(number) = group_number(target) {
         return send_to_group(context, signal, number);
     }
     // 다른 프로세스와 작업에는 "끝내라"는 뜻으로 옮길 수 있는 신호만 보낼 수 있다.
@@ -541,15 +541,16 @@ fn send(context: &mut BuiltinContext<'_>, signal: u8, target: &str) -> BuiltinRe
     Ok(status)
 }
 
-/// 음수로 쓴 대상. bash처럼 앞뒤의 공백은 넘기고 32비트를 넘는 수는 받지 않는다. `-0`은 0이다.
-fn negative(target: &str) -> Option<i32> {
+/// 그룹을 가리키는 대상: 음수와 0. bash처럼 앞뒤의 공백은 넘기고 32비트를 넘는 수는 받지 않는다. `-0`은 0이다.
+fn group_number(target: &str) -> Option<i32> {
     let target = target.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
-    target.starts_with('-').then(|| target.parse().ok())?
+    target.parse().ok().filter(|number| *number <= 0)
 }
 
 /// 그룹을 이루는 이 쉘의 작업들과, 그것이 이 쉘 자신의 그룹인가. 작업 제어로 띄운 작업은 제 그룹을 이끌고, 나머지는 쉘의 그룹에 든다.
-fn group_jobs(context: &BuiltinContext<'_>, group: u32) -> (Vec<Job>, bool) {
-    let own = group == context.state.process_id && group == context.state.real_process_id;
+fn group_jobs(context: &BuiltinContext<'_>, number: i32, group: u32) -> (Vec<Job>, bool) {
+    let own = group == context.state.real_process_id
+        && (number == 0 || group == context.state.process_id);
     let table = table(context);
     let jobs = if own {
         let jobs = table.all().filter(|job| !job.control.leads());
@@ -586,14 +587,16 @@ fn group_told(context: &mut BuiltinContext<'_>, number: i32, told: &Told) -> Exi
     FAILURE
 }
 
-/// 음수로 쓴 대상이 가리키는 그룹. 0과 -1은 받지 않는다: 이 쉘이 띄우지 않은 것까지 가리킬 수 있는 수다.
+/// 대상이 가리키는 그룹. 0은 이 쉘 자신의 그룹이다. -1은 받지 않는다: 이 쉘이 띄우지 않은 것까지 가리킨다.
 fn group_of(context: &mut BuiltinContext<'_>, number: i32) -> Option<u32> {
     match number {
-        0 => context.error("kill", "(0) - No such process"),
-        -1 => context.error("kill", "(-1) - Operation not permitted"),
-        _ => return Some(number.unsigned_abs()),
+        0 => Some(context.state.real_process_id),
+        -1 => {
+            context.error("kill", "(-1) - Operation not permitted");
+            None
+        }
+        _ => Some(number.unsigned_abs()),
     }
-    None
 }
 
 /// `kill -신호 -- -그룹`. 그룹에 든 것 하나하나에, 프로세스 하나에 보낼 때와 같은 규칙으로 보낸다.
@@ -601,7 +604,7 @@ fn send_to_group(context: &mut BuiltinContext<'_>, signal: u8, number: i32) -> B
     let Some(group) = group_of(context, number) else {
         return Ok(FAILURE);
     };
-    let (jobs, own) = group_jobs(context, group);
+    let (jobs, own) = group_jobs(context, number, group);
     let user = context.state.uid;
     let lists: Vec<Vec<u32>> = jobs.iter().map(members).collect();
     // 끝난 작업의 번호는 다른 프로세스가 쓰고 있을 수 있다.
@@ -685,7 +688,7 @@ fn stop_or_continue_group(context: &mut BuiltinContext<'_>, signal: u8, number: 
     let Some(group) = group_of(context, number) else {
         return FAILURE;
     };
-    let (jobs, own) = group_jobs(context, group);
+    let (jobs, own) = group_jobs(context, number, group);
     let user = context.state.uid;
     let mut told = Told::default();
     for job in jobs.iter().filter(|job| job.status().is_none()) {
@@ -840,7 +843,7 @@ pub fn disown(context: &mut BuiltinContext<'_>, arguments: &[String]) -> Builtin
 
 /// `kill -STOP`, `-TSTP`, `-TTIN`, `-TTOU`(멈춘다)와 `-CONT`(다시 돌린다).
 fn stop_or_continue(context: &mut BuiltinContext<'_>, signal: u8, target: &str) -> ExitStatus {
-    if let Some(number) = negative(target) {
+    if let Some(number) = group_number(target) {
         return stop_or_continue_group(context, signal, number);
     }
     if let Some(job) = find(context, target) {

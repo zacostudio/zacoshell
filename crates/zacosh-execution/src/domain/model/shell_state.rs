@@ -134,6 +134,8 @@ pub struct ShellState {
     pub root_depth: usize,
     /// 이 프로세스가 곧 이 쉘이다. 쉘 안에서 돌리는 스크립트(`./스크립트`)는 아니다: 그 바깥에 다른 쉘이 있다.
     pub owns_process: bool,
+    /// `EXIT` 트랩을 실행하고 있다. 그 마지막 명령이 제게 보낸 신호는 bash처럼 종료 상태를 바꾸지 않는다.
+    pub leaving: bool,
     /// 열려 있는 fd들.
     pub descriptors: FdTable,
     /// 정의된 함수들.
@@ -287,6 +289,7 @@ impl ShellState {
             real_process_id: process_id,
             root_depth: 0,
             owns_process: false,
+            leaving: false,
             descriptors: FdTable::default(),
             functions: BTreeMap::new(),
             function_depth: 0,
@@ -560,6 +563,12 @@ impl ShellState {
             }
         }
         pending
+    }
+
+    /// 아직 처리하지 않은 신호가 모두 이 쉘이 제게 보낸 것인가 (`kill $$`, `kill 0`).
+    pub fn signaled_itself(&self, outside: &dyn Signals) -> bool {
+        (1..SIGNAL_LIMIT as u8)
+            .all(|number| outside.count(number) == self.signals_seen[usize::from(number)].1)
     }
 
     /// 아직 처리하지 않은 신호가 있으면 그 번호. 처리한 것으로 적지 않는다.
@@ -1050,6 +1059,7 @@ impl ShellState {
             real_process_id: _,
             root_depth: _,
             owns_process: _,
+            leaving: _,
             descriptors: _,
             functions,
             function_depth,

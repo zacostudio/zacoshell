@@ -99,6 +99,11 @@ pub struct Trap {
     pub command: String,
 }
 
+/// 신호의 번호 자리의 비트. 신호가 아닌 것(`EXIT` 등)은 0이다.
+fn bit(key: u16) -> u64 {
+    if (1..64).contains(&key) { 1 << key } else { 0 }
+}
+
 /// 걸어 둔 트랩들.
 #[derive(Debug, Clone, Default)]
 pub struct Traps {
@@ -106,12 +111,18 @@ pub struct Traps {
     /// 서브쉘이 물려받은 것이다: `trap`으로 보이기는 하지만 실행되지 않는다.
     /// 서브쉘이 트랩을 새로 걸면 물려받은 것은 사라진다.
     inherited: bool,
+    /// 걸었던 트랩을 `trap - 신호`로 푼 신호들. 번호 자리의 비트다.
+    released: u64,
 }
 
 impl Traps {
     /// 새 프로세스에 넘기려고 싼다.
     pub fn pack(&self, packer: &mut zacosh_kernel::domain::pack::Packer) {
-        let Self { entries, inherited } = self;
+        let Self {
+            entries,
+            inherited,
+            released: _,
+        } = self;
         packer.size(entries.len());
         for (signal, Trap { command }) in entries {
             packer.number(u64::from(*signal));
@@ -137,6 +148,7 @@ impl Traps {
         Some(Self {
             entries,
             inherited: unpacker.flag()?,
+            released: 0,
         })
     }
 
@@ -161,6 +173,7 @@ impl Traps {
     pub fn set(&mut self, key: u16, command: String) {
         self.own();
         self.entries.insert(key, Trap { command });
+        self.released &= !bit(key);
     }
 
     /// 함수에 들어간다. 함수는 `ERR`(`set -E`가 아니면), `DEBUG`와 `RETURN`(`set -T`가 아니면)을
@@ -183,7 +196,14 @@ impl Traps {
 
     pub fn reset(&mut self, key: u16) {
         self.own();
-        self.entries.remove(&key);
+        if self.entries.remove(&key).is_some() {
+            self.released |= bit(key);
+        }
+    }
+
+    /// 걸었던 트랩을 풀어 기본 동작으로 돌아간 신호인가. bash는 이런 신호에는 하던 일과 상관없이 바로 끝난다.
+    pub fn is_released(&self, key: u16) -> bool {
+        self.released & bit(key) != 0
     }
 
     /// 지금 실행해야 하는 트랩. `kept`는 서브쉘에서도 물려받아 실행하는 종류인가이다

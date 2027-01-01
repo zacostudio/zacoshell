@@ -325,9 +325,14 @@ impl Kernel {
                 return Err(Errno::ENOSPC);
             }
         };
-        let birth = match &address {
-            Address::Path(path) => Some(self.node_birth(path, 0o777, 0o140_000)),
-            _ => None,
+        let (address, birth, _held) = match address {
+            Address::Path(path) => {
+                let held = self.hold(&path, true)?;
+                let path = held.path.clone();
+                let birth = self.node_birth(&path, 0o777, 0o140_000);
+                (Address::Path(path), Some(birth), Some(held))
+            }
+            address => (address, None, None),
         };
         socket.bind(&address, birth)?;
         socket.present(self.credentials(), Some(&text));

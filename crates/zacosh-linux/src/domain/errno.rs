@@ -89,9 +89,9 @@ impl Errno {
         if error.raw_os_error() == Some(21) {
             return Self::ENOMEDIUM;
         }
-        // ERROR_DELETE_PENDING: 지워졌지만 다른 프로그램이 아직 열고 있어 이름이 남아 있다.
+        // ERROR_DELETE_PENDING: 지워졌지만 다른 프로그램이 아직 열고 있어 이름이 남아 있다. Linux에서라면 이미 없는 이름이다.
         if error.raw_os_error() == Some(303) {
-            return Self::EACCES;
+            return Self::ENOENT;
         }
         match error.kind() {
             io::ErrorKind::NotFound => Self::ENOENT,

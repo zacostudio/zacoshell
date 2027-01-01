@@ -145,11 +145,11 @@ pub(crate) fn carry(context: &ToolContext<'_>, from: &Facts, temporary: &str) ->
     let who = super::unix::identity(context);
     // GNU sed처럼 주인을 옮기지 못한 것은 넘어간다.
     if who.is_root() {
-        let _ = world.set_owner(temporary, Some(from.user), Some(from.group), false);
+        let _ = world.set_owner(&who, temporary, Some(from.user), Some(from.group), false);
     } else if who.groups.contains(&from.group) {
-        let _ = world.set_owner(temporary, None, Some(from.group), false);
+        let _ = world.set_owner(&who, temporary, None, Some(from.group), false);
     }
-    let result = world.set_mode(temporary, from.mode);
+    let result = world.set_mode(&who, temporary, from.mode);
     // 권한이 적혀 있지 않은 파일이면 적을 수 없는 파일 시스템(FAT 등)일 수 있다.
     if from.exact { result } else { Ok(()) }
 }

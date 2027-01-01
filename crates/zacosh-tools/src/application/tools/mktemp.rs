@@ -207,7 +207,11 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 // 임시 파일은 만든 사람만 본다 (`0600`, 디렉터리는 `0700`).
                 if !dry_run {
                     let mode = if directory { 0o700 } else { 0o600 };
-                    let _ = zacosh_kernel::domain::permission::world().set_mode(&resolved, mode);
+                    let _ = zacosh_kernel::domain::permission::world().set_mode(
+                        &super::unix::identity(context),
+                        &resolved,
+                        mode,
+                    );
                 }
                 writeln!(context.stdout, "{path}")?;
                 return Ok(ExitStatus::SUCCESS);

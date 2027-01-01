@@ -106,7 +106,11 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
                 Ok(()) => {
                     // `-m`에는 `umask`가 듣지 않는다.
                     if let Some(mode) = wanted {
-                        let _ = zacosh_kernel::domain::permission::world().set_mode(&path, mode);
+                        let _ = zacosh_kernel::domain::permission::world().set_mode(
+                            &super::unix::identity(context),
+                            &path,
+                            mode,
+                        );
                     }
                     if verbose {
                         writeln!(context.stdout, "mkdir: created directory '{step}'")?;

@@ -86,7 +86,11 @@ fn make(context: &ToolContext<'_>, name: &str, mode: Option<u32>) -> io::Result<
         .files
         .create_node(&path, Kind::Pipe, mode.unwrap_or(0o666))?;
     if let Some(mode) = mode {
-        let _ = zacosh_kernel::domain::permission::world().set_mode(&path, mode);
+        let _ = zacosh_kernel::domain::permission::world().set_mode(
+            &super::unix::identity(context),
+            &path,
+            mode,
+        );
     }
     Ok(())
 }

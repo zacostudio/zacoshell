@@ -149,7 +149,7 @@ fn judged(file: File, judge: Option<Judge<'_>>) -> io::Result<File> {
     if let Some(judge) = judge
         && let Some(stored) = attributes::recorded(file.as_handle())?
     {
-        judge(as_stored(stored))?;
+        judge(as_stored(stored), Some(&file))?;
     }
     Ok(file)
 }
@@ -306,7 +306,9 @@ fn open_write(path: &str, how: Create, judge: Option<Judge<'_>>) -> io::Result<B
             } else {
                 Purpose::Truncate
             };
-            attributes::open_judged(path.as_ref(), purpose, &|stored| judge(as_stored(stored)))
+            attributes::open_judged(path.as_ref(), purpose, &|stored, file| {
+                judge(as_stored(stored), Some(file))
+            })
         }
         _ => options.open(path),
     };
@@ -687,7 +689,7 @@ impl Files for Win32Files {
         match Named::open(&reached(&known(path))?, read, !read) {
             Ok(named) => {
                 if let Some(stored) = attributes::recorded(named.node().as_handle())? {
-                    judge(as_stored(stored))?;
+                    judge(as_stored(stored), Some(named.node()))?;
                 }
                 Ok(Some(Box::new(Pipe(named))))
             }
@@ -1015,7 +1017,7 @@ impl Files for Win32Files {
             return Err(io::ErrorKind::ResourceBusy.into());
         }
         if links::is_empty() {
-            return fs::remove_dir(real(path));
+            return zacosh_win32::io::remove_directory(real(path).as_ref());
         }
         if links::entry(path).is_some() {
             return self.remove_file(path);
@@ -1029,7 +1031,7 @@ impl Files for Win32Files {
             return Err(io::ErrorKind::DirectoryNotEmpty.into());
         }
         let name = links::placed_name(path);
-        fs::remove_dir(native)?;
+        zacosh_win32::io::remove_directory(native.as_ref())?;
         links::forget_inside(&name);
         Ok(())
     }
@@ -1085,13 +1087,15 @@ impl Files for Win32Files {
         links::adopt(from);
         links::adopt(to);
         let names = [&*reached(from)?, &*reached(to)?];
-        let read = |stored| judges[0](as_stored(stored));
+        let read = |stored, file: &File| judges[0](as_stored(stored), Some(file));
         let mut source = attributes::open_judged(names[0].as_ref(), Purpose::Read, &read)?;
         let mut target = match make()? {
             Some(file) => file,
-            None => attributes::open_judged(names[1].as_ref(), Purpose::Truncate, &|stored| {
-                judges[1](as_stored(stored))
-            })?,
+            None => {
+                attributes::open_judged(names[1].as_ref(), Purpose::Truncate, &|stored, file| {
+                    judges[1](as_stored(stored), Some(file))
+                })?
+            }
         };
         pour(&mut source, &mut target, names)
     }

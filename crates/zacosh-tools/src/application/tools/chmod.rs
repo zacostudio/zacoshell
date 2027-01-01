@@ -283,7 +283,17 @@ impl Job<'_> {
         let new = apply(self.wanted, old, directory, self.mask);
         let mut fine = true;
         // 적을 수 없는 파일 시스템(FAT 등)이면 전처럼 읽기 전용 속성만 남는다.
-        let _ = world.set_mode(&path, new);
+        if let Err(error) = world.set_mode(&unix::identity(context), &path, new)
+            && error.raw_os_error() == Some(zacosh_kernel::domain::permission::NOT_PERMITTED)
+        {
+            if !self.quiet {
+                context.error(format_args!(
+                    "changing permissions of '{name}': {}",
+                    describe(&error)
+                ));
+            }
+            return Ok(false);
+        }
         // 남길 수 있는 것: 주인의 쓰기 권한. 디렉터리의 읽기 전용 속성은 뜻이 달라 건드리지 않는다.
         if !directory
             && (new & 0o200 == 0) != metadata.readonly

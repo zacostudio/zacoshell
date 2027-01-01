@@ -112,6 +112,8 @@ pub struct Kernel {
     pub(crate) directory: String,
     /// `directory`가 링크를 모두 푼 경로인가.
     pub(crate) settled: bool,
+    /// 마지막으로 경로를 풀기 시작한 디렉터리. 그 위는 닫혀 있어도 지나온 것으로 친다.
+    pub(crate) start: String,
     /// 바로 앞의 시스템 콜들이 있다고 확인한 경로(손님이 준 글 그대로)와, 링크를 따라가서 본 것인지.
     /// `ls -l`이 파일마다 상태를 읽은 뒤 잇달아 부르는 확장 속성 호출이 파일을 또 읽지 않게 한다.
     /// 확장 속성이 아닌 시스템 콜이 오면 지운다.
@@ -253,6 +255,7 @@ impl Kernel {
             files,
             directory,
             settled: false,
+            start: String::new(),
             seen: None,
             plain: HashMap::new(),
             executable: String::new(),

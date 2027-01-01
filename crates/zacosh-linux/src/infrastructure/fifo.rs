@@ -14,7 +14,7 @@ use zacosh_win32::fifo::{self, Blocked, Fifo, Waiter};
 use zacosh_win32::process;
 use zacosh_win32::shared::coarse_now;
 
-use super::windows_host::{Look, errno, status};
+use super::windows_host::{Look, errno, status, unmade};
 use super::{roster, tty};
 use crate::domain::errno::Errno;
 use crate::domain::port::{Birth, Entry, File, Kind, Passed, Pause, Ready, Status, Whence};
@@ -333,7 +333,7 @@ pub(super) fn make(path: &str, kind: Kind, birth: Birth) -> Result<(), Errno> {
         }
         placed => placed,
     }
-    .map_err(errno)?;
+    .map_err(unmade)?;
     if zacosh_win32::io::make_node(file.as_handle(), tag).is_err() {
         // 재분석 지점이 없는 파일 시스템(FAT)이다.
         drop(file);

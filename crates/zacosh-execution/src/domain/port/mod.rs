@@ -765,7 +765,7 @@ pub trait FileSystem: Sync {
     fn read(&self, path: &str) -> io::Result<Vec<u8>>;
     /// [`FileSystem::read`]와 같되, 연 것에 적힌 주인과 권한을 `judge`가 된다고 해야 읽는다.
     fn read_judged(&self, path: &str, judge: Judge<'_>) -> io::Result<Vec<u8>> {
-        judge(Stored::default())?;
+        judge(Stored::default(), None)?;
         self.read(path)
     }
     /// 있는 파일의 내용을 `bytes`로 바꾼다. 연 것에 적힌 주인과 권한을 `judge`가 된다고 해야 한다.

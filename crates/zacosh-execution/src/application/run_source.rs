@@ -129,8 +129,8 @@ pub fn run_command_string(script: &str, state: &mut ShellState, host: Host) -> E
 pub(crate) fn read(path: &str, state: &ShellState, host: Host) -> io::Result<Vec<u8>> {
     let (world, who) = (permission::world(), state.identity());
     let target = world.readable(&who, path)?;
-    host.files.read_judged(&target, &|stored| {
-        Ok(world.judge(&who, &target, stored, Intent::READ)?)
+    host.files.read_judged(&target, &|stored, file| {
+        Ok(world.judge(&who, &target, stored, file, Intent::READ)?)
     })
 }
 

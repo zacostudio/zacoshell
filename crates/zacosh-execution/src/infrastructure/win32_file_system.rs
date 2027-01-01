@@ -190,16 +190,16 @@ impl FileSystem for Win32FileSystem {
         }
         links::adopt_along(path);
         let mut bytes = Vec::new();
-        attributes::open_judged(real(path).as_ref(), Purpose::Read, &|stored| {
-            judge(as_stored(stored))
+        attributes::open_judged(real(path).as_ref(), Purpose::Read, &|stored, file| {
+            judge(as_stored(stored), Some(file))
         })?
         .read_to_end(&mut bytes)?;
         Ok(bytes)
     }
 
     fn write_judged(&self, path: &str, bytes: &[u8], judge: Judge<'_>) -> io::Result<()> {
-        attributes::open_judged(real(path).as_ref(), Purpose::Truncate, &|stored| {
-            judge(as_stored(stored))
+        attributes::open_judged(real(path).as_ref(), Purpose::Truncate, &|stored, file| {
+            judge(as_stored(stored), Some(file))
         })?
         .write_all(bytes)
     }

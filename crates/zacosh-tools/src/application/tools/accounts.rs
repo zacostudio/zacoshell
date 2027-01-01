@@ -54,7 +54,7 @@ pub(crate) fn write_private(files: &dyn Files, path: &str, text: &str) -> io::Re
         // 확장 속성이 없는 파일 시스템이면 빈 파일의 권한을 먼저 줄이고 나서 적는다.
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
             write(files, path, "")?;
-            let _ = world.set_mode(path, MODE);
+            let _ = world.set_mode(&account::Identity::root(), path, MODE);
             write(files, path, text)
         }
         Err(error) => Err(error),

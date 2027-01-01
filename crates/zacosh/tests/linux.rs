@@ -1047,12 +1047,17 @@ enum Given<'a> {
 
 /// 손으로 짠 기계어: `calls`(번호와 인자들)를 차례로 부르기를 `rounds`번 하고 0으로 끝난다. 여는 것이 하나뿐이면 그 번호는 늘 3이다.
 fn caller(rounds: u32, calls: &[(u32, &[Given])]) -> Vec<u8> {
+    calling(rounds, calls, false)
+}
+
+/// [`caller`]와 같되, `minds`면 `EACCES`를 받자마자 10에 그 호출의 차례를 더한 번호로 끝난다.
+fn calling(rounds: u32, calls: &[(u32, &[Given])], minds: bool) -> Vec<u8> {
     // mov r12d, rounds
     let mut code: Vec<u8> = vec![0x41, 0xBC];
     code.extend_from_slice(&rounds.to_le_bytes());
     let again = code.len();
     let mut bytes = Vec::new();
-    for (number, arguments) in calls {
+    for (order, (number, arguments)) in calls.iter().enumerate() {
         for (index, argument) in arguments.iter().enumerate() {
             match argument {
                 // mov edi/esi/edx, 수
@@ -1070,6 +1075,12 @@ fn caller(rounds: u32, calls: &[(u32, &[Given])]) -> Vec<u8> {
         code.push(0xB8);
         code.extend_from_slice(&number.to_le_bytes());
         code.extend_from_slice(&[0x0F, 0x05]);
+        if minds {
+            // cmp eax, -13; jne 다음; exit(10 + 차례)
+            code.extend_from_slice(&[0x83, 0xF8, 0xF3, 0x75, 12]);
+            code.extend_from_slice(&[0xBF, 10 + order as u8, 0, 0, 0]);
+            code.extend_from_slice(&[0xB8, 231, 0, 0, 0, 0x0F, 0x05]);
+        }
     }
     // dec r12d; jnz 처음(먼 거리); exit(0)
     code.extend_from_slice(&[0x41, 0xFF, 0xCC, 0x0F, 0x85]);
@@ -1082,6 +1093,136 @@ fn caller(rounds: u32, calls: &[(u32, &[Given])]) -> Vec<u8> {
         code.extend_from_slice(given);
     }
     zacosh_linux::domain::elf::minimal(&code)
+}
+
+/// 다른 사용자가 같은 이름을 계속 만들고 지워도, `root`가 만들고 지우는 것이 `EACCES`로 실패하지 않는다.
+#[test]
+fn a_name_that_comes_and_goes_does_not_refuse_root() {
+    use Given::{Bytes, Number};
+    let folder = scratch("churn");
+    let root = folder.join("root");
+    std::fs::create_dir_all(root.join("tt")).unwrap();
+    let calls: [(u32, &[Given]); 3] = [
+        // open(이름, O_WRONLY | O_CREAT, 0666), close, unlink
+        (2, &[Bytes(b"/tt/name\0"), Number(0o101), Number(0o666)]),
+        (3, &[Number(3)]),
+        (87, &[Bytes(b"/tt/name\0")]),
+    ];
+    std::fs::write(folder.join("churn"), caller(10_000_000, &calls)).unwrap();
+    std::fs::write(folder.join("root-makes"), calling(3000, &calls, true)).unwrap();
+    let shell = |user: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zacosh"));
+        command
+            .current_dir(&folder)
+            .env("ZACOSH_ROOT", &root)
+            .env("ZACOSH_EUID", user)
+            .stdin(Stdio::null());
+        command
+    };
+    let made = shell("0").args(["-c", "chmod 777 /tt"]).status().unwrap();
+    assert!(made.success());
+    let mut others: Vec<_> = (0..2)
+        .map(|_| {
+            shell("1000")
+                .args(["--linux-exec-as", "churn"])
+                .arg(folder.join("churn"))
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let status = shell("0").args(["-c", "./root-makes"]).status().unwrap();
+    for other in &mut others {
+        assert_eq!(other.try_wait().unwrap(), None);
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+    assert_eq!(status.code(), Some(0));
+}
+
+/// 이름을 푸는 사이에 지나온 폴더가 `root`만 들어가는 폴더로 바뀌어도, 그 안의 것을 열거나 지우거나 옮기거나 만들지 못한다.
+#[test]
+fn nothing_in_a_closed_folder_is_reached_by_swapping_folders() {
+    use Given::{Bytes, Number};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let folder = scratch("swapped-folder");
+    let root = folder.join("root");
+    std::fs::create_dir_all(root.join("tt")).unwrap();
+    let calls: [(u32, &[Given]); 10] = [
+        // truncate(t, 0), open(w, O_WRONLY | O_TRUNC), close
+        (76, &[Bytes(b"/tt/D/t\0"), Number(0)]),
+        (2, &[Bytes(b"/tt/D/w\0"), Number(0o1001)]),
+        (3, &[Number(3)]),
+        // open(u, O_WRONLY | O_CREAT, 0666), close, unlink
+        (2, &[Bytes(b"/tt/D/u\0"), Number(0o101), Number(0o666)]),
+        (3, &[Number(3)]),
+        (87, &[Bytes(b"/tt/D/u\0")]),
+        // mkdir, link, rename 둘
+        (83, &[Bytes(b"/tt/D/m\0"), Number(0o777)]),
+        (86, &[Bytes(b"/tt/mine\0"), Bytes(b"/tt/D/l\0")]),
+        (82, &[Bytes(b"/tt/D/r\0"), Bytes(b"/tt/D/s\0")]),
+        (82, &[Bytes(b"/tt/D/s\0"), Bytes(b"/tt/D/r\0")]),
+    ];
+    std::fs::write(folder.join("tries"), caller(3000, &calls)).unwrap();
+    let shell = |user: &str, script: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
+            .current_dir(&folder)
+            .env("ZACOSH_ROOT", &root)
+            .env("ZACOSH_EUID", user)
+            .args(["-c", script])
+            .output()
+            .unwrap();
+        (text(&output.stdout) + &text(&output.stderr)).replace("\r\n", "\n")
+    };
+    let fill = "for f in t w u r; do echo data > $f; chmod 666 $f; done";
+    let closed = format!("cd /tt; chmod 777 .; mkdir closed; cd closed; {fill}; chmod 777 .");
+    assert_eq!(shell("0", &closed), "");
+    assert_eq!(shell("0", "chmod 700 /tt/closed"), "");
+    let own = format!("cd /tt; echo > mine; mkdir own; cd own; {fill}");
+    assert_eq!(shell("1000", &own), "");
+    let place = root.join("tt");
+    let done = AtomicBool::new(false);
+    let (said, met) = std::thread::scope(|scope| {
+        let swaps = scope.spawn(|| {
+            let mut met = [0; 2];
+            while !done.load(Ordering::Relaxed) {
+                for (index, name) in ["own", "closed"].into_iter().enumerate() {
+                    // 그 안의 것이 열려 있는 동안에는 옮기지 못한다.
+                    if std::fs::rename(place.join(name), place.join("D")).is_err() {
+                        continue;
+                    }
+                    met[index] += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    while std::fs::rename(place.join("D"), place.join(name)).is_err() {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            met
+        });
+        // 막힌 폴더였다는 것을 잠깐 기억하므로 제 폴더에서도 안 되는 때가 있다. 제 폴더에서 된 일이 있을 때까지 한다.
+        let worked = || {
+            ["own/m", "D/m"]
+                .iter()
+                .any(|made| place.join(made).is_dir())
+        };
+        let mut said = String::new();
+        for run in 0..60 {
+            if run >= 4 && worked() {
+                break;
+            }
+            said += &shell("1000", "./tries; echo $?");
+        }
+        done.store(true, Ordering::Relaxed);
+        (said, swaps.join().unwrap())
+    });
+    assert_eq!(said.replace("0\n", ""), "");
+    assert!(place.join("own/m").is_dir());
+    assert!(met.iter().all(|times| *times > 100), "{met:?}");
+    assert_eq!(
+        shell("0", "cd /tt/closed; for f in *; do echo $f $(< $f); done"),
+        "r data\nt data\nu data\nw data\n"
+    );
 }
 
 /// 여러 프로세스가 한 파일에 함께 덧붙여도 쓴 것이 사라지지 않는다.

@@ -110,9 +110,9 @@ impl Executor<'_> {
             self.state.identity(),
         );
         let read = |path: &str| {
-            files.read_judged(path, &|stored| {
+            files.read_judged(path, &|stored, file| {
                 let intent = zacosh_kernel::domain::permission::Intent::READ;
-                Ok(world.judge(&who, path, stored, intent)?)
+                Ok(world.judge(&who, path, stored, file, intent)?)
             })
         };
         let bytes = match conditional::descriptor_named(file, self.state) {

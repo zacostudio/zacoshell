@@ -38,6 +38,7 @@ unsafe extern "system" {
         restart: u8,
     ) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
+    fn RtlGetLastNtStatus() -> i32;
     fn NtCreateFile(
         file: *mut *mut core::ffi::c_void,
         access: u32,
@@ -208,6 +209,49 @@ pub fn recorded(file: BorrowedHandle<'_>) -> std::io::Result<Option<Stored>> {
     }
 }
 
+/// 디렉터리를 열고 거기 적힌 것을 준다. 쥐고 있는 동안 그것과 그 위의 디렉터리들은 이름이 바뀌지도 지워지지도 않는다.
+///
+/// Windows가 목록을 보여 주지 않는 디렉터리면 그 위의 것들만 붙든다.
+pub fn hold(folder: &std::path::Path) -> std::io::Result<(std::fs::File, Stored)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_LIST_DIRECTORY`. 이런 권한으로 열어야 `FILE_SHARE_DELETE`를 주지 않은 것이 듣는다.
+    const LIST: u32 = 0x1;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    /// 한 번에 1밀리초쯤이다. 이름을 바꾸거나 지우는 쪽은 잠깐만 쥔다.
+    const TRIES: u32 = 40;
+    let open = |access: u32, share: u32| {
+        std::fs::OpenOptions::new()
+            .access_mode(access | READ_ACCESS)
+            .share_mode(share)
+            .custom_flags(BACKUP_SEMANTICS)
+            .open(folder)
+    };
+    let mut tries = 0;
+    let file = loop {
+        match open(LIST, 3) {
+            Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => {
+                if tries == TRIES {
+                    return Err(std::io::ErrorKind::ResourceBusy.into());
+                }
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) if error.raw_os_error() == Some(ACCESS_DENIED) => {
+                let error = precise(error);
+                if is_going(&error) {
+                    return Err(std::io::ErrorKind::NotFound.into());
+                }
+                break open(0, 7)?;
+            }
+            opened => break opened?,
+        }
+    };
+    let stored = read(file.as_handle()).unwrap_or_default();
+    Ok((file, stored))
+}
+
 /// [`open_judged`]로 하려는 일.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Purpose {
@@ -224,7 +268,7 @@ pub enum Purpose {
 pub fn open_judged(
     path: &std::path::Path,
     purpose: Purpose,
-    judge: &dyn Fn(Stored) -> std::io::Result<()>,
+    judge: &dyn Fn(Stored, &std::fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     const ACCESS_DENIED: i32 = 5;
@@ -239,22 +283,29 @@ pub fn open_judged(
         Purpose::Truncate => WRITE,
         Purpose::Append => APPEND,
     };
-    let file = if access == 0 {
+    let opened = if access == 0 {
         options
             .read(true)
             .write(purpose == Purpose::ReadWrite)
-            .open(path)?
+            .open(path)
     } else {
         // 적힌 것까지 읽을 권한이 없는 파일이면 쓰기만 한다.
         match options.access_mode(access | READ_ACCESS).open(path) {
             Err(error) if error.raw_os_error() == Some(ACCESS_DENIED) => {
-                options.access_mode(access).open(path)?
+                options.access_mode(access).open(path)
             }
-            opened => opened?,
+            opened => opened,
         }
     };
+    let file = opened.map_err(precise).map_err(|error| {
+        if is_going(&error) {
+            std::io::ErrorKind::NotFound.into()
+        } else {
+            error
+        }
+    })?;
     if let Some(stored) = recorded(file.as_handle())? {
-        judge(stored)?;
+        judge(stored, &file)?;
     }
     if purpose == Purpose::Truncate {
         file.set_len(0)?;
@@ -369,7 +420,59 @@ pub enum New {
 ///
 /// 그 이름이 이미 있으면(링크여도) 실패한다. 확장 속성을 적을 수 없는 파일 시스템이면 아무것도 만들지 않고
 /// [`std::io::ErrorKind::Unsupported`]다.
+///
+/// 그 이름이 지워지는 중이면 (Linux에서라면 이미 없는 이름이다) 사라질 때까지 잠깐 기다린다. 다른 프로그램이 계속 열고 있어
+/// 사라지지 않으면 [`DELETED`]로 끝난다.
 pub fn create_new(
+    path: &std::path::Path,
+    new: New,
+    user: u32,
+    group: u32,
+    mode: u32,
+) -> std::io::Result<std::fs::File> {
+    /// 한 번에 1밀리초쯤이다.
+    const WAITS: u32 = 40;
+    for _ in 0..WAITS {
+        match create_at_once(path, new, user, group, mode) {
+            Err(error) if is_going(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            done => return done,
+        }
+    }
+    create_at_once(path, new, user, group, mode)
+}
+
+/// 방금 난 `error`가 지워지는 중인 이름 때문이면 [`DELETED`]로 고쳐 준다. Windows는 그런 이름을 열면 접근 거부라고만 하고,
+/// 까닭은 스레드의 마지막 상태에 남긴다. 그래서 오류가 나자마자 같은 스레드에서 불러야 한다.
+pub fn precise(error: std::io::Error) -> std::io::Error {
+    /// `STATUS_DELETE_PENDING`, `STATUS_FILE_DELETED`. 표준 라이브러리는 거절되면 폴더의 목록에서 그 이름을 찾아보고, 거기에도
+    /// 없으면(`STATUS_NO_SUCH_FILE`, `STATUS_OBJECT_NAME_NOT_FOUND`, `STATUS_OBJECT_PATH_NOT_FOUND`) 처음의 오류를 준다.
+    /// 뒤의 셋은 그 자체로는 접근 거부가 되지 않으므로, 접근 거부와 함께 보이면 그렇게 찾아본 것이다.
+    const GOING: [u32; 5] = [
+        0xC000_0056,
+        0xC000_0123,
+        0xC000_000F,
+        0xC000_0034,
+        0xC000_003A,
+    ];
+    const ACCESS_DENIED: i32 = 5;
+    if error.raw_os_error() != Some(ACCESS_DENIED) {
+        return error;
+    }
+    // SAFETY: 이 스레드에 적힌 값을 읽을 뿐이다.
+    if GOING.contains(&(unsafe { RtlGetLastNtStatus() } as u32)) {
+        return std::io::Error::from_raw_os_error(DELETED as i32);
+    }
+    error
+}
+
+/// 지워지는 중인 이름이라서 난 오류인가.
+pub fn is_going(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(DELETED as i32)
+}
+
+fn create_at_once(
     path: &std::path::Path,
     new: New,
     user: u32,
@@ -466,6 +569,10 @@ pub fn create_new(
     if matches!(status as u32, 0xC000_00BA | 0xC000_0103) {
         return Err(std::io::ErrorKind::AlreadyExists.into());
     }
+    // `STATUS_DELETE_PENDING`, `STATUS_FILE_DELETED`. Windows의 번호로 바꾸면 접근 거부가 되어 버린다.
+    if matches!(status as u32, 0xC000_0056 | 0xC000_0123) {
+        return Err(std::io::Error::from_raw_os_error(DELETED as i32));
+    }
     if status < 0 {
         return Err(failed(status));
     }
@@ -523,6 +630,38 @@ mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsHandle;
+
+    /// 지워졌지만 누가 계속 열고 있는 이름에 만들려 해도 멈추지 않는다: 만들거나, 지워지는 중이라고 한다.
+    #[test]
+    fn a_name_that_is_held_while_it_goes_does_not_stop_a_create() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("zacosh-going-{}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        let held = std::fs::File::open(&path).unwrap();
+        // DELETE 권한과 FILE_FLAG_DELETE_ON_CLOSE: 닫으면 지워지는 중이 된다.
+        drop(
+            std::fs::OpenOptions::new()
+                .access_mode(0x0001_0000)
+                .custom_flags(0x0400_0000)
+                .open(&path)
+                .unwrap(),
+        );
+        let begun = std::time::Instant::now();
+        let new = super::New::File {
+            read: false,
+            write: true,
+        };
+        let made = super::create_new(&path, new, 0, 0, 0o100_600);
+        assert!(begun.elapsed() < std::time::Duration::from_secs(2));
+        if let Err(error) = &made {
+            assert!(super::is_going(error), "{error:?}");
+            let seen = super::open_judged(&path, super::Purpose::Read, &|_, _| Ok(()));
+            assert_eq!(seen.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+            drop(held);
+            super::create_new(&path, new, 0, 0, 0o100_600).unwrap();
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn a_new_file_has_its_owner_from_the_start() {

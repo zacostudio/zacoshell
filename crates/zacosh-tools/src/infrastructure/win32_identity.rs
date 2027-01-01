@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use zacosh_kernel::domain::account::{self, Accounts};
-use zacosh_kernel::domain::permission::{self, Attributes, Lookup, New, Stored};
+use zacosh_kernel::domain::permission::{self, Attributes, Change, Lookup, New, Stored};
 use zacosh_kernel::domain::vpath;
 use zacosh_win32::attributes;
 
@@ -226,6 +226,79 @@ impl Attributes for Ntfs {
         super::win32_authority::follow(path, user, group, mode);
         Ok(file)
     }
+
+    fn real(&self, file: &std::fs::File, asked: &str) -> Option<String> {
+        let native = settled_mounts().to_windows(asked);
+        if zacosh_win32::io::is_at(file.as_handle(), &native) {
+            return Some(asked.to_string());
+        }
+        let path = zacosh_win32::io::current_path(file.as_handle())?;
+        Some(settled_mounts().to_virtual(&path))
+    }
+
+    fn hold(&self, folder: &str) -> io::Result<Option<(std::fs::File, Stored)>> {
+        let (file, (user, group, mode)) = attributes::hold(&long(folder))?;
+        Ok(Some((file, Stored { user, group, mode })))
+    }
+
+    fn read_now(&self, folder: &str) -> Lookup {
+        let stored = open(folder, false, attributes::READ_ACCESS)
+            .ok()
+            .and_then(|folder| attributes::read(folder.as_handle()).ok());
+        let Some((user, group, mode)) = stored else {
+            forget_unmarked(folder);
+            return self.read(folder, false);
+        };
+        Lookup::Found {
+            directory: true,
+            readonly: false,
+            stored: Stored { user, group, mode },
+            link: false,
+        }
+    }
+
+    fn amend(&self, path: &str, follow: bool, change: Change<'_>) -> io::Result<()> {
+        let file = open(
+            path,
+            follow,
+            attributes::READ_ACCESS | attributes::WRITE_ACCESS,
+        )?;
+        let found = file.metadata()?.file_attributes();
+        let (user, group, mode) = attributes::read(file.as_handle())?;
+        let found = Lookup::Found {
+            directory: found & DIRECTORY != 0,
+            readonly: found & READONLY != 0,
+            stored: Stored { user, group, mode },
+            link: false,
+        };
+        let real = self.real(&file, &vpath::mounts().to_virtual(path));
+        let (user, group, mode) = change(found, real)?;
+        attributes::write(file.as_handle(), user, group, mode)?;
+        forget_unmarked(path);
+        Ok(())
+    }
+}
+
+/// 가상 경로의 뿌리들을 Windows가 부르는 진짜 이름으로 적은 것. 뿌리가 정션이나 `subst`로 만든 드라이브에 있을 수 있다.
+fn settled_mounts() -> &'static vpath::Mounts {
+    static SETTLED: std::sync::OnceLock<vpath::Mounts> = std::sync::OnceLock::new();
+    SETTLED.get_or_init(|| {
+        let mut mounts = vpath::mounts().clone();
+        for root in [
+            &mut mounts.root,
+            &mut mounts.home,
+            &mut mounts.temp,
+            &mut mounts.tools,
+        ] {
+            if !root.is_empty()
+                && let Ok(folder) = open(root, true, attributes::READ_ACCESS)
+                && let Some(real) = zacosh_win32::io::current_path(folder.as_handle())
+            {
+                *root = real;
+            }
+        }
+        mounts
+    })
 }
 
 type Stamp = (Option<SystemTime>, Option<SystemTime>);

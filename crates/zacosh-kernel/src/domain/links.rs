@@ -1462,7 +1462,13 @@ pub fn make_link(
                 return Err(refused());
             }
             if look(link).is_some_and(|found| found.shape.is_link()) {
-                let _ = permission::world().set_owner(link, Some(owner.0), Some(owner.1), false);
+                let _ = permission::world().set_owner(
+                    &crate::domain::account::Identity::root(),
+                    link,
+                    Some(owner.0),
+                    Some(owner.1),
+                    false,
+                );
             }
         }
     }

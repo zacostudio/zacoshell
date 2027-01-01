@@ -2775,8 +2775,9 @@ impl<'e> Executor<'e> {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     return Err(failure(describe(&error)));
                 }
-                // 확장 속성이 없는 파일 시스템이면 만든 다음에 적는다. 그 밖의 까닭은 여는 쪽이 알린다.
-                Err(_) => {}
+                // 확장 속성이 없는 파일 시스템이면 만든 다음에 적는다.
+                Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+                Err(error) => return Err(failure(describe(&error))),
             }
         }
         let opened = if device.is_some() || made {
@@ -2789,7 +2790,7 @@ impl<'e> Executor<'e> {
                 create: mode != OpenMode::Read,
                 execute: false,
             };
-            self.host.streams.open_judged(&path, mode, &|stored| {
+            self.host.streams.open_judged(&path, mode, &|stored, file| {
                 // 방금 만든 것은 권한이 어떻든 쓴다 (`umask 777`). 그 이름이 아직 그 파일의 것인지만 본다.
                 if let Some(wanted) = fresh {
                     let (group, mode) = world.inherited(&who, &path, wanted, false);
@@ -2802,15 +2803,18 @@ impl<'e> Executor<'e> {
                         Err(io::ErrorKind::NotFound.into())
                     };
                 }
-                Ok(world.judge(&who, &path, stored, intent)?)
+                Ok(world.judge(&who, &path, stored, file, intent)?)
             })
         };
-        // 쓰려던 파일이 그사이에 사라졌으면 새로 만들어야 한다.
-        if mode != OpenMode::Read
-            && device.is_none()
-            && rounds > 0
-            && matches!(&opened, Err(error) if error.kind() == io::ErrorKind::NotFound)
-        {
+        // 쓰려던 파일이 그사이에 사라졌으면 새로 만들어야 한다. 이름으로는 되는데 연 것을 보고 우리가 거절했으면(Windows가 준
+        // 번호가 없다) 그사이에 이름이 바뀐 것이다. 처음부터 다시 본다.
+        let again = |error: &io::Error| match error.kind() {
+            io::ErrorKind::NotFound => mode != OpenMode::Read,
+            io::ErrorKind::PermissionDenied => error.raw_os_error().is_none(),
+            _ => false,
+        };
+        if device.is_none() && rounds > 0 && opened.as_ref().is_err_and(again) {
+            permission::forget();
             return self.open_within(target, mode, rounds - 1);
         }
         let opened = opened.map_err(|error| {

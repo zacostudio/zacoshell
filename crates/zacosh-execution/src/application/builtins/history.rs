@@ -43,7 +43,9 @@ pub(crate) fn load(
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let judge = |stored| Ok(world.judge(&who, &target, stored, Intent::READ)?);
+    let judge = |stored, file: Option<&std::fs::File>| {
+        Ok(world.judge(&who, &target, stored, file, Intent::READ)?)
+    };
     match files.read_judged(&target, &judge) {
         Ok(bytes) => take(&String::from_utf8_lossy(&bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -73,8 +75,8 @@ pub(crate) fn save(
 /// 있는 파일 `target`에 쓴다. 그 이름이 그사이에 남의 파일의 것이 되었으면 쓰지 않는다.
 fn write(state: &ShellState, files: &dyn FileSystem, target: &str, text: &str) -> io::Result<()> {
     let (world, who) = (permission::world(), state.identity());
-    files.write_judged(target, text.as_bytes(), &|stored| {
-        Ok(world.judge(&who, target, stored, Intent::CREATE)?)
+    files.write_judged(target, text.as_bytes(), &|stored, file| {
+        Ok(world.judge(&who, target, stored, file, Intent::CREATE)?)
     })
 }
 

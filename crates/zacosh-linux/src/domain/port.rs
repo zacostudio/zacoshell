@@ -1048,6 +1048,10 @@ pub trait File {
     fn recorded(&mut self) -> Result<Option<Recorded>, Errno> {
         Ok(None)
     }
+    /// 연 디스크의 파일. 그것이 정말 있는 곳을 물을 때 쓴다.
+    fn on_disk(&self) -> Option<&std::fs::File> {
+        None
+    }
     /// 연 파일 자신에 적는다. 적을 수 없으면 `false`다.
     fn set_marks(&mut self, _user: u32, _group: u32, _mode: u32) -> bool {
         false

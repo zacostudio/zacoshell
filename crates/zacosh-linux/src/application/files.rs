@@ -1236,6 +1236,12 @@ impl Kernel {
 
     /// `path`를 풀기 시작할 디렉터리.
     fn base(&mut self, directory: u64, path: &str) -> Result<String, Errno> {
+        let base = self.base_of(directory, path)?;
+        self.start.clone_from(&base);
+        Ok(base)
+    }
+
+    fn base_of(&mut self, directory: u64, path: &str) -> Result<String, Errno> {
         if path.starts_with('/') {
             return Ok(self.root.clone());
         }
@@ -1560,12 +1566,15 @@ impl Kernel {
                     exact: options.create,
                     ..options
                 };
+                let mut refused = false;
                 let opened = if options.create && !exists {
                     Err(Errno::ENOENT)
                 } else {
                     self.host.open(&path, plain, 0).and_then(|mut file| {
                         if again {
-                            self.may_keep(&path, file.as_mut(), options)?;
+                            let kept = self.may_keep(&path, file.as_mut(), options);
+                            refused = kept == Err(Errno::EACCES);
+                            kept?;
                             if options.truncate && options.write {
                                 self.shrinking(file.as_mut(), |file| file.truncate(0))?;
                             }
@@ -1574,10 +1583,25 @@ impl Kernel {
                     })
                 };
                 match opened {
+                    // 이름으로는 되는데 연 것은 안 된다: 그사이에 이름이 바뀌었다. 기억해 둔 것을 잊고 처음부터 다시 본다.
+                    Err(Errno::EACCES) if refused && rounds > 0 => {
+                        self.forget_directories();
+                        permission::forget();
+                        self.glance = Some(Vec::new());
+                        return self.open_as(
+                            directory,
+                            text_at,
+                            flags,
+                            permissions,
+                            rules,
+                            rounds - 1,
+                        );
+                    }
                     Err(Errno::ENOENT) if options.create => {
                         self.may(Wish::ChangeEntry, &path)?;
-                        let birth = self.newborn(&path, permissions as u32, false);
-                        match self.host.create(&path, options, birth) {
+                        let held = self.hold(&path, true)?;
+                        let birth = self.newborn(&held.path, permissions as u32, false);
+                        match self.host.create(&held.path, options, birth) {
                             // 그사이에 누가 만들었다. 이제 있는 파일이므로 처음부터 다시 본다.
                             Err(Errno::EEXIST) if !exclusive && rounds > 0 => {
                                 self.glance = Some(Vec::new());
@@ -1674,9 +1698,21 @@ impl Kernel {
     fn open_fifo(&mut self, path: String, flags: u64) -> Outcome {
         let (read, write) = (flags & 3 != 1, flags & 3 != 0);
         let waits = flags & NON_BLOCKING == 0;
+        let held = self.hold(&path, false)?;
+        if self.user != account::ROOT {
+            // 붙든 디렉터리의 그 이름이 아까 본 것이 아닐 수 있다. 권한을 다시 본다.
+            self.glance = None;
+            if read {
+                self.may(Wish::Read, &held.path)?;
+            }
+            if write {
+                self.may(Wish::Write, &held.path)?;
+            }
+        }
         let file = self
             .host
-            .open_fifo(&path, read, write, !waits && write && !read)?;
+            .open_fifo(&held.path, read, write, !waits && write && !read)?;
+        drop(held);
         if !waits || file.is_met() {
             return self.install_opened(file, path, flags);
         }
@@ -2404,10 +2440,42 @@ impl Kernel {
             let gone = file.status_but_mode().is_ok_and(|status| status.links == 0);
             return Err(if gone { Errno::ENOENT } else { Errno::EACCES });
         }
+        // 이름을 푼 뒤에 지나온 디렉터리가 다른 것으로 바뀌었을 수 있다.
+        if let Some(disk) = file.on_disk() {
+            permission::world()
+                .stands(&who, &self.start, path, stored, disk)
+                .map_err(|_| Errno::EACCES)?;
+        }
         if intent.create && facts.user != self.user {
             self.may_reuse_of(path, |_| facts.user)?;
         }
         Ok(())
+    }
+
+    /// 방금 푼 이름 `path`로 일하는 동안 그것이 든 디렉터리를 붙들어 둔다 ([`permission::World::hold`]). `change`면 그 이름을
+    /// 만들거나 바꾸는 일이다.
+    pub(super) fn hold(&mut self, path: &str, change: bool) -> Result<permission::Held, Errno> {
+        let start = std::mem::take(&mut self.start);
+        let held = permission::world().hold(&self.who(), &start, path, change);
+        self.start = start;
+        held.map_err(|refusal| match refusal {
+            permission::Refusal::Denied => Errno::EACCES,
+            permission::Refusal::NotDirectory => Errno::ENOTDIR,
+            permission::Refusal::NotPermitted => Errno::EPERM,
+            permission::Refusal::Missing => Errno::ENOENT,
+            permission::Refusal::Busy => Errno::EBUSY,
+        })
+    }
+
+    /// [`Kernel::hold`]와 같되, `start`에서 풀기 시작한 이름이다.
+    fn hold_from(
+        &mut self,
+        start: &str,
+        path: &str,
+        change: bool,
+    ) -> Result<permission::Held, Errno> {
+        self.start = start.to_string();
+        self.hold(path, change)
     }
 
     /// 지금 사용자가 그 경로에 그 일을 할 수 있는가. Linux의 권한 그대로다. 거기까지 지나갈 수 있는지는 경로를 풀 때
@@ -2503,6 +2571,16 @@ impl Kernel {
     }
 
     /// 이름 붙은 파이프나 소켓의 주인과 권한을 적는다. 따라가지 않고 그 자리에 적는다.
+    /// 주인이나 권한을 적은 결과. 적을 수 없는 파일 시스템이면 받아만 두고, 열어 보니 남의 파일이었으면 거절한다.
+    fn marked(&self, result: std::io::Result<()>) -> Result<(), Errno> {
+        match result {
+            Err(error) if error.raw_os_error() == Some(permission::NOT_PERMITTED) => {
+                Err(Errno::EPERM)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn mark_node(&self, path: &str, (user, group): Owner, mode: u32) {
         let world = permission::world();
         // 적을 수 없는 파일 시스템이면 기본값으로 보일 뿐이다.
@@ -2765,8 +2843,9 @@ impl Kernel {
                 self.may(Wish::Write, &target)?;
             }
         }
+        let held = self.hold(&target, false)?;
         self.host
-            .set_times(&target, wanted[0], wanted[1], !itself)?;
+            .set_times(&held.path, wanted[0], wanted[1], !itself)?;
         Ok(0)
     }
 
@@ -2906,10 +2985,11 @@ impl Kernel {
             return Ok(0);
         }
         if matches!(status.kind, Kind::Pipe | Kind::Socket) {
-            self.mark_node(&path, owner, mode | self::mode(&status) & 0o170_000);
+            let held = self.hold(&path, false)?;
+            self.mark_node(&held.path, owner, mode | self::mode(&status) & 0o170_000);
         } else {
             // 적을 수 없는 파일 시스템이면 받아만 둔다.
-            let _ = permission::world().set_mode(&path, mode);
+            self.marked(permission::world().set_mode(&self.who(), &path, mode))?;
         }
         self.forget_directories();
         Ok(0)
@@ -2974,7 +3054,7 @@ impl Kernel {
                 self.host.set_link_owner(&path, new)
             };
             if !listed {
-                let _ = world.set_owner(&path, user, group, follow);
+                self.marked(world.set_owner(&who, &path, user, group, follow))?;
             }
             self.forget_directories();
         }
@@ -3066,13 +3146,14 @@ impl Kernel {
         if merged(&path).is_some() {
             return Err(Errno::EBUSY);
         }
+        if is_directory && kind != Kind::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        let held = self.hold(&path, true)?;
         if is_directory {
-            if kind != Kind::Directory {
-                return Err(Errno::ENOTDIR);
-            }
-            self.host.remove_directory(&path)?;
+            self.host.remove_directory(&held.path)?;
         } else {
-            self.host.unlink(&path)?;
+            self.host.unlink(&held.path)?;
         }
         self.forget_directories();
         Ok(0)
@@ -3090,8 +3171,9 @@ impl Kernel {
             return Err(Errno::EEXIST);
         }
         self.may_make(&path)?;
-        let birth = self.newborn(&path, permissions as u32, true);
-        self.host.make_directory(&path, Some(birth))?;
+        let held = self.hold(&path, true)?;
+        let birth = self.newborn(&held.path, permissions as u32, true);
+        self.host.make_directory(&held.path, Some(birth))?;
         Ok(0)
     }
 
@@ -3113,6 +3195,7 @@ impl Kernel {
         let from = self.read_text(from)?;
         let to = self.read_text(to)?;
         let (from, from_last) = self.resolve_entry(from_directory, &from)?;
+        let from_start = self.start.clone();
         let (to, to_last) = self.resolve_entry(to_directory, &to)?;
         if from_last.is_place() {
             return Err(Errno::EBUSY);
@@ -3158,6 +3241,7 @@ impl Kernel {
                 .read_link(&from)
                 .is_ok_and(|text| text == merged_text(&real))
         {
+            let _held = self.hold_from(&from_start, &from, true)?;
             // 언제나 있는 링크(`/bin`)를 같은 글의 링크로 바꾸는 것이다. `rpm`이 `filesystem` 패키지를 풀 때 그렇게 한다.
             self.host.unlink(&from)?;
             self.forget_directories();
@@ -3206,10 +3290,12 @@ impl Kernel {
                 return Err(Errno::EPERM);
             }
         }
+        let to = self.hold(&to, true)?;
+        let from = self.hold_from(&from_start, &from, true)?;
         let moved = if flags & EXCHANGE != 0 {
-            self.exchange(&from, &to)
+            self.exchange(&from.path, &to.path)
         } else {
-            self.host.rename(&from, &to)
+            self.host.rename(&from.path, &to.path)
         };
         self.forget_directories();
         moved.map(|()| 0)
@@ -3254,8 +3340,9 @@ impl Kernel {
         if self.host.names_guarded(&target, &link) || self.leads_to_guarded(&target, &link) {
             return Err(Errno::EPERM);
         }
-        let owner = self.new_owner(&link);
-        self.host.symbolic_link(&target, &link, owner)?;
+        let held = self.hold(&link, true)?;
+        let owner = self.new_owner(&held.path);
+        self.host.symbolic_link(&target, &held.path, owner)?;
         Ok(0)
     }
 
@@ -3280,6 +3367,7 @@ impl Kernel {
             looks |= AT_NO_FOLLOW;
         }
         let (from, status) = self.pointed(from_directory, from, looks)?;
+        let from_start = self.start.clone();
         let to = self.read_text(to)?;
         let to = self.resolve_new(to_directory, &to)?;
         // 디렉터리에는 이름을 더 붙일 수 없다. 경로가 없는 것(파이프)과 `/proc`은 다른 파일 시스템이다.
@@ -3290,15 +3378,19 @@ impl Kernel {
             return Err(Errno::EPERM);
         }
         self.may_link(&from, &status)?;
+        let held = self.hold(&to, true)?;
+        let to = &held.path;
+        let held = self.hold_from(&from_start, &from, false)?;
+        let from = &held.path;
         if status.kind == Kind::Link {
-            let target = self.host.read_link(&from)?;
-            if self.leads_to_guarded(&target, &to) {
+            let target = self.host.read_link(from)?;
+            if self.leads_to_guarded(&target, to) {
                 return Err(Errno::EPERM);
             }
             // 링크 자체에 이름을 더 붙인다.
-            self.host.link_again(&from, &to)?;
+            self.host.link_again(from, to)?;
         } else {
-            self.host.hard_link(&from, &to)?;
+            self.host.hard_link(from, to)?;
         }
         Ok(0)
     }
@@ -3343,17 +3435,19 @@ impl Kernel {
             0o140_000 => Some(Kind::Socket),
             _ => return Err(Errno::EPERM),
         };
+        let held = self.hold(&path, true)?;
+        let path = held.path.as_str();
         if let Some(node) = node {
-            let birth = self.node_birth(&path, mode as u32, kind as u32);
-            self.host.make_node(&path, node, birth)?;
+            let birth = self.node_birth(path, mode as u32, kind as u32);
+            self.host.make_node(path, node, birth)?;
             return Ok(0);
         }
         let options = Open {
             write: true,
             ..Open::default()
         };
-        let birth = self.newborn(&path, mode as u32, false);
-        self.host.create(&path, options, birth)?;
+        let birth = self.newborn(path, mode as u32, false);
+        self.host.create(path, options, birth)?;
         Ok(0)
     }
 
@@ -3375,6 +3469,7 @@ impl Kernel {
             ..Open::default()
         };
         let mut file = self.host.open(&path, options, 0)?;
+        self.may_keep(&path, file.as_mut(), options)?;
         self.shrinking(file.as_mut(), |file| file.truncate(length))?;
         Ok(0)
     }

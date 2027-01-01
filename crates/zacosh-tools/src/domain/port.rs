@@ -165,7 +165,7 @@ pub trait Files {
         offset: u64,
         judge: Judge<'_>,
     ) -> io::Result<Box<dyn Read + '_>> {
-        judge(Stored::default())?;
+        judge(Stored::default(), None)?;
         if offset == 0 {
             self.open(path)
         } else {
@@ -195,7 +195,7 @@ pub trait Files {
     }
     /// [`Files::head`]와 같되, 연 것에 적힌 주인과 권한을 `judge`가 된다고 해야 읽는다.
     fn head_judged(&self, path: &str, buffer: &mut [u8], judge: Judge<'_>) -> io::Result<usize> {
-        judge(Stored::default())?;
+        judge(Stored::default(), None)?;
         self.head(path, buffer)
     }
     /// 그 파일의 이름(하드 링크)이 몇 개인가. `follow`면 링크를 따라간다.
@@ -229,7 +229,7 @@ pub trait Files {
         how: Create,
         judge: Judge<'_>,
     ) -> io::Result<Box<dyn Write + '_>> {
-        judge(Stored::default())?;
+        judge(Stored::default(), None)?;
         self.create(path, how)
     }
     /// 디렉터리에 든 것들. `.`과 `..`은 없다. 순서는 정해져 있지 않다.

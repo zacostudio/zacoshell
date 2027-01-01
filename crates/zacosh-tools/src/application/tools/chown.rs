@@ -228,7 +228,7 @@ impl Job {
         } else if (new_user, new_group) == (old_user, old_group) && facts.is_some_and(|f| f.exact) {
             Ok(())
         } else {
-            world.set_owner(&path, Some(new_user), Some(new_group), follow)
+            world.set_owner(&who, &path, Some(new_user), Some(new_group), follow)
         };
         match result {
             Err(error) => {

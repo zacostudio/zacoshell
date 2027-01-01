@@ -448,7 +448,13 @@ pub(crate) fn copy(
         if super::unix::identity(context).is_root()
             && let Some(from) = world.link_facts(&source_path)
         {
-            let _ = world.set_owner(&target_path, Some(from.user), Some(from.group), false);
+            let _ = world.set_owner(
+                &super::unix::identity(context),
+                &target_path,
+                Some(from.user),
+                Some(from.group),
+                false,
+            );
         }
         let _ = context.files.set_link_times(
             &target_path,
@@ -461,7 +467,7 @@ pub(crate) fn copy(
         // 장치의 권한과 시각은 파일에 적혀 있지 않다.
         if let Some(device) = zacosh_kernel::domain::devices::reached(&source_path) {
             let world = zacosh_kernel::domain::permission::world();
-            let _ = world.set_mode(&target_path, device.mode);
+            let _ = world.set_mode(&super::unix::identity(context), &target_path, device.mode);
             let _ = files.set_times(
                 &target_path,
                 Some(metadata.accessed),
@@ -500,12 +506,12 @@ fn keep_attributes(context: &ToolContext<'_>, source: &str, target: &str) {
     };
     let who = super::unix::identity(context);
     if who.is_root() {
-        let _ = world.set_owner(target, Some(from.user), Some(from.group), true);
+        let _ = world.set_owner(&who, target, Some(from.user), Some(from.group), true);
     } else if who.groups.contains(&from.group) {
-        let _ = world.set_owner(target, None, Some(from.group), true);
+        let _ = world.set_owner(&who, target, None, Some(from.group), true);
     }
     if from.exact {
-        let _ = world.set_mode(target, from.mode);
+        let _ = world.set_mode(&who, target, from.mode);
     }
 }
 

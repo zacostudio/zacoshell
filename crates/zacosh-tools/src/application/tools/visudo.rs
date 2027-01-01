@@ -152,7 +152,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
     // 다 쓴 사본을 한 번에 바꿔 넣는다. 규칙 파일은 보통 읽기 전용(440)이라 그 자리에 쓸 수 없고, 쓰다 만 것이 읽히지도 않는다.
     let placed = match permission::world().facts(&file) {
         Some(facts) => sed::carry(context, &facts, &draft),
-        None => permission::world().set_mode(&draft, 0o440),
+        None => permission::world().set_mode(&super::unix::identity(context), &draft, 0o440),
     }
     .and_then(|()| context.all_files.rename(&draft, &file));
     permission::forget();

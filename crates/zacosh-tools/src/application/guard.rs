@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use zacosh_kernel::domain::account::Identity;
 use zacosh_kernel::domain::descriptor::{self, Opened};
 use zacosh_kernel::domain::links;
-use zacosh_kernel::domain::permission::{self, Intent, Judge, New, Stored, Wish};
+use zacosh_kernel::domain::permission::{self, Held, Intent, Judge, New, Stored, Wish};
 use zacosh_kernel::domain::procfs;
 use zacosh_kernel::domain::protected::Guard;
 
@@ -187,6 +187,11 @@ impl Guarded<'_> {
         }
     }
 
+    /// `path`라는 이름으로 일하는 동안 그것이 든 디렉터리를 붙들어 둔다. `change`면 그 이름을 만들거나 바꾸는 일이다.
+    fn hold(&self, path: &str, change: bool) -> io::Result<Held> {
+        Ok(permission::world().hold(&self.who, "", path, change)?)
+    }
+
     fn change_entry(&self, path: &str) -> io::Result<()> {
         Ok(permission::world().entry(&self.who, path)?)
     }
@@ -236,10 +241,11 @@ impl Guarded<'_> {
         if links::entry(path).is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let (owner, mode) = self.birth(path, wanted, new == New::Directory);
-        match permission::world().place(path, new, owner, mode) {
+        let held = self.hold(path, true)?;
+        let (owner, mode) = self.birth(&held.path, wanted, new == New::Directory);
+        match permission::world().place(&held.path, new, owner, mode) {
             Ok(file) => {
-                links::settle_new(path);
+                links::settle_new(&held.path);
                 Ok(Some(file))
             }
             Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(None),
@@ -249,9 +255,13 @@ impl Guarded<'_> {
 
     /// `path`를 그렇게 쓰려고 연 것에 적힌 것을 보고 다시 검사한다. 이름으로 검사한 뒤에 그 이름이 다른 파일의 것이 되었을
     /// 수 있다.
-    fn judge(&self, path: &str, intent: Intent) -> impl Fn(Stored) -> io::Result<()> + '_ {
+    fn judge(
+        &self,
+        path: &str,
+        intent: Intent,
+    ) -> impl Fn(Stored, Option<&File>) -> io::Result<()> + '_ {
         let path = path.to_string();
-        move |stored| Ok(permission::world().judge(&self.who, &path, stored, intent)?)
+        move |stored, file| Ok(permission::world().judge(&self.who, &path, stored, file, intent)?)
     }
 
     /// `offset`부터 읽게 연다.
@@ -260,17 +270,30 @@ impl Guarded<'_> {
             Place::Path(path) => path,
             Place::Stream(number, _) => return self.descriptors.reader(number),
         };
-        self.read(&path)?;
         let judge = self.judge(&path, Intent::READ);
-        match self.inner.open_judged(&path, offset, &judge) {
-            Err(error) => Ok(Box::new(self.join(&path, true, error, &judge)?)),
-            opened => opened,
+        let mut rounds = ROUNDS;
+        loop {
+            self.read(&path)?;
+            match self.inner.open_judged(&path, offset, &judge) {
+                // 이름으로는 되는데 연 것은 안 된다: 그사이에 이름이 바뀌었다. 처음부터 다시 본다.
+                Err(error) if refused(&error) && rounds > 0 => {
+                    permission::forget();
+                    rounds -= 1;
+                }
+                Err(error) => return Ok(Box::new(self.join(&path, true, error, &judge)?)),
+                opened => return opened,
+            }
         }
     }
 }
 
 /// 없던 이름을 만들려는데 그사이에 누가 만들었을 때(또는 그 반대일 때) 처음부터 다시 보는 횟수.
 const ROUNDS: usize = 40;
+
+/// 연 파일을 보고 우리가 거절한 것인가. Windows가 거절한 것이면 그 번호가 있다.
+fn refused(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_none()
+}
 
 const WRITTEN: New = New::File {
     read: false,
@@ -403,7 +426,7 @@ impl Files for Guarded<'_> {
                             group: Some(owner.1),
                             mode: Some(mode),
                         };
-                        self.inner.create_judged(path, how, &|stored| {
+                        self.inner.create_judged(path, how, &|stored, _| {
                             if stored == made {
                                 Ok(())
                             } else {
@@ -422,7 +445,12 @@ impl Files for Guarded<'_> {
             };
             // 그사이에 누가 만들었거나 지웠다. 처음부터 다시 본다.
             let again = match &opened {
-                Err(error) if existed => error.kind() == io::ErrorKind::NotFound,
+                Err(error) if existed => {
+                    if refused(error) {
+                        permission::forget();
+                    }
+                    refused(error) || error.kind() == io::ErrorKind::NotFound
+                }
                 Err(error) => {
                     error.kind() == io::ErrorKind::AlreadyExists && how != Create::New
                         || error.kind() == io::ErrorKind::NotFound && how == Create::Append
@@ -476,6 +504,8 @@ impl Files for Guarded<'_> {
             self.reach(path)?;
             self.change_entry(path)?;
         }
+        let held = self.hold(path, !existed)?;
+        let path = &*held.path;
         let placed = std::cell::Cell::new(false);
         self.inner.turn_into_node(path, kind, &|| {
             let file = self.place(path, WRITTEN, mode)?;
@@ -500,7 +530,8 @@ impl Files for Guarded<'_> {
                 return Err(refused);
             }
         }
-        self.inner.remove_file(path)
+        let held = self.hold(path, true)?;
+        self.inner.remove_file(&held.path)
     }
 
     fn remove_directory(&self, path: &str) -> io::Result<()> {
@@ -508,7 +539,8 @@ impl Files for Guarded<'_> {
         if self.exists(path) {
             self.change_entry(path)?;
         }
-        self.inner.remove_directory(path)
+        let held = self.hold(path, true)?;
+        self.inner.remove_directory(&held.path)
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
@@ -516,7 +548,8 @@ impl Files for Guarded<'_> {
         self.reach(to)?;
         self.change_entry(from)?;
         self.change_entry(to)?;
-        let result = self.inner.rename(from, to);
+        let (from, to) = (self.hold(from, true)?, self.hold(to, true)?);
+        let result = self.inner.rename(&from.path, &to.path);
         permission::forget();
         result
     }
@@ -610,15 +643,17 @@ impl Files for Guarded<'_> {
                 return Err(io::Error::from(io::ErrorKind::PermissionDenied));
             }
         }
-        self.inner.hard_link(original, link)
+        let (original, link) = (self.hold(original, false)?, self.hold(link, true)?);
+        self.inner.hard_link(&original.path, &link.path)
     }
 
     fn symbolic_link(&self, target: &str, link: &str, directory: bool) -> io::Result<()> {
         self.reach(link)?;
         self.change_entry(link)?;
         // 진짜 링크든 장부의 링크든 만든 사람의 것이다.
-        self.inner
-            .owned_link(target, link, directory, (self.who.user, self.who.group))
+        let held = self.hold(link, true)?;
+        let owner = (self.who.user, self.who.group);
+        self.inner.owned_link(target, &held.path, directory, owner)
     }
 
     fn link_refused(&self, target: &str, link: &str) -> bool {
@@ -656,7 +691,8 @@ impl Files for Guarded<'_> {
         if permission::world().owned(&self.who, path).is_err() {
             self.write(path)?;
         }
-        self.inner.set_times(path, accessed, modified)
+        let held = self.hold(&links::followed(path)?, false)?;
+        self.inner.set_times(&held.path, accessed, modified)
     }
 
     fn set_link_times(
@@ -668,14 +704,16 @@ impl Files for Guarded<'_> {
         if permission::world().owned(&self.who, path).is_err() {
             self.write(path)?;
         }
-        self.inner.set_link_times(path, accessed, modified)
+        let held = self.hold(path, false)?;
+        self.inner.set_link_times(&held.path, accessed, modified)
     }
 
     fn set_readonly(&self, path: &str, readonly: bool) -> io::Result<()> {
         let path = &*self.path(path, true)?;
         // 권한은 주인과 `root`만 바꾼다.
         permission::world().owned(&self.who, path)?;
-        self.inner.set_readonly(path, readonly)
+        let held = self.hold(&links::followed(path)?, false)?;
+        self.inner.set_readonly(&held.path, readonly)
     }
 
     fn canonical(&self, path: &str) -> io::Result<String> {

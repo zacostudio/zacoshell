@@ -524,7 +524,9 @@ fn open(path: &str, mode: OpenMode, judge: Option<Judge<'_>>) -> io::Result<Desc
                 OpenMode::Append => Purpose::Append,
                 OpenMode::ReadWrite => Purpose::ReadWrite,
             };
-            attributes::open_judged(native.as_ref(), purpose, &|stored| judge(as_stored(stored)))
+            attributes::open_judged(native.as_ref(), purpose, &|stored, file| {
+                judge(as_stored(stored), Some(file))
+            })
         }
         None => options.open(&native),
     };
@@ -540,7 +542,7 @@ fn open(path: &str, mode: OpenMode, judge: Option<Judge<'_>>) -> io::Result<Desc
             if let Some(judge) = judge
                 && let Some(stored) = attributes::recorded(named.node().as_handle())?
             {
-                judge(as_stored(stored))?;
+                judge(as_stored(stored), Some(named.node()))?;
             }
             return Win32Stream::from_named(named);
         }

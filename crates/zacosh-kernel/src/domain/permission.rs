@@ -35,8 +35,8 @@ pub struct Stored {
     pub mode: Option<u32>,
 }
 
-/// 연 파일에 적힌 것을 보고 그 파일을 써도 되는지 답하는 것 ([`World::judge`]).
-pub type Judge<'a> = &'a dyn Fn(Stored) -> io::Result<()>;
+/// 연 파일에 적힌 것과 그 파일을 보고 그것을 써도 되는지 답하는 것 ([`World::judge`]).
+pub type Judge<'a> = &'a dyn Fn(Stored, Option<&File>) -> io::Result<()>;
 
 /// 연 파일로 하려는 일.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,6 +113,35 @@ pub trait Attributes: Send + Sync {
     ) -> io::Result<File> {
         Err(io::ErrorKind::Unsupported.into())
     }
+    /// 연 파일이 지금 있는 곳의 가상 경로. 지워졌거나 알 수 없는 볼륨이면 `None`이다. 거의 언제나 연 이름 `asked` 그대로다.
+    fn real(&self, _file: &File, _asked: &str) -> Option<String> {
+        None
+    }
+    /// 디렉터리를 연다. 쥐고 있는 동안 그것과 그 위의 디렉터리들은 이름이 바뀌지도 지워지지도 않는다. 적힌 것도 준다.
+    /// 그럴 수 없는 저장소면 `None`이다.
+    fn hold(&self, _folder: &str) -> io::Result<Option<(File, Stored)>> {
+        Ok(None)
+    }
+    /// 링크가 아닌 디렉터리에 지금 적힌 것. 기억해 둔 것을 쓰지 않는다.
+    fn read_now(&self, folder: &str) -> Lookup {
+        self.read(folder, false)
+    }
+    /// 파일을 한 번 열어, 적힌 것을 `change`에 보이고 그것이 준 것(주인, 그룹, `st_mode`)을 그 파일에 적는다. 그사이에
+    /// 이름이 다른 파일의 것이 되어도 본 파일에만 적는다. `change`는 그 파일이 정말 있는 곳의 가상 경로도 받는다.
+    fn amend(&self, path: &str, follow: bool, change: Change<'_>) -> io::Result<()> {
+        let (user, group, mode) = change(self.read(path, follow), None)?;
+        self.write(path, follow, user, group, mode)
+    }
+}
+
+/// [`Attributes::amend`]가 본 것에서 새로 적을 것을 정한다.
+pub type Change<'a> = &'a dyn Fn(Lookup, Option<String>) -> io::Result<(u32, u32, u32)>;
+
+/// 이름으로 하는 일(지우기, 옮기기, 만들기)이 끝날 때까지 그 이름이 든 디렉터리를 붙들어 둔 것 ([`World::hold`]).
+pub struct Held {
+    _folder: Option<File>,
+    /// 그 일을 할 경로.
+    pub path: String,
 }
 
 struct Nothing;
@@ -179,15 +208,24 @@ pub enum Refusal {
     NotDirectory,
     /// `EPERM`, "Operation not permitted": 주인이나 `root`만 하는 일이다.
     NotPermitted,
+    /// `ENOENT`: 그 이름이 들 디렉터리가 없다.
+    Missing,
+    /// `EBUSY`: 다른 프로그램이 그 디렉터리를 혼자 쓰고 있다.
+    Busy,
 }
+
+/// [`Refusal::NotPermitted`]를 알리는 오류 번호. Windows의 `ERROR_PRIVILEGE_NOT_HELD`이고, 도구들이 "Operation not
+/// permitted"로 적는다.
+pub const NOT_PERMITTED: i32 = 1314;
 
 impl From<Refusal> for io::Error {
     fn from(refusal: Refusal) -> Self {
         match refusal {
             Refusal::Denied => io::ErrorKind::PermissionDenied.into(),
             Refusal::NotDirectory => io::ErrorKind::NotADirectory.into(),
-            // Windows의 `ERROR_PRIVILEGE_NOT_HELD`. 도구들이 "Operation not permitted"로 적는다.
-            Refusal::NotPermitted => io::Error::from_raw_os_error(1314),
+            Refusal::NotPermitted => io::Error::from_raw_os_error(NOT_PERMITTED),
+            Refusal::Missing => io::ErrorKind::NotFound.into(),
+            Refusal::Busy => io::ErrorKind::ResourceBusy.into(),
         }
     }
 }
@@ -305,6 +343,11 @@ pub fn is_planted(above: &Facts, owner: u32, who: u32) -> bool {
 fn is_shared(folder: &Facts) -> bool {
     const SHARED: u32 = STICKY | 0o002;
     folder.mode & SHARED == SHARED
+}
+
+/// `root`가 아닌 사람도 그 안의 이름을 바꿀 수 있는 폴더인가.
+fn is_loose(folder: &Facts) -> bool {
+    folder.user != ROOT || folder.mode & 0o022 != 0
 }
 
 fn joined(parts: &[String]) -> String {
@@ -480,18 +523,22 @@ impl World<'_> {
     }
 
     /// 이미 연 파일을 `who`가 그렇게 써도 되는가. 이름으로 검사한 뒤에 그 이름이 다른 파일의 것이 되었을 수 있으므로, 연
-    /// 것에 적힌 `stored`를 한 번 더 본다. 거기까지 갈 수 있는지는 이름으로 이미 보았다.
+    /// 것에 적힌 `stored`를 한 번 더 본다. `file`을 주면 그것이 정말 있는 곳까지 갈 수 있는지도 본다 ([`World::stands`]).
     pub fn judge(
         &self,
         who: &Identity,
         path: &str,
         stored: Stored,
+        file: Option<&File>,
         intent: Intent,
     ) -> Result<(), Refusal> {
         if who.user == ROOT && !intent.create && !intent.execute {
             return Ok(());
         }
         let path = self.landing(path);
+        if let Some(file) = file {
+            self.stands(who, "", &path, stored, file)?;
+        }
         let Some(facts) = self.recorded(&path, stored) else {
             return Ok(());
         };
@@ -513,6 +560,191 @@ impl World<'_> {
             return Err(Refusal::Denied);
         }
         Ok(())
+    }
+
+    /// 이름으로 연 `file`이 정말 있는 곳까지 `who`가 지나갈 수 있는가. 이름을 푼 뒤에 지나온 디렉터리가 다른 것으로
+    /// 바뀌었으면 지나갈 수 없는 곳의 파일이 열렸을 수 있다.
+    ///
+    /// 제 파일이면 어디에 있든 된다. `start`는 `asked`를 풀기 시작한 디렉터리다 (맨 위에서부터면 빈 글).
+    pub fn stands(
+        &self,
+        who: &Identity,
+        start: &str,
+        asked: &str,
+        stored: Stored,
+        file: &File,
+    ) -> Result<(), Refusal> {
+        if who.user == ROOT || stored.user == Some(who.user) {
+            return Ok(());
+        }
+        if self.is_settled(asked) {
+            return Ok(());
+        }
+        let Some(real) = self.store.real(file, asked) else {
+            return Ok(());
+        };
+        if stored.user.is_none() && account::owner(self.mounts, &real) == who.user {
+            return Ok(());
+        }
+        self.clear(who, start, asked, &real)
+    }
+
+    /// `path`가 `root`만 고칠 수 있는 디렉터리들만 지나는가. 그런 이름은 남이 다른 것으로 바꾸지 못한다 (`/usr` 아래 같은 곳).
+    fn is_settled(&self, path: &str) -> bool {
+        let Some(parts) = normal(self.mounts, path) else {
+            return false;
+        };
+        let now = coarse_clock::now();
+        (0..parts.len()).all(|depth| {
+            let (facts, target) = self.passed(&joined(&parts[..depth]), now);
+            target.is_none() && facts.is_some_and(|facts| !is_loose(&facts))
+        })
+    }
+
+    /// 링크가 없는 경로 `real`의 디렉터리를 모두 지나갈 수 있는가.
+    ///
+    /// Linux는 상대 경로가 시작하는 디렉터리의 위를 보지 않는다. 그래서 `start`와 `asked`가 모두 그 안에 있는 디렉터리는
+    /// 닫혀 있어도 된다.
+    fn clear(&self, who: &Identity, start: &str, asked: &str, real: &str) -> Result<(), Refusal> {
+        let Some(parts) = normal(self.mounts, real) else {
+            return self.reach_outside(who, real);
+        };
+        let lower =
+            |path: &str| normal(self.mounts, path).map(|parts| joined(&parts).to_lowercase());
+        let (start, asked) = (lower(start), lower(asked));
+        let holds = |above: &str, below: &Option<String>| {
+            below.as_ref().is_some_and(|below| {
+                below.len() > above.len()
+                    && below.starts_with(above)
+                    && (above == "/" || below.as_bytes()[above.len()] == b'/')
+            })
+        };
+        let now = coarse_clock::now();
+        // `root`만 고칠 수 있는 디렉터리에 든 이름은 남이 바꾸지 못하므로 기억해 둔 것을 믿는다. 그 밖의 것은 다시 본다.
+        let mut loose = false;
+        for depth in 0..parts.len() {
+            let folder = joined(&parts[..depth]);
+            let facts = if loose && folder.starts_with("/dev") {
+                self.look(&folder, true)
+            } else if loose {
+                let native = self.mounts.to_windows(&folder);
+                self.found(&folder, self.store.read_now(&native))
+            } else {
+                self.directory(&folder, now)
+            };
+            let Some(facts) = facts else {
+                continue;
+            };
+            if !permits(who, &facts, Wish::Execute) {
+                let folder = folder.to_lowercase();
+                if !holds(&folder, &start) || !holds(&folder, &asked) {
+                    return Err(Refusal::Denied);
+                }
+            }
+            loose |= is_loose(&facts);
+        }
+        Ok(())
+    }
+
+    /// `path`라는 이름으로 일하는 동안 그것이 든 디렉터리를 붙들어 둔다. 그 디렉터리까지 지나갈 수 있는지, `change`면 그
+    /// 안의 이름을 바꿀 수 있는지를 붙든 것으로 다시 본다: 이름으로 검사한 뒤에 지나온 디렉터리가 다른 것으로 바뀌었을 수
+    /// 있다. 부르는 쪽은 돌려받은 경로로 일하고, 일이 끝날 때까지 이것을 놓지 않는다.
+    ///
+    /// `start`는 [`World::stands`]의 것과 같다.
+    pub fn hold(
+        &self,
+        who: &Identity,
+        start: &str,
+        path: &str,
+        change: bool,
+    ) -> Result<Held, Refusal> {
+        let free = |path: &str| Held {
+            _folder: None,
+            path: path.to_string(),
+        };
+        let asked = &*self.plain(path);
+        let Some(parts) = normal(self.mounts, asked).filter(|parts| !parts.is_empty()) else {
+            return Ok(free(path));
+        };
+        if who.user == ROOT || matches!(parts[0].as_str(), "proc" | "sys") {
+            return Ok(free(path));
+        }
+        if !change && self.is_settled(asked) {
+            return Ok(free(path));
+        }
+        let above = joined(&parts[..parts.len() - 1]);
+        let name = &parts[parts.len() - 1];
+        // 지나가는 디렉터리가 장부에만 있는 링크일 수도 있다.
+        let there = links::beyond(&above, true);
+        let folder = links::followed(there.as_deref().unwrap_or(&above))
+            .map_or_else(|_| above.clone(), Cow::into_owned);
+        let native = self
+            .mounts
+            .to_windows(&format!("{}/{name}", folder.trim_end_matches('/')));
+        let native = match native.rsplit_once('/') {
+            Some((drive, _)) if drive.ends_with(':') => format!("{drive}/"),
+            Some((folder, _)) => folder.to_string(),
+            None => return Ok(free(path)),
+        };
+        let (file, stored) = match self.store.hold(&native) {
+            Ok(Some(held)) => held,
+            Ok(None) => return Ok(free(path)),
+            Err(error) => {
+                return Err(match error.kind() {
+                    io::ErrorKind::PermissionDenied => Refusal::Denied,
+                    io::ErrorKind::ResourceBusy => Refusal::Busy,
+                    _ => Refusal::Missing,
+                });
+            }
+        };
+        // 경로로 적을 수 없는 볼륨이면 이름으로 검사한 것이 전부다.
+        let Some(real) = self.store.real(&file, &above) else {
+            return Ok(Held {
+                _folder: Some(file),
+                path: path.to_string(),
+            });
+        };
+        let facts = if real.starts_with("/dev/") {
+            self.look(&real, true)
+        } else {
+            self.found(
+                &real,
+                Lookup::Found {
+                    directory: true,
+                    readonly: false,
+                    stored,
+                    link: false,
+                },
+            )
+        };
+        let same = real.to_lowercase() == above.to_lowercase();
+        let path = if same {
+            path.to_string()
+        } else {
+            format!("{}/{name}", real.trim_end_matches('/'))
+        };
+        if let Some(facts) = facts {
+            if !permits(who, &facts, Wish::Execute) || change && !permits(who, &facts, Wish::Write)
+            {
+                return Err(Refusal::Denied);
+            }
+            if change
+                && facts.mode & STICKY != 0
+                && facts.user != who.user
+                && self
+                    .link_facts(&path)
+                    .is_some_and(|target| target.user != who.user)
+            {
+                return Err(Refusal::NotPermitted);
+            }
+            if facts.user != who.user {
+                self.clear(who, start, &above, &real)?;
+            }
+        }
+        Ok(Held {
+            _folder: Some(file),
+            path,
+        })
     }
 
     fn found(&self, path: &str, lookup: Lookup) -> Option<Facts> {
@@ -836,7 +1068,9 @@ impl World<'_> {
             read: false,
             write: true,
         };
-        self.place(path, new, (who.user, group), mode).map(drop)
+        let held = self.hold(who, "", path, true)?;
+        self.place(&held.path, new, (who.user, group), mode)
+            .map(drop)
     }
 
     /// 빈 파일이나 디렉터리를 주인과 `st_mode`가 적힌 채로 `path`에 새로 만든다. [`World::create`]와 달리 둘을 그대로 받는다.
@@ -884,13 +1118,43 @@ impl World<'_> {
         result
     }
 
-    /// 권한 비트를 바꾼다 (`chmod`). 주인은 그대로다.
-    pub fn set_mode(&self, path: &str, mode: u32) -> io::Result<()> {
+    /// `who`가 `path`에 적힌 것을 바꾼다. 제 것이 아니면 거절한다: 이름으로 검사한 뒤에 그 이름이 다른 파일의 것이 되었을 수
+    /// 있으므로 적을 바로 그 파일을 열어 본다.
+    fn amend(
+        &self,
+        who: &Identity,
+        path: &str,
+        follow: bool,
+        change: &dyn Fn(&Facts) -> (u32, u32, u32),
+    ) -> io::Result<()> {
+        let result = self
+            .store
+            .amend(&self.windows(path), follow, &|found, real| {
+                let facts = self
+                    .found(real.as_deref().unwrap_or(path), found)
+                    .ok_or(io::ErrorKind::NotFound)?;
+                if who.user != ROOT && facts.user != who.user {
+                    return Err(Refusal::NotPermitted.into());
+                }
+                Ok(change(&facts))
+            });
+        forget();
+        result
+    }
+
+    /// 권한 비트를 바꾼다 (`chmod`). 주인은 그대로다. `root`가 아니면 제 파일만 바꾼다.
+    pub fn set_mode(&self, who: &Identity, path: &str, mode: u32) -> io::Result<()> {
         // 먼저 본다: 진짜 링크인 것은 보면서 안다.
         let facts = self
             .facts(path)
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         let path = &*links::followed(path)?;
+        if who.user != ROOT {
+            return self.amend(who, path, true, &|facts| {
+                let kind = facts.full_mode() & TYPE;
+                (facts.user, facts.group, (mode & 0o7777) | kind)
+            });
+        }
         let kind = if facts.directory { DIRECTORY } else { REGULAR };
         let result = self.store.write(
             &self.windows(path),
@@ -904,8 +1168,10 @@ impl World<'_> {
     }
 
     /// 주인이나 그룹을 바꾼다 (`chown`). `None`은 그대로 둔다는 뜻이다. Linux처럼 setuid와 setgid 비트는 지운다.
+    /// `root`가 아니면 제 파일만 바꾼다.
     pub fn set_owner(
         &self,
+        who: &Identity,
         path: &str,
         user: Option<u32>,
         group: Option<u32>,
@@ -930,6 +1196,19 @@ impl World<'_> {
         } else {
             path.into()
         };
+        if who.user != ROOT {
+            return self.amend(who, path, follow, &|facts| {
+                let mut mode = facts.full_mode();
+                if !facts.directory {
+                    mode &= !(SET_USER | SET_GROUP);
+                }
+                (
+                    user.unwrap_or(facts.user),
+                    group.unwrap_or(facts.group),
+                    mode,
+                )
+            });
+        }
         let mut mode = facts.mode;
         if !facts.directory {
             mode &= !(SET_USER | SET_GROUP);
@@ -1245,9 +1524,11 @@ mod tests {
         assert_eq!(world.entry(&me, "/home/me/made"), Ok(()));
         // 주인을 바꾸면 그 사람 것이 된다. 그룹 비트도 본다.
         world
-            .set_owner("/etc/hosts", Some(ME), Some(10), true)
+            .set_owner(&Identity::root(), "/etc/hosts", Some(ME), Some(10), true)
             .unwrap();
-        world.set_mode("/etc/hosts", 0o460).unwrap();
+        world
+            .set_mode(&Identity::root(), "/etc/hosts", 0o460)
+            .unwrap();
         assert_eq!(
             world.access(&me, "/etc/hosts", Wish::Write),
             Err(Refusal::Denied)
@@ -1260,7 +1541,9 @@ mod tests {
             Err(Refusal::Denied)
         );
         // 지나갈 권한이 없는 디렉터리 안은 닿지 못한다.
-        world.set_mode("/home/me", 0o700).unwrap();
+        world
+            .set_mode(&Identity::root(), "/home/me", 0o700)
+            .unwrap();
         assert_eq!(
             world.access(&other, "/home/me/a", Wish::Read),
             Err(Refusal::Denied)
@@ -1272,8 +1555,10 @@ mod tests {
         assert_eq!(world.entry(&me, "/tmp/t"), Ok(()));
         assert_eq!(world.access(&other, "/tmp/t", Wish::Write), Ok(()));
         // setgid 디렉터리는 그룹을 물려준다.
-        world.set_owner("/srv", None, Some(10), true).unwrap();
-        world.set_mode("/srv", 0o2775).unwrap();
+        world
+            .set_owner(&Identity::root(), "/srv", None, Some(10), true)
+            .unwrap();
+        world.set_mode(&Identity::root(), "/srv", 0o2775).unwrap();
         memory.add("C:/root/srv/sub", true);
         world.created(&me, "/srv/sub", 0o755, true);
         let sub = world.facts("/srv/sub").unwrap();
@@ -1282,6 +1567,132 @@ mod tests {
         assert_eq!(
             world.access(&Identity::root(), "/home/me/made", Wish::Execute),
             Err(Refusal::Denied)
+        );
+    }
+
+    /// 연 것과 붙든 것이 물은 이름이 아니라 `.1`에 있는 저장소.
+    struct Moved(Memory, String);
+
+    impl Attributes for Moved {
+        fn read(&self, path: &str, follow: bool) -> Lookup {
+            self.0.read(path, follow)
+        }
+
+        fn write(&self, path: &str, follow: bool, a: u32, b: u32, c: u32) -> io::Result<()> {
+            self.0.write(path, follow, a, b, c)
+        }
+
+        fn real(&self, _: &File, _: &str) -> Option<String> {
+            Some(self.1.clone())
+        }
+
+        fn hold(&self, _: &str) -> io::Result<Option<(File, Stored)>> {
+            let Lookup::Found { stored, .. } = self.0.read(&mounts().to_windows(&self.1), true)
+            else {
+                return Err(io::ErrorKind::NotFound.into());
+            };
+            Ok(Some((File::open(std::env::current_exe()?)?, stored)))
+        }
+    }
+
+    /// 이름을 푼 뒤에 폴더가 바뀌어 닫힌 폴더의 것이 열리거나 붙들렸으면 거절한다.
+    #[test]
+    fn what_was_opened_is_judged_by_where_it_is() {
+        let memory = Memory::default();
+        for (folder, user, mode) in [
+            ("", ROOT, 0o755),
+            ("/work", ROOT, 0o777),
+            ("/work/shut", ROOT, 0o700),
+            ("/work/shut/in", ROOT, 0o777),
+            ("/work/mine", ME, 0o755),
+            ("/work/readable", ROOT, 0o755),
+            ("/sys1", ROOT, 0o755),
+        ] {
+            let path = format!("C:/root{folder}");
+            memory.add(&path, true);
+            memory.write(&path, true, user, user, mode).unwrap();
+        }
+        let mounts = mounts();
+        let mut store = Moved(memory, String::new());
+        let me = identity(ME, &[ME]);
+        let file = File::open(std::env::current_exe().unwrap()).unwrap();
+        let owned = |user| Stored {
+            user: Some(user),
+            group: Some(user),
+            mode: Some(0o100_666),
+        };
+        let mut stands = |real: &str, start: &str, asked: &str, user: u32| {
+            store.1 = real.to_string();
+            let world = World {
+                store: &store,
+                mounts: &mounts,
+                cached: false,
+            };
+            world.stands(&me, start, asked, owned(user), &file)
+        };
+        assert_eq!(
+            stands("/work/shut/f", "", "/work/mine/f", ROOT),
+            Err(Refusal::Denied)
+        );
+        // 이름은 그대로인데 폴더가 다른 것이 되었다.
+        assert_eq!(
+            stands("/work/shut/f", "", "/work/shut/f", ROOT),
+            Err(Refusal::Denied)
+        );
+        assert_eq!(stands("/work/readable/f", "", "/work/mine/f", ROOT), Ok(()));
+        assert_eq!(stands("/work/shut/f", "", "/work/mine/f", ME), Ok(()));
+        // 닫힌 폴더의 아래에서 시작한 상대 경로.
+        assert_eq!(
+            stands("/work/shut/in/f", "/work/shut/in", "/work/shut/in/f", ROOT),
+            Ok(())
+        );
+        // 시작한 폴더 자신이 닫혀 있거나, 물은 이름이 그 안의 것이 아니면 안 된다.
+        assert_eq!(
+            stands("/work/shut/f", "/work/shut", "/work/shut/f", ROOT),
+            Err(Refusal::Denied)
+        );
+        assert_eq!(
+            stands("/work/shut/f", "/work/shut/in", "/work/mine/f", ROOT),
+            Err(Refusal::Denied)
+        );
+        let mut hold = |real: &str, path: &str, change: bool| {
+            store.1 = real.to_string();
+            let world = World {
+                store: &store,
+                mounts: &mounts,
+                cached: false,
+            };
+            world.hold(&me, "", path, change).map(|held| held.path)
+        };
+        let held = |path: &str| Ok(path.to_string());
+        assert_eq!(
+            hold("/work/mine", "/work/mine/f", true),
+            held("/work/mine/f")
+        );
+        // 다른 폴더가 붙들렸으면 그 폴더의 이름으로 일한다.
+        assert_eq!(
+            hold("/work/mine", "/work/other/f", true),
+            held("/work/mine/f")
+        );
+        assert_eq!(
+            hold("/work/shut", "/work/mine/f", true),
+            Err(Refusal::Denied)
+        );
+        assert_eq!(
+            hold("/work/shut/in", "/work/mine/f", true),
+            Err(Refusal::Denied)
+        );
+        assert_eq!(
+            hold("/work/readable", "/work/mine/f", true),
+            Err(Refusal::Denied)
+        );
+        assert_eq!(
+            hold("/work/readable", "/work/mine/f", false),
+            held("/work/readable/f")
+        );
+        assert_eq!(
+            hold("/work/gone", "/work/mine/f", true),
+            Err(Refusal::Missing)
         );
     }
 }

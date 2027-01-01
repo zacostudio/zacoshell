@@ -130,12 +130,45 @@ pub fn reparse_tag(file: BorrowedHandle<'_>) -> Result<u32, Win32Error> {
     })
 }
 
+/// 빈 디렉터리를 지운다.
+pub fn remove_directory(path: &std::path::Path) -> std::io::Result<()> {
+    when_released(path, || std::fs::remove_dir(path))
+}
+
+/// 디렉터리 `path`의 이름을 바꾸거나 지우는 일 `work`를 한다. 그 안에서 이름으로 일하는 프로그램은 디렉터리를 잠깐
+/// 붙들므로([`crate::attributes::hold`]), 그 때문에 거절되었으면 조금 기다렸다가 다시 한다.
+fn when_released(
+    path: &std::path::Path,
+    work: impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    /// ERROR_ACCESS_DENIED(그 아래의 것이 열려 있다), ERROR_SHARING_VIOLATION(그것이 열려 있다).
+    const HELD: [i32; 2] = [5, 32];
+    /// 한 번에 1밀리초쯤이다.
+    const TRIES: u32 = 10;
+    let mut tries = 0;
+    loop {
+        match work() {
+            Err(error)
+                if tries < TRIES
+                    && error
+                        .raw_os_error()
+                        .is_some_and(|code| HELD.contains(&code))
+                    && std::fs::symlink_metadata(path).is_ok_and(|found| found.is_dir()) =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// 이름을 바꾼다. Linux처럼 읽기 전용 파일도 덮는다: 그것을 정하는 것은 파일이 아니라 디렉터리의 권한이다.
 ///
 /// 덮이는 파일의 속성을 먼저 풀지 않는다. 풀어 놓고 옮기지 못하면 파일이 바뀐 채로 남고, 같은 파일의 다른 이름도 바뀐다.
 pub fn rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     const ACCESS_DENIED: i32 = 5;
-    let Err(error) = std::fs::rename(from, to) else {
+    let Err(error) = when_released(from, || std::fs::rename(from, to)) else {
         return Ok(());
     };
     let covered = std::fs::symlink_metadata(to)
@@ -156,7 +189,42 @@ pub fn rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<(
 }
 
 /// 파일을 지운다. 읽기 전용이어도 지운다 ([`rename`]과 같다).
+///
+/// 다른 프로그램이 지우는 중인 이름이면 이미 없는 것이다 ([`std::io::ErrorKind::NotFound`]).
 pub fn remove_file(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ACCESS_DENIED: i32 = 5;
+    /// 한 번에 1밀리초쯤이다. 지우는 중이던 이름에 그사이에 새 파일이 생겼을 수 있다.
+    const TRIES: u32 = 10;
+    let mut tries = 0;
+    loop {
+        let error = match remove_at_once(path) {
+            Err(error) if error.raw_os_error() == Some(ACCESS_DENIED) => error,
+            done => return done,
+        };
+        // 거절된 까닭은 그 이름을 (링크면 링크 자신을) 아무 권한 없이 열어 보면 안다.
+        let seen = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(0x0220_0000)
+            .open(path)
+            .map_err(crate::attributes::precise);
+        match seen {
+            Err(gone)
+                if gone.kind() == std::io::ErrorKind::NotFound
+                    || crate::attributes::is_going(&gone) =>
+            {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            Ok(_) if tries < TRIES => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            _ => return Err(error),
+        }
+    }
+}
+
+fn remove_at_once(path: &std::path::Path) -> std::io::Result<()> {
     // 표준 라이브러리는 읽기 전용이라 막히면 그 속성을 무시하라는 깃발로 다시 지운다. 그 깃발을 모르는 파일 시스템만 남는다.
     let Err(error) = std::fs::remove_file(path) else {
         return Ok(());
@@ -932,6 +1000,62 @@ pub fn current_path(file: BorrowedHandle<'_>) -> Option<String> {
         };
         return (!text.contains("/$Extend/$Deleted/")).then_some(text);
     }
+}
+
+/// 열린 파일이 지금도 `path`(`C:/폴더/파일`, 링크가 없는 이름)에 있는가. [`current_path`]보다 훨씬 빠르다. 짧은 이름처럼 다른
+/// 꼴로 적은 같은 곳이면 아니라고 할 수 있다.
+pub fn is_at(file: BorrowedHandle<'_>, path: &str) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{FileNameInfo, GetFileInformationByHandleEx};
+    let Some((drive, rest)) = path.split_at_checked(2) else {
+        return false;
+    };
+    // 앞의 4바이트는 이름의 바이트 수다.
+    let mut buffer = [0u32; 512];
+    // SAFETY: `file`은 부른 쪽이 살려 둔 유효한 핸들이고, 버퍼는 적은 크기만큼 쓸 수 있으며 4바이트에 맞춰져 있다.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileNameInfo,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let units = buffer[1..]
+        .iter()
+        .flat_map(|pair| [*pair as u16, (*pair >> 16) as u16])
+        .take(buffer[0] as usize / 2);
+    let same = char::decode_utf16(units)
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .map(|unit| if unit == '\\' { '/' } else { unit })
+        .flat_map(char::to_lowercase)
+        .eq(rest.chars().flat_map(char::to_lowercase));
+    same && file_identity(file).is_ok_and(|(volume, _)| volume_of(drive) == Some(volume))
+}
+
+/// 드라이브 `C:`의 볼륨 번호. 한 번 알아내면 기억한다.
+fn volume_of(drive: &str) -> Option<u64> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsHandle};
+    static KNOWN: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
+    let mut known = KNOWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, volume)) = known
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(drive))
+    {
+        return Some(*volume);
+    }
+    let root = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(0x0200_0000)
+        .open(format!("{drive}/"))
+        .ok()?;
+    let (volume, _) = file_identity(root.as_handle()).ok()?;
+    known.push((drive.to_string(), volume));
+    Some(volume)
 }
 
 /// 디렉터리 목록의 한 항목.

@@ -656,7 +656,17 @@ fn existing(path: &str) -> String {
 }
 
 pub(super) fn errno(error: io::Error) -> Errno {
-    Errno::from_io(&error)
+    Errno::from_io(&zacosh_win32::attributes::precise(error))
+}
+
+/// 새로 만들다 난 오류. 지워진 이름을 다른 프로그램이 계속 잡고 있으면 그 이름을 쓸 수 없을 뿐, 권한이 없거나 폴더가 없는 것이
+/// 아니다.
+pub(super) fn unmade(error: io::Error) -> Errno {
+    if zacosh_win32::attributes::is_going(&error) {
+        Errno::EBUSY
+    } else {
+        errno(error)
+    }
 }
 
 /// 1970년부터의 초와 나노초. 그 전이면 초가 음수다 (나노초는 언제나 앞으로 센다).
@@ -768,7 +778,9 @@ impl Look {
         let opened = fs::OpenOptions::new()
             .access_mode(0)
             .custom_flags(flags)
-            .open(native);
+            .open(native)
+            // 지워지는 중인 것은 없는 것이다.
+            .map_err(zacosh_win32::attributes::precise);
         match opened {
             Ok(file) => Self::of(&file),
             // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION: 열 수 없는 파일(`pagefile.sys`)도 디렉터리의 목록에서는
@@ -1411,6 +1423,10 @@ impl File for Regular {
             self.known = Some((user, group, mode));
         }
         Ok(stored)
+    }
+
+    fn on_disk(&self) -> Option<&fs::File> {
+        Some(&self.file)
     }
 
     fn set_marks(&mut self, user: u32, group: u32, mode: u32) -> bool {
@@ -2354,7 +2370,7 @@ impl Host for WindowsHost {
                     fs::File::open(&native).map_err(errno)?
                 }
             }
-            placed => placed.map_err(errno)?,
+            placed => placed.map_err(unmade)?,
         };
         if !links::is_empty() {
             links::settle_links(links::Which::To(path));
@@ -2630,7 +2646,7 @@ impl Host for WindowsHost {
                     let _ = world.assign(path, birth.owner.0, birth.owner.1, birth.mode);
                 }
             }
-            placed => placed.map_err(errno)?,
+            placed => placed.map_err(unmade)?,
         }
         // 같은 자리에 잇달아 만들 때는 한 번만 살핀다.
         let above = native.rsplit_once('/').map_or("", |(above, _)| above);
@@ -2648,7 +2664,7 @@ impl Host for WindowsHost {
 
     fn remove_directory(&mut self, path: &str) -> Result<(), Errno> {
         if links::is_empty() {
-            return fs::remove_dir(windows(path)).map_err(errno);
+            return zacosh_win32::io::remove_directory(windows(path).as_ref()).map_err(errno);
         }
         // 장부에만 있는 링크도 그 안에 든 것이다.
         let native = windows(path);
@@ -2664,7 +2680,7 @@ impl Host for WindowsHost {
         {
             return Err(Errno::ENOTEMPTY);
         }
-        fs::remove_dir(native).map_err(errno)?;
+        zacosh_win32::io::remove_directory(native.as_ref()).map_err(errno)?;
         links::forget_inside(path);
         Ok(())
     }

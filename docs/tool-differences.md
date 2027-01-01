@@ -72,7 +72,7 @@ A folder that holds a link can be deleted as a whole, and a program that follows
 - System Volume Information, `$Recycle.Bin`, Recovery, the boot files and page files at the top of a drive
 - the folder ZacoShell is installed in, and the folder that holds its Linux root
 
-The rule is checked when a link is made or moved, and again by `rm -r`, `chmod -R`, `chown -R`, `mv` and `find -delete` before they start. A relative link inside a folder that is moved can come to lead to one of these places; deleting that folder removes only the link.
+The rule is checked when a link is made or moved, and again by `rm -r`, `chmod -R`, `chown -R`, `mv`, `find -delete`, `userdel -r` and `usermod -m` before they start. A relative link inside a folder that is moved can come to lead to one of these places; deleting that folder removes only the link.
 
 `ln -s /c/work/project ~/project` works as before. The message is:
 
@@ -416,7 +416,8 @@ The remaining differences are as follows.
 | Drives (`/c/Windows` and so on) | | Windows permissions apply as they are, on top of zacosh's rules. Even `sudo` cannot change places that only a Windows administrator may change. Writing the root folder in drive form (`/c/…/zacosh/root/etc`) or in another letter case (`/Etc`) falls under the same rules | `sudo` does not elevate |
 | zacosh started with administrator rights | | It is `root` from the start (prompt `#`). Only then can the administrator areas of Windows be changed | Like logging in as `root` on Linux |
 | `sudo -g group` | Runs as that group | Only checks the rules and does not change the group | |
-| `usermod -u`, `groupmod -g` | Also change the numbers of the files in the home | Only the account files are modified | |
+| `usermod -u`, `groupmod -g` | Also change the numbers of the files in the home | Only the account files are modified. After that `userdel -r` says the home is `not owned by` the user and keeps it; `-f` removes it | |
+| `userdel -r`, `usermod -m`, `useradd -m` with a home that is a system folder, inside one or above one | No limit | Refused with exit status 12, also with `-f`. `userdel` still removes the account; `usermod` and `useradd` change nothing. See "Links to system folders" above for the folders | A mistake could empty or move a Windows folder |
 | `/etc/gshadow`, group passwords (`newgrp`, `gpasswd` passwords) | Present | Absent. `gpasswd` has only `-a`, `-d`, `-M` | |
 | Names of Windows programs | Not applicable | When a Linux program (zsh and the like) reads or runs a name that has no file and the name with `.exe` exists, that one is used (`notepad` → `notepad.exe`). Not when the name has a dot, and not when a file is created or written. Folder listings show the name with `.exe` as it is | The same as Cygwin and MSYS |
 | Paths handed to Windows programs | Not applicable | When a Linux program (zsh and the like) starts a Windows program, virtual paths in the arguments and environment are changed to Windows paths as the shell does (`notepad ~/.zshrc`). Not with `MSYS_NO_PATHCONV=1` or `ZACOSH_NO_PATHCONV=1`. The shell's own tools get them unchanged | Windows programs do not know `/home/…` |

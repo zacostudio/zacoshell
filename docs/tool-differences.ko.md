@@ -72,7 +72,7 @@ zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르�
 - 드라이브 최상위의 System Volume Information, `$Recycle.Bin`, Recovery, 시동 파일과 페이지 파일
 - ZacoShell을 설치한 폴더와 Linux 루트가 든 폴더
 
-이 규칙은 링크를 만들거나 옮길 때 보고, `rm -r`, `chmod -R`, `chown -R`, `mv`, `find -delete`가 시작하기 전에 다시 본다. 옮긴 폴더 안의 상대 링크는 이런 곳에 닿게 될 수 있는데, 그 폴더를 지워도 링크만 지워진다.
+이 규칙은 링크를 만들거나 옮길 때 보고, `rm -r`, `chmod -R`, `chown -R`, `mv`, `find -delete`, `userdel -r`, `usermod -m`이 시작하기 전에 다시 본다. 옮긴 폴더 안의 상대 링크는 이런 곳에 닿게 될 수 있는데, 그 폴더를 지워도 링크만 지워진다.
 
 `ln -s /c/work/project ~/project`는 전처럼 된다. 메시지는 이렇다.
 
@@ -416,7 +416,8 @@ Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/et
 | 드라이브(`/c/Windows` 등) | | zacosh의 규칙에 더해 Windows의 권한이 그대로 적용된다. `sudo`로도 Windows의 관리자만 고치는 곳은 고치지 못한다. 루트 폴더를 드라이브 꼴(`/c/…/zacosh/root/etc`)이나 다른 대소문자(`/Etc`)로 적어도 같은 규칙이 적용된다 | `sudo`는 승격하지 않는다 |
 | 관리자 권한으로 띄운 zacosh | | 처음부터 `root`다(프롬프트 `#`). 이때만 Windows의 관리자 영역도 고칠 수 있다 | Linux에서 `root`로 로그인한 것과 같다 |
 | `sudo -g 그룹` | 그 그룹으로 실행 | 규칙만 따지고 그룹은 바꾸지 않는다 | |
-| `usermod -u`, `groupmod -g` | 홈의 파일들의 번호도 바꾼다 | 계정 파일만 고친다 | |
+| `usermod -u`, `groupmod -g` | 홈의 파일들의 번호도 바꾼다 | 계정 파일만 고친다. 그 뒤에 `userdel -r`은 홈이 그 사용자의 것이 아니라며(`not owned by`) 남긴다. `-f`를 적으면 지운다 | |
+| 홈이 시스템 폴더이거나 그 안이거나 그것을 품은 폴더일 때의 `userdel -r`, `usermod -m`, `useradd -m` | 제한 없음 | 종료 상태 12로 거절한다. `-f`를 적어도 그렇다. `userdel`은 계정은 지우고, `usermod`와 `useradd`는 아무것도 바꾸지 않는다. 어떤 폴더인지는 위의 "시스템 폴더로 가는 링크" 참고 | 실수로 Windows의 폴더를 비우거나 옮길 수 있다 |
 | `/etc/gshadow`, 그룹 암호(`newgrp`, `gpasswd` 암호) | 있다 | 없다. `gpasswd`는 `-a`, `-d`, `-M`만 | |
 | Windows 프로그램의 이름 | 해당 없음 | Linux 프로그램(zsh 등)이 읽거나 실행하려는 이름의 파일이 없고 `.exe`를 붙인 것이 있으면 그것을 쓴다 (`notepad` → `notepad.exe`). 이름에 점이 있으면 하지 않고, 파일을 만들거나 쓸 때도 하지 않는다. 폴더 목록에는 `.exe`가 붙은 이름 그대로 나온다 | Cygwin, MSYS와 같은 방식이다 |
 | Windows 프로그램에 넘기는 경로 | 해당 없음 | Linux 프로그램(zsh 등)이 Windows 프로그램을 띄울 때도 쉘이 하듯 인자와 환경 변수의 가상 경로를 Windows 경로로 바꾼다 (`notepad ~/.zshrc`). `MSYS_NO_PATHCONV=1`이나 `ZACOSH_NO_PATHCONV=1`이면 바꾸지 않는다. 쉘에 든 도구에게는 그대로 넘긴다 | Windows 프로그램은 `/home/…`을 모른다 |

@@ -144,6 +144,20 @@ pub(super) fn guard(native: &str, follow: bool) -> Guard {
     })
 }
 
+/// 아직 없는 `native`에 무엇을 놓으면 지킬 폴더와 어떤 사이가 되는가. 있는 데까지 풀고 나머지는 글자로 본다.
+pub(super) fn guard_new(native: &str) -> Guard {
+    if is_device(native) {
+        return Guard::Free;
+    }
+    // 어디인지 알 수 없으면 지킬 곳으로 친다.
+    std::path::absolute(native)
+        .ok()
+        .and_then(|path| resolved(&path))
+        .map_or(Guard::Within, |real| {
+            protected().guard(&real.to_string_lossy())
+        })
+}
+
 fn is_device(native: &str) -> bool {
     native == "NUL" || native.starts_with("/dev/")
 }
@@ -231,6 +245,17 @@ mod tests {
         ] {
             assert_eq!(guard(&path, true), expected, "{path}");
             assert_eq!(guard(&path, false), expected, "{path}");
+        }
+        for (path, expected) in [
+            (format!("{windows}\\nothing here"), Guard::Within),
+            (format!("{drive}\\PROGRA~1\\nothing\\here"), Guard::Within),
+            (format!("{drive}\\nothing here\\x"), Guard::Free),
+            (
+                format!("{}\\nothing here", std::env::temp_dir().display()),
+                Guard::Free,
+            ),
+        ] {
+            assert_eq!(guard_new(&path), expected, "{path}");
         }
     }
 }

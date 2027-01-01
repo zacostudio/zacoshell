@@ -235,6 +235,11 @@ pub trait Files {
     fn guard(&self, _path: &str, _follow: bool) -> Guard {
         Guard::Free
     }
+    /// 아직 없는 이름에 무엇을 만들거나 옮겨 놓으면 지워져서는 안 되는 폴더와 어떤 사이가 되는가. [`Files::guard`]는
+    /// 없는 것을 보통 폴더로 친다.
+    fn guard_new(&self, _path: &str) -> Guard {
+        Guard::Free
+    }
     /// 접근 시각과 수정 시각을 바꾼다. `None`인 쪽은 그대로 둔다.
     fn set_times(
         &self,

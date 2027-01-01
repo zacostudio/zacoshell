@@ -945,6 +945,10 @@ impl Files for Win32Files {
         win32_protected::guard(&real(path), follow)
     }
 
+    fn guard_new(&self, path: &str) -> Guard {
+        win32_protected::guard_new(&real(path))
+    }
+
     fn read_link(&self, path: &str) -> io::Result<String> {
         let path = &*named(path, false);
         if zacosh_kernel::domain::procfs::covers(path) {

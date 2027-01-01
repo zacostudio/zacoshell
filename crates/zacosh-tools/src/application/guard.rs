@@ -461,6 +461,10 @@ impl Files for Guarded<'_> {
         self.inner.guard(path, follow)
     }
 
+    fn guard_new(&self, path: &str) -> Guard {
+        self.inner.guard_new(path)
+    }
+
     fn read_link(&self, path: &str) -> io::Result<String> {
         if let Some(opened) = self.link(path)? {
             return Ok(opened.text());

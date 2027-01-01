@@ -636,11 +636,18 @@ impl Kernel {
             _ if stops_by_default(signal) => bit(SIGCONT),
             _ => 0,
         };
+        // 멈추라는 것이 와 있었으면 멈췄다가 다시 돈 것으로 친다. 그렇게 알리지 않으면 `WCONTINUED`로 기다리는 부모가 깨지 않는다.
+        if signal == SIGCONT && self.signals.queue.mask() & bit(SIGSTOP) != 0 {
+            self.tell_resumed();
+        }
         self.signals.queue.discard(opposite);
         for state in self.signals.threads.values_mut() {
             state.queue.discard(opposite);
         }
         let (handler, flags, ..) = self.handler_of(signal);
+        if signal == SIGCHLD && matches!(info.code, 5 | 6) {
+            self.note_child(info.first, info.code == 6);
+        }
         // `SA_NOCLDSTOP`: 자식이 멈추거나 다시 도는 것은 알리지 않는다.
         if signal == SIGCHLD && flags & 1 != 0 && matches!(info.code, 5 | 6) {
             return;
@@ -709,7 +716,14 @@ impl Kernel {
         self.courier
             .stop_self(&*rest, self.known_as, signal, self.parent, &files);
         self.pump.end_rest();
-        // 다시 돈다고 부모에게 알린다.
+        self.tell_resumed();
+        // 멈춘 동안 온 신호를 지금 받아야, 하던 일을 다시 하기 전에 그 신호가 먼저 듣는다.
+        self.receive_left();
+        self.open_letters();
+    }
+
+    /// 다시 돈다고 부모에게 알린다.
+    fn tell_resumed(&self) {
         let info = Info {
             code: 6,
             first: self.process,
@@ -717,9 +731,6 @@ impl Kernel {
             third: u64::from(SIGCONT),
         };
         self.courier.send(self.parent, SIGCHLD, &info);
-        // 멈춘 동안 온 신호를 지금 받아야, 하던 일을 다시 하기 전에 그 신호가 먼저 듣는다.
-        self.receive_left();
-        self.open_letters();
     }
 
     /// 남아 있는 편지들을 온 차례대로 본다.

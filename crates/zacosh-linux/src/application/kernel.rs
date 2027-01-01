@@ -124,8 +124,8 @@ pub struct Kernel {
     pub(crate) id: u32,
     /// 부모가 끝나면 받을 신호 (`PR_SET_PDEATHSIG`). 0이면 받지 않는다.
     pub(crate) death: u32,
-    /// 멈췄다가 다시 돈다고 아직 알리지 않은 자식들 (`WCONTINUED`).
-    pub(crate) resumed: Vec<u32>,
+    /// 멈췄다가 다시 돈다고 아직 알리지 않은 자식들 (`WCONTINUED`). 기다리는 스레드도 본다.
+    pub(crate) resumed: Arc<Mutex<Vec<u32>>>,
     /// `execve` 앞의 프로그램에서 물려받아, 돌기 시작할 때 지켜볼 자식들.
     pub(crate) inherited: Vec<(u32, u64)>,
     /// `execve` 앞의 프로그램들이 쓴 CPU 시간과, 거둔 자식들이 쓴 것 (사용자, 커널). 100나노초.
@@ -258,7 +258,7 @@ impl Kernel {
             executable: String::new(),
             id: process,
             death: 0,
-            resumed: Vec::new(),
+            resumed: Arc::default(),
             inherited: Vec::new(),
             spent: Default::default(),
             root: String::new(),

@@ -1,6 +1,6 @@
 //! 자식 기다리기(`wait4`, `waitid`), 고아가 된 자손 맡기, 쓴 CPU 시간.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::kernel::{Kernel, Outcome};
@@ -46,9 +46,16 @@ struct Watch {
     options: u64,
     /// 멈췄다고 이미 알린 자식들.
     told: Vec<u32>,
-    resumed: Vec<u32>,
+    /// 다시 돈다고 아직 알리지 않은 자식들. 기다리는 동안에도 늘어난다.
+    resumed: Arc<Mutex<Vec<u32>>>,
     /// 끝난 자식이 저절로 사라지면, 그러기 전에 끝나 있던 자식들. 그들만 알린다.
     zombies: Option<Vec<u32>>,
+}
+
+fn locked(children: &Mutex<Vec<u32>>) -> MutexGuard<'_, Vec<u32>> {
+    children
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Watch {
@@ -89,7 +96,7 @@ impl Watch {
             return Ok(Some(Event::Ended(id, code)));
         }
         if self.options & CONTINUED != 0
-            && let Some(id) = self.resumed.iter().find(|id| among.contains(id))
+            && let Some(id) = locked(&self.resumed).iter().find(|id| among.contains(id))
         {
             return Ok(Some(Event::Continued(*id)));
         }
@@ -102,7 +109,10 @@ impl Watch {
                 (false, Some(signal)) if self.options & STOPPED != 0 => {
                     return Ok(Some(Event::Stopped(id, signal)));
                 }
-                (true, None) if self.options & CONTINUED != 0 => {
+                // Linux 프로그램은 다시 돈다고 스스로 알린다 ([`Kernel::note_child`]).
+                (true, None)
+                    if self.options & CONTINUED != 0 && self.courier.member(id).is_none() =>
+                {
                     return Ok(Some(Event::Continued(id)));
                 }
                 _ => {}
@@ -220,7 +230,7 @@ impl Kernel {
             who,
             options,
             told: self.stops.clone(),
-            resumed: self.resumed.clone(),
+            resumed: Arc::clone(&self.resumed),
             zombies: self.leaves_no_zombies().then(|| self.zombies.clone()),
         };
         let spent = |watch: &Watch, event: Event| {
@@ -262,8 +272,24 @@ impl Kernel {
 
     /// 멈춰 있다고 알린 자식들 가운데 `chosen`인 것을 다시 돌린다. 또 멈추면 또 알려야 한다.
     pub(crate) fn resume_children(&mut self, chosen: impl Fn(u32) -> bool) {
-        let resumed: Vec<u32> = self.stops.extract_if(.., |child| chosen(*child)).collect();
-        self.resumed.extend(resumed);
+        let courier = Arc::clone(&self.courier);
+        let mut resumed = locked(&self.resumed);
+        for child in self.stops.extract_if(.., |child| chosen(*child)) {
+            if courier.member(child).is_none() && !resumed.contains(&child) {
+                resumed.push(child);
+            }
+        }
+    }
+
+    /// 자식 `id`가 멈췄거나 다시 돈다고(`runs`) 알려 왔다. 다시 돈 것은 `WCONTINUED`로 기다리는 쪽에 한 번 알리고, 그러기 전에 또
+    /// 멈추면 알리지 않는다.
+    pub(crate) fn note_child(&mut self, id: u32, runs: bool) {
+        let mut resumed = locked(&self.resumed);
+        resumed.retain(|child| *child != id);
+        if runs && self.children.has(id) {
+            resumed.push(id);
+            self.stops.retain(|child| *child != id);
+        }
     }
 
     /// 자식을 죽인 신호. 스스로 끝났으면 `None`이다.
@@ -323,7 +349,7 @@ impl Kernel {
                 self.courier.bury(id);
                 self.killed.remove(&id);
                 self.stops.retain(|child| *child != id);
-                self.resumed.retain(|child| *child != id);
+                locked(&self.resumed).retain(|child| *child != id);
                 self.zombies.retain(|child| *child != id);
                 // 끝난 자식이 디렉터리나 권한을 바꿨을 수 있다.
                 self.forget_directories();
@@ -331,11 +357,11 @@ impl Kernel {
             }
             Event::Stopped(id, _) => {
                 self.stops.push(id);
-                self.resumed.retain(|child| *child != id);
+                locked(&self.resumed).retain(|child| *child != id);
             }
             Event::Continued(id) => {
                 self.stops.retain(|child| *child != id);
-                self.resumed.retain(|child| *child != id);
+                locked(&self.resumed).retain(|child| *child != id);
             }
         }
     }

@@ -1165,8 +1165,23 @@ impl Kernel {
             return Ok(0);
         }
         // 멈춘 프로세스는 편지를 읽지 못한다. 다시 돌리는 신호와 죽이는 신호는 먼저 깨운다.
-        if signal == SIGCONT || (signal == SIGKILL && self.courier.stopped(id).is_some()) {
+        let stopped = matches!(signal, SIGCONT | SIGKILL) && self.courier.stopped(id).is_some();
+        if signal == SIGCONT || stopped {
             self.courier.resume(id);
+        }
+        // Linux 프로그램은 다시 돈다고 스스로 알린다. 그러지 못하는 자식(Windows 프로그램)은 대신 알린다.
+        if signal == SIGCONT
+            && stopped
+            && self.children.has(id)
+            && self.courier.member(id).is_none()
+        {
+            let told = Info {
+                code: 6,
+                first: id,
+                second: self.user,
+                third: u64::from(SIGCONT),
+            };
+            self.raise(super::signals::SIGCHLD, told, None);
         }
         if self.courier.send(id, signal, info) {
             return Ok(0);

@@ -817,7 +817,7 @@ chmod 000 f; chown 1000 f; [ -x l ] || echo closed; chmod 755 l; [ -x l ] && ech
             run(&folder, script),
             "'l' -> 'f'\n'll' -> 'l'\n'y' -> 'y'\n'x' -> 'none'\n'n' -> '/dev/null'\nx\ncat: y: Too many levels of symbolic links\n\
              cat: x: No such file or directory\nnew\ndevice\n'c' -> 'l'\nx\nmore\n600 regular file\n\
-             777 symbolic link\n0 7\n5 6\n2001-02-03 04:05:06\n9 symbolic link\n5 regular file\nclosed\nopen\nx\nmore\nf\n",
+             777 symbolic link\n1000 7\n5 6\n2001-02-03 04:05:06\n9 symbolic link\n5 regular file\nclosed\nopen\nx\nmore\nf\n",
         );
     }
     let _ = std::fs::remove_dir_all(&base);

@@ -1586,6 +1586,11 @@ pub fn is_made(path: &str) -> bool {
         .any(|(link, target)| *link == path && target.contains("/proc/"))
 }
 
+/// `path`에 있는 것이 링크인가: 장부의 것이거나 Windows의 진짜 링크다. 디스크를 열어 본다.
+pub fn is_link(path: &str) -> bool {
+    entry(path).is_some() || look(path).is_some_and(|found| found.shape.is_link())
+}
+
 /// 언제나 있어서 지우거나 옮길 수 없는 링크(`/bin`)인가.
 pub fn is_standing(path: &str) -> bool {
     path != MOUNT_TABLE && standing(&normalize(path)).is_some()

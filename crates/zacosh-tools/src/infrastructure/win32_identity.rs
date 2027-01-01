@@ -238,5 +238,6 @@ fn load() -> Arc<Accounts> {
 /// 이 프로세스가 실제 파일을 보고 사용자와 권한을 정하게 한다.
 pub fn install() {
     permission::install(Box::new(Ntfs));
+    vpath::install_host_name(zacosh_win32::system::host_name);
     account::install_accounts(Box::new(load));
 }

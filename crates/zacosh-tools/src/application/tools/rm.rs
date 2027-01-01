@@ -26,7 +26,8 @@ Remove (unlink) the FILE(s).
                           always (-i); without WHEN, prompt always
       --no-preserve-root  do not treat '/' specially
       --preserve-root   do not remove '/', a drive root or a folder of the system
-                          such as /c/Windows or /c/Users (default)
+                          such as /c/Windows or /c/Users, nor a file in one
+                          (default)
   -r, -R, --recursive   remove directories and their contents recursively
   -d, --dir             remove empty directories
   -v, --verbose         explain what is being done
@@ -124,11 +125,18 @@ fn remove(context: &mut ToolContext<'_>, options: &Options, name: &str) -> io::R
         }
     };
     let kind = describe_kind(&metadata);
+    if metadata.is_directory() && !options.recursive && !options.empty_directories {
+        context.error(format_args!("cannot remove '{name}': Is a directory"));
+        return Ok(false);
+    }
+    // `-r` 없이 적은 것 하나도 시스템 폴더의 것이면 지우지 않는다. `-r`은 들어서기 전에 가렸다.
+    if !options.recursive
+        && options.preserve_root
+        && transfer::refuses_one(context, format_args!("cannot remove '{name}'"), name)
+    {
+        return Ok(false);
+    }
     if metadata.is_directory() {
-        if !options.recursive && !options.empty_directories {
-            context.error(format_args!("cannot remove '{name}': Is a directory"));
-            return Ok(false);
-        }
         let mut complete = true;
         if options.recursive {
             let mut entries = match context.files.read_directory(&path) {
@@ -349,7 +357,7 @@ mod tests {
             self.note(path)
         }
         fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-            Unavailable.rename(from, to)
+            self.note(&format!("{from} -> {to}"))
         }
         fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
             Unavailable.copy_file(from, to)
@@ -473,6 +481,64 @@ mod tests {
         );
         let (_, removed, _) = rm(&["-rf", "--no-preserve-root", "../kept/a"]);
         assert_eq!(removed, ["C:/work/dir/../kept/a"]);
+    }
+
+    #[test]
+    fn a_single_file_of_a_system_folder_is_kept() {
+        for (tool_name, arguments) in [
+            ("rm", &["../kept/c.txt"][..]),
+            ("rm", &["-f", "../kept/c.txt", "../kept/d.txt"]),
+            ("rm", &["-d", "../kept/empty"]),
+            ("find", &["../kept/c.txt", "-exec", "rm", "-f", "{}", ";"]),
+        ] {
+            let (_, removed, stderr) = tool(tool_name, arguments);
+            assert!(removed.is_empty(), "{arguments:?}: {removed:?}");
+            assert!(
+                stderr.contains(": Operation not permitted\n")
+                    && stderr.contains("use --no-preserve-root to override"),
+                "{stderr}"
+            );
+        }
+        let (status, removed, stderr) = rm(&["../kept/c.txt", "../plain/c.txt", "../own/b.txt"]);
+        assert_eq!(status, 1);
+        assert_eq!(
+            removed,
+            ["C:/work/dir/../plain/c.txt", "C:/work/dir/../own/b.txt"]
+        );
+        assert_eq!(
+            stderr,
+            "rm: cannot remove '../kept/c.txt': Operation not permitted\n\
+             rm: '../kept/c.txt' belongs to a system folder; use --no-preserve-root to override this failsafe\n"
+        );
+        let (status, removed, _) = rm(&["--no-preserve-root", "../kept/c.txt"]);
+        assert_eq!(
+            (status, removed),
+            (0, vec!["C:/work/dir/../kept/c.txt".to_string()])
+        );
+        // 디렉터리라서 못 지우는 것은 그렇다고 말한다.
+        let (_, _, stderr) = rm(&["../kept/a"]);
+        assert_eq!(stderr, "rm: cannot remove '../kept/a': Is a directory\n");
+    }
+
+    #[test]
+    fn mv_keeps_files_of_a_system_folder() {
+        // 받아 적는 파일 시스템은 모든 것이 있다고 하므로 대상은 늘 파일이다.
+        let (status, moved, stderr) = tool("mv", &["../kept/c.txt", "new.txt"]);
+        assert_eq!((status, moved.len()), (1, 0));
+        assert!(
+            stderr.starts_with(
+                "mv: cannot move '../kept/c.txt' to 'new.txt': Operation not permitted\n"
+            ) && stderr.contains("use --no-preserve-root to override"),
+            "{stderr}"
+        );
+        let (status, moved, _) = tool("mv", &["--no-preserve-root", "../kept/c.txt", "new.txt"]);
+        assert_eq!((status, moved.len()), (0, 1));
+        // 옮겨 놓는 것은 막지 않는다.
+        let (status, moved, _) = tool("mv", &["a.txt", "../kept/c.txt"]);
+        assert_eq!((status, moved.len()), (0, 1));
+        // 폴더는 그 옵션으로도 옮기지 않는다.
+        let (status, moved, _) = tool("mv", &["--no-preserve-root", "-T", "../kept/a", "new"]);
+        assert_eq!((status, moved.len()), (1, 0));
     }
 
     #[test]

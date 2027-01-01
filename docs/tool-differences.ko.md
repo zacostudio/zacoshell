@@ -60,6 +60,7 @@ zacosh에 든 도구(`ls`, `cat`, `sort` 등)가 Linux의 GNU 도구와 다르�
 | `ln`, `cp -l` `-s` `-P` `-d` `-a`, 링크의 `mv` | 시스템 폴더로 가는 링크 | 만든다 | `Operation not permitted`로 거절하고 까닭을 한 줄 적는다. 아래 "시스템 폴더로 가는 링크" 참고 |
 | `rm -r`, `chmod -R`, `chown -R`, `chgrp -R` | 통째로 다루지 못하게 막는 폴더 | `/`. `rm`만 처음부터 막고 나머지는 `--preserve-root`를 적어야 막는다 | 드라이브의 최상위(`/c`), Windows, Program Files, ProgramData, `/c/Users`, 사용자 프로필, ZacoShell의 폴더와 루트도 막는다. Windows, Program Files, ProgramData 안의 모든 것과 이런 폴더를 품은 폴더도 막는다. `--no-preserve-root`로 끈다 |
 | `mv`, `find -delete` | 같은 폴더들 | 제한 없음 | `mv`는 옮기지 않는다. `find -delete`는 위에서 시작했을 때 그 안에 들어가지 않고, 폴더마다 알리고, 나머지를 지운 뒤 1로 끝난다. 끄는 옵션은 없다 |
+| `rm`, `mv` | Windows, Program Files, ProgramData 안의 파일 하나 | 권한만 따진다 | 거절한다. `/c/Windows/Temp`와 ZacoShell 자신의 폴더는 괜찮다. `--no-preserve-root`로 끈다. `mv`의 이 옵션은 여기에만 있고 파일에만 통한다. 그런 파일에 쓰는 것은 막지 않는다 |
 | `rm -r` | 끝에 `/`를 붙인 링크 (`link/`) | 링크가 가리키는 폴더를 비운 뒤 `Not a directory`로 실패한다 | 링크만 지운다 |
 
 ### 시스템 폴더로 가는 링크
@@ -407,13 +408,14 @@ Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/et
 | `sudo -u 다른사람` | 그 사람의 권한으로 내려간다 | 그 사람으로 보이고 zacosh의 검사도 그 사람 기준이다. 프로세스의 Windows 권한은 그대로다 | 위와 같다 |
 | 시스템 폴더 지키기 | 커널 | zacosh와 Linux 프로그램이 규칙대로 막는다(`/etc`, `/usr`는 `root`만 고친다). 탐색기와 Windows 프로그램은 루트 폴더(`%LOCALAPPDATA%\zacosh\root`)를 고칠 수 있고 `/etc/shadow`도 읽을 수 있다 | 루트 폴더는 그 사용자의 보통 폴더다 |
 | 0.1.12까지 잠가 둔 루트 폴더 | | 예전 판은 처음 `sudo`를 쓸 때 루트 폴더의 주인을 Administrators로 바꿔 잠갔다. 그런 폴더를 만나면 쉘을 켤 때(또는 `sudo`를 쓸 때) 잠금을 푼다. 이때만 Windows의 승격 확인 창이 한 번 뜬다(`an earlier version locked the system folders for sudo; ...`). 풀고 나면 다시 뜨지 않는다 | 잠긴 폴더에서는 쉘이 홈(`/home/이름`)을 만들지 못했다 |
-| `ZACOSH_ROOT`로 정한 다른 루트 폴더 | | 기본 루트 폴더와 똑같이 동작한다 | |
+| `ZACOSH_ROOT`로 정한 다른 루트 폴더 | | 기본 루트 폴더와 똑같이 동작한다. Windows, Program Files, ProgramData 안에 두면 그 폴더의 나머지처럼 보호된다 | |
 | 홈 | `/home/이름` | 같다. 쉘을 쓰는 사람의 홈도 `useradd`로 만든 계정의 홈처럼 루트 폴더 안 `home/이름`에 있는 보통 폴더다. Windows 사용자 폴더는 `/c/Users/이름`으로 보이고, Windows 프로그램에는 그 폴더를 `HOME`으로 알린다 | 쉘과 Linux 프로그램이 홈에 만드는 파일이 Windows 사용자 폴더에 쌓이지 않는다 |
 | `sudo`가 남기는 환경 | `env_keep`에 든 것만 | 거기에 더해 Windows가 필요로 하는 변수(`SystemRoot`, `TEMP`, `USERPROFILE`, `USERNAME`, `LOCALAPPDATA` 등)와 `ZACOSH_*`를 늘 남긴다 | 없으면 Windows 프로그램과 zacosh가 돌지 못한다 |
 | `sudo`의 `PATH` | `secure_path` | 같다. 그래서 `sudo` 아래에서는 Windows의 `PATH`에 있던 프로그램(`notepad`, `git.exe` 등)을 이름만으로 찾지 못한다. 경로로 부르거나 `sudo env "PATH=$PATH" 명령`, 또는 `/etc/sudoers`의 `secure_path`를 고친다 | Red Hat과 같게 했다 |
 | 소유자를 적는 곳 | 파일 시스템 | NTFS의 확장 속성(`$LXUID`, `$LXGID`, `$LXMOD`; WSL과 같은 이름). NTFS가 아닌 곳(FAT, 네트워크 드라이브)과 속성이 없는 파일은 경로로 정한다: 드라이브와 홈은 사용자의 것, 루트 폴더는 `root`의 것 | |
 | 실행 권한 | 권한 비트 | 권한이 적힌 파일만 비트를 본다. 적히지 않은 파일(Windows에서 만든 것)은 종류로 정한다 | Windows 파일에는 실행 비트가 없다 |
 | 드라이브(`/c/Windows` 등) | | zacosh의 규칙에 더해 Windows의 권한이 그대로 적용된다. `sudo`로도 Windows의 관리자만 고치는 곳은 고치지 못한다. 루트 폴더를 드라이브 꼴(`/c/…/zacosh/root/etc`)이나 다른 대소문자(`/Etc`)로 적어도 같은 규칙이 적용된다 | `sudo`는 승격하지 않는다 |
+| Windows가 받는 다른 꼴의 경로 (`//?/C:/…`, `//localhost/c$/…`, `파일::$DATA`) | | `/c/…`로 적은 것과 같이, 지나가는 모든 폴더의 권한을 따진다. 어느 폴더인지 알 수 없는 이름(`//?/Volume{…}/…`, `//./PhysicalDrive0`)은 `root`만 쓴다 | |
 | 관리자 권한으로 띄운 zacosh | | 처음부터 `root`다(프롬프트 `#`). 이때만 Windows의 관리자 영역도 고칠 수 있다 | Linux에서 `root`로 로그인한 것과 같다 |
 | `sudo -g 그룹` | 그 그룹으로 실행 | 규칙만 따지고 그룹은 바꾸지 않는다 | |
 | `usermod -u`, `groupmod -g` | 홈의 파일들의 번호도 바꾼다 | 계정 파일만 고친다. 그 뒤에 `userdel -r`은 홈이 그 사용자의 것이 아니라며(`not owned by`) 남긴다. `-f`를 적으면 지운다 | |

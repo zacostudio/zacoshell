@@ -146,7 +146,12 @@ impl Guarded<'_> {
     /// 읽어서 옮긴다. Windows가 베끼지 못하는 것에 쓴다.
     fn pour(&self, from: &str, to: &str) -> io::Result<u64> {
         let mut source = self.open(from)?;
-        let mut file = self.create(to, Create::Truncate)?;
+        let how = if self.exists(to) {
+            Create::Over
+        } else {
+            Create::Truncate
+        };
+        let mut file = self.create(to, how)?;
         let copied = io::copy(&mut source, &mut file)?;
         file.flush()?;
         Ok(copied)
@@ -163,6 +168,15 @@ impl Guarded<'_> {
 
     fn write(&self, path: &str) -> io::Result<()> {
         Ok(permission::world().access(&self.who, path, Wish::Write)?)
+    }
+
+    /// 따라가서 보는 것(`stat`)은 거기까지 갈 수 있고, 남이 `/tmp` 같은 곳에 놓은 링크가 아니어야 한다.
+    fn visit(&self, path: &str, follow: bool) -> io::Result<()> {
+        if follow {
+            Ok(permission::world().visit(&self.who, path, true)?)
+        } else {
+            self.reach(path)
+        }
     }
 
     fn change_entry(&self, path: &str) -> io::Result<()> {
@@ -220,7 +234,9 @@ impl Files for Guarded<'_> {
             }
         };
         self.reach(&path)?;
-        self.inner.metadata(&path)
+        let found = self.inner.metadata(&path);
+        permission::world().visit(&self.who, &path, found.is_ok())?;
+        found
     }
 
     fn link_metadata(&self, path: &str) -> io::Result<Metadata> {
@@ -251,19 +267,19 @@ impl Files for Guarded<'_> {
 
     fn change_time(&self, path: &str, follow: bool) -> io::Result<SystemTime> {
         let path = &*self.path(path, follow)?;
-        self.reach(path)?;
+        self.visit(path, follow)?;
         self.inner.change_time(path, follow)
     }
 
     fn links(&self, path: &str, follow: bool) -> io::Result<u64> {
         let path = &*self.path(path, follow)?;
-        self.reach(path)?;
+        self.visit(path, follow)?;
         self.inner.links(path, follow)
     }
 
     fn identity(&self, path: &str, follow: bool) -> io::Result<FileIdentity> {
         let path = &*self.path(path, follow)?;
-        self.reach(path)?;
+        self.visit(path, follow)?;
         self.inner.identity(path, follow)
     }
 
@@ -295,8 +311,14 @@ impl Files for Guarded<'_> {
         };
         let path = &*path;
         // 링크에 쓰면 가리키는 파일에 쓴다. 없으면 거기에 만든다.
+        if how != Create::New {
+            self.visit(path, true)?;
+        }
         let target = links::followed(path)?;
         let existed = self.write_or_create(&target)?;
+        if existed && matches!(how, Create::Truncate | Create::Append) {
+            permission::world().reuse(&self.who, &target)?;
+        }
         let file = match self.inner.create(path, how) {
             Ok(file) => file,
             Err(error) => Box::new(self.join(path, false, error)?),
@@ -351,9 +373,12 @@ impl Files for Guarded<'_> {
     }
 
     fn remove_file(&self, path: &str) -> io::Result<()> {
-        self.reach(path)?;
-        if self.exists(path) {
-            self.change_entry(path)?;
+        // 거기까지 갈 수 있는지도 함께 본다. 거의 언제나 허락되므로, 거절할 때만 까닭을 가린다: 없는 것은 없다고 말한다.
+        if let Err(refused) = self.change_entry(path) {
+            self.reach(path)?;
+            if self.exists(path) {
+                return Err(refused);
+            }
         }
         self.inner.remove_file(path)
     }
@@ -384,6 +409,7 @@ impl Files for Guarded<'_> {
         let names = (from, to);
         let (from, to) = (&*source.path(from), &*target.path(to));
         self.read(from)?;
+        self.visit(to, true)?;
         let to = &*links::followed(to)?;
         let existed = self.write_or_create(to)?;
         // Windows는 복사하면서 원본에 적힌 주인과 권한도 옮긴다. Linux에서는 새 파일은 만든 사람의 것이고,
@@ -459,6 +485,10 @@ impl Files for Guarded<'_> {
 
     fn guard(&self, path: &str, follow: bool) -> Guard {
         self.inner.guard(path, follow)
+    }
+
+    fn in_system_folder(&self, path: &str) -> bool {
+        self.inner.in_system_folder(path)
     }
 
     fn guard_new(&self, path: &str) -> Guard {

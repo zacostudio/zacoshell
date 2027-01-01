@@ -22,8 +22,8 @@ pub struct Protected {
     /// 그 폴더 자신만: 다른 곳에 둔 프로필, 쉘을 설치한 폴더(쉘이 사라진다), Linux의 루트로 쓰는 폴더(설치한
     /// 패키지와 홈이 사라진다).
     pub itself: Vec<String>,
-    /// 위의 어느 것 안에 있어도 그 안은 보통 폴더인 곳: Linux의 루트, 임시 폴더, 도구 폴더. 쉘을 Program Files에
-    /// 두어도 패키지의 링크들은 만들 수 있어야 한다.
+    /// 위의 어느 것 안에 있어도 그 안은 보통 폴더인 곳. 환경 변수에서 얻은 폴더를 넣으면 누구나 보호를 끌 수 있다:
+    /// [`ordinary_inside`]가 고른 것만 넣는다.
     pub ordinary: Vec<String>,
 }
 
@@ -184,6 +184,33 @@ fn known(folders: &[String]) -> impl Iterator<Item = Vec<String>> + '_ {
     })
 }
 
+/// 시스템 폴더 안에 있어도 그 안은 보통 폴더인 곳들 ([`Protected::ordinary`]).
+///
+/// - Windows의 진짜 임시 폴더. `TEMP`가 무엇이든 그것은 보지 않는다.
+/// - 쉘이 설치된 도구 폴더 `tools`. 실행 파일이 있는 곳에서 안 것이다. 쉘을 Program Files에 두어도 패키지의 링크들은
+///   만들 수 있어야 한다.
+/// - Linux의 루트 `root`. `ZACOSH_ROOT`로 아무 데나 가리킬 수 있으므로, 어느 프로필 안의 제자리일 때만이다
+///   (서비스 계정의 프로필은 Windows 폴더 안에 있다).
+///
+/// 시스템 폴더 밖의 임시 폴더와 루트는 본디 보통 폴더라 적을 것이 없다.
+pub fn ordinary_inside(
+    windows: &[String],
+    profiles: &[String],
+    root: &str,
+    tools: &str,
+) -> Vec<String> {
+    let same = |one: &str, other: &str| matches!((place(one), place(other)), (Place::Known(one), Place::Known(other)) if one == other);
+    let settled = profiles
+        .iter()
+        .any(|profile| same(&format!("{profile}/AppData/Local/zacosh/root"), root));
+    windows
+        .iter()
+        .map(|windows| format!("{windows}/Temp"))
+        .chain(settled.then(|| root.to_string()))
+        .chain((!tools.is_empty()).then(|| tools.to_string()))
+        .collect()
+}
+
 impl Protected {
     /// 그리로 가는 링크를 거절해야 하는가: 지킬 폴더이거나, 시스템 폴더의 안이거나, 지킬 폴더를 품은 폴더다.
     ///
@@ -207,9 +234,11 @@ impl Protected {
             let whole = known(&self.whole).any(|folder| folder == path) || is_at_top(&path);
             return if whole { Guard::Within } else { Guard::Itself };
         }
-        // 보통 폴더라고 받은 것이 시스템 폴더이거나 그 위면 믿지 않는다 (`TEMP=C:\Windows`).
+        // 보통 폴더라고 받은 것이 시스템 폴더이거나 그 위면 믿지 않는다. 그 폴더 자신은 시스템의 것이다.
         let ordinary = known(&self.ordinary).any(|folder| {
-            holds(&folder, &path) && !known(&self.whole).any(|whole| holds(&folder, &whole))
+            path.len() > folder.len()
+                && holds(&folder, &path)
+                && !known(&self.whole).any(|whole| holds(&folder, &whole))
         });
         // 안인지를 먼저 본다: `System32`는 서비스의 프로필을 품었지만 그 안의 무엇도 지워지면 안 된다.
         if !ordinary && (known(&self.whole).any(|folder| holds(&folder, &path)) || is_at_top(&path))
@@ -386,6 +415,48 @@ mod tests {
             "NUL",
             "\\\\.\\NUL",
         ]);
+    }
+
+    #[test]
+    fn only_the_real_folders_are_ordinary_inside_a_system_folder() {
+        let list =
+            |paths: &[&str]| -> Vec<String> { paths.iter().map(|p| p.to_string()).collect() };
+        let windows = list(&["C:\\Windows"]);
+        let service = "C:\\Windows\\System32\\config\\systemprofile";
+        let profiles = list(&["C:\\Users\\me", service]);
+        let guard = |root: &str, tools: &str, path: &str| {
+            let list = Protected {
+                ordinary: ordinary_inside(&windows, &profiles, root, tools),
+                itself: vec![root.to_string(), tools.to_string()],
+                ..protected()
+            };
+            list.guard(path)
+        };
+        // `ZACOSH_ROOT`를 시스템 폴더 안으로 돌려도 거기는 시스템 폴더다.
+        for root in [
+            "C:/Windows/System32/deep",
+            "C:/Program Files/App",
+            "C:/Windows",
+        ] {
+            let inside = format!("{root}/x/y");
+            assert_eq!(guard(root, "", &inside), Guard::Within, "{root}");
+        }
+        // 진짜 임시 폴더의 안은 보통이고, 그 폴더 자신은 아니다.
+        assert_eq!(guard("", "", "c:/windows/temp/x"), Guard::Free);
+        assert_eq!(guard("", "", "C:/Windows/Temp"), Guard::Within);
+        assert_eq!(
+            guard("", "", "C:/Windows/Temp/../System32/x"),
+            Guard::Within
+        );
+        // 서비스 계정으로 돌 때의 제자리 루트와, Program Files에 설치한 도구 폴더.
+        let root = format!("{}/AppData/Local/zacosh/root", service.replace('\\', "/"));
+        assert_eq!(guard(&root, "", &format!("{root}/usr/lib")), Guard::Free);
+        assert_eq!(guard(&root, "", &root), Guard::Itself);
+        let tools = "C:/Program Files/zacosh/bin";
+        assert_eq!(guard("", tools, &format!("{tools}/sh.exe")), Guard::Free);
+        // 시스템 폴더 밖의 루트와 임시 폴더는 어디든 전과 같다.
+        assert_eq!(guard("D:/root", "", "D:/root/usr"), Guard::Free);
+        assert_eq!(guard("D:/root", "", "D:/tmp/x"), Guard::Free);
     }
 
     #[test]

@@ -641,7 +641,7 @@ impl Files for Win32Files {
         let path = &real(&shown);
         let mut options = OpenOptions::new();
         match how {
-            Create::Truncate => options.write(true).create(true).truncate(true),
+            Create::Truncate | Create::Over => options.write(true).create(true).truncate(true),
             Create::Append => options.append(true).create(true),
             Create::New => options.write(true).create_new(true),
         };
@@ -943,6 +943,10 @@ impl Files for Win32Files {
 
     fn guard(&self, path: &str, follow: bool) -> Guard {
         win32_protected::guard(&real(path), follow)
+    }
+
+    fn in_system_folder(&self, path: &str) -> bool {
+        win32_protected::in_system_folder(&real(path))
     }
 
     fn guard_new(&self, path: &str) -> Guard {

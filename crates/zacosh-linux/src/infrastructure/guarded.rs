@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
-use zacosh_kernel::domain::protected::Protected;
+use zacosh_kernel::domain::protected::{Protected, ordinary_inside};
 use zacosh_kernel::domain::vpath;
 
 fn protected() -> &'static Protected {
@@ -39,6 +39,12 @@ fn protected() -> &'static Protected {
             .and_then(Path::parent);
         // `/mnt`에는 드라이브들이 들어 있다: 드라이브의 최상위보다도 위다.
         let drives = (!mounts.root.is_empty()).then(|| format!("{}/mnt", mounts.root));
+        let ordinary = ordinary_inside(
+            &folders.windows,
+            &folders.own_profiles,
+            &mounts.root,
+            &mounts.tools,
+        );
         Protected {
             whole: both(
                 folders
@@ -60,11 +66,7 @@ fn protected() -> &'static Protected {
                     .chain(drives)
                     .collect(),
             ),
-            ordinary: both(vec![
-                mounts.root.clone(),
-                mounts.temp.clone(),
-                mounts.tools.clone(),
-            ]),
+            ordinary: both(ordinary),
         }
     })
 }

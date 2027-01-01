@@ -6,6 +6,7 @@
 //! 검사는 Linux와 같다: 경로의 디렉터리마다 지나갈 권한(`x`)이 있어야 하고, 주인이면 주인의 비트를,
 //! 그룹에 들었으면 그룹의 비트를, 아니면 나머지의 비트를 본다. `root`는 다 된다.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Mutex, OnceLock};
@@ -14,7 +15,7 @@ use std::time::Duration;
 use crate::domain::account::{self, Identity, ROOT, USER};
 use crate::domain::coarse_clock;
 use crate::domain::links;
-use crate::domain::vpath::{self, Mounts};
+use crate::domain::vpath::{self, Mounts, Spelling};
 
 /// `st_mode`에서 파일 종류를 적는 비트들.
 pub const TYPE: u32 = 0o170_000;
@@ -223,11 +224,143 @@ fn normal(mounts: &Mounts, path: &str) -> Option<Vec<String>> {
     account::parts(mounts, path)
 }
 
+/// 공유 폴더 `//컴퓨터/공유`에서 그 안의 이름이 시작되는 자리.
+fn share_root(path: &str) -> usize {
+    path.match_indices('/')
+        .nth(3)
+        .map_or(path.len(), |(at, _)| at)
+}
+
+/// 여럿이 쓰는 폴더 `above`(누구나 쓰고 끈적이 비트가 있는 `/tmp` 같은 곳)에 `owner`가 놓은 것을 `who`가 믿으면 안
+/// 되는가. 커널의 `protected_symlinks`, `protected_regular`, `protected_fifos`가 모두 이 규칙이다: 제 것이거나 그 폴더
+/// 주인의 것이어야 한다. `root`도 마찬가지다. 앞의 것은 링크를 따라갈 때, 뒤의 둘은 이미 있는 보통 파일이나 파이프를
+/// `O_CREAT`로 열 때 본다.
+pub fn is_planted(above: &Facts, owner: u32, who: u32) -> bool {
+    is_shared(above) && owner != who && owner != above.user
+}
+
+/// 누구나 쓰고 끈적이 비트가 있는 폴더인가.
+fn is_shared(folder: &Facts) -> bool {
+    const SHARED: u32 = STICKY | 0o002;
+    folder.mode & SHARED == SHARED
+}
+
 fn joined(parts: &[String]) -> String {
     format!("/{}", parts.join("/"))
 }
 
 impl World<'_> {
+    /// Windows 꼴로 적은 경로(`C:/…`, `//?/C:/…`, `//localhost/c$/…`)를 가상 경로로 바꾼다. 바꿀 수 없는 것은 그대로다.
+    fn plain<'p>(&self, path: &'p str) -> Cow<'p, str> {
+        if vpath::is_virtual(path) {
+            return path.into();
+        }
+        match vpath::spelling(path) {
+            Spelling::Ordinary(path) if vpath::is_absolute(&path) => {
+                self.mounts.to_virtual(&path).into()
+            }
+            Spelling::Share(path) => path.into(),
+            _ => path.into(),
+        }
+    }
+
+    /// 가상 경로가 아닌 `path`까지 갈 수 있는가. 공유 폴더면 폴더마다 적힌 권한을 보고, 이 컴퓨터의 어느 폴더인지 알 수
+    /// 없는 이름이면 `root`만 지나간다.
+    fn reach_outside(&self, who: &Identity, path: &str) -> Result<(), Refusal> {
+        if who.user == ROOT {
+            return Ok(());
+        }
+        match vpath::spelling(path) {
+            Spelling::Hidden => Err(Refusal::Denied),
+            Spelling::Share(path) => {
+                let now = coarse_clock::now();
+                let root = share_root(&path);
+                let closed = path[root..].match_indices('/').any(|(at, _)| {
+                    self.directory(&path[..root + at], now)
+                        .is_some_and(|facts| {
+                            facts.directory && !permits(who, &facts, Wish::Execute)
+                        })
+                });
+                if closed { Err(Refusal::Denied) } else { Ok(()) }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// 가상 경로 `path`까지 지나가고, 끝이 링크면 그것을 따라가 닿는 경로를 준다. 여럿이 쓰는 폴더에 남이 놓은 링크는
+    /// 따라가지 않는다 ([`is_planted`]).
+    fn visited<'p>(&self, who: &Identity, path: &'p str) -> Result<Cow<'p, str>, Refusal> {
+        /// Linux의 `MAXSYMLINKS`.
+        const MOST: usize = 40;
+        let above = self.walk(who, path)?;
+        if self.is_planted_link(who, path, above) {
+            return Err(Refusal::Denied);
+        }
+        // 도는 링크는 여는 쪽이 알린다.
+        let target = links::followed(path).unwrap_or(path.into());
+        if *target == *path {
+            return Ok(target);
+        }
+        // 링크면 가리키는 곳까지도 갈 수 있어야 한다. 사이에 거치는 링크들도 본다.
+        let mut at = Cow::Borrowed(path);
+        for _ in 0..MOST {
+            let Some(link) = links::entry(&at) else {
+                break;
+            };
+            at = links::pointed(&link.path, &link.target).into();
+            let above = self.walk(who, &at)?;
+            if self.is_planted_link(who, &at, above) {
+                return Err(Refusal::Denied);
+            }
+        }
+        if *at != *target {
+            self.walk(who, &target)?;
+        }
+        Ok(target)
+    }
+
+    /// 여럿이 쓰는 폴더 `above`에 남이 놓은 링크인가. 거의 모든 폴더는 그런 곳이 아니라 바로 답한다.
+    fn is_planted_link(&self, who: &Identity, path: &str, above: Option<Facts>) -> bool {
+        above.is_some_and(|above| {
+            is_shared(&above)
+                && self
+                    .link_facts(path)
+                    .is_some_and(|own| is_planted(&above, own.user, who.user))
+                && links::is_link(path)
+        })
+    }
+
+    /// `path`를 따라가서 보아도 되는가 (`stat`): 거기까지 갈 수 있고, 남이 놓은 링크가 아니다.
+    ///
+    /// `there`는 따라가서 닿는 것이 있는가이다. 없으면 여럿이 쓰는 폴더의 끊어진 링크만 가린다: 새로 만들 이름을 물을 때마다
+    /// 장부에서 찾는 것은 비싸다.
+    pub fn visit(&self, who: &Identity, path: &str, there: bool) -> Result<(), Refusal> {
+        let path = self.plain(path);
+        if !there && !self.walk(who, &path)?.as_ref().is_some_and(is_shared) {
+            return Ok(());
+        }
+        self.visited(who, &path).map(|_| ())
+    }
+
+    /// 이미 있는 `path`를 `O_CREAT`로 열어도 되는가 ([`is_planted`]). 없는 것이나 보통 파일과 파이프가 아닌 것이면 된다.
+    pub fn reuse(&self, who: &Identity, path: &str) -> Result<(), Refusal> {
+        let path = self.plain(path);
+        let target = links::followed(&path).unwrap_or(Cow::Borrowed(&path));
+        let Some(above) = self.walk(who, &target)?.filter(is_shared) else {
+            return Ok(());
+        };
+        match self.link_facts(&target) {
+            Some(own)
+                if !own.directory
+                    && !target.starts_with("/dev/")
+                    && is_planted(&above, own.user, who.user) =>
+            {
+                Err(Refusal::Denied)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn found(&self, path: &str, lookup: Lookup) -> Option<Facts> {
         let (directory, readonly, stored) = match lookup {
             Lookup::Missing => return None,
@@ -296,6 +429,7 @@ impl World<'_> {
 
     /// 파일의 소유자와 권한. 링크면 가리키는 것을 본다. 없으면 `None`이다.
     pub fn facts(&self, path: &str) -> Option<Facts> {
+        let path = &*self.plain(path);
         let there = links::beyond(path, true);
         let path = there.as_deref().unwrap_or(path);
         self.look(&links::followed(path).ok()?, true)
@@ -303,6 +437,7 @@ impl World<'_> {
 
     /// 링크 자신의 소유자와 권한.
     pub fn link_facts(&self, path: &str) -> Option<Facts> {
+        let path = &*self.plain(path);
         let there = links::beyond(path, false);
         let path = there.as_deref().unwrap_or(path);
         if let Some(link) = links::entry(path) {
@@ -358,14 +493,21 @@ impl World<'_> {
     /// 그 경로까지 갈 수 있는가: 위의 디렉터리마다 지나갈 권한이 있어야 한다.
     /// 파일을 지나가는 경로는 `root`에게도 없는 길이다.
     pub fn reach(&self, who: &Identity, path: &str) -> Result<(), Refusal> {
+        self.walk(who, &self.plain(path)).map(|_| ())
+    }
+
+    /// [`World::reach`]와 같고, 그것이 든 디렉터리의 주인과 권한을 준다.
+    fn walk(&self, who: &Identity, path: &str) -> Result<Option<Facts>, Refusal> {
         let Some(parts) = normal(self.mounts, path) else {
-            return Ok(());
+            return self.reach_outside(who, path).map(|()| None);
         };
+        let mut last = None;
         let now = coarse_clock::now();
         for depth in 0..parts.len() {
             // 없는 디렉터리는 그냥 지난다. 하려던 일이 "그런 파일이 없다"로 실패할 것이다.
             let above = joined(&parts[..depth]);
-            if let Some(facts) = self.directory(&above, now) {
+            last = self.directory(&above, now);
+            if let Some(facts) = last {
                 // 커널은 실행 권한보다 이것을 먼저 본다.
                 if !facts.directory && self.is_file(&above) {
                     return Err(Refusal::NotDirectory);
@@ -375,18 +517,13 @@ impl World<'_> {
                 }
             }
         }
-        Ok(())
+        Ok(last)
     }
 
     /// 그 파일을 읽거나, 고치거나, 실행(디렉터리면 지나가기)할 수 있는가. 없는 파일이면 된다고 답한다.
     pub fn access(&self, who: &Identity, path: &str, wish: Wish) -> Result<(), Refusal> {
-        self.reach(who, path)?;
-        // 링크면 가리키는 곳까지도 갈 수 있어야 한다. 도는 링크는 여는 쪽이 알린다.
-        let target = links::followed(path).unwrap_or(path.into());
-        if *target != *path {
-            self.reach(who, &target)?;
-        }
-        let path = &*target;
+        let path = self.plain(path);
+        let path = &*self.visited(who, &path)?;
         if who.user == ROOT && wish != Wish::Execute {
             return Ok(());
         }
@@ -402,13 +539,25 @@ impl World<'_> {
         if who.user == ROOT {
             return self.reach(who, path);
         }
-        let Some(mut parts) = normal(self.mounts, path) else {
-            return Ok(());
+        let path = &*self.plain(path);
+        let parent = match normal(self.mounts, path) {
+            Some(mut parts) => {
+                if parts.pop().is_none() {
+                    return Err(Refusal::Denied);
+                }
+                joined(&parts)
+            }
+            None => {
+                self.reach_outside(who, path)?;
+                let trimmed = path.trim_end_matches('/');
+                match (vpath::spelling(path), trimmed.rfind('/')) {
+                    (Spelling::Share(_), Some(at)) if at >= share_root(trimmed) => {
+                        trimmed[..at].to_string()
+                    }
+                    _ => return Ok(()),
+                }
+            }
         };
-        if parts.pop().is_none() {
-            return Err(Refusal::Denied);
-        }
-        let parent = joined(&parts);
         self.reach(who, &parent)?;
         // 그 디렉터리는 방금 지나온 것들처럼 잠깐 기억해 둔 것을 쓴다: 한 디렉터리에 파일을 여럿 만들거나
         // 지울 때 디렉터리를 번번이 다시 열지 않는다.
@@ -430,6 +579,7 @@ impl World<'_> {
 
     /// 주인이나 `root`만 하는 일(권한 바꾸기)을 할 수 있는가.
     pub fn owned(&self, who: &Identity, path: &str) -> Result<(), Refusal> {
+        let path = &*self.plain(path);
         if who.user == ROOT {
             return Ok(());
         }
@@ -441,6 +591,7 @@ impl World<'_> {
     }
 
     fn windows(&self, path: &str) -> String {
+        let path = &*self.plain(path);
         match normal(self.mounts, path) {
             Some(parts) => self.mounts.to_windows(&joined(&parts)),
             None => path.to_string(),
@@ -451,6 +602,7 @@ impl World<'_> {
     ///
     /// 그룹은 만든 사람의 그룹이다. 디렉터리에 setgid가 있으면 그 디렉터리의 그룹을 물려받는다.
     pub fn created(&self, who: &Identity, path: &str, mode: u32, directory: bool) {
+        let path = &*self.plain(path);
         let mut mode = mode & 0o7777;
         let mut group = who.group;
         if let Some(mut parts) = normal(self.mounts, path)
@@ -689,6 +841,125 @@ mod tests {
         let root = Identity::root();
         assert_eq!(world.access(&root, "/etc/shadow", Wish::Write), Ok(()));
         assert_eq!(world.entry(&root, "/etc/new"), Ok(()));
+    }
+
+    #[test]
+    fn every_spelling_of_a_path_meets_the_same_folders() {
+        let (memory, mounts) = (files(), mounts());
+        memory.add("C:/root/priv", true);
+        memory.add("C:/root/priv/s", false);
+        memory.add("C:/root/open", true);
+        memory.add("C:/root/open/s", false);
+        memory.add("C:/root/open/own", false);
+        for folder in ["//nas/c$/p", "//localhost/share/p"] {
+            memory.add(folder, true);
+            memory.add(&format!("{folder}/s"), false);
+        }
+        let world = World {
+            store: &memory,
+            mounts: &mounts,
+            cached: false,
+        };
+        world.assign("/priv", 0, 0, DIRECTORY | 0o700).unwrap();
+        world.assign("/priv/s", 0, 0, REGULAR | 0o666).unwrap();
+        world.assign("/open", 0, 0, DIRECTORY | 0o777).unwrap();
+        world.assign("/open/s", 0, 0, REGULAR | 0o666).unwrap();
+        world.assign("/open/own", 0, 0, REGULAR | 0o600).unwrap();
+        for folder in ["//nas/c$/p", "//localhost/share/p"] {
+            world.assign(folder, 0, 0, DIRECTORY | 0o700).unwrap();
+        }
+        let (me, root) = (identity(ME, &[]), Identity::root());
+        let spellings = [
+            "C:/root",
+            "c:\\root",
+            "//?/C:/root",
+            r"\\?\C:\root",
+            "//./C:/root",
+            "//localhost/c$/root",
+            r"\\127.0.0.1\C$\root",
+            "//?/UNC/localhost/c$/root",
+        ];
+        for top in spellings {
+            let private = format!("{top}/priv/s");
+            for wish in [Wish::Read, Wish::Write] {
+                let refused = Err(Refusal::Denied);
+                assert_eq!(world.access(&me, &private, wish), refused, "{private}");
+                let own = format!("{top}/open/own");
+                assert_eq!(world.access(&me, &own, wish), refused, "{own}");
+                let stream = format!("{top}/open/own::$DATA");
+                assert_eq!(world.access(&me, &stream, wish), refused, "{stream}");
+                let open = format!("{top}/open/s");
+                assert_eq!(world.access(&me, &open, wish), Ok(()), "{open}");
+                let stream = format!("{top}/open/s:x");
+                assert_eq!(world.access(&me, &stream, wish), Ok(()), "{stream}");
+            }
+            assert_eq!(world.entry(&me, &private), Err(Refusal::Denied));
+            assert_eq!(world.entry(&me, &format!("{top}/open/new")), Ok(()));
+            assert_eq!(world.access(&root, &private, Wish::Read), Ok(()));
+        }
+        // Windows가 버리는 끝의 점과, 디렉터리의 스트림 이름.
+        for path in [
+            "C:/root/priv./s",
+            "C:/root/priv /s",
+            "C:/root/priv::$INDEX_ALLOCATION/s",
+            "C:/root/open/own.",
+            // 어느 폴더인지 알 수 없는 이 컴퓨터의 디스크.
+            "//?/C:/root/priv./s",
+            "//?/Volume{0a}/root/open/s",
+            "//?/GLOBALROOT/Device/HarddiskVolume3/root/open/s",
+            "//./PhysicalDrive0",
+            // 공유 폴더는 폴더마다 적힌 것을 본다.
+            "//nas/c$/p/s",
+            "//localhost/share/p/s",
+        ] {
+            let refused = Err(Refusal::Denied);
+            assert_eq!(world.access(&me, path, Wish::Read), refused, "{path}");
+            // 누구나 쓰는 폴더에 든 것은 읽지 못해도 바꿔 놓을 수는 있다.
+            if !path.contains("C:/root/open/own.") {
+                assert_eq!(world.entry(&me, path), refused, "{path}");
+            }
+            assert_eq!(world.access(&root, path, Wish::Read), Ok(()), "{path}");
+        }
+        // 다른 컴퓨터의 공유와 장치는 전과 같다.
+        for path in ["//nas/share/p/s", "//./pipe/x", "//./NUL", "//?/COM3"] {
+            assert_eq!(world.access(&me, path, Wish::Write), Ok(()), "{path}");
+        }
+    }
+
+    #[test]
+    fn what_others_put_in_a_shared_folder_is_not_trusted() {
+        let (memory, mounts) = (files(), mounts());
+        memory.add("C:/root/shared", true);
+        memory.add("C:/root/shared/f", false);
+        memory.add("C:/root/shared/d", true);
+        let world = World {
+            store: &memory,
+            mounts: &mounts,
+            cached: false,
+        };
+        let (me, root) = (identity(ME, &[]), Identity::root());
+        let (dir, file) = (DIRECTORY | 0o777, REGULAR | 0o666);
+        for (folder, owner, mine, theirs) in [
+            // (폴더의 권한, 파일의 주인, 내가 다시 써도 되는가, root가 다시 써도 되는가)
+            (dir | STICKY, 1500, false, false),
+            (dir | STICKY, ME, true, false),
+            (dir | STICKY, 7, true, true),
+            (dir, 1500, true, true),
+            (DIRECTORY | 0o1775, 1500, true, true),
+        ] {
+            // 폴더의 주인은 7번이다.
+            world.assign("/shared", 7, 7, folder).unwrap();
+            world.assign("/shared/f", owner, owner, file).unwrap();
+            let case = format!("{folder:o} {owner}");
+            assert_eq!(world.reuse(&me, "/shared/f").is_ok(), mine, "{case}");
+            assert_eq!(world.reuse(&root, "/shared/f").is_ok(), theirs, "{case}");
+            // 읽고, 만들지 않고 쓰는 것은 막지 않는다.
+            assert_eq!(world.access(&me, "/shared/f", Wish::Write), Ok(()));
+        }
+        world.assign("/shared", 7, 7, dir | STICKY).unwrap();
+        world.assign("/shared/d", 1500, 1500, dir).unwrap();
+        assert_eq!(world.reuse(&me, "/shared/d"), Ok(()));
+        assert_eq!(world.reuse(&me, "/shared/none"), Ok(()));
     }
 
     #[test]

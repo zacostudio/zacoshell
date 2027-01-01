@@ -60,6 +60,7 @@ zacoshに含まれるツール(`ls`、`cat`、`sort`など)が、LinuxのGNUツ�
 | `ln`、`cp -l` `-s` `-P` `-d` `-a`、リンクの`mv` | システムフォルダーへのリンク | 作成する | `Operation not permitted`で拒否し、理由を1行書く。下の「システムフォルダーへのリンク」を参照 |
 | `rm -r`、`chmod -R`、`chown -R`、`chgrp -R` | 丸ごと扱えないようにするフォルダー | `/`。最初から防ぐのは`rm`だけで、ほかは`--preserve-root`が必要 | ドライブの最上位(`/c`)、Windows、Program Files、ProgramData、`/c/Users`、ユーザーのプロファイル、ZacoShellのフォルダーとルートも防ぐ。Windows、Program Files、ProgramDataの中のすべてと、これらを含むフォルダーも防ぐ。`--no-preserve-root`で解除する |
 | `mv`、`find -delete` | 同じフォルダー | 制限なし | `mv`は移動しない。`find -delete`は上から始めたときその中に入らず、フォルダーごとに知らせ、残りを削除して1で終わる。解除するオプションはない |
+| `rm`、`mv` | Windows、Program Files、ProgramDataの中の1つのファイル | 権限だけで決まる | 拒否する。`/c/Windows/Temp`とZacoShell自身のフォルダーは問題ない。`--no-preserve-root`で解除する。`mv`のこのオプションはここだけのもので、ファイルにだけ効く。そのようなファイルへの書き込みは防がない |
 | `rm -r` | 末尾に`/`を付けたリンク (`link/`) | リンク先のフォルダーを空にしてから`Not a directory`で失敗する | リンクだけを削除する |
 
 ### システムフォルダーへのリンク
@@ -407,13 +408,14 @@ Red Hat Enterprise Linux 9と同じになるように作った。アカウント
 | `sudo -u 他の人` | その人の権限に下がる | その人として見え、zacosh の検査もその人が基準である。プロセスの Windows 権限はそのままである | 上と同じ |
 | システムフォルダーを守る | カーネル | zacosh と Linux プログラムが規則どおりに止める(`/etc`、`/usr` は `root` だけが変える)。エクスプローラーと Windows プログラムはルートフォルダー(`%LOCALAPPDATA%\zacosh\root`)を変えられ、`/etc/shadow` も読める | ルートフォルダーはそのユーザーの普通のフォルダーである |
 | 0.1.12 までがロックしたルートフォルダー | | 以前の版は最初の `sudo` でルートフォルダーの所有者を Administrators に変えてロックした。そのようなフォルダーに出会うと、シェルの起動時(または `sudo` の時)にロックを解く。この時だけ Windows の昇格確認が一度出る(`an earlier version locked the system folders for sudo; ...`)。解いた後は二度と出ない | ロックされたフォルダーではシェルがホーム(`/home/名前`)を作れなかった |
-| `ZACOSH_ROOT` で決めた別のルートフォルダー | | 既定のルートフォルダーと同じに動く | |
+| `ZACOSH_ROOT` で決めた別のルートフォルダー | | 既定のルートフォルダーと同じに動く。Windows、Program Files、ProgramDataの中に置くと、そのフォルダーのほかの部分と同じく保護される | |
 | ホーム | `/home/名前` | 同じ。シェルを使う人のホームも、`useradd`で作ったアカウントのホームと同じく、ルートフォルダーの中の`home/名前`にある普通のフォルダーである。Windowsのユーザーフォルダーは`/c/Users/名前`として見え、Windowsプログラムにはそのフォルダーを`HOME`として知らせる | シェルとLinuxプログラムがホームに作るファイルがWindowsのユーザーフォルダーにたまらない |
 | `sudo`が残す環境 | `env_keep`に含まれるものだけ | それに加えて、Windowsが必要とする変数(`SystemRoot`、`TEMP`、`USERPROFILE`、`USERNAME`、`LOCALAPPDATA`など)と`ZACOSH_*`を常に残す | なければWindowsプログラムとzacoshが動かない |
 | `sudo`の`PATH` | `secure_path` | 同じ。そのため`sudo`の下では、Windowsの`PATH`にあったプログラム(`notepad`、`git.exe`など)を名前だけでは見つけられない。パスで呼ぶか、`sudo env "PATH=$PATH" コマンド`、または`/etc/sudoers`の`secure_path`を修正する | Red Hatと同じにした |
 | 所有者を記録する場所 | ファイルシステム | NTFSの拡張属性(`$LXUID`、`$LXGID`、`$LXMOD`; WSLと同じ名前)。NTFSでない場所(FAT、ネットワークドライブ)と属性のないファイルはパスで決める: ドライブとホームはユーザーのもの、ルートフォルダーは`root`のもの | |
 | 実行権限 | 権限ビット | 権限が記録されたファイルだけビットを見る。記録されていないファイル(Windowsで作ったもの)は種類で決める | Windowsのファイルには実行ビットがない |
 | ドライブ(`/c/Windows`など) | | zacoshのルールに加えて、Windowsの権限がそのまま適用される。`sudo`でもWindowsの管理者だけが変えられる場所は変えられない。ルートフォルダーをドライブ形式(`/c/…/zacosh/root/etc`)や別の大文字小文字(`/Etc`)で書いても同じルールが適用される | `sudo`は昇格しない |
+| Windowsが受け付けるほかの書き方のパス (`//?/C:/…`、`//localhost/c$/…`、`ファイル::$DATA`) | | `/c/…`と書いたときと同じく、途中のすべてのフォルダーの権限を確かめる。どのフォルダーか分からない名前(`//?/Volume{…}/…`、`//./PhysicalDrive0`)は`root`だけが使える | |
 | 管理者権限で起動したzacosh | | 最初から`root`である(プロンプト`#`)。この時だけWindowsの管理者領域も変えられる | Linuxで`root`としてログインしたのと同じ |
 | `sudo -g グループ` | そのグループで実行 | ルールを確認するだけで、グループは変更しない | |
 | `usermod -u`、`groupmod -g` | ホームのファイルの番号も変更する | アカウントファイルだけを修正する。その後の`userdel -r`は、ホームがそのユーザーのものではない(`not owned by`)として残す。`-f`を付ければ削除する | |

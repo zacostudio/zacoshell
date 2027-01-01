@@ -6,6 +6,8 @@ use zacosh_kernel::domain::ExitStatus;
 use zacosh_kernel::domain::io_text::describe;
 
 use super::transfer;
+use zacosh_kernel::domain::permission;
+
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
 use crate::domain::path::{directory_name, normalize, relative, resolve};
@@ -181,18 +183,6 @@ fn link(
             return Ok(false);
         }
     }
-    // 남의 디렉터리에는 링크를 놓지 못한다. Windows에 링크 권한이 없는 것과는 다른 까닭이라 먼저 가린다.
-    if !zacosh_kernel::domain::account::may_change_entry(
-        zacosh_kernel::domain::vpath::mounts(),
-        super::unix::current(context),
-        &link_path,
-    ) {
-        context.error(format_args!(
-            "{}: Permission denied",
-            failed("Permission denied")
-        ));
-        return Ok(false);
-    }
     let result = if options.symbolic {
         let directory = target_metadata.is_ok_and(|metadata| metadata.is_directory());
         context.files.symbolic_link(target, &link_path, directory)
@@ -208,8 +198,14 @@ fn link(
             Ok(true)
         }
         Err(error) => {
-            // 심볼릭 링크를 만들 권한이 없는 것은 Linux의 말로 "허락되지 않은 일"이다.
-            let reason = if options.symbolic && error.kind() == io::ErrorKind::PermissionDenied {
+            // Windows에 링크를 만들 권한이 없는 것은 Linux의 말로 "허락되지 않은 일"이다. 쓸 수 없는 디렉터리는 다른
+            // 까닭이다.
+            let reason = if options.symbolic
+                && error.kind() == io::ErrorKind::PermissionDenied
+                && permission::world()
+                    .entry(&super::unix::identity(context), &link_path)
+                    .is_ok()
+            {
                 "Operation not permitted".to_string()
             } else {
                 describe(&error)

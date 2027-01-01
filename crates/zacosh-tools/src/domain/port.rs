@@ -106,6 +106,8 @@ pub struct Entry {
 pub enum Create {
     /// 있으면 비우고 없으면 만든다.
     Truncate,
+    /// 있는 파일을 비우고 쓴다. Linux의 `O_CREAT` 없는 열기라서 남이 `/tmp`에 놓은 파일도 된다 (`cp`).
+    Over,
     /// 있으면 끝에 잇고 없으면 만든다.
     Append,
     /// 없을 때만 만든다.
@@ -234,6 +236,10 @@ pub trait Files {
     /// 지워져서는 안 되는 폴더와 어떤 사이인가. 통째로 지우거나 바꾸기 전에 본다. `follow`가 아니면 링크 자체를 본다.
     fn guard(&self, _path: &str, _follow: bool) -> Guard {
         Guard::Free
+    }
+    /// 시스템 폴더에 든 것인가 ([`Guard::Within`]). 링크면 링크가 놓인 자리를 본다. 파일 하나를 지울 때마다 묻는다.
+    fn in_system_folder(&self, path: &str) -> bool {
+        self.guard(path, false) == Guard::Within
     }
     /// 아직 없는 이름에 무엇을 만들거나 옮겨 놓으면 지워져서는 안 되는 폴더와 어떤 사이가 되는가. [`Files::guard`]는
     /// 없는 것을 보통 폴더로 친다.

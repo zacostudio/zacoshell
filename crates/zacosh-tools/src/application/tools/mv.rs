@@ -22,6 +22,8 @@ Rename SOURCE to DEST, or move SOURCE(s) to DIRECTORY.
   -f, --force                  do not prompt before overwriting
   -i, --interactive            prompt before overwrite
   -n, --no-clobber             do not overwrite an existing file
+      --no-preserve-root       move files out of a system folder such as
+                                 /c/Windows too
   -t, --target-directory=DIRECTORY  move all SOURCE arguments into DIRECTORY
   -T, --no-target-directory    treat DEST as a normal file
   -u, --update                 move only when the SOURCE file is newer than
@@ -37,6 +39,7 @@ const SPECS: &[Spec] = &[
     Spec::new("f", "force"),
     Spec::new("i", "interactive"),
     Spec::new("n", "no-clobber"),
+    Spec::long("no-preserve-root"),
     Spec::new("t", "target-directory").value(),
     Spec::new("T", "no-target-directory"),
     Spec::short("u"),
@@ -45,6 +48,8 @@ const SPECS: &[Spec] = &[
 ];
 
 struct Options {
+    /// 시스템 폴더의 파일을 옮기지 않는다. 폴더는 이것과 상관없이 옮기지 않는다.
+    preserve_root: bool,
     interactive: bool,
     no_clobber: bool,
     update: bool,
@@ -74,6 +79,16 @@ fn rename(
             format_args!("cannot move '{source}' to '{target}'"),
             source,
         );
+        return Ok(false);
+    }
+    if !metadata.is_directory()
+        && options.preserve_root
+        && transfer::refuses_one(
+            context,
+            format_args!("cannot move '{source}' to '{target}'"),
+            source,
+        )
+    {
         return Ok(false);
     }
     // 대소문자만 바꾸는 것은 같은 파일이어도 된다 (`mv File file`).
@@ -211,6 +226,7 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         Err(status) => return Ok(status),
     };
     let mut options = Options {
+        preserve_root: !parsed.has("no-preserve-root"),
         interactive: false,
         no_clobber: false,
         update: false,

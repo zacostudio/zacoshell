@@ -13,6 +13,7 @@
 //! Windows 경로(`C:/x`, `C:\x`, `//server/share`)는 입력으로 그대로 받는다.
 //! 경로를 문자열로만 다루고 파일 시스템은 보지 않는다.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 /// 가상 경로의 뿌리들이 실제로 가리키는 곳. 모두 `/`로 적은 Windows 절대 경로이고 끝에 `/`가 없다.
@@ -159,6 +160,138 @@ pub fn is_absolute(path: &str) -> bool {
     is_virtual(path)
         || is_unc(path)
         || (has_drive(path) && path.len() > 2 && is_separator(path.as_bytes()[2]))
+}
+
+/// 같은 파일을 Windows가 받는 여러 꼴 가운데 어떻게 적었는가. 권한은 폴더마다 경로를 따라가며 보므로, 가상 경로로 바꿀
+/// 수 있는 것은 먼저 바꾼다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Spelling<'p> {
+    /// 가상 경로나 보통의 Windows 경로(`C:/…`).
+    Ordinary(Cow<'p, str>),
+    /// 이 컴퓨터의 공유 폴더이거나 어느 컴퓨터의 관리용 공유(`//컴퓨터/c$`). 드라이브의 어디인지는 모르지만 폴더마다
+    /// 적힌 권한은 볼 수 있다.
+    Share(String),
+    /// 다른 컴퓨터의 공유와 디스크가 아닌 장치.
+    Elsewhere,
+    /// 이 컴퓨터의 디스크를 가리키지만 어느 폴더인지 글자로 알 수 없다 (`//?/Volume{…}/x`).
+    Hidden,
+}
+
+static HOST_NAME: OnceLock<fn() -> Option<String>> = OnceLock::new();
+
+/// 이 컴퓨터의 이름을 아는 길을 잇는다. `//이름/c$`이 자기 드라이브임을 알아보는 데 쓴다.
+pub fn install_host_name(name: fn() -> Option<String>) {
+    let _ = HOST_NAME.set(name);
+}
+
+/// 네트워크 경로의 컴퓨터가 이 컴퓨터인가.
+fn is_this_computer(server: &str) -> bool {
+    static NAME: OnceLock<String> = OnceLock::new();
+    let server = server.to_lowercase();
+    let server = server.trim_end_matches('.');
+    if server == "localhost" || server.starts_with("127.") || server == "--1.ipv6-literal.net" {
+        return true;
+    }
+    let own = NAME.get_or_init(|| {
+        let name = HOST_NAME.get().and_then(|name| name());
+        name.unwrap_or_default().to_lowercase()
+    });
+    // NetBIOS의 이름은 15글자까지다. 뒤에 도메인을 붙여 적기도 한다.
+    let first = server.split('.').next().unwrap_or_default();
+    !own.is_empty() && (first == own || own.chars().take(15).eq(first.chars()))
+}
+
+/// Windows 꼴 경로의 이름들에서 Windows가 보지 않는 것을 뺀다: 끝의 점과 빈칸, `:` 뒤의 스트림 이름
+/// (`own::$DATA`는 `own`이다). `from` 앞의 드라이브 이름은 그대로 둔다.
+fn without_extras(path: &str, from: usize) -> Cow<'_, str> {
+    let plain = |name: &str| {
+        matches!(name, "." | "..") || !name.contains(':') && !name.ends_with(['.', ' '])
+    };
+    let (head, rest) = path.split_at(from);
+    if rest.split(['/', '\\']).all(plain) {
+        return path.into();
+    }
+    let names: Vec<&str> = rest
+        .split(['/', '\\'])
+        .map(|name| {
+            if matches!(name, "." | "..") {
+                return name;
+            }
+            let name = name.split(':').next().unwrap_or_default();
+            name.trim_end_matches(['.', ' '])
+        })
+        .collect();
+    format!("{head}{}", names.join("/")).into()
+}
+
+/// 경로를 어떻게 적었는지 가린다. 파일 시스템은 보지 않는다.
+pub fn spelling(path: &str) -> Spelling<'_> {
+    if has_drive(path) {
+        return Spelling::Ordinary(without_extras(path, 2));
+    }
+    // 거의 모든 경로는 여기서 돌아간다.
+    if !is_unc(path) {
+        return Spelling::Ordinary(path.into());
+    }
+    let text = path.replace('\\', "/");
+    let rest = text.trim_start_matches('/');
+    let Some(device) = rest.strip_prefix("?/").or_else(|| rest.strip_prefix("./")) else {
+        return shared(rest);
+    };
+    let device = device.trim_start_matches('/');
+    let lower = device.to_lowercase();
+    if has_drive(device) && device[2..].starts_with('/') {
+        // 이 꼴은 이름 끝의 점과 빈칸까지 그대로 읽히기도 한다. 어느 파일인지 모른다.
+        let literal = |name: &str| !matches!(name, "." | "..") && name.ends_with(['.', ' ']);
+        return if device.split('/').any(literal) {
+            Spelling::Hidden
+        } else {
+            Spelling::Ordinary(without_extras(device, 2).into_owned().into())
+        };
+    }
+    if lower.starts_with("unc/") {
+        return shared(&device[4..]);
+    }
+    const PLAIN_DEVICES: [&str; 7] = ["nul", "con", "conin$", "conout$", "aux", "prn", "pipe"];
+    let first = lower.split('/').next().unwrap_or_default();
+    let port = |name: &str| {
+        ["com", "lpt"].iter().any(|kind| {
+            name.strip_prefix(kind).is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+    };
+    if PLAIN_DEVICES.contains(&first) || first == "mailslot" || port(first) {
+        Spelling::Elsewhere
+    } else {
+        Spelling::Hidden
+    }
+}
+
+/// `컴퓨터/공유/…`.
+fn shared(rest: &str) -> Spelling<'static> {
+    let mut names = rest.splitn(3, '/');
+    let server = names.next().unwrap_or_default();
+    let share = names.next().unwrap_or_default();
+    let inside = names.next().unwrap_or_default();
+    let own = is_this_computer(server);
+    let drive = share
+        .strip_suffix('$')
+        .filter(|drive| drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic());
+    let clean = without_extras(inside, 0);
+    match drive {
+        Some(drive) if own => Spelling::Ordinary(format!("{drive}:/{clean}").into()),
+        _ if drive.is_some() || share.eq_ignore_ascii_case("admin$") || own => {
+            if matches!(
+                share.to_lowercase().as_str(),
+                "pipe" | "ipc$" | "mailslot" | ""
+            ) {
+                return Spelling::Elsewhere;
+            }
+            Spelling::Share(format!("//{server}/{share}/{clean}"))
+        }
+        _ => Spelling::Elsewhere,
+    }
 }
 
 /// 대소문자를 가리지 않고 `prefix`가 `path`의 앞쪽 경로 요소들이면 그 뒤의 나머지를 돌려준다.

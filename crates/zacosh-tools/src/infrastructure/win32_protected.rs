@@ -2,11 +2,86 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsHandle;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
-use zacosh_kernel::domain::protected::{Guard, Protected};
+use zacosh_kernel::domain::protected::{Guard, Protected, ordinary_inside};
 use zacosh_kernel::domain::vpath;
+
+/// 받은 폴더가 링크를 지난 이름일 수 있다. 적힌 것과 푼 것을 모두 둔다.
+fn both(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|path| !path.is_empty())
+        .flat_map(|path| {
+            let real = fs::canonicalize(&path)
+                .ok()
+                .map(|real| real.to_string_lossy().into_owned());
+            std::iter::once(path).chain(real)
+        })
+        .collect()
+}
+
+/// 통째로 지키는 시스템 폴더만 적은 목록. [`protected`]가 시스템 폴더 안이라고 하는 것은 여기서도 그렇다. 다 모으는 것은
+/// 프로그램마다 한 번이라도 느려서, 파일 하나를 지우는 명령은 이것을 먼저 본다.
+fn system() -> &'static Protected {
+    static LIST: OnceLock<Protected> = OnceLock::new();
+    LIST.get_or_init(|| Protected {
+        whole: both(zacosh_win32::system::whole_folders()),
+        ..Protected::default()
+    })
+}
+
+/// 폴더의 번호. 파일을 지울 때마다 부르므로 이름을 끝까지 풀지 않는다 (그 값이 여는 값의 몇 배다).
+fn number(folder: &Path) -> Option<(u64, u64)> {
+    /// `FILE_FLAG_BACKUP_SEMANTICS`: 디렉터리도 연다.
+    const DIRECTORY: u32 = 0x0200_0000;
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(DIRECTORY)
+        .open(folder)
+        .ok()?;
+    // 번호를 모르는 파일 시스템은 0을 준다.
+    zacosh_win32::io::file_identity(file.as_handle())
+        .ok()
+        .filter(|(_, index)| *index != 0)
+}
+
+/// `native`가 시스템 폴더에 든 것인가. 링크면 링크가 놓인 자리를 본다.
+pub(super) fn in_system_folder(native: &str) -> bool {
+    /// 바로 앞에 본 보통 폴더의 번호. 거기에 바로 든 것은 모두 보통 것이다.
+    static PLAIN: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    if is_device(native) {
+        return false;
+    }
+    let path = std::path::absolute(native).ok();
+    // 어디인지 알 수 없으면 느린 쪽이 가린다.
+    let Some((folder, name)) = path
+        .as_deref()
+        .and_then(|path| Some((path.parent()?, path.file_name()?)))
+    else {
+        return guard(native, false) == Guard::Within;
+    };
+    let seen = number(folder);
+    let mut plain = PLAIN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if seen.is_some() && *plain == seen {
+        return false;
+    }
+    let Some(folder) = resolved(folder) else {
+        return guard(native, false) == Guard::Within;
+    };
+    if system().guard(&folder.to_string_lossy()) == Guard::Free {
+        *plain = seen;
+        return false;
+    }
+    drop(plain);
+    system().guard(&folder.join(name).to_string_lossy()) == Guard::Within
+        && guard(native, false) == Guard::Within
+}
 
 fn protected() -> &'static Protected {
     static LIST: OnceLock<Protected> = OnceLock::new();
@@ -14,19 +89,6 @@ fn protected() -> &'static Protected {
         // 환경 변수는 스크립트가 바꿀 수 있으므로 Windows에 직접 묻는다.
         let folders = zacosh_win32::system::system_folders();
         let mounts = vpath::mounts();
-        // 받은 폴더가 링크를 지난 이름일 수 있다. 적힌 것과 푼 것을 모두 둔다.
-        let both = |paths: Vec<String>| -> Vec<String> {
-            paths
-                .into_iter()
-                .filter(|path| !path.is_empty())
-                .flat_map(|path| {
-                    let real = fs::canonicalize(&path)
-                        .ok()
-                        .map(|real| real.to_string_lossy().into_owned());
-                    std::iter::once(path).chain(real)
-                })
-                .collect()
-        };
         let text = |path: &Path| path.to_string_lossy().into_owned();
         // 설치한 폴더: 프로그램이 있는 곳. 도구 폴더(`bin`)에서 떴으면 그 위다.
         let program = std::env::current_exe().ok();
@@ -40,6 +102,12 @@ fn protected() -> &'static Protected {
             .and_then(Path::parent);
         // `/mnt`에는 드라이브들이 들어 있다: 드라이브의 최상위보다도 위다.
         let drives = (!mounts.root.is_empty()).then(|| format!("{}/mnt", mounts.root));
+        let ordinary = ordinary_inside(
+            &folders.windows,
+            &folders.own_profiles,
+            &mounts.root,
+            &mounts.tools,
+        );
         Protected {
             whole: both(
                 folders
@@ -60,11 +128,7 @@ fn protected() -> &'static Protected {
                     .chain(drives)
                     .collect(),
             ),
-            ordinary: both(vec![
-                mounts.root.clone(),
-                mounts.temp.clone(),
-                mounts.tools.clone(),
-            ]),
+            ordinary: both(ordinary),
         }
     })
 }
@@ -245,6 +309,24 @@ mod tests {
         ] {
             assert_eq!(guard(&path, true), expected, "{path}");
             assert_eq!(guard(&path, false), expected, "{path}");
+        }
+        // 둘째 번에는 기억해 둔 폴더로 답한다. 시스템 폴더를 본 뒤에도 섞이지 않는다.
+        let temporary = std::env::temp_dir().display().to_string();
+        for _ in 0..2 {
+            for (path, expected) in [
+                (format!("{windows}\\System32\\kernel32.dll"), true),
+                (format!("{temporary}\\nothing.txt"), false),
+                (format!("{windows}\\explorer.exe"), true),
+                (format!("{windows}\\Temp\\nothing.txt"), false),
+                (format!("{windows}\\Temp"), true),
+                (format!("{temporary}\\other.txt"), false),
+                (format!("{drive}\\PROGRA~1\\Common Files"), true),
+                (format!("{drive}\\nothing.txt"), false),
+                (format!("{drive}\\$Recycle.Bin"), true),
+                ("NUL".to_string(), false),
+            ] {
+                assert_eq!(in_system_folder(&path), expected, "{path}");
+            }
         }
         for (path, expected) in [
             (format!("{windows}\\nothing here"), Guard::Within),

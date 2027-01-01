@@ -87,6 +87,22 @@ pub(crate) fn refuses_whole(context: &mut ToolContext<'_>, name: &str, follow: b
     true
 }
 
+/// 시스템 폴더에 든 것 하나를 지우거나 옮기려 하면 알리고 참을 돌려준다. 링크면 링크가 놓인 자리를 본다.
+pub(crate) fn refuses_one(
+    context: &mut ToolContext<'_>,
+    what: std::fmt::Arguments<'_>,
+    name: &str,
+) -> bool {
+    if !context.files.in_system_folder(&context.resolve(name)) {
+        return false;
+    }
+    context.error(format_args!("{what}: Operation not permitted"));
+    context.error(format_args!(
+        "'{name}' belongs to a system folder; use --no-preserve-root to override this failsafe"
+    ));
+    true
+}
+
 /// 받은 피연산자를 (원본들, 대상, 대상이 디렉터리인가)로 나눈다.
 ///
 /// `target_directory`는 `-t DIR`, `no_target_directory`는 `-T`다.
@@ -318,7 +334,7 @@ pub(crate) fn copy(
         } else if metadata.kind == Kind::Pipe && !options.recursive {
             // Windows는 파이프의 자리를 베낀다. `-r`이면 그것이 맞고, 아니면 지나가는 내용을 옮긴다.
             let mut source = files.open(&source_path)?;
-            let mut target = files.create(&target_path, Create::Truncate)?;
+            let mut target = files.create(&target_path, over(existing.is_some()))?;
             io::copy(&mut source, &mut target)?;
             target.flush()
         } else {
@@ -366,7 +382,7 @@ pub(crate) fn copy(
     // 표준 입력은 이름으로 열지 못한다. 도구가 받은 것을 읽어 옮긴다. `-`는 그런 이름의 파일이다.
     let from_input = !replaces && source != "-" && context.is_standard_input(source);
     let mut result = if from_input {
-        copy_input(context, &target_path)
+        copy_input(context, &target_path, over(existing.is_some()))
     } else {
         make()
     };
@@ -446,9 +462,18 @@ pub(crate) fn copy(
     Ok(true)
 }
 
+/// GNU의 `cp`는 있는 파일을 `O_CREAT` 없이 연다.
+fn over(existing: bool) -> Create {
+    if existing {
+        Create::Over
+    } else {
+        Create::Truncate
+    }
+}
+
 /// 표준 입력을 끝까지 읽어 `target`에 쓴다 (`cp /dev/stdin 파일`).
-fn copy_input(context: &mut ToolContext<'_>, target: &str) -> io::Result<()> {
-    let mut file = context.files.create(target, Create::Truncate)?;
+fn copy_input(context: &mut ToolContext<'_>, target: &str, how: Create) -> io::Result<()> {
+    let mut file = context.files.create(target, how)?;
     io::copy(context.stdin, &mut file)?;
     file.flush()
 }

@@ -406,44 +406,70 @@ pub fn system_folders() -> SystemFolders {
 const CURRENT: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
 const PROFILES: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
 
+/// [`system_folders`] 가운데 통째로 지키는 것: Windows, `Program Files`들, `ProgramData`. 프로필들은 읽지 않는다.
+pub fn whole_folders() -> Vec<String> {
+    let folders = registered_whole().unwrap_or_else(known_folders);
+    let mut whole = folders.windows;
+    whole.extend(folders.programs);
+    whole.extend(folders.program_data);
+    whole
+}
+
 fn registered_folders() -> Option<SystemFolders> {
+    let whole = registered_whole()?;
+    let windows = whole.windows.first()?;
+    let mut own_profiles = vec![registered(windows, PROFILES, "Public")?];
+    for user in machine_keys(PROFILES) {
+        own_profiles.extend(registered(
+            windows,
+            &format!("{PROFILES}\\{user}"),
+            "ProfileImagePath",
+        ));
+    }
+    Some(SystemFolders {
+        profiles: vec![registered(windows, PROFILES, "ProfilesDirectory")?],
+        own_profiles,
+        ..whole
+    })
+}
+
+/// 레지스트리에 적힌 폴더. 변수를 Windows에게 풀게 하면 이 프로세스의 환경 변수를 쓴다. 누구나 바꿀 수 있으므로 직접
+/// 푼다.
+fn registered(windows: &str, key: &str, name: &str) -> Option<String> {
+    let text = machine_text(key, name)?;
+    let lower = text.to_lowercase();
+    let path = [
+        ("%systemdrive%", windows.get(..2)?),
+        ("%systemroot%", windows),
+        ("%windir%", windows),
+    ]
+    .into_iter()
+    .find(|(name, _)| lower.starts_with(name))
+    .map_or_else(
+        || text.clone(),
+        |(name, value)| format!("{value}{}", text.get(name.len()..).unwrap_or_default()),
+    );
+    (!path.is_empty() && !path.contains('%')).then_some(path)
+}
+
+/// 프로필들은 비워 둔다.
+fn registered_whole() -> Option<SystemFolders> {
     use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
     let mut buffer = [0u16; 1024];
     // SAFETY: `buffer`는 적은 길이만큼 쓸 수 있는 지역 배열이다.
     let length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
     let windows = String::from_utf16_lossy(buffer.get(..length as usize)?);
-    let drive = windows.get(..2)?.to_string();
-    let read = |key: &str, name: &str| -> Option<String> {
-        let text = machine_text(key, name)?;
-        // 변수를 Windows에게 풀게 하면 이 프로세스의 환경 변수를 쓴다. 누구나 바꿀 수 있으므로 직접 푼다.
-        let lower = text.to_lowercase();
-        let path = [
-            ("%systemdrive%", drive.as_str()),
-            ("%systemroot%", windows.as_str()),
-            ("%windir%", windows.as_str()),
-        ]
-        .into_iter()
-        .find(|(name, _)| lower.starts_with(name))
-        .map_or_else(
-            || text.clone(),
-            |(name, value)| format!("{value}{}", text.get(name.len()..).unwrap_or_default()),
-        );
-        (!path.is_empty() && !path.contains('%')).then_some(path)
-    };
+    let read = |key: &str, name: &str| registered(&windows, key, name);
     let mut programs = vec![read(CURRENT, "ProgramFilesDir")?];
     programs.extend(read(CURRENT, "ProgramW6432Dir"));
     programs.extend(read(CURRENT, "ProgramFilesDir (x86)"));
     programs.dedup();
-    let mut own_profiles = vec![read(PROFILES, "Public")?];
-    for user in machine_keys(PROFILES) {
-        own_profiles.extend(read(&format!("{PROFILES}\\{user}"), "ProfileImagePath"));
-    }
+    let program_data = vec![read(PROFILES, "ProgramData")?];
     Some(SystemFolders {
         programs,
-        program_data: vec![read(PROFILES, "ProgramData")?],
-        profiles: vec![read(PROFILES, "ProfilesDirectory")?],
-        own_profiles,
+        program_data,
         windows: vec![windows],
+        ..SystemFolders::default()
     })
 }
 

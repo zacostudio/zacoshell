@@ -38,12 +38,54 @@ unsafe extern "system" {
         restart: u8,
     ) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
+    fn NtCreateFile(
+        file: *mut *mut core::ffi::c_void,
+        access: u32,
+        object: *const ObjectAttributes,
+        status: *mut [usize; 2],
+        allocation: *const i64,
+        attributes: u32,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        buffer: *const u8,
+        length: u32,
+    ) -> i32;
+    fn RtlDosPathNameToNtPathName_U_WithStatus(
+        path: *const u16,
+        native: *mut UnicodeString,
+        file: *mut *mut u16,
+        relative: *mut core::ffi::c_void,
+    ) -> i32;
+    fn RtlFreeUnicodeString(text: *mut UnicodeString);
+}
+
+/// `UNICODE_STRING`. 길이는 바이트 수다.
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    capacity: u16,
+    text: *mut u16,
+}
+
+/// `OBJECT_ATTRIBUTES`.
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root: *mut core::ffi::c_void,
+    name: *const UnicodeString,
+    attributes: u32,
+    security: *const core::ffi::c_void,
+    quality: *const core::ffi::c_void,
 }
 
 /// 디렉터리 안에서 확장 속성이 하나도 없는 것들의 이름과 파일 속성(`FILE_ATTRIBUTE_…`).
 ///
 /// 디렉터리를 한 번 열어 목록만 읽는다. 여기에 든 파일은 소유자와 권한이 적히지 않은 것이므로 그것을 알려고
 /// 파일을 하나씩 열 필요가 없다. 링크(재분석 지점)는 넣지 않는다. 항목이 `limit`개를 넘으면 `None`이다.
+///
+/// 막 만들거나 바꾼 것도 넣지 않는다. NTFS는 확장 속성의 크기를 목록에 조금 늦게 적으므로, 적힌 것이 있는데도 없는 것처럼
+/// 보인다.
 pub fn without_attributes(
     directory: BorrowedHandle<'_>,
     limit: usize,
@@ -52,7 +94,20 @@ pub fn without_attributes(
         FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx,
     };
     const REPARSE_POINT: u32 = 0x400;
-    // FILE_FULL_DIR_INFO: 다음 항목까지의 거리(0), 파일 속성(56), 이름의 바이트 수(60), 확장 속성의 크기(64),
+    /// 이만큼 지나지 않은 것은 넣지 않는다 (100나노초 단위로 10초).
+    const SETTLED: i64 = 10 * 10_000_000;
+    let settled = {
+        let mut now = windows_sys::Win32::Foundation::FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        // SAFETY: `now`는 쓸 수 있는 지역 변수다.
+        unsafe {
+            windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now);
+        }
+        ((i64::from(now.dwHighDateTime) << 32) | i64::from(now.dwLowDateTime)) - SETTLED
+    };
+    // FILE_FULL_DIR_INFO: 다음 항목까지의 거리(0), 만든 때(8), 쓴 때(24), 바뀐 때(32), 파일 속성(56), 이름의 바이트 수(60), 확장 속성의 크기(64),
     // 이름(68). 8바이트 경계에 맞춘 버퍼가 필요하다.
     let mut buffer = vec![0u64; 8192];
     let size = buffer.len() * 8;
@@ -93,7 +148,10 @@ pub fn without_attributes(
             if seen > limit {
                 return None;
             }
-            if extended == 0 && attributes & REPARSE_POINT == 0 {
+            let time =
+                |at: usize| Some((i64::from(number(at + 4)?) << 32) | i64::from(number(at)?));
+            let latest = time(at + 8)?.max(time(at + 24)?).max(time(at + 32)?);
+            if extended == 0 && attributes & REPARSE_POINT == 0 && latest < settled {
                 let name: Vec<u16> = bytes
                     .get(at + 68..at + 68 + length)?
                     .as_chunks::<2>()
@@ -118,6 +176,9 @@ pub type Stored = (Option<u32>, Option<u32>, Option<u32>);
 
 /// 봉인(`F_ADD_SEALS`)을 적는 이름.
 const SEALS: &str = "ZACOSH.SEALS";
+
+/// [`read`]의 오류가 이것이면 연 뒤에 지워진 파일이다 (`ERROR_DELETE_PENDING`).
+pub const DELETED: u32 = 303;
 
 /// 파일에 적힌 것을 읽는다. 확장 속성이 없거나 지원하지 않는 파일 시스템이면 셋 다 `None`이다.
 pub fn read(file: BorrowedHandle<'_>) -> Result<Stored, Win32Error> {
@@ -161,6 +222,10 @@ fn look<const N: usize>(
     let mut found = [None; N];
     if NONE.contains(&(status as u32)) {
         return Ok(found);
+    }
+    // `STATUS_DELETE_PENDING`, `STATUS_FILE_DELETED`.
+    if matches!(status as u32, 0xC000_0056 | 0xC000_0123) {
+        return Err(Win32Error::from_code(DELETED));
     }
     // `STATUS_BUFFER_OVERFLOW`: 들어간 데까지만 본다.
     if status < 0 && status as u32 != 0x8000_0005 {
@@ -213,7 +278,127 @@ pub fn write(file: BorrowedHandle<'_>, user: u32, group: u32, mode: u32) -> Resu
     )
 }
 
-fn put(file: BorrowedHandle<'_>, entries: &[(&str, u32)]) -> Result<(), Win32Error> {
+/// [`create_new`]가 만들 것.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum New {
+    /// 빈 파일. 돌려주는 핸들로 읽고 쓸 수 있는가.
+    File {
+        read: bool,
+        write: bool,
+    },
+    Directory,
+}
+
+/// 빈 파일이나 디렉터리를 소유자와 권한이 이미 적힌 채로 새로 만든다. 적히지 않은 그것은 한순간도 보이지 않는다.
+///
+/// 그 이름이 이미 있으면(링크여도) 실패한다. 확장 속성을 적을 수 없는 파일 시스템이면 아무것도 만들지 않고
+/// [`std::io::ErrorKind::Unsupported`]다.
+pub fn create_new(
+    path: &std::path::Path,
+    new: New,
+    user: u32,
+    group: u32,
+    mode: u32,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    /// `SYNCHRONIZE | FILE_READ_ATTRIBUTES`.
+    const ACCESS: u32 = 0x0010_0000 | 0x0080;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const ATTRIBUTE_NORMAL: u32 = 0x80;
+    /// 표준 라이브러리처럼 읽기, 쓰기, 지우기를 모두 나눈다.
+    const SHARE_ALL: u32 = 7;
+    /// `FILE_CREATE`: 있으면 실패한다.
+    const CREATE: u32 = 2;
+    /// `FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT`.
+    const OPTIONS: u32 = 0x20 | 0x0020_0000;
+    const NOT_DIRECTORY: u32 = 0x40;
+    const DIRECTORY: u32 = 0x1;
+    const CASE_INSENSITIVE: u32 = 0x40;
+    /// `STATUS_EAS_NOT_SUPPORTED`, `STATUS_NOT_SUPPORTED`, `STATUS_INVALID_DEVICE_REQUEST`, `STATUS_INVALID_PARAMETER`.
+    const UNSUPPORTED: [u32; 4] = [0xC000_004F, 0xC000_00BB, 0xC000_0010, 0xC000_000D];
+
+    let (access, kind) = match new {
+        New::File { read, write } => (
+            ACCESS | if read { GENERIC_READ } else { 0 } | if write { GENERIC_WRITE } else { 0 },
+            NOT_DIRECTORY,
+        ),
+        New::Directory => (ACCESS, DIRECTORY),
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    if wide[..wide.len() - 1].contains(&0) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let failed = |status: i32| {
+        // SAFETY: 상태 값을 오류 번호로 바꾸는 순수한 함수다.
+        std::io::Error::from(Win32Error::from_code(unsafe {
+            RtlNtStatusToDosError(status)
+        }))
+    };
+    let mut name = UnicodeString {
+        length: 0,
+        capacity: 0,
+        text: std::ptr::null_mut(),
+    };
+    // SAFETY: `wide`는 0으로 끝나고, `name`은 쓸 수 있는 지역 변수다. 나머지 둘은 없어도 되는 인자다.
+    let status = unsafe {
+        RtlDosPathNameToNtPathName_U_WithStatus(
+            wide.as_ptr(),
+            &mut name,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return Err(failed(status));
+    }
+    let object = ObjectAttributes {
+        length: size_of::<ObjectAttributes>() as u32,
+        root: std::ptr::null_mut(),
+        name: &raw const name,
+        attributes: CASE_INSENSITIVE,
+        security: std::ptr::null(),
+        quality: std::ptr::null(),
+    };
+    let buffer = listed(&[(NAMES[0], user), (NAMES[1], group), (NAMES[2], mode)]);
+    let mut handle = std::ptr::null_mut();
+    let mut block = [0usize; 2];
+    // SAFETY: `object`와 그것이 가리키는 `name`, 적은 길이만큼의 `buffer`는 호출이 끝날 때까지 살아 있고, `handle`과
+    // `block`은 쓸 수 있는 지역 변수다. 동기로 여는 것이라 호출이 끝난 뒤에는 아무것도 쓰지 않는다.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access,
+            &raw const object,
+            &mut block,
+            std::ptr::null(),
+            ATTRIBUTE_NORMAL,
+            SHARE_ALL,
+            CREATE,
+            OPTIONS | kind,
+            buffer.as_ptr(),
+            buffer.len() as u32,
+        )
+    };
+    // SAFETY: 위에서 ntdll이 채운 글이고 한 번만 놓는다.
+    unsafe { RtlFreeUnicodeString(&mut name) };
+    if UNSUPPORTED.contains(&(status as u32)) {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    // `STATUS_FILE_IS_A_DIRECTORY`, `STATUS_NOT_A_DIRECTORY`: 다른 종류의 것이 그 이름으로 있다.
+    if matches!(status as u32, 0xC000_00BA | 0xC000_0103) {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    if status < 0 {
+        return Err(failed(status));
+    }
+    // SAFETY: 방금 만든, 아무도 갖지 않은 유효한 핸들이다.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// 4바이트 값들을 적은 `FILE_FULL_EA_INFORMATION`의 목록.
+fn listed(entries: &[(&str, u32)]) -> Vec<u8> {
     let mut buffer: Vec<u8> = Vec::new();
     for (index, (name, value)) in entries.iter().enumerate() {
         let start = buffer.len();
@@ -233,6 +418,11 @@ fn put(file: BorrowedHandle<'_>, entries: &[(&str, u32)]) -> Result<(), Win32Err
         buffer.extend_from_slice(&value.to_le_bytes());
         buffer.resize(start + size, 0);
     }
+    buffer
+}
+
+fn put(file: BorrowedHandle<'_>, entries: &[(&str, u32)]) -> Result<(), Win32Error> {
+    let buffer = listed(entries);
     let mut block = [0usize; 2];
     // SAFETY: `file`은 부른 쪽이 살려 둔 핸들이고, `buffer`는 문서의 꼴(FILE_FULL_EA_INFORMATION의 목록)로 채운, 적은 길이만큼의 바이트다.
     let status = unsafe {
@@ -257,6 +447,60 @@ mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsHandle;
+
+    #[test]
+    fn a_new_file_has_its_owner_from_the_start() {
+        let folder = std::env::temp_dir().join(format!("zacosh-win32-new-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        const WRITE: New = New::File {
+            read: false,
+            write: true,
+        };
+        let look = |path: &std::path::Path| {
+            let file = std::fs::OpenOptions::new()
+                .access_mode(READ_ACCESS)
+                .custom_flags(0x0200_0000)
+                .open(path)
+                .unwrap();
+            read(file.as_handle()).unwrap()
+        };
+        let long = std::path::PathBuf::from(format!(r"\\?\{}", folder.display()));
+        for path in [folder.join("plain"), long.join("한글 x".repeat(40))] {
+            let file = create_new(&path, WRITE, 0, 7, 0o100_600).unwrap();
+            assert_eq!(look(&path), (Some(0), Some(7), Some(0o100_600)));
+            std::io::Write::write_all(&mut &file, b"text").unwrap();
+            drop(file);
+            // 있는 파일은 건드리지 않는다.
+            // 디렉터리의 목록에는 아직 적힌 것이 없는 것처럼 나올 수 있다.
+            let listed = std::fs::OpenOptions::new()
+                .access_mode(1)
+                .custom_flags(0x0200_0000)
+                .open(&folder)
+                .unwrap();
+            let listed = without_attributes(listed.as_handle(), 100).unwrap();
+            assert!(
+                listed.iter().all(|(name, _)| name == "." || name == ".."),
+                "{listed:?}"
+            );
+            let error = create_new(&path, WRITE, 5, 5, 0o100_644).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(look(&path), (Some(0), Some(7), Some(0o100_600)));
+            assert_eq!(std::fs::read(&path).unwrap(), b"text");
+        }
+        let error = create_new(&folder.join("none").join("x"), WRITE, 0, 0, 0o100_600).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let error = create_new(&folder, WRITE, 0, 0, 0o100_600).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        let inside = folder.join("directory");
+        create_new(&inside, New::Directory, 3, 4, 0o040_700).unwrap();
+        assert!(inside.is_dir());
+        assert_eq!(look(&inside), (Some(3), Some(4), Some(0o040_700)));
+        for path in [&inside, &folder.join("plain")] {
+            let error = create_new(path, New::Directory, 0, 0, 0o040_700).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn owner_and_mode_are_kept_on_the_file() {

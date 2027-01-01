@@ -13,7 +13,7 @@ mod special;
 use std::borrow::Cow;
 use std::io;
 use std::mem;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -464,9 +464,6 @@ fn only_reads_a_file(program: &Program) -> Option<&SimpleCommand> {
     (reads && command.words.is_empty() && command.assignments.is_empty()).then_some(command)
 }
 
-/// 프로세스 치환이 만드는 임시 파일의 번호.
-static PROCESS_FILE_NUMBER: AtomicU64 = AtomicU64::new(0);
-
 /// 프로그램을 서브쉘에서 끝까지 실행한다. `prepare`가 서브쉘의 상태를 손본다 (입출력을 바꾸는 등).
 fn run_isolated(
     state: &ShellState,
@@ -521,21 +518,15 @@ pub(crate) fn process_substitution(
             |directory| path::resolve(state.directory(), directory),
         );
     let (path, file) = loop {
-        let path = format!(
-            "{}/zacosh-{}-{}.tmp",
-            directory.trim_end_matches('/'),
-            state.real_process_id,
-            PROCESS_FILE_NUMBER.fetch_add(1, Ordering::Relaxed) + 1
+        let path = temporary_name(
+            &format!("{}/zacosh", directory.trim_end_matches('/')),
+            state,
         );
-        // 이름을 미리 알 수 있으므로, 남이 놓아 둔 파일이나 끊어진 링크에 쓰지 않는다.
-        if host.files.info(&path).is_some() || host.files.is_link(&path) {
-            continue;
-        }
         match private_file(state, host.files, &path)
             .and_then(|target| host.streams.open(&target, JobOpenMode::Truncate))
         {
             Ok(file) => break (path, file),
-            // 그 사이에 누가 만들었다.
+            // 이미 있는 이름이다.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => {
                 return Err(format!(
@@ -573,9 +564,24 @@ pub(crate) fn private_file(
 ) -> io::Result<String> {
     let (world, who) = (permission::world(), state.identity());
     let target = world.creatable(&who, path)?;
-    files.create_new(&target)?;
-    world.created(&who, &target, 0o600, false);
+    match world.create(&who, &target, 0o600) {
+        // 확장 속성이 없는 파일 시스템: 적을 주인이 없다.
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            files.create_new(&target)?;
+            world.created(&who, &target, 0o600, false);
+        }
+        result => result?,
+    }
     Ok(target)
+}
+
+/// 미리 알 수 없는 임시 파일의 이름. 없는 이름을 기다리던 프로그램은 파일이 생기는 사이에 권한을 보지 않고 열 수 있고,
+/// 남이 그 이름에 링크를 놓아둘 수도 있다.
+pub(crate) fn temporary_name(head: &str, state: &ShellState) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // 열쇠는 운영 체제의 난수다.
+    let secret = std::hash::RandomState::new().build_hasher().finish();
+    format!("{head}-{}-{secret:016x}.tmp", state.real_process_id)
 }
 
 /// 도구가 부탁한 명령을 실행한다 (`env 명령`, `xargs 명령`). 그런 명령이 없으면 `None`이다.
@@ -2631,6 +2637,17 @@ impl<'e> Executor<'e> {
     /// `/dev/null`은 `NUL`, `/dev/tty`는 콘솔, `/dev/stdin` `/dev/stdout` `/dev/stderr` `/dev/fd/N`은
     /// 쉘의 해당 fd다.
     fn open(&mut self, target: &str, mode: OpenMode) -> Result<Descriptor, RedirectFailure> {
+        /// 없던 이름을 만들려는데 그사이에 누가 만들었을 때, 처음부터 다시 보는 횟수.
+        const ROUNDS: usize = 8;
+        self.open_within(target, mode, ROUNDS)
+    }
+
+    fn open_within(
+        &mut self,
+        target: &str,
+        mode: OpenMode,
+        rounds: usize,
+    ) -> Result<Descriptor, RedirectFailure> {
         let plain = if self.state.directory().starts_with("/dev") {
             path::resolve(self.state.directory(), target)
         } else {
@@ -2729,6 +2746,22 @@ impl<'e> Executor<'e> {
                 path = lands
                     .or_else(|| links::followed(&path).ok().map(Cow::into_owned))
                     .unwrap_or(path);
+            }
+        }
+        if made {
+            // 주인과 권한이 적힌 빈 파일로 먼저 만든다. 적히지 않은 채로 있는 사이에 남이 열지 못한다.
+            let wanted = permission::creation_mode(&path, 0o666, self.state.umask, false);
+            match permission::world().create(&self.state.identity(), &path, wanted) {
+                Ok(()) => made = false,
+                // 그사이에 누가 만들었다. 이제 있는 파일이므로 처음부터 다시 본다.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists && rounds > 0 => {
+                    return self.open_within(target, mode, rounds - 1);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(failure(describe(&error)));
+                }
+                // 확장 속성이 없는 파일 시스템이면 만든 다음에 적는다. 그 밖의 까닭은 여는 쪽이 알린다.
+                Err(_) => {}
             }
         }
         let opened = self.host.streams.open(&path, mode).map_err(|error| {
@@ -3788,5 +3821,52 @@ fn script_name<'a>(name: &'a str, file: &'a str) -> &'a str {
         name
     } else {
         file
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::port::{DirectoryEntry, FileSystem};
+    use std::sync::Mutex;
+
+    /// 확장 속성이 없는 파일 시스템. 만든 이름을 적어 둔다.
+    struct Plain(Mutex<Vec<String>>);
+
+    impl FileSystem for Plain {
+        fn is_file(&self, path: &str) -> bool {
+            self.0.lock().unwrap().iter().any(|made| made == path)
+        }
+        fn is_directory(&self, _: &str) -> bool {
+            false
+        }
+        fn read(&self, _: &str) -> io::Result<Vec<u8>> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+        fn read_prefix(&self, _: &str, _: usize) -> io::Result<Vec<u8>> {
+            Err(io::ErrorKind::NotFound.into())
+        }
+        fn read_directory(&self, _: &str) -> io::Result<Vec<DirectoryEntry>> {
+            Ok(Vec::new())
+        }
+        fn create_new(&self, path: &str) -> io::Result<()> {
+            if self.is_file(path) {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            self.0.lock().unwrap().push(path.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_private_file_is_made_where_no_owner_can_be_kept() {
+        let state = ShellState::new(Vec::new(), "/tmp", 1);
+        let files = Plain(Mutex::default());
+        let name = temporary_name("/tmp/zacosh", &state);
+        assert_ne!(name, temporary_name("/tmp/zacosh", &state));
+        assert_eq!(private_file(&state, &files, &name).unwrap(), name);
+        assert_eq!(*files.0.lock().unwrap(), std::slice::from_ref(&name));
+        let again = private_file(&state, &files, &name).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
     }
 }

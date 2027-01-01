@@ -8,7 +8,7 @@ use zacosh_kernel::domain::io_text::describe;
 use zacosh_kernel::domain::permission;
 
 use super::{BuiltinContext, BuiltinResult, FAILURE};
-use crate::application::executor::private_file;
+use crate::application::executor::{private_file, temporary_name};
 use crate::domain::model::ShellState;
 use crate::domain::port::FileSystem;
 use crate::domain::service::path;
@@ -86,11 +86,9 @@ fn replace(
     target: &str,
     write: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut number = 0;
     let fresh = loop {
-        let name = format!("{target}.{}-{number}.tmp", state.real_process_id);
-        match private_file(state, files, &name) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
+        match private_file(state, files, &temporary_name(target, state)) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             result => break result?,
         }
     };

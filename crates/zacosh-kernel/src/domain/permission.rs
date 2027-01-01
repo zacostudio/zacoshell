@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fs::File;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -50,11 +51,34 @@ pub enum Lookup {
     },
 }
 
+/// 새로 만들 것.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum New {
+    /// 빈 파일. 돌려받은 것으로 읽고 쓸 수 있는가.
+    File {
+        read: bool,
+        write: bool,
+    },
+    Directory,
+}
+
 /// 파일에 적힌 소유자와 권한을 읽고 쓰는 포트. 경로는 Windows 경로다.
 pub trait Attributes: Send + Sync {
     /// `follow`가 거짓이면 링크 자신을 본다.
     fn read(&self, path: &str, follow: bool) -> Lookup;
     fn write(&self, path: &str, follow: bool, user: u32, group: u32, mode: u32) -> io::Result<()>;
+    /// 빈 파일이나 디렉터리를 그 소유자와 권한이 적힌 채로 새로 만든다. 있으면 [`io::ErrorKind::AlreadyExists`]다. 한 번에
+    /// 적을 수 없는 곳이면 아무것도 만들지 않고 [`io::ErrorKind::Unsupported`]다.
+    fn create(
+        &self,
+        _path: &str,
+        _new: New,
+        _user: u32,
+        _group: u32,
+        _mode: u32,
+    ) -> io::Result<File> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 struct Nothing;
@@ -408,6 +432,19 @@ impl World<'_> {
         links::followed(&path).map_or_else(|_| path.to_string(), Cow::into_owned)
     }
 
+    /// `path`를 열어 보니 적혀 있던 것으로 본 소유자와 권한. 이름으로 다시 찾지 않는다.
+    pub fn recorded(&self, path: &str, stored: Stored) -> Option<Facts> {
+        self.found(
+            path,
+            Lookup::Found {
+                directory: false,
+                readonly: false,
+                stored,
+                link: false,
+            },
+        )
+    }
+
     fn found(&self, path: &str, lookup: Lookup) -> Option<Facts> {
         let (directory, readonly, stored) = match lookup {
             Lookup::Missing => return None,
@@ -706,6 +743,51 @@ impl World<'_> {
     /// 그룹은 만든 사람의 그룹이다. 디렉터리에 setgid가 있으면 그 디렉터리의 그룹을 물려받는다.
     pub fn created(&self, who: &Identity, path: &str, mode: u32, directory: bool) {
         let path = &*self.plain(path);
+        let (group, mode) = self.inherited(who, path, mode, directory);
+        // 적을 수 없는 파일 시스템(FAT 등)이면 기본값으로 보일 뿐이다.
+        let _ = self
+            .store
+            .write(&self.windows(path), true, who.user, group, mode);
+        if directory {
+            forget();
+        }
+    }
+
+    /// 빈 파일을 새로 만든다. 주인과 권한 없이 있는 때가 없어서, 만드는 사이에 남이 열 수 없다.
+    ///
+    /// `path`는 [`World::creatable`]이 준 것이다. 그럴 수 없는 파일 시스템이면 [`io::ErrorKind::Unsupported`]이고, 그때는
+    /// 만든 다음에 [`World::created`]로 적는다.
+    pub fn create(&self, who: &Identity, path: &str, mode: u32) -> io::Result<()> {
+        let path = &*self.plain(path);
+        // 도는 링크는 장부에만 있어서, 그 자리에 파일이 만들어질 수 있다.
+        links::followed(path)?;
+        let (group, mode) = self.inherited(who, path, mode, false);
+        let new = New::File {
+            read: false,
+            write: true,
+        };
+        self.place(path, new, (who.user, group), mode).map(drop)
+    }
+
+    /// 빈 파일이나 디렉터리를 주인과 `st_mode`가 적힌 채로 `path`에 새로 만든다. [`World::create`]와 달리 둘을 그대로 받는다.
+    pub fn place(
+        &self,
+        path: &str,
+        new: New,
+        (user, group): (u32, u32),
+        mode: u32,
+    ) -> io::Result<File> {
+        let made = self
+            .store
+            .create(&self.windows(path), new, user, group, mode);
+        if new == New::Directory {
+            forget();
+        }
+        made
+    }
+
+    /// `who`가 `path`에 새로 만드는 것의 그룹과 `st_mode`(종류 비트 포함). `mode`는 umask를 이미 뺀 값이다.
+    pub fn inherited(&self, who: &Identity, path: &str, mode: u32, directory: bool) -> (u32, u32) {
         let mut mode = mode & 0o7777;
         let mut group = who.group;
         if let Some(mut parts) = normal(self.mounts, path)
@@ -718,14 +800,7 @@ impl World<'_> {
                 mode |= SET_GROUP;
             }
         }
-        let kind = if directory { DIRECTORY } else { REGULAR };
-        // 적을 수 없는 파일 시스템(FAT 등)이면 기본값으로 보일 뿐이다.
-        let _ = self
-            .store
-            .write(&self.windows(path), true, who.user, group, mode | kind);
-        if directory {
-            forget();
-        }
+        (group, mode | if directory { DIRECTORY } else { REGULAR })
     }
 
     /// 주인, 그룹, `st_mode`를 한 번에 적는다 (패키지를 풀 때).

@@ -118,7 +118,7 @@ impl Kernel {
                 for part in PLANS.split('/').filter(|part| !part.is_empty()) {
                     folder.push('/');
                     folder.push_str(part);
-                    let _ = self.host.make_directory(&folder, 0o755);
+                    let _ = self.host.make_directory(&folder, None);
                 }
                 match self.host.open(name, options, 0o644) {
                     Ok(file) => file,

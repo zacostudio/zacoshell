@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use zacosh_kernel::domain::account::{self, Accounts};
-use zacosh_kernel::domain::permission::{self, Attributes, Lookup, Stored};
+use zacosh_kernel::domain::permission::{self, Attributes, Lookup, New, Stored};
 use zacosh_kernel::domain::vpath;
 use zacosh_win32::attributes;
 
@@ -180,7 +180,10 @@ impl Attributes for Ntfs {
                 Err(_) => Lookup::Missing,
             };
         };
-        let (user, group, mode) = attributes::read(file.as_handle()).unwrap_or_default();
+        let (user, group, mode) = match attributes::read(file.as_handle()) {
+            Err(error) if error.code() == attributes::DELETED => return Lookup::Missing,
+            stored => stored.unwrap_or_default(),
+        };
         Lookup::Found {
             directory: metadata.file_attributes() & DIRECTORY != 0,
             readonly: metadata.file_attributes() & READONLY != 0,
@@ -197,6 +200,31 @@ impl Attributes for Ntfs {
         // `root`의 권한으로 도는 중이면 Windows의 접근 권한도 같은 뜻으로 맞춘다.
         super::win32_authority::follow(path, user, group, mode);
         Ok(())
+    }
+
+    fn create(
+        &self,
+        path: &str,
+        new: New,
+        user: u32,
+        group: u32,
+        mode: u32,
+    ) -> io::Result<std::fs::File> {
+        /// 표준 라이브러리도 이보다 긴 경로만 `\\?\`로 연다. 그 밖의 이름은 `CreateFile`처럼 다듬게 둔다.
+        const LONG: usize = 247;
+        let new = match new {
+            New::File { read, write } => attributes::New::File { read, write },
+            New::Directory => attributes::New::Directory,
+        };
+        let native = if path.encode_utf16().count() >= LONG {
+            long(path)
+        } else {
+            PathBuf::from(path)
+        };
+        let file = attributes::create_new(&native, new, user, group, mode)?;
+        forget_unmarked(path);
+        super::win32_authority::follow(path, user, group, mode);
+        Ok(file)
     }
 }
 

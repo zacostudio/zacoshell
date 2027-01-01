@@ -906,6 +906,138 @@ sudo dnf -y -q remove needed-thing | tail -1; rpm -qa | wc -l",
     );
 }
 
+/// 손으로 짠 기계어: `name`을 `flags`, 권한 600으로 열고 지우기를 `rounds`번 한다. `stops`이면, 연 것이 `root`의 것일 때
+/// 7로 끝난다. 다 돌면 0으로 끝난다.
+fn opener(name: &str, flags: u32, rounds: u32, stops: bool) -> Vec<u8> {
+    let mut code: Vec<u8> = Vec::new();
+    let mut names = Vec::new();
+    // sub rsp, 256; mov r12d, rounds
+    code.extend_from_slice(&[0x48, 0x81, 0xEC, 0, 1, 0, 0, 0x41, 0xBC]);
+    code.extend_from_slice(&rounds.to_le_bytes());
+    let again = code.len();
+    // open(name, flags, 0600)
+    code.extend_from_slice(&[0x48, 0x8D, 0x3D, 0, 0, 0, 0]);
+    names.push(code.len());
+    code.push(0xBE);
+    code.extend_from_slice(&flags.to_le_bytes());
+    code.extend_from_slice(&[0xBA, 0x80, 1, 0, 0, 0xB8, 2, 0, 0, 0, 0x0F, 0x05]);
+    // test eax, eax; js 다음
+    code.extend_from_slice(&[0x85, 0xC0, 0x78, 0]);
+    let skip = code.len();
+    // mov ebx, eax; fstat(ebx, rsp); mov ebp, [rsp + 28] (st_uid); close(ebx)
+    code.extend_from_slice(&[
+        0x89, 0xC3, 0x89, 0xC7, 0x48, 0x89, 0xE6, 0xB8, 5, 0, 0, 0, 0x0F, 0x05,
+    ]);
+    code.extend_from_slice(&[
+        0x8B, 0x6C, 0x24, 28, 0x89, 0xDF, 0xB8, 3, 0, 0, 0, 0x0F, 0x05,
+    ]);
+    let mut hit = None;
+    if stops {
+        // test ebp, ebp; jz 찾음
+        code.extend_from_slice(&[0x85, 0xED, 0x74, 0]);
+        hit = Some(code.len());
+    }
+    // unlink(name)
+    code.extend_from_slice(&[0x48, 0x8D, 0x3D, 0, 0, 0, 0]);
+    names.push(code.len());
+    code.extend_from_slice(&[0xB8, 87, 0, 0, 0, 0x0F, 0x05]);
+    code[skip - 1] = (code.len() - skip) as u8;
+    // dec r12d; jnz 처음
+    code.extend_from_slice(&[0x41, 0xFF, 0xCC, 0x75, 0]);
+    let end = code.len();
+    code[end - 1] = (again as i64 - end as i64) as i8 as u8;
+    // exit(0)
+    code.extend_from_slice(&[0x31, 0xFF, 0xB8, 231, 0, 0, 0, 0x0F, 0x05]);
+    if let Some(hit) = hit {
+        code[hit - 1] = (code.len() - hit) as u8;
+        // exit(7)
+        code.extend_from_slice(&[0xBF, 7, 0, 0, 0, 0xB8, 231, 0, 0, 0, 0x0F, 0x05]);
+    }
+    for at in names {
+        let distance = (code.len() - at) as u32;
+        code[at - 4..at].copy_from_slice(&distance.to_le_bytes());
+    }
+    code.extend_from_slice(name.as_bytes());
+    code.push(0);
+    zacosh_linux::domain::elf::minimal(&code)
+}
+
+/// 다른 사용자의 Linux 프로그램이 이름을 알고 계속 열어도, `root`가 만드는 권한 600의 파일은 한 번도 열지 못한다.
+#[test]
+fn a_file_of_root_is_not_opened_while_it_is_made() {
+    const WRITE: u32 = 1;
+    const CREATE: u32 = 0o100;
+    const EXCLUSIVE: u32 = 0o200;
+    const TRUNCATE: u32 = 0o1000;
+    let folder = scratch("race");
+    let root = folder.join("root");
+    for name in ["etc", "usr/bin", "tt"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    let shell = |user: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zacosh"));
+        command
+            .current_dir(&folder)
+            .env("ZACOSH_ROOT", &root)
+            .env("ZACOSH_EUID", user)
+            .stdin(Stdio::null());
+        command
+    };
+    let made = shell("0").args(["-c", "chmod 777 /tt"]).output().unwrap();
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    let mut wrong = Vec::new();
+    for (case, flags, by_shell) in [
+        // 늘 주인이 적힌 채로 생기는 파일을, 없을 때 본 프로그램이 연다.
+        ("missing", 0, true),
+        // 없을 때 본 프로그램이 만들면서 열고 비운다.
+        ("create", WRITE | CREATE | TRUNCATE, false),
+        // Linux 프로그램이 만드는 파일.
+        ("made by a program", 0, false),
+    ] {
+        let name = format!("/tt/{}", case.replace(' ', "-"));
+        std::fs::write(
+            folder.join("attack"),
+            opener(&name, flags, 10_000_000, true),
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join("make"),
+            opener(&name, WRITE | CREATE | EXCLUSIVE, 3000, false),
+        )
+        .unwrap();
+        let mut attackers: Vec<_> = (0..2)
+            .map(|_| {
+                // 쉘을 거치지 않는다: 쉘을 멈추면 그것이 띄운 프로그램이 남는다.
+                shell("1000")
+                    .args(["--linux-exec-as", "attack"])
+                    .arg(folder.join("attack"))
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let script = if by_shell {
+            format!("umask 077; for i in {{1..1500}}; do history -w {name}; rm -f {name}; done")
+        } else {
+            "./make".to_string()
+        };
+        let output = shell("0").args(["-c", &script]).output().unwrap();
+        for attacker in &mut attackers {
+            match attacker.try_wait().unwrap() {
+                Some(status) => wrong.push(format!("{case}: {status}")),
+                None => {
+                    let _ = attacker.kill();
+                    let _ = attacker.wait();
+                }
+            }
+        }
+        if !output.status.success() {
+            wrong.push(format!("{case}: {}", text(&output.stderr)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Linux 프로그램도 쉘과 같은 사용자로 돈다: 보통은 번호 1000, `sudo` 아래에서는 `root`.
 /// 시스템 폴더는 `root`의 것으로 보이고 `root`만 거기에 쓴다. 사용자를 전하는 환경 변수를 지우고 띄운 자식도 같은 사용자다.
 #[test]

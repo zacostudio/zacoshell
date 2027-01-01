@@ -1402,6 +1402,9 @@ fn the_file_of_a_process_substitution_is_private() {
         "{found}"
     );
     assert!(!found.contains("changed\n"), "{found}");
+    // setgid가 있는 폴더면 그 그룹을 물려받는다.
+    let found = apart.run("0", "mkdir /tt/shared; chown 0:77 /tt/shared; chmod 2777 /tt/shared; TMPDIR=/tt/shared; stat -c '%a %u %g' <(:); rmdir /tt/shared");
+    assert_eq!(found, "600 0 77\n");
     // 같은 사람의 도구, Windows 프로그램, 안에 든 쉘은 그대로 읽고 쓴다.
     let found = apart.run(
         "1000",
@@ -1414,6 +1417,134 @@ fn the_file_of_a_process_substitution_is_private() {
         "f() { env ZACOSH_EUID=0 \"$ZEXE\" -c \"cat $1\"; }; f <(echo for root)",
     );
     assert_eq!(found, "for root\n");
+}
+
+/// 혼자만 볼 파일은 주인 없이 있는 때가 없다. 다른 프로그램이 이름을 미리 알고 열거나, 폴더를 보다가 새 이름을 바로 연다.
+#[test]
+fn a_private_file_is_never_seen_without_its_owner() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsHandle;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let apart = Apart::new("owned");
+    assert_eq!(apart.run("0", "chmod 1777 /tt"), "");
+    let folder = apart.root().join("tt");
+    // 열었으면, 적힌 주인과 권한.
+    let look = |path: &std::path::Path| {
+        let file = std::fs::OpenOptions::new()
+            .access_mode(zacosh_win32::attributes::READ_ACCESS)
+            .open(path)
+            .ok()?;
+        zacosh_win32::attributes::read(file.as_handle()).ok()
+    };
+    const PRIVATE: zacosh_win32::attributes::Stored = (Some(0), Some(0), Some(0o100_600));
+    let mut child = apart
+        .command("0")
+        .args([
+            "-c",
+            "sleep 0.3; for i in {1..400}; do : <(:); done; for i in {1..200}; do history -w /tt/zacosh-h$i; done",
+        ])
+        .spawn()
+        .unwrap();
+    let (process, over) = (child.id(), AtomicBool::new(false));
+    let guess = |name: &(dyn Fn(u32) -> String + Sync), most: u32| {
+        let (mut next, mut seen, mut bare) = (1, 0, Vec::new());
+        while !over.load(Ordering::Relaxed) && next <= most {
+            for number in next..next + 2 {
+                if let Some(found) = look(&folder.join(name(number))) {
+                    seen += 1;
+                    if found != PRIVATE {
+                        bare.push((name(number), found));
+                    }
+                    next = number + 1;
+                    break;
+                }
+            }
+        }
+        (seen, bare)
+    };
+    let numbered = move |number: u32| format!("zacosh-{process}-{number}.tmp");
+    let history = |number: u32| format!("zacosh-h{number}");
+    let (seen, bare) = std::thread::scope(|scope| {
+        let guess = &guess;
+        let watchers = [
+            scope.spawn(move || guess(&numbered, u32::MAX - 2)),
+            scope.spawn(move || guess(&history, 200)),
+            scope.spawn(|| {
+                let (mut seen, mut bare) = (0, Vec::new());
+                let mut known = std::collections::HashSet::new();
+                while !over.load(Ordering::Relaxed) {
+                    for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if known.contains(&name) {
+                            continue;
+                        }
+                        if let Some(found) = look(&entry.path()) {
+                            seen += 1;
+                            if found != PRIVATE {
+                                bare.push((name.clone(), found));
+                            }
+                            known.insert(name);
+                        }
+                    }
+                }
+                (seen, bare)
+            }),
+        ];
+        let status = child.wait().unwrap();
+        over.store(true, Ordering::Relaxed);
+        assert!(status.success());
+        let mut all = (0, Vec::new());
+        for watcher in watchers {
+            let (seen, bare) = watcher.join().unwrap();
+            all.0 += seen;
+            all.1.extend(bare);
+        }
+        all
+    });
+    assert!(seen > 200, "{seen}");
+    assert!(
+        bare.is_empty(),
+        "{} of {seen}: {:?}",
+        bare.len(),
+        &bare[..bare.len().min(5)]
+    );
+}
+
+/// 바꿀 히스토리를 Windows 프로그램이 잡고 있으면 그대로 두고, 쓰던 새 파일은 치운다.
+#[test]
+fn a_held_history_file_leaves_nothing_behind() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let apart = Apart::new("held");
+    let home = apart.root().join("home/bob");
+    std::fs::create_dir_all(&home).unwrap();
+    assert_eq!(
+        apart.run("0", "chmod 755 /home; chown 1001:1001 /home/bob"),
+        ""
+    );
+    std::fs::write(home.join("old"), "echo before\n").unwrap();
+    // 읽기만 나누고 지우기와 이름 바꾸기는 막는다.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(home.join("old"))
+        .unwrap();
+    let found = apart.feed(
+        "1001",
+        "for i in {1..30}; do history -w /home/bob/old && echo saved; done",
+    );
+    assert!(
+        !found.contains("saved") && found.contains("history: /home/bob/old: "),
+        "{found}"
+    );
+    let names: Vec<_> = std::fs::read_dir(&home)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(names, ["old"]);
+    drop(held);
+    assert_eq!(std::fs::read(home.join("old")).unwrap(), b"echo before\n");
 }
 
 /// 예전 판이 주인을 적지 않고 남긴 히스토리를, 더한 사용자도 잇는다.

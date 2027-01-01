@@ -89,6 +89,10 @@ impl Errno {
         if error.raw_os_error() == Some(21) {
             return Self::ENOMEDIUM;
         }
+        // ERROR_DELETE_PENDING: 지워졌지만 다른 프로그램이 아직 열고 있어 이름이 남아 있다.
+        if error.raw_os_error() == Some(303) {
+            return Self::EACCES;
+        }
         match error.kind() {
             io::ErrorKind::NotFound => Self::ENOENT,
             io::ErrorKind::PermissionDenied => Self::EACCES,

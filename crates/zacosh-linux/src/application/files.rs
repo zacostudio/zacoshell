@@ -18,7 +18,8 @@ use super::terminals::{Named, terminal_in};
 use crate::domain::errno::Errno;
 use crate::domain::locks::Family;
 use crate::domain::port::{
-    Allocate, Entry, File, Kind, Mount, Open, Passed, Status, Whence, device_number, filesystem,
+    Allocate, Birth, Entry, File, Kind, Mount, Open, Passed, Status, Whence, device_number,
+    filesystem,
 };
 
 /// `AT_FDCWD`.
@@ -308,6 +309,8 @@ fn unit(status: &Status) -> u64 {
 
 /// 파일의 주인과 그룹.
 type Owner = (u32, u32);
+/// 없던 이름을 만들려는데 그사이에 누가 만들었을 때, 처음부터 다시 보는 횟수.
+const ROUNDS: usize = 40;
 
 /// `struct stat` (x86-64, 144바이트).
 fn stat_bytes(status: &Status, owner: Owner) -> [u8; 144] {
@@ -671,10 +674,19 @@ impl Kernel {
     /// 이미 있는 `path`를 `O_CREAT`로 열어도 되는가 (`protected_regular`, `protected_fifos`): 누구나 쓰는 끈적이
     /// 디렉터리에서는 제 것이거나 그 디렉터리 주인의 것이어야 한다. `root`도 마찬가지다.
     fn may_reuse(&mut self, path: &str, kind: Kind) -> Result<(), Errno> {
+        self.may_reuse_of(path, |files| files.owner_of(path, kind).0)
+    }
+
+    /// [`Files::may_reuse`]이되 그 파일의 주인은 `owner`가 안다.
+    fn may_reuse_of(
+        &mut self,
+        path: &str,
+        owner: impl FnOnce(&mut Self) -> u32,
+    ) -> Result<(), Errno> {
         const SHARED: u32 = permission::STICKY | 0o002;
         match self.directory_facts(parted(path).0, Instant::now()) {
             Some(above) if above.mode & SHARED == SHARED => {
-                let owner = self.owner_of(path, kind).0;
+                let owner = owner(self);
                 if owner == self.user || owner == above.user {
                     Ok(())
                 } else {
@@ -1263,12 +1275,10 @@ impl Kernel {
         if path.starts_with("/dev/") {
             self.status_of("/dev")?;
         }
-        match self.host.make_directory(path, 0o755) {
-            Ok(()) => {
-                let mode = if path == "/dev/shm" { 0o1777 } else { 0o755 };
-                permission::world().created(&Identity::of(account::ROOT), path, mode, true);
-                Ok(())
-            }
+        let mode = if path == "/dev/shm" { 0o1777 } else { 0o755 };
+        let birth = Self::birth(&Identity::of(account::ROOT), path, mode, true);
+        match self.host.make_directory(path, Some(birth)) {
+            Ok(()) => Ok(()),
             // 다른 프로세스가 먼저 만들었다.
             Err(Errno::EEXIST) => Ok(()),
             Err(error) => Err(error),
@@ -1387,7 +1397,7 @@ impl Kernel {
     ) -> Outcome {
         // 한 번 여는 동안 같은 파일의 주인과 권한을 여러 번 묻는다(끈적이 디렉터리, 읽기, 쓰기). 디스크는 한 번만 본다.
         self.glance = Some(Vec::new());
-        let outcome = self.open_as(directory, path, flags, permissions, rules);
+        let outcome = self.open_as(directory, path, flags, permissions, rules, ROUNDS);
         self.glance = None;
         outcome
     }
@@ -1399,8 +1409,10 @@ impl Kernel {
         flags: u64,
         permissions: u64,
         rules: Rules,
+        rounds: usize,
     ) -> Outcome {
         const NO_FOLLOW: u64 = 0x2_0000;
+        let text_at = path;
         let text = self.read_text(path)?;
         let path_only = flags & PATH_ONLY != 0;
         // `O_PATH`면 `O_DIRECTORY`, `O_NOFOLLOW`, `O_CLOEXEC`만 뜻이 있다.
@@ -1489,6 +1501,7 @@ impl Kernel {
             truncate: flags & 0x200 != 0,
             append: flags & 0x400 != 0,
             directory: flags & 0x1_0000 != 0,
+            exact: false,
         };
         let seed = {
             let mut seed = [0; 8];
@@ -1496,7 +1509,6 @@ impl Kernel {
             u64::from_le_bytes(seed)
         };
         let device = Device::at(&path, || seed);
-        let mut made = false;
         let synthetic = procfs::covers(&path);
         let exists = kind.is_some();
         if synthetic && !exists && options.create {
@@ -1510,22 +1522,22 @@ impl Kernel {
             return Err(Errno::EACCES);
         }
         if device.is_none() && !synthetic {
-            if !exists && options.create {
-                self.may(Wish::ChangeEntry, &path)?;
-            } else {
-                if options.read || !exists {
+            if exists {
+                if options.read {
                     self.may(Wish::Read, &path)?;
                 }
-                if exists && (options.write || options.truncate) {
+                if options.write || options.truncate {
                     self.may(Wish::Write, &path)?;
                 }
+            } else if !options.create && !self.host.makes_up(&path) {
+                // 열어 보지 않는다: 그사이에 누가 만든 파일이면 권한을 보지 않은 것이 열린다.
+                status?;
             }
             match kind {
                 Some(Kind::Pipe) => return self.open_fifo(path, flags),
                 Some(Kind::Socket) => return Err(Errno::ENXIO),
                 _ => {}
             }
-            made = !exists && options.create;
         }
         let file: Box<dyn File + Send> = match device {
             Some(device) => Box::new(device),
@@ -1537,25 +1549,57 @@ impl Kernel {
                 Box::new(file)
             }
             None => {
-                let mode = permissions as u32 & 0o7777;
-                // 있는 파일을 여는 데는 만들기가 필요 없다. Windows는 만들면서 여는 것이 훨씬 느리다. 그사이에 지워졌으면
-                // 만든다.
+                // 권한을 본 뒤에 그 이름이 다른 파일의 것이 되었을 수 있다. 그래서 연 것에 적힌 주인과 권한을 한 번 더 보고,
+                // 비우는 것은 그다음이다. 아무것도 가리지 않는 `root`는 볼 것이 없다.
+                let again = self.user != account::ROOT || options.create;
+                // 있는 파일을 여는 데는 만들기가 필요 없다. 그사이에 지워졌거나 없던 것이면 따로 만든다.
                 let plain = Open {
-                    create: options.create && !(exists && options.write),
+                    truncate: options.truncate && !again,
+                    create: false,
+                    exclusive: false,
+                    exact: options.create,
                     ..options
                 };
-                match self.host.open(&path, plain, mode) {
-                    Err(Errno::ENOENT) if options.create && !plain.create => {
-                        made = true;
-                        self.host.open(&path, options, mode)?
+                let opened = if options.create && !exists {
+                    Err(Errno::ENOENT)
+                } else {
+                    self.host.open(&path, plain, 0).and_then(|mut file| {
+                        if again {
+                            self.may_keep(&path, file.as_mut(), options)?;
+                            if options.truncate && options.write {
+                                self.shrinking(file.as_mut(), |file| file.truncate(0))?;
+                            }
+                        }
+                        Ok(file)
+                    })
+                };
+                match opened {
+                    Err(Errno::ENOENT) if options.create => {
+                        self.may(Wish::ChangeEntry, &path)?;
+                        let birth = self.newborn(&path, permissions as u32, false);
+                        match self.host.create(&path, options, birth) {
+                            // 그사이에 누가 만들었다. 이제 있는 파일이므로 처음부터 다시 본다.
+                            Err(Errno::EEXIST) if !exclusive && rounds > 0 => {
+                                self.glance = Some(Vec::new());
+                                return self.open_as(
+                                    directory,
+                                    text_at,
+                                    flags,
+                                    permissions,
+                                    rules,
+                                    rounds - 1,
+                                );
+                            }
+                            file => file?,
+                        }
                     }
                     // 메모리에 붙어 있는 파일은 열면서 비우지 못한다.
-                    Err(Errno::ETXTBSY) if options.truncate => {
+                    Err(Errno::ETXTBSY) if plain.truncate => {
                         let plain = Open {
                             truncate: false,
                             ..plain
                         };
-                        let mut file = self.host.open(&path, plain, mode)?;
+                        let mut file = self.host.open(&path, plain, 0)?;
                         self.shrinking(file.as_mut(), |file| file.truncate(0))?;
                         file
                     }
@@ -1563,9 +1607,6 @@ impl Kernel {
                 }
             }
         };
-        if made {
-            self.stamp(&path, permissions as u32, false);
-        }
         self.install_opened(file, path, flags)
     }
 
@@ -2292,6 +2333,29 @@ impl Kernel {
         Identity::of(self.user)
     }
 
+    /// 이미 연 `file`을 지금 사용자가 그렇게 열어도 되는가. 이름이 아니라 연 파일 자신에 적힌 것을 본다.
+    fn may_keep(&mut self, path: &str, file: &mut dyn File, options: Open) -> Result<(), Errno> {
+        let Some((user, group, mode)) = file.recorded()? else {
+            return Ok(());
+        };
+        let stored = permission::Stored { user, group, mode };
+        let Some(facts) = permission::world().recorded(path, stored) else {
+            return Ok(());
+        };
+        let who = self.who();
+        if options.read && !permission::permits(&who, &facts, permission::Wish::Read)
+            || options.write && !permission::permits(&who, &facts, permission::Wish::Write)
+        {
+            // 그사이에 지워진 파일은 적힌 것이 없다고 나온다.
+            let gone = file.status_but_mode().is_ok_and(|status| status.links == 0);
+            return Err(if gone { Errno::ENOENT } else { Errno::EACCES });
+        }
+        if options.create && facts.user != self.user {
+            self.may_reuse_of(path, |_| facts.user)?;
+        }
+        Ok(())
+    }
+
     /// 지금 사용자가 그 경로에 그 일을 할 수 있는가. Linux의 권한 그대로다. 거기까지 지나갈 수 있는지는 경로를 풀 때
     /// 이미 보았으므로 그것 자신(이름을 바꾸는 일이면 그것이 든 디렉터리)만 본다.
     fn may(&mut self, wish: Wish, path: &str) -> Result<(), Errno> {
@@ -2424,10 +2488,18 @@ impl Kernel {
         })
     }
 
-    /// 방금 만든 파일에 주인과 권한을 적는다.
-    fn stamp(&self, path: &str, wanted: u32, directory: bool) {
+    /// 지금 사용자가 `path`에 권한 `wanted`로 새로 만드는 것의 주인과 권한.
+    fn newborn(&self, path: &str, wanted: u32, directory: bool) -> Birth {
         let mode = permission::creation_mode(path, wanted, self.mask as u32, directory);
-        permission::world().created(&self.who(), path, mode, directory);
+        Self::birth(&self.who(), path, mode, directory)
+    }
+
+    fn birth(who: &Identity, path: &str, mode: u32, directory: bool) -> Birth {
+        let (group, mode) = permission::world().inherited(who, path, mode, directory);
+        Birth {
+            owner: (who.user, group),
+            mode,
+        }
     }
 
     /// 파일의 주인과 그룹을 정하고 권한을 입힌다: 파일에 적힌 것, 없으면 경로로 정한 것.
@@ -2954,9 +3026,8 @@ impl Kernel {
             return Err(Errno::EEXIST);
         }
         self.may_make(&path)?;
-        self.host
-            .make_directory(&path, permissions as u32 & 0o7777)?;
-        self.stamp(&path, permissions as u32, true);
+        let birth = self.newborn(&path, permissions as u32, true);
+        self.host.make_directory(&path, Some(birth))?;
         Ok(0)
     }
 
@@ -3217,12 +3288,10 @@ impl Kernel {
         }
         let options = Open {
             write: true,
-            create: true,
-            exclusive: true,
             ..Open::default()
         };
-        self.host.open(&path, options, mode as u32 & 0o7777)?;
-        self.stamp(&path, mode as u32 & 0o7777, false);
+        let birth = self.newborn(&path, mode as u32, false);
+        self.host.create(&path, options, birth)?;
         Ok(0)
     }
 

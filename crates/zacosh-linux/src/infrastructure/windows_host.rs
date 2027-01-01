@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zacosh_kernel::domain::links::{self, hashed, since_1970};
-use zacosh_kernel::domain::{exit_status, vpath};
+use zacosh_kernel::domain::{exit_status, permission, vpath};
 use zacosh_win32::io::{FileFacts, HandleKind};
 use zacosh_win32::process::{self, Child, SpawnRequest};
 
@@ -23,9 +23,9 @@ use crate::domain::errno::Errno;
 use crate::domain::lent::Lent;
 use crate::domain::locks::Lock;
 use crate::domain::port::{
-    Allocate, Children, Courier, Ends, Entry, File, Host, Kind, Machine, Member, Mount, Open,
-    Outside, Passed, Program, Ready, Rest, Socket, Spawn, Status, Stream, Terminal, Waiter, Whence,
-    device_number, filesystem,
+    Allocate, Birth, Children, Courier, Ends, Entry, File, Host, Kind, Machine, Member, Mount,
+    Open, Outside, Passed, Program, Ready, Recorded, Rest, Socket, Spawn, Status, Stream, Terminal,
+    Waiter, Whence, device_number, filesystem,
 };
 use crate::domain::signals::Info;
 
@@ -1042,6 +1042,8 @@ struct Regular {
     keeper: Kept,
     /// 한 번 알아본 종류.
     kind: Option<Kind>,
+    /// 열 때 적혀 있던 주인과 권한. 지워진 파일의 것은 읽지 못하므로 그때 쓴다.
+    known: Option<(u32, u32, u32)>,
 }
 
 /// 이 열린 파일이 쥔 잠금의 임자. 잠그거나 다른 프로세스에게 넘길 때 만든다.
@@ -1072,6 +1074,7 @@ impl Regular {
             sealable: false,
             keeper: Kept::default(),
             kind: None,
+            known: None,
         }
     }
 
@@ -1386,7 +1389,32 @@ impl File for Regular {
     fn marks(&self) -> Option<(u32, u32, u32)> {
         match zacosh_win32::attributes::read(self.file.as_handle()) {
             Ok((Some(user), Some(group), Some(mode))) => Some((user, group, mode)),
-            _ => None,
+            // 지워진 파일은 읽지 못하거나, 적힌 것이 없다고 나온다.
+            _ => self.known,
+        }
+    }
+
+    fn recorded(&mut self) -> Result<Option<Recorded>, Errno> {
+        use zacosh_win32::attributes::{DELETED, READ_ACCESS, read};
+        let stored = read(self.file.as_handle()).or_else(|error| {
+            if error.code() == DELETED {
+                return Err(error);
+            }
+            // 쓰기만 하려고 연 것으로는 읽지 못한다.
+            zacosh_win32::io::reopen(self.file.as_handle(), READ_ACCESS)
+                .and_then(|file| read(file.as_handle()))
+        });
+        match stored {
+            Ok(stored) => {
+                if let (Some(user), Some(group), Some(mode)) = stored {
+                    self.known = Some((user, group, mode));
+                }
+                Ok(Some(stored))
+            }
+            Err(error) if error.code() == DELETED => Err(Errno::ENOENT),
+            // 지워진 파일은 다시 열지 못한다.
+            Err(_) if self.status().is_ok_and(|status| status.links == 0) => Err(Errno::ENOENT),
+            Err(_) => Ok(None),
         }
     }
 
@@ -2223,7 +2251,7 @@ impl Host for WindowsHost {
                 None => Err(Errno::ENXIO),
             };
         }
-        let native = if options.write || options.create {
+        let native = if options.write || options.create || options.exact {
             windows(path)
         } else {
             existing(path)
@@ -2269,40 +2297,81 @@ impl Host for WindowsHost {
             Ok(_) if options.directory => return Err(Errno::ENOTDIR),
             _ => {}
         }
-        // 읽기만 하려고 열면서 만들 수도 있다 (`flock`이 잠글 파일을 이렇게 연다). Windows의 만들기는 쓰기를 바란다.
-        let mut options = options;
-        if options.create && !options.write {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&native)
-            {
-                Err(error) if options.exclusive || error.kind() != io::ErrorKind::AlreadyExists => {
-                    return Err(errno(error));
-                }
-                _ => {}
-            }
-            if !links::is_empty() {
-                links::settle_links(links::Which::To(path));
-            }
-            options.create = false;
-        }
-        let file = fs::OpenOptions::new()
-            .read(options.read)
+        let mut how = fs::OpenOptions::new();
+        how.read(options.read)
             .write(options.write)
             .create(options.create && !options.exclusive)
             .create_new(options.create && options.exclusive)
-            .truncate(options.truncate && options.write)
-            .open(&native)
-            .map_err(|error| match error.raw_os_error() {
-                // ERROR_CANT_ACCESS_FILE: 유닉스 소켓이 묶인 자리다.
-                Some(1920) => Errno::ENXIO,
-                _ => errno(error),
-            })?;
+            .truncate(options.truncate && options.write);
+        let opened = if options.write && !options.read {
+            // 쓰기만 하는 것으로도 적힌 주인을 볼 수 있게 연다. 그럴 권한이 없는 파일이면 쓰기만 한다.
+            // 0x4000_0000: GENERIC_WRITE.
+            let wide = 0x4000_0000 | zacosh_win32::attributes::READ_ACCESS;
+            match how.access_mode(wide).open(&native) {
+                Err(error) if error.raw_os_error() == Some(5) => {
+                    how.access_mode(0x4000_0000).open(&native)
+                }
+                opened => opened,
+            }
+        } else {
+            how.open(&native)
+        };
+        let file = opened.map_err(|error| match error.raw_os_error() {
+            // ERROR_CANT_ACCESS_FILE: 유닉스 소켓이 묶인 자리다.
+            Some(1920) => Errno::ENXIO,
+            _ => errno(error),
+        })?;
         if options.create && !links::is_empty() {
             links::settle_links(links::Which::To(path));
         }
         Ok(Box::new(Regular::new(file, native, options.append)))
+    }
+
+    fn create(
+        &mut self,
+        path: &str,
+        options: Open,
+        birth: Birth,
+    ) -> Result<Box<dyn File + Send>, Errno> {
+        let native = windows(path);
+        if path.starts_with("/dev/shm/") {
+            let _ = fs::create_dir_all(windows("/dev/shm"));
+        }
+        let world = permission::world();
+        let new = permission::New::File {
+            read: options.read,
+            write: options.write,
+        };
+        let file = match world.place(path, new, birth.owner, birth.mode) {
+            // 확장 속성이 없는 파일 시스템: 만든 다음에 적어 본다. 적지 못하면 기본값으로 보일 뿐이다.
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                let file = fs::OpenOptions::new()
+                    .read(options.read)
+                    .write(true)
+                    .create_new(true)
+                    .open(&native)
+                    .map_err(errno)?;
+                let _ = world.assign(path, birth.owner.0, birth.owner.1, birth.mode);
+                if options.write {
+                    file
+                } else {
+                    drop(file);
+                    fs::File::open(&native).map_err(errno)?
+                }
+            }
+            placed => placed.map_err(errno)?,
+        };
+        if !links::is_empty() {
+            links::settle_links(links::Which::To(path));
+        }
+        Ok(Box::new(Regular {
+            known: Some((birth.owner.0, birth.owner.1, birth.mode)),
+            ..Regular::new(file, native, options.append)
+        }))
+    }
+
+    fn makes_up(&self, path: &str) -> bool {
+        matches!(path, "/etc/resolv.conf" | "/etc/hosts" | "/etc/localtime")
     }
 
     fn booted(&self) -> i64 {
@@ -2548,9 +2617,26 @@ impl Host for WindowsHost {
         }
     }
 
-    fn make_directory(&mut self, path: &str, _permissions: u32) -> Result<(), Errno> {
+    fn make_directory(&mut self, path: &str, birth: Option<Birth>) -> Result<(), Errno> {
         let native = windows(path);
-        fs::create_dir(&native).map_err(errno)?;
+        let world = permission::world();
+        let placed = birth.map_or_else(
+            || Err(io::ErrorKind::Unsupported.into()),
+            |birth| {
+                world
+                    .place(path, permission::New::Directory, birth.owner, birth.mode)
+                    .map(drop)
+            },
+        );
+        match placed {
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                fs::create_dir(&native).map_err(errno)?;
+                if let Some(birth) = birth {
+                    let _ = world.assign(path, birth.owner.0, birth.owner.1, birth.mode);
+                }
+            }
+            placed => placed.map_err(errno)?,
+        }
         // 같은 자리에 잇달아 만들 때는 한 번만 살핀다.
         let above = native.rsplit_once('/').map_or("", |(above, _)| above);
         let known = self.distinct.as_ref().is_some_and(|(folder, seen)| {

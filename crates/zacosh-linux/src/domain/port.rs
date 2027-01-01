@@ -276,6 +276,18 @@ pub struct Open {
     pub append: bool,
     /// 디렉터리여야 한다 (`O_DIRECTORY`).
     pub directory: bool,
+    /// 적은 이름만 찾는다. `.exe`를 붙인 이름은 찾지 않는다.
+    pub exact: bool,
+}
+
+/// 파일에 적힌 주인, 그룹, `st_mode`. 적히지 않은 것은 `None`이다.
+pub type Recorded = (Option<u32>, Option<u32>, Option<u32>);
+
+/// 새로 만드는 것의 주인, 그룹, `st_mode`(종류 비트 포함).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Birth {
+    pub owner: (u32, u32),
+    pub mode: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1030,6 +1042,11 @@ pub trait File {
     fn marks(&self) -> Option<(u32, u32, u32)> {
         None
     }
+    /// [`File::marks`]와 같되 적히지 않은 것도 알린다 (주인, 그룹, `st_mode`). 적힌 것을 볼 수 없는 것이면 `None`이고,
+    /// 그사이에 지워진 파일이면 [`Errno::ENOENT`]다. 지워진 뒤에도 [`File::marks`]가 답할 수 있게 기억해 둔다.
+    fn recorded(&mut self) -> Result<Option<Recorded>, Errno> {
+        Ok(None)
+    }
     /// 연 파일 자신에 적는다. 적을 수 없으면 `false`다.
     fn set_marks(&mut self, _user: u32, _group: u32, _mode: u32) -> bool {
         false
@@ -1104,6 +1121,17 @@ pub trait Host {
         options: Open,
         permissions: u32,
     ) -> Result<Box<dyn File + Send>, Errno>;
+    /// 파일을 새로 만들어 연다. 그 이름이 있으면 언제나 [`Errno::EEXIST`]다. 주인과 권한은 만들 때부터 적혀 있다.
+    fn create(
+        &mut self,
+        path: &str,
+        options: Open,
+        birth: Birth,
+    ) -> Result<Box<dyn File + Send>, Errno>;
+    /// 그 이름에 파일이 없어도 열면 지어낸 내용이 나오는가 (`/etc/resolv.conf`).
+    fn makes_up(&self, _path: &str) -> bool {
+        false
+    }
     /// 컴퓨터가 켜진 때 (1970년부터의 초). 장치 파일과 `/proc`의 시각으로 보인다.
     fn booted(&self) -> i64 {
         0
@@ -1125,7 +1153,8 @@ pub trait Host {
     fn status(&mut self, path: &str, follow: bool) -> Result<Status, Errno>;
     fn read_link(&mut self, path: &str) -> Result<String, Errno>;
     fn unlink(&mut self, path: &str) -> Result<(), Errno>;
-    fn make_directory(&mut self, path: &str, permissions: u32) -> Result<(), Errno>;
+    /// `birth`가 있으면 주인과 권한은 만들 때부터 적혀 있다.
+    fn make_directory(&mut self, path: &str, birth: Option<Birth>) -> Result<(), Errno>;
     fn remove_directory(&mut self, path: &str) -> Result<(), Errno>;
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Errno>;
     /// `link` 자리에 `target`을 가리키는 심볼릭 링크를 만든다. `target`은 프로그램이 적은 그대로다

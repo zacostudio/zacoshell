@@ -902,6 +902,46 @@ impl Files for Win32Files {
         open_write(path, how, Some(judge))
     }
 
+    fn resize_judged(
+        &self,
+        path: &str,
+        judge: Judge<'_>,
+        length: &mut dyn FnMut(u64) -> Option<u64>,
+    ) -> io::Result<()> {
+        links::adopt(path);
+        let path = &*named(path, true);
+        if zacosh_kernel::domain::procfs::covers(path) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if is_character_device(path) || devices::at(path).is_some() {
+            let _ = length(0);
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let native = reached(path)?;
+        let opened = attributes::open_judged(native.as_ref(), Purpose::Write, &|stored, file| {
+            judge(as_stored(stored), Some(file))
+        });
+        let file = match opened {
+            // 디렉터리를 열면 Windows는 접근 거부라고만 한다.
+            Err(_) if fs::metadata(&native).is_ok_and(|found| found.is_dir()) => {
+                return Err(io::ErrorKind::IsADirectory.into());
+            }
+            opened => opened?,
+        };
+        let size = file.metadata()?.len();
+        let Some(wanted) = length(size) else {
+            return Ok(());
+        };
+        if wanted > size {
+            // 그런 것을 모르는 파일 시스템(FAT)에서는 0으로 채워진다.
+            let _ = zacosh_win32::io::make_sparse(file.as_handle());
+        }
+        file.set_len(wanted)?;
+        // Linux에서는 길이가 그대로여도 수정 시각이 바뀐다.
+        let _ = file.set_modified(SystemTime::now());
+        Ok(())
+    }
+
     fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>> {
         let path = &*known(path);
         let outside;
@@ -1127,6 +1167,20 @@ impl Files for Win32Files {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         rename(from, to)
+    }
+
+    fn rename_new(&self, from: &str, to: &str) -> io::Result<()> {
+        let (from, to) = (&*named(from, false), &*named(to, false));
+        if zacosh_kernel::domain::procfs::covers(from) || zacosh_kernel::domain::procfs::covers(to)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        rename_new(from, to)
+    }
+
+    fn remove_made(&self, path: &str, made: (u64, u64)) -> io::Result<()> {
+        zacosh_win32::io::remove_if(real(path).as_ref(), |file| numbered(file) == Some(made))
+            .map(drop)
     }
 
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
@@ -1467,9 +1521,100 @@ fn rename(from: &str, to: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// [`rename`]과 같되 `to`에 이미 있는 것은 덮지 않는다.
+fn rename_new(from: &str, to: &str) -> io::Result<()> {
+    if links::is_standing(from) {
+        return Err(io::ErrorKind::ResourceBusy.into());
+    }
+    // 장부에만 있는 링크는 디스크에 없어도 있는 것이다.
+    if links::entry(to).is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let (source, target) = (real(from), real(to));
+    let carry = || zacosh_win32::io::rename_new(source.as_ref(), target.as_ref());
+    if links::is_empty() || !links::concerns(from) && !links::concerns(to) {
+        return carry();
+    }
+    let link = links::entry(from);
+    let from = link
+        .as_ref()
+        .map_or_else(|| links::placed_name(from), |link| link.path.clone());
+    let to = links::placed_name(to);
+    if link.is_some_and(|link| link.state == State::Missing) {
+        // 장부에만 있는 링크다. 옮길 것이 디스크에 없다.
+        if fs::symlink_metadata(&target).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+    } else {
+        carry()?;
+    }
+    links::renamed(&from, &to);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 여럿이 한꺼번에 같은 이름으로 옮겨도 하나만 되고, 나머지는 옮기려던 것을 그대로 갖고 있다.
+    #[test]
+    fn a_new_name_is_given_to_only_one() {
+        let folder = std::env::temp_dir().join(format!("zacosh-rename-new-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let name = |text: &str| folder.join(text).to_string_lossy().replace('\\', "/");
+        for index in 0..8 {
+            fs::write(name(&format!("f{index}")), index.to_string()).unwrap();
+        }
+        let moved: Vec<usize> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|index| {
+                    let (from, to) = (name(&format!("f{index}")), name("Taken"));
+                    scope.spawn(move || match Win32Files.rename_new(&from, &to) {
+                        Ok(()) => Some(index),
+                        Err(error) => {
+                            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+                            assert_eq!(fs::read_to_string(&from).unwrap(), index.to_string());
+                            None
+                        }
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .filter_map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        assert_eq!(moved.len(), 1);
+        assert_eq!(
+            fs::read_to_string(name("Taken")).unwrap(),
+            moved[0].to_string()
+        );
+        // 대소문자만 다른 이름도 있는 이름이다.
+        let left = name(&format!("f{}", (moved[0] + 1) % 8));
+        let error = Win32Files.rename_new(&left, &name("tAKEN")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// 만든 것을 치울 때, 그 이름에 다른 것이 놓였으면 그것은 그대로다.
+    #[test]
+    fn only_the_file_that_was_made_is_removed() {
+        let folder = std::env::temp_dir().join(format!("zacosh-made-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let [path, aside] = ["a", "b"].map(|name| folder.join(name));
+        let name = path.to_string_lossy().replace('\\', "/");
+        fs::write(&path, "mine").unwrap();
+        let made = Win32Files.file_number(&name).unwrap();
+        fs::rename(&path, &aside).unwrap();
+        fs::write(&path, "other").unwrap();
+        Win32Files.remove_made(&name, made).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        fs::remove_file(&path).unwrap();
+        fs::rename(&aside, &path).unwrap();
+        Win32Files.remove_made(&name, made).unwrap();
+        assert!(!path.exists());
+        fs::remove_dir_all(&folder).unwrap();
+    }
 
     /// 이름을 보는 검사를 지나온 뒤에도 원본과 같은 파일은 비우지 않는다.
     #[test]

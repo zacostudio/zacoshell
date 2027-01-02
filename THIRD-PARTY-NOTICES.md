@@ -29,7 +29,7 @@ The goal of ZacoShell's tools is to produce **the same output** as the original 
 
 | Original program | What it applies to | License |
 |---|---|---|
-| GNU coreutils | `ls` `cat` `cp` `mv` `rm` `mkdir` `rmdir` `touch` `ln` `realpath` `env` `sleep` `tee` `yes` `seq` `head` `tail` `wc` `sort` `uniq` `cut` `tr` `paste` `nl` `tac` `fold` `expand` `comm` `join` `split` `stat` `du` `df` `chmod` `chown` `chgrp` `od` `base64` `md5sum` `sha1sum` `sha256sum` `mktemp` `basename` `dirname` `uname` `whoami` `id` `groups` `date` `expr` `timeout` `nproc` `hostname` | GPL-3.0-or-later |
+| GNU coreutils | `ls` `cat` `cp` `mv` `rm` `mkdir` `rmdir` `touch` `ln` `install` `readlink` `truncate` `shuf` `realpath` `env` `sleep` `tee` `yes` `seq` `head` `tail` `wc` `sort` `uniq` `cut` `tr` `paste` `nl` `tac` `fold` `expand` `comm` `join` `split` `stat` `du` `df` `chmod` `chown` `chgrp` `od` `base64` `md5sum` `sha1sum` `sha224sum` `sha256sum` `sha384sum` `sha512sum` `mktemp` `basename` `dirname` `uname` `whoami` `id` `groups` `date` `expr` `timeout` `nproc` `hostname` | GPL-3.0-or-later |
 | GNU grep, GNU sed, GNU awk (gawk), GNU diffutils (`diff`, `cmp`), GNU findutils (`find`, `xargs`) | The tools of the same names | GPL-3.0-or-later |
 | GNU bash | The shell's error and informational messages, the output of builtins | GPL-3.0-or-later |
 | util-linux | `su` | GPL-2.0-or-later |
@@ -41,7 +41,7 @@ The goal of ZacoShell's tools is to produce **the same output** as the original 
 
 - GPL and LGPL wording that is "or any later version" is used under the terms of GPL version 3. The text is in `licenses/GPL-3.0.txt`. AGPL version 3 and GPL version 3 can be combined and distributed as one program under section 13 of each.
 - The license texts and copyright notices of shadow-utils and sudo are in `licenses/`.
-- This table was checked on 2026-12-30 by comparing the `--help` output of all 79 tools with the original programs. The GNU tools were compared with the output of installed GNU programs; shadow-utils, util-linux, sudo, glibc, rpm and dnf were compared with the wording in each project's source. `passwd` was not compared, because its original source could not be obtained.
+- This table was checked on 2026-12-30 by comparing the `--help` output of all 79 tools with the original programs. The GNU tools were compared with the output of installed GNU programs; shadow-utils, util-linux, sudo, glibc, rpm and dnf were compared with the wording in each project's source. The seven tools added later (`install` `readlink` `sha224sum` `sha384sum` `sha512sum` `shuf` `truncate`) were compared in the same way on 2027-01-02. `passwd` was not compared, because its original source could not be obtained.
 - The help texts of `ps`, `which`, `rev` and `time` are newly written and share no line with the original programs.
 
 ## 4. Formats and algorithms implemented from scratch

@@ -17,8 +17,11 @@ use zacosh_kernel::domain::protected::Guard;
 
 use crate::domain::path::dots;
 use crate::domain::port::{
-    Create, Descriptors, Entry, Fifo, FileIdentity, Files, Kind, Metadata, SAME_FILE, Space,
+    Create, Descriptors, Entry, Fifo, FileIdentity, Files, Kind, Made, Metadata, SAME_FILE, Space,
 };
+
+/// 새로 만드는 것의 주인과 그룹, 그리고 `st_mode`.
+type Birth = ((u32, u32), u32);
 
 pub(crate) struct Guarded<'a> {
     pub(crate) inner: &'a dyn Files,
@@ -310,15 +313,53 @@ impl Guarded<'_> {
     }
 
     /// `path`에 새로 만드는 것의 주인, 그룹과 `st_mode`.
-    fn birth(&self, path: &str, wanted: u32, directory: bool) -> ((u32, u32), u32) {
+    fn birth(&self, path: &str, wanted: u32, directory: bool) -> Birth {
         let mode = permission::creation_mode(path, wanted, self.mask, directory);
         let (group, mode) = permission::world().inherited(&self.who, path, mode, directory);
         ((self.who.user, group), mode)
     }
 
+    /// `path`에 새로 만드는 파일의 주인, 그룹과 `st_mode`. 권한은 `mode` 그대로다.
+    fn birth_exact(&self, path: &str, mode: u32) -> Birth {
+        let (group, mode) = permission::world().inherited(&self.who, path, mode, false);
+        ((self.who.user, group), mode)
+    }
+
+    /// 빈 파일을 권한이 꼭 `mode`이게 새로 만든다. 적을 수 없는 파일 시스템이면 그냥 만들고 `None`이다.
+    fn place_exact(&self, path: &str, mode: u32, made: &Made) -> io::Result<Option<File>> {
+        self.reach(path)?;
+        if self.exists(path) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        self.change_entry(path)?;
+        let placed = self.place_as(path, WRITTEN, &|path| self.birth_exact(path, mode))?;
+        if placed.is_none() {
+            drop(self.inner.create(path, Create::New)?);
+            let ((user, group), mode) = self.birth_exact(path, mode);
+            let _ = permission::world().assign(path, user, group, mode);
+        }
+        made.set(match &placed {
+            Some(file) => self.inner.number_of(file),
+            None => self.inner.file_number(path),
+        });
+        Ok(placed)
+    }
+
     /// 빈 파일이나 디렉터리를 주인과 권한이 적힌 채로 새로 만든다. 적히지 않은 채로 있는 사이에 남이 열지 못한다. 그렇게 만들 수
     /// 없는 곳(확장 속성이 없는 파일 시스템)이면 `None`이다.
     fn place(&self, path: &str, new: New, wanted: u32) -> io::Result<Option<File>> {
+        self.place_as(path, new, &|path| {
+            self.birth(path, wanted, new == New::Directory)
+        })
+    }
+
+    /// [`Guarded::place`]와 같되, 주인과 `st_mode`는 `birth`가 만들 경로를 보고 정한다.
+    fn place_as(
+        &self,
+        path: &str,
+        new: New,
+        birth: &dyn Fn(&str) -> Birth,
+    ) -> io::Result<Option<File>> {
         if procfs::covers(path) || path.starts_with("/dev/") && !path.starts_with("/dev/shm/") {
             return Ok(None);
         }
@@ -330,7 +371,7 @@ impl Guarded<'_> {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let held = self.hold(path, true)?;
-        let (owner, mode) = self.birth(&held.path, wanted, new == New::Directory);
+        let (owner, mode) = birth(&held.path);
         match permission::world().place(&held.path, new, owner, mode) {
             Ok(file) => {
                 links::settle_new(&held.path);
@@ -597,6 +638,35 @@ impl Files for Guarded<'_> {
         }
     }
 
+    fn create_exact(&self, path: &str, mode: u32, made: &Made) -> io::Result<Box<dyn Write + '_>> {
+        match self.place_exact(path, mode, made)? {
+            Some(file) => Ok(Box::new(file)),
+            None => self.inner.create(path, Create::Over),
+        }
+    }
+
+    fn remove_made(&self, path: &str, made: (u64, u64)) -> io::Result<()> {
+        self.reach(path)?;
+        self.change_entry(path)?;
+        let held = self.hold(path, true)?;
+        self.inner.remove_made(&held.path, made)
+    }
+
+    fn resize(&self, path: &str, length: &mut dyn FnMut(u64) -> Option<u64>) -> io::Result<()> {
+        let path = match self.place_of(path, true)? {
+            Place::Path(path) => path,
+            Place::Stream(..) => {
+                let _ = length(0);
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        };
+        self.visit(&path, true)?;
+        let target = links::followed(&path)?;
+        self.write(&target)?;
+        self.inner
+            .resize_judged(&target, &self.judge(&target, Intent::WRITE), length)
+    }
+
     fn read_directory(&self, path: &str) -> io::Result<Vec<Entry>> {
         self.read(path)?;
         if zacosh_kernel::domain::procfs::aliased(path).trim_end_matches('/') == "/proc/self/fd" {
@@ -698,12 +768,60 @@ impl Files for Guarded<'_> {
         result
     }
 
+    fn rename_new(&self, from: &str, to: &str) -> io::Result<()> {
+        if dots(from).is_some() || dots(to).is_some() {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        self.reach(from)?;
+        self.reach(to)?;
+        // Linux처럼 있다는 것이 먼저다. 남의 것이라 지울 수 없는 이름(`/tmp`)이어도 그렇다.
+        if self.exists(to) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        self.change_entry(from)?;
+        self.change_entry(to)?;
+        let (from, to) = (self.hold(from, true)?, self.hold(to, true)?);
+        self.leave(&[&from, &to]);
+        let result = self.inner.rename_new(&from.path, &to.path);
+        permission::forget();
+        result
+    }
+
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64> {
         self.copy(from, to, None)
     }
 
     fn copy_file_now(&self, from: &str, to: &str, now: &dyn Fn() -> SystemTime) -> io::Result<u64> {
         self.copy(from, to, Some(now))
+    }
+
+    fn copy_new(
+        &self,
+        from: &str,
+        to: &str,
+        mode: u32,
+        now: Option<&dyn Fn() -> SystemTime>,
+        made: &Made,
+    ) -> io::Result<u64> {
+        let pour = || {
+            let mut source = self.open(from)?;
+            let mut target = self.create_exact(to, mode, made)?;
+            let copied = io::copy(&mut source, &mut target)?;
+            target.flush()?;
+            Ok(copied)
+        };
+        let source = match self.place_of(from, true)? {
+            Place::Path(path) => path,
+            Place::Stream(..) => return pour(),
+        };
+        self.read(&source)?;
+        let judges: [Judge<'_>; 2] = [&self.judge(&source, Intent::READ), &|_, _| Ok(())];
+        let make = || self.place_exact(to, mode, made);
+        match self.inner.copy_judged_now(&source, to, judges, &make, now) {
+            // 이름 붙은 파이프와 장치는 읽어서 옮긴다. 대상은 아직 만들지 않았다.
+            Err(error) if error.raw_os_error() == Some(NODE) => pour(),
+            copied => copied,
+        }
     }
 
     fn hard_link(&self, original: &str, link: &str) -> io::Result<()> {

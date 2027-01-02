@@ -261,7 +261,28 @@ fn rename_over_readonly(from: &std::path::Path, to: &std::path::Path) -> std::io
 
 /// 이름을 바꾸되 `to`가 이미 있으면 [`std::io::ErrorKind::AlreadyExists`]다. 링크면 링크 자신의 이름을 바꾼다.
 pub fn rename_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    rename_with(from, to, 0)
+    when_released(from, || rename_with(from, to, 0))
+}
+
+/// `path`에 있는 것을 연 채로 `wanted`에 보이고, 맞다고 하면 바로 그것을 지운다. 링크면 링크 자신이다. 지웠는가를 돌려준다.
+///
+/// 이름으로 보고 이름으로 지우면 그사이에 다른 프로그램이 놓은 것을 지울 수 있다.
+pub fn remove_if(
+    path: &std::path::Path,
+    wanted: impl FnOnce(&std::fs::File) -> bool,
+) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // DELETE와 FILE_READ_ATTRIBUTES 권한으로 연다.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0x0001_0080)
+        .share_mode(7)
+        .custom_flags(0x0220_0000)
+        .open(path)?;
+    if !wanted(&file) {
+        return Ok(false);
+    }
+    dispose(&file)?;
+    Ok(true)
 }
 
 fn rename_with(from: &std::path::Path, to: &std::path::Path, flags: u32) -> std::io::Result<()> {
@@ -294,12 +315,13 @@ fn rename_with(from: &std::path::Path, to: &std::path::Path, flags: u32) -> std:
         .iter()
         .map(|chunk| u64::from_le_bytes(*chunk))
         .collect();
+    // FileRenameInfoEx(22). 깃발이 없으면 어느 파일 시스템이나 아는 FileRenameInfo(3)다: 0은 덮지 말라는 말이다.
+    let class = if flags == 0 { 3 } else { 22 };
     // SAFETY: `file`은 살아 있는 핸들이고, `buffer`는 `size` 바이트 이상인 FILE_RENAME_INFO 꼴의 버퍼다.
-    // 22는 FileRenameInfoEx다.
     let ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
-            22,
+            class,
             buffer.as_ptr().cast(),
             size as u32,
         )
@@ -555,6 +577,11 @@ pub fn delete_running(path: &std::path::Path) -> Result<(), Win32Error> {
     }
     drop(file);
     let file = open()?;
+    dispose(&file).map_err(|error| Win32Error::from_code(error.raw_os_error().unwrap_or(5) as u32))
+}
+
+/// DELETE 권한으로 연 파일을 지운다.
+fn dispose(file: &std::fs::File) -> std::io::Result<()> {
     // FILE_DISPOSITION_INFO_EX: 지운다(1), 이름을 곧바로 없앤다(2). 21은 FileDispositionInfoEx다.
     let flags: u32 = 3;
     // SAFETY: `file`은 살아 있는 핸들이고 넘기는 것은 4바이트짜리 지역 변수다.
@@ -576,7 +603,7 @@ pub fn delete_running(path: &std::path::Path) -> Result<(), Win32Error> {
         SetFileInformationByHandle(file.as_raw_handle(), 4, (&raw const delete).cast(), 1)
     };
     if ok == 0 {
-        return Err(Win32Error::last());
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }

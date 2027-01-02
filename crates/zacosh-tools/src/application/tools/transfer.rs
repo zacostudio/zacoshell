@@ -188,14 +188,14 @@ pub(crate) fn is_within(outer: &str, inner: &str) -> bool {
 }
 
 /// `이름/`과 `이름/.`은 디렉터리의 이름이다. 이름이 링크여도 그것이 가리키는 디렉터리를 말한다.
-fn names_directory(name: &str) -> bool {
+pub(super) fn names_directory(name: &str) -> bool {
     name.strip_suffix('.')
         .unwrap_or(name)
         .ends_with(is_separator)
 }
 
 /// 링크를 따라가지 않고 본다. 디렉터리의 이름으로 적은 것만 따라가고, 디렉터리가 아니면 오류다.
-fn look(context: &ToolContext<'_>, path: &str) -> io::Result<Metadata> {
+pub(super) fn look(context: &ToolContext<'_>, path: &str) -> io::Result<Metadata> {
     if !names_directory(path) {
         return context.files.link_metadata(path);
     }
@@ -238,12 +238,26 @@ pub(crate) fn same_name(context: &ToolContext<'_>, first: &str, second: &str) ->
     // 이름이 하나뿐인 파일이면 다르게 적었어도(Windows의 짧은 이름) 같은 이름이다.
     files.same_file(&first, &second, [false, false])
         && (files.links(&first, false).is_ok_and(|names| names <= 1)
+            || is_listed_alike(context, &first, &second)
             || base_name(&first).to_lowercase() == base_name(&second).to_lowercase()
                 && files.same_file(
                     &directory_name(&first),
                     &directory_name(&second),
                     [true, true],
                 ))
+}
+
+/// 이름이 여럿인 파일의 두 경로가 디스크에 적힌 한 이름에 이르는가. 짧은 이름과 긴 이름이 그렇다.
+fn is_listed_alike(context: &ToolContext<'_>, first: &str, second: &str) -> bool {
+    let files = context.files;
+    // 링크를 따라간 곳이 같은 것은 그 링크들이 같은 이름이라는 뜻이 아니다.
+    let listed = |path: &str| {
+        let found = files.link_metadata(path).ok()?;
+        (!found.is_link())
+            .then(|| files.canonical(path).ok())
+            .flatten()
+    };
+    listed(first).is_some_and(|name| listed(second) == Some(name))
 }
 
 /// 대상이 이미 있을 때 덮어써도 되는지 본다. 건너뛰어야 하면 `false`다.

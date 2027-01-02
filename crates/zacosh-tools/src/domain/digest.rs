@@ -1,11 +1,16 @@
-//! 해시: MD5, SHA-1, SHA-256. 표준 문서(RFC 1321, FIPS 180-4)대로 직접 계산한다.
+//! 해시: MD5, SHA-1, SHA-2. 표준 문서(RFC 1321, FIPS 180-4)대로 직접 계산한다.
+
+use super::sha512::Sha512;
 
 /// 어떤 해시인가.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Algorithm {
     Md5,
     Sha1,
+    Sha224,
     Sha256,
+    Sha384,
+    Sha512,
 }
 
 impl Algorithm {
@@ -14,7 +19,10 @@ impl Algorithm {
         match self {
             Self::Md5 => 32,
             Self::Sha1 => 40,
+            Self::Sha224 => 56,
             Self::Sha256 => 64,
+            Self::Sha384 => 96,
+            Self::Sha512 => 128,
         }
     }
 
@@ -23,7 +31,10 @@ impl Algorithm {
         match self {
             Self::Md5 => "MD5",
             Self::Sha1 => "SHA1",
+            Self::Sha224 => "SHA224",
             Self::Sha256 => "SHA256",
+            Self::Sha384 => "SHA384",
+            Self::Sha512 => "SHA512",
         }
     }
 }
@@ -169,6 +180,14 @@ const SHA256_CONSTANTS: [u32; 64] = [
     0xc671_78f2,
 ];
 
+fn hex(bytes: &[u8]) -> String {
+    let digit = |value: u8| char::from_digit(u32::from(value), 16).unwrap_or('0');
+    bytes
+        .iter()
+        .flat_map(|byte| [digit(byte >> 4), digit(byte & 15)])
+        .collect()
+}
+
 /// 조금씩 넣어 가며 계산하는 해시.
 pub struct Digest {
     algorithm: Algorithm,
@@ -178,6 +197,8 @@ pub struct Digest {
     pending_length: usize,
     /// 지금까지 넣은 바이트 수.
     total: u64,
+    /// SHA-384와 SHA-512는 덩어리와 낱말이 두 배라서 따로 센다. 그때 위의 것들은 쓰지 않는다.
+    wide: Option<Sha512>,
 }
 
 impl Digest {
@@ -203,6 +224,16 @@ impl Digest {
                 0,
                 0,
             ],
+            Algorithm::Sha224 => [
+                0xc105_9ed8,
+                0x367c_d507,
+                0x3070_dd17,
+                0xf70e_5939,
+                0xffc0_0b31,
+                0x6858_1511,
+                0x64f9_8fa7,
+                0xbefa_4fa4,
+            ],
             Algorithm::Sha256 => [
                 0x6a09_e667,
                 0xbb67_ae85,
@@ -213,6 +244,7 @@ impl Digest {
                 0x1f83_d9ab,
                 0x5be0_cd19,
             ],
+            Algorithm::Sha384 | Algorithm::Sha512 => [0; 8],
         };
         Self {
             algorithm,
@@ -220,10 +252,18 @@ impl Digest {
             pending: [0; 64],
             pending_length: 0,
             total: 0,
+            wide: match algorithm {
+                Algorithm::Sha384 => Some(Sha512::short()),
+                Algorithm::Sha512 => Some(Sha512::new()),
+                _ => None,
+            },
         }
     }
 
     pub fn update(&mut self, mut bytes: &[u8]) {
+        if let Some(wide) = &mut self.wide {
+            return wide.update(bytes);
+        }
         self.total = self.total.wrapping_add(bytes.len() as u64);
         if self.pending_length > 0 {
             let take = (64 - self.pending_length).min(bytes.len());
@@ -248,6 +288,10 @@ impl Digest {
 
     /// 끝을 채우고 결과를 16진수로 적는다.
     pub fn finish(mut self) -> String {
+        let length = self.algorithm.hex_length();
+        if let Some(wide) = self.wide.take() {
+            return hex(&wide.finish()[..length / 2]);
+        }
         let bits = self.total.wrapping_mul(8);
         let mut padding = vec![0x80u8];
         let used = (self.pending_length + 1) % 64;
@@ -260,31 +304,24 @@ impl Digest {
             padding.extend_from_slice(&bits.to_be_bytes());
         }
         self.update(&padding);
-        let words = match self.algorithm {
-            Algorithm::Md5 => 4,
-            Algorithm::Sha1 => 5,
-            Algorithm::Sha256 => 8,
-        };
-        let mut text = String::with_capacity(words * 8);
-        for word in &self.state[..words] {
-            let bytes = if self.algorithm == Algorithm::Md5 {
+        let mut bytes = Vec::with_capacity(length / 2);
+        for word in &self.state[..length / 8] {
+            bytes.extend(if self.algorithm == Algorithm::Md5 {
                 word.to_le_bytes()
             } else {
                 word.to_be_bytes()
-            };
-            for byte in bytes {
-                text.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
-                text.push(char::from_digit(u32::from(byte & 15), 16).unwrap_or('0'));
-            }
+            });
         }
-        text
+        hex(&bytes)
     }
 
     fn compress(&mut self, block: &[u8; 64]) {
         match self.algorithm {
             Algorithm::Md5 => self.md5(block),
             Algorithm::Sha1 => self.sha1(block),
-            Algorithm::Sha256 => self.sha256(block),
+            Algorithm::Sha224 | Algorithm::Sha256 => self.sha256(block),
+            // `wide`가 한다.
+            Algorithm::Sha384 | Algorithm::Sha512 => {}
         }
     }
 
@@ -443,6 +480,20 @@ mod tests {
             hash(Algorithm::Sha256, b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert_eq!(
+            hash(Algorithm::Sha224, b"abc"),
+            "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+        );
+        assert_eq!(
+            hash(Algorithm::Sha384, b"abc"),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
+             8086072ba1e7cc2358baeca134c825a7"
+        );
+        assert_eq!(
+            hash(Algorithm::Sha512, b"abc"),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
     }
 
     #[test]
@@ -468,5 +519,17 @@ mod tests {
             hash(Algorithm::Sha256, &million),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+        assert_eq!(
+            hash(Algorithm::Sha512, &million),
+            "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973eb\
+             de0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b"
+        );
+        // 길이를 적을 자리가 남는지가 갈리는 곳의 앞뒤.
+        for length in [111, 112, 127, 128, 129, 239, 240] {
+            let whole = hash(Algorithm::Sha512, &million[..length]);
+            let mut digest = Digest::new(Algorithm::Sha512);
+            digest.update(&million[..length]);
+            assert_eq!(digest.finish(), whole, "{length}");
+        }
     }
 }

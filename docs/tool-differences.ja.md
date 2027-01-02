@@ -122,7 +122,7 @@ ln: '/c/Windows' leads to a system folder or one above it: deleting such a link 
 | `split` | 接尾辞が足りないとき | 長さを伸ばす (`-a`がなければ) | 同じ |
 | `unexpand` | | あり | なし |
 
-### seq, sleep, yes, basename, dirname, realpath, env, which
+### seq, sleep, yes, basename, dirname, readlink, realpath, env, which
 
 | ツール | 項目 | GNU (Linux) | zacosh |
 |---|---|---|---|
@@ -130,7 +130,7 @@ ln: '/c/Windows' leads to a system folder or one above it: deleting such a link 
 | `env` | `-S`、`--block-signal`など | あり | なし |
 | `which` | 出力 | 見つけたパス | 同じ。付け足して見つけた`.exe`はGit Bashのように取り除いて表示する (`/usr/bin/ls`、`/c/Windows/system32/cmd`) |
 | `which` | 探す拡張子 | なし | `PATHEXT`の拡張子を付けて試す。拡張子のないファイルは、Linuxプログラム(ELF)であるか`#!`で始まれば見つける |
-| `realpath` | 出力 | `/`で始まるパス | 同じ (仮想パス)。同じフォルダーの名前が複数あれば最も具体的なものである: `/c/Users/me/AppData/Local/Temp`は`/tmp` |
+| `readlink -f`, `realpath` | 出力 | `/`で始まるパス | 同じ (仮想パス)。同じフォルダーの名前が複数あれば最も具体的なものである: `/c/Users/me/AppData/Local/Temp`は`/tmp` |
 | `sleep` | 精度 | ナノ秒 | Windowsのタイマー (約1~15ms) |
 
 ### grep, find, xargs
@@ -231,7 +231,7 @@ Git for WindowsのツールがLinuxと異なる動作をするため、zacoshが
 - `kill -- -1` は「Operation not permitted」で拒む。bash では、そのユーザーがシグナルを送れるすべてのプロセスに送るものなので、ここでは一度の誤りでログイン中のユーザーのすべての Linux プログラムが終わってしまう。
 - `mv --no-preserve-root` と、システムフォルダのファイルを `rm` と `mv` が拒むことは GNU にはない。
 
-### md5sum, sha1sum, sha256sum, base64, cmp, mktemp
+### md5sum, sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, base64, cmp, mktemp
 
 | 項目 | GNU (Git Bash) | zacosh | 理由 |
 |---|---|---|---|
@@ -240,6 +240,31 @@ Git for WindowsのツールがLinuxと異なる動作をするため、zacoshが
 | Windowsが受け付けない名前を読むとき (改行、`?`など) | `No such file or directory` | 同じ | Windowsの「無効な名前」エラーを、読み取りでは「存在しない」に変えて知らせる。 |
 | `mktemp`の名前の文字 | 英字と数字の62種類 | 同じ。ただしWindowsは大文字と小文字を区別しないため、重複しうる名前の数が少ない | 重複したら別の名前で作り直す(1000回まで)。ファイルは「存在しないときだけ作成」で開く。 |
 | `mktemp`が作ったものの権限 | ファイル`0600`、ディレクトリ`0700` | Windowsの継承された権限 | ユーザーの一時フォルダーは本人だけが使うようになっている。T8で再度確認する。 |
+
+### shuf, truncate
+
+| ツール | 項目 | GNU (Linux) | zacosh |
+|---|---|---|---|
+| `shuf` | 同じ`--random-source`のときの順序 | — | 8.32と同じ。`-n`、`-r`、`-i`を指定しても、パイプから読んでも同じである。オプションがなければWindowsの乱数生成器を使う |
+| `shuf` | `-o`のファイルを開けないとき | 2行: 理由と、続けて`write error` | 理由の行だけ |
+| `truncate` | 大きくなったファイル | 増えた部分は場所を取らない | 同じ: スパースファイルにする。スパースファイルのないファイルシステム(FAT)ではWindowsが0で埋める |
+| `truncate` | `-o`のブロック1つ | ファイルシステムのブロックサイズ | 常に4096 |
+
+### install
+
+| 項目 | GNU (Linux) | zacosh |
+|---|---|---|
+| コピー元を読めず、コピー先があるとき | エラーが出る時点でコピー先はすでに削除されている (`-b`なら名前が変わっている) | コピー元を先に確かめる。コピー先はそのまま残る |
+| リンクを自分自身へ (`install l l`) | リンクを削除してからコピーに失敗する | `'l' and 'l' are the same file`と知らせ、リンクは残る |
+| `--backup=numbered`で次の番号が見えないまま使われているとき (書けるが読めないフォルダー、直前に別のプログラムが使った番号) | 8.32は同じ番号を際限なく試し続ける | 空いている次の番号を使う。使用済みの番号が10,000個続くとエラーになり、コピー先はそのまま残る |
+| 大文字と小文字だけが違う名前の番号付きバックアップ (`prog`に対する`PROG.~1~`) | 別のファイルのバックアップ | `prog`のバックアップとして数える。Windowsは2つの名前を同じものとみなす |
+| バックアップの後でコピーに失敗し、その間に別のプログラムがそこへファイルを置いたとき | バックアップの名前を変えてそのファイルを上書きする | 両方とも残る: `cannot un-backup 't': File exists; the old file stays in 't.~1~'` |
+| 1つのファイルのWindowsの短い名前と長い名前 (`install 'ALONGF~1.TXT' 'a long file name.txt'`) | — | ほかにハードリンクがあるファイルでも`are the same file` |
+| 名前が`-`で始まるコピー先への`-s` | 8.32は名前をそのまま渡し、`strip`がオプションとして読む | 後の版と同じく`./-名前`を渡す |
+| `-d`がディレクトリを作れないとき | `cannot change permissions of 'x': No such file or directory`となる場合がある | 常に`cannot create directory 'x'`とその理由 |
+| `-Z`、`--context`、`--preserve-context` | SELinuxコンテキストを設定する | SELinuxはない。受け付けて、そのようなシステムでGNUが出す警告を出す |
+| システムフォルダー(Windows、Program Filesなど)にすでにあるコピー先 | 置き換える | `-b`を指定しても拒否する。新しいファイルは置ける |
+| コピー元のほかのデータストリーム | — | `cp`と同じく一緒にコピーする |
 
 ### od
 

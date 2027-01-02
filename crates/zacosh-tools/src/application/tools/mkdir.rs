@@ -32,7 +32,7 @@ const SPECS: &[Spec] = &[
 ];
 
 /// `a/b/c`의 앞부분들: `a`, `a/b`, `a/b/c`. 뿌리(`/`, `C:/`)는 건너뛴다.
-fn prefixes(name: &str) -> Vec<&str> {
+pub(super) fn prefixes(name: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut in_component = false;
     for (at, c) in name.char_indices() {

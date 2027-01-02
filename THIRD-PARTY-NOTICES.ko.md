@@ -29,7 +29,7 @@ ZacoShell의 도구들은 원래 프로그램과 **같은 출력**을 내는 것
 
 | 원래 프로그램 | 해당하는 것 | 라이선스 |
 |---|---|---|
-| GNU coreutils | `ls` `cat` `cp` `mv` `rm` `mkdir` `rmdir` `touch` `ln` `realpath` `env` `sleep` `tee` `yes` `seq` `head` `tail` `wc` `sort` `uniq` `cut` `tr` `paste` `nl` `tac` `fold` `expand` `comm` `join` `split` `stat` `du` `df` `chmod` `chown` `chgrp` `od` `base64` `md5sum` `sha1sum` `sha256sum` `mktemp` `basename` `dirname` `uname` `whoami` `id` `groups` `date` `expr` `timeout` `nproc` `hostname` | GPL-3.0-or-later |
+| GNU coreutils | `ls` `cat` `cp` `mv` `rm` `mkdir` `rmdir` `touch` `ln` `install` `readlink` `truncate` `shuf` `realpath` `env` `sleep` `tee` `yes` `seq` `head` `tail` `wc` `sort` `uniq` `cut` `tr` `paste` `nl` `tac` `fold` `expand` `comm` `join` `split` `stat` `du` `df` `chmod` `chown` `chgrp` `od` `base64` `md5sum` `sha1sum` `sha224sum` `sha256sum` `sha384sum` `sha512sum` `mktemp` `basename` `dirname` `uname` `whoami` `id` `groups` `date` `expr` `timeout` `nproc` `hostname` | GPL-3.0-or-later |
 | GNU grep, GNU sed, GNU awk(gawk), GNU diffutils(`diff`, `cmp`), GNU findutils(`find`, `xargs`) | 같은 이름의 도구 | GPL-3.0-or-later |
 | GNU bash | 쉘의 오류와 안내 문구, 내장 명령의 출력 | GPL-3.0-or-later |
 | util-linux | `su` | GPL-2.0-or-later |
@@ -41,7 +41,7 @@ ZacoShell의 도구들은 원래 프로그램과 **같은 출력**을 내는 것
 
 - "또는 그 이후 판"인 GPL·LGPL 문구는 GPL 3판의 조건으로 쓴다. 본문은 `licenses/GPL-3.0.txt`에 있다. AGPL 3판과 GPL 3판은 각각의 13조에 따라 한 프로그램으로 묶어 배포할 수 있다.
 - shadow-utils와 sudo의 라이선스 본문과 저작권 표시는 `licenses/`에 있다.
-- 이 표는 2026-12-30에 도구 79개의 `--help` 출력을 원래 프로그램과 견주어 확인한 것이다. GNU 도구는 설치된 GNU 프로그램의 출력과, shadow-utils·util-linux·sudo·glibc·rpm·dnf는 각 프로젝트의 소스에 적힌 문구와 견주었다. `passwd`는 원래 소스를 구하지 못해 견주지 못했다.
+- 이 표는 2026-12-30에 도구 79개의 `--help` 출력을 원래 프로그램과 견주어 확인한 것이다. GNU 도구는 설치된 GNU 프로그램의 출력과, shadow-utils·util-linux·sudo·glibc·rpm·dnf는 각 프로젝트의 소스에 적힌 문구와 견주었다. 나중에 더한 도구 일곱(`install` `readlink` `sha224sum` `sha384sum` `sha512sum` `shuf` `truncate`)은 2027-01-02에 같은 방법으로 견주었다. `passwd`는 원래 소스를 구하지 못해 견주지 못했다.
 - `ps`, `which`, `rev`, `time`의 도움말은 새로 쓴 것이고 원래 프로그램의 문구와 같은 줄이 없다.
 
 ## 4. 직접 구현한 형식과 알고리즘

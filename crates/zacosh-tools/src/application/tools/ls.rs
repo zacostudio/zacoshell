@@ -1048,6 +1048,11 @@ pub(super) fn quoted(name: &str) -> String {
     quote(name, Quoting::ShellEscape, false).0
 }
 
+/// 오류와 안내에 적는 이름: 늘 따옴표로 묶는다 (GNU의 `quoteaf`).
+pub(super) fn always_quoted(name: &str) -> String {
+    quote(name, Quoting::ShellEscapeAlways, false).0
+}
+
 /// 크기를 `1.5K`, `23M`처럼 적는다. GNU처럼 올림한다.
 pub(crate) fn human(size: u64, base: u64) -> String {
     if size < base {

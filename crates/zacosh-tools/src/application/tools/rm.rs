@@ -592,6 +592,39 @@ mod tests {
     }
 
     #[test]
+    fn install_replaces_nothing_in_a_system_folder() {
+        for arguments in [
+            &["a.txt", "../kept/c.txt"][..],
+            &["-b", "a.txt", "../kept/c.txt"],
+            &["--backup=t", "a.txt", "../kept/c.txt"],
+            &["-T", "a.txt", "../kept/c.txt"],
+            &["-t", "../kept", "c.txt"],
+            &["-D", "a.txt", "../kept/c.txt"],
+        ] {
+            let (status, changed, stderr) = tool("install", arguments);
+            assert_eq!(
+                (status, changed.len()),
+                (1, 0),
+                "{arguments:?}: {changed:?}"
+            );
+            assert_eq!(stderr.lines().count(), 2, "{arguments:?}: {stderr}");
+            assert!(
+                stderr.starts_with(
+                    "install: cannot replace '../kept/c.txt': Operation not permitted\n"
+                ),
+                "{arguments:?}: {stderr}"
+            );
+        }
+        // 다른 폴더의 것이면 그런 말을 하지 않는다. 받아 적는 파일 시스템에서는 원본을 읽을 수 없어 대상은 그대로다.
+        let (_, changed, stderr) = tool("install", &["a.txt", "../plain/c.txt"]);
+        assert_eq!(changed.len(), 0);
+        assert!(
+            stderr.starts_with("install: cannot open 'a.txt' for reading: "),
+            "{stderr}"
+        );
+    }
+
+    #[test]
     fn find_deletes_around_protected_folders() {
         // 위에서 시작하면 지킬 폴더에 들어가지 않고, 폴더마다 한 번 알린다.
         let (status, removed, stderr) = tool("find", &["C:/work", "-name", "*.txt", "-delete"]);

@@ -122,7 +122,7 @@ ln: '/c/Windows' leads to a system folder or one above it: deleting such a link 
 | `split` | When the suffixes run out | Lengthens them (unless `-a` is given) | Same |
 | `unexpand` | | Present | Absent |
 
-### seq, sleep, yes, basename, dirname, realpath, env, which
+### seq, sleep, yes, basename, dirname, readlink, realpath, env, which
 
 | Tool | Item | GNU (Linux) | zacosh |
 |---|---|---|---|
@@ -130,7 +130,7 @@ ln: '/c/Windows' leads to a system folder or one above it: deleting such a link 
 | `env` | `-S`, `--block-signal` and so on | Present | Absent |
 | `which` | Output | The path found | Same. An `.exe` that was found by appending it is shown without it, as in Git Bash (`/usr/bin/ls`, `/c/Windows/system32/cmd`) |
 | `which` | Extensions searched | None | Tries appending the extensions in `PATHEXT`. A file without an extension is found when it is a Linux program (ELF) or starts with `#!` |
-| `realpath` | Output | A path that starts with `/` | Same (a virtual path). When one folder has several names, it is the most specific one: `/c/Users/me/AppData/Local/Temp` gives `/tmp` |
+| `readlink -f`, `realpath` | Output | A path that starts with `/` | Same (a virtual path). When one folder has several names, it is the most specific one: `/c/Users/me/AppData/Local/Temp` gives `/tmp` |
 | `sleep` | Precision | Nanoseconds | The Windows timer (about 1 to 15ms) |
 
 ### grep, find, xargs
@@ -231,7 +231,7 @@ These are shell behaviors that were fixed while comparing the tools.
 - `kill -- -1` is refused with "Operation not permitted". In bash it signals every process the user may signal, which here would end every Linux program of the login by one slip.
 - `mv --no-preserve-root` and the refusal of `rm` and `mv` for files of system folders do not exist in GNU.
 
-### md5sum, sha1sum, sha256sum, base64, cmp, mktemp
+### md5sum, sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, base64, cmp, mktemp
 
 | Item | GNU (Git Bash) | zacosh | Reason |
 |---|---|---|---|
@@ -240,6 +240,31 @@ These are shell behaviors that were fixed while comparing the tools.
 | Reading a name Windows does not accept (newline, `?` and so on) | `No such file or directory` | Same | When reading, the Windows "invalid name" error is reported as "does not exist". |
 | Characters in a `mktemp` name | 62 kinds of letters and digits | Same. However, Windows does not distinguish case, so the number of names that cannot collide is smaller | On a collision it tries again with another name (up to 1000 times). The file is opened with "create only if it does not exist". |
 | Permissions of what `mktemp` creates | `0600` for a file, `0700` for a directory | The permissions inherited on Windows | The user's temporary folder is set up so that only that user can use it. To be looked at again in T8. |
+
+### shuf, truncate
+
+| Tool | Item | GNU (Linux) | zacosh |
+|---|---|---|---|
+| `shuf` | Order with the same `--random-source` | — | Same as 8.32, also with `-n`, `-r`, `-i` and for input from a pipe. Without the option the bytes come from the Windows random number generator |
+| `shuf` | A file for `-o` that cannot be opened | Two lines: the reason, then `write error` | Only the line with the reason |
+| `truncate` | A file that grows | The new part takes no room | Same: the file is made sparse. On a file system without sparse files (FAT) Windows fills it with zeros |
+| `truncate` | A whole block for `-o` | The block size of the file system | Always 4096 |
+
+### install
+
+| Item | GNU (Linux) | zacosh |
+|---|---|---|
+| The source cannot be read and the target exists | The target is already removed (or renamed by `-b`) when the error comes | The source is checked first. The target stays as it was |
+| A link onto itself (`install l l`) | The link is removed, then the copy fails | `'l' and 'l' are the same file`, and the link stays |
+| `--backup=numbered` when the next number is taken without its being visible (a folder that may be written but not read, or another program took it a moment ago) | 8.32 tries the same number for ever | Takes the next free number. After 10,000 taken numbers it is an error and the target stays |
+| A numbered backup whose name differs only in letter case (`PROG.~1~` for `prog`) | A backup of another file | Counts as a backup of `prog`, since Windows takes the two names for the same |
+| The copy fails after the backup, and another program has put a file there in the meantime | The backup is renamed over that file | Both stay: `cannot un-backup 't': File exists; the old file stays in 't.~1~'` |
+| The short and the long Windows name of one file (`install 'ALONGF~1.TXT' 'a long file name.txt'`) | — | `are the same file`, also when the file has other hard links |
+| `-s` with a target whose name starts with `-` | 8.32 passes the name as it is, and `strip` takes it for an option | Passes `./-name`, as later versions do |
+| `-d` cannot make the directory | `cannot change permissions of 'x': No such file or directory` in some cases | Always `cannot create directory 'x'` with the reason |
+| `-Z`, `--context`, `--preserve-context` | Set the SELinux context | There is no SELinux. They are accepted with the warning GNU gives on such a system |
+| An existing target in a system folder (Windows, Program Files and so on) | Replaced | Refused, with `-b` too. A new file is allowed |
+| Other data streams of the source | — | Copied along, as with `cp` |
 
 ### od
 

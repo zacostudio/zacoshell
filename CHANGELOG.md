@@ -2,6 +2,12 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
+## 0.1.30 (unreleased)
+
+- New tools: `install`, `readlink`, `shuf`, `truncate`, `sha512sum`, `sha384sum` and `sha224sum`, with the options and the output of GNU. `make install` and scripts that find their own folder with `readlink -f "$0"` now work without installing GNU coreutils.
+- `install` keeps the existing file when the new one cannot be read, and never overwrites an older numbered backup.
+- Fixed: `ln -f` with the short and the long Windows name of one file that has other hard links removed the long name. It now says that they are the same file.
+
 ## 0.1.29 (2027-01-02)
 
 - Faster: `rm -r` and `cp -r` of folders with many files, and `cp` and `mv` of many files at once. Against 0.1.28, as an ordinary user with 2,000 small files, `rm -r` takes half the time and `cp -r` 40% less. Both are now faster than before the checks that made 0.1.28 slower. While `rm -r`, `cp -r` or `mv` works in a folder, another program cannot rename or remove that folder ("Device or resource busy") until the work there is done; before, the rename went through and the copy or removal broke off half way.

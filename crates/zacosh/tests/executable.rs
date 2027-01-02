@@ -2948,14 +2948,16 @@ fn nohup_runs_a_command_that_ignores_hangups() {
          nohup; echo \"rc=$?\"\n\
          nohup no-such-command x; echo \"rc=$?\"\n\
          work() { echo function; }; nohup work; echo \"rc=$?\"\n\
-         nohup echo \"it's \\$HOME  two\"\n\
+         nohup echo \"it's \\$HOME  two\"; echo \"rc=$?\"\n\
          trap -p HUP; echo 'the shell still takes hangups'",
     ])
     .output()
     .unwrap();
     assert_eq!(
         text(&output.stdout).replace("\r\n", "\n"),
-        "out\nrc=7\nrc=125\nrc=127\nrc=127\nit's $HOME  two\nthe shell still takes hangups\n"
+        "out\nrc=7\nrc=125\nrc=127\nrc=127\nit's $HOME  two\nrc=0\nthe shell still takes hangups\n",
+        "{}",
+        text(&output.stderr)
     );
     assert_eq!(
         text(&output.stderr).replace("\r\n", "\n"),
@@ -3058,4 +3060,153 @@ fn nohup_inside_a_group_keeps_its_command_after_a_hangup() {
          paren: rc=143 dead\n"
     );
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// 번호를 붙여 남긴 것은 어떤 까닭으로든 덮이지 않는다: 대소문자만 다른 이름, 읽지 못하는 디렉터리, 아주 큰 번호.
+#[test]
+fn install_never_covers_a_numbered_backup() {
+    let apart = Apart::new("backup");
+    apart.run("0", "chmod 777 /tt");
+    let found = apart.run(
+        "1000",
+        "cd /tt || exit 99; echo new > s; show() { for f in \"$@\"; do echo \"$f $(cat \"$f\")\"; done; }
+         mkdir a b c; echo cur > a/prog; echo one > 'a/PROG.~1~'; install --backup=t s a/prog; echo \"rc=$?\"; show a/*
+         echo cur > b/p; echo one > b/p.~1~; echo two > b/p.~2~; chmod 300 b; install --backup=t s b/p; echo \"rc=$?\"; chmod 700 b; show b/*
+         echo cur > c/q; echo zero > c/q.~0~; echo most > c/q.~18446744073709551615~
+         install --backup=existing s c/q; echo \"rc=$?\"; show c/*",
+    );
+    let mut lines: Vec<&str> = found.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "a/PROG.~1~ one",
+            "a/prog new",
+            "a/prog.~2~ cur",
+            "b/p new",
+            "b/p.~1~ one",
+            "b/p.~2~ two",
+            "b/p.~3~ cur",
+            "c/q new",
+            "c/q.~0~ zero",
+            "c/q.~18446744073709551615~ most",
+            "c/q.~18446744073709551616~ cur",
+            "rc=0",
+            "rc=0",
+            "rc=0",
+        ]
+    );
+}
+
+/// 여럿이 한꺼번에 한 대상에 놓아도, 된다고 한 것과 처음에 있던 것은 모두 남는다. 도중에 실패한 것이 남겨 둔 것을 돌려놓으면서
+/// 남이 놓은 것을 덮지도 않는다.
+#[test]
+fn several_installs_at_once_lose_nothing() {
+    let apart = Apart::new("at-once");
+    let place = apart.root().join("tt");
+    std::fs::write(place.join("bad"), "bad\n").unwrap();
+    // 잠근 파일은 열리지만 읽히지 않는다.
+    let locked = std::fs::File::open(place.join("bad")).unwrap();
+    locked.lock().unwrap();
+    for round in 0..6 {
+        let found = apart.run(
+            "0",
+            &format!(
+                "cd /tt && mkdir r{round} && cd r{round} || exit 99; echo first > t; echo first > must
+                 for i in 1 2 3 4 5 6; do echo c$i > s$i; done
+                 for i in 1 2 3 4 5 6; do
+                   {{ install --backup=t s$i t && echo c$i >> must; }} 2> /dev/null &
+                   install --backup=t ../bad t 2> /dev/null &
+                 done; wait
+                 cat t t.~*~ > have; while read -r x; do grep -qx \"$x\" have || echo \"lost $x\"; done < must"
+            ),
+        );
+        assert_eq!(found, "", "{round}");
+    }
+    let alone = apart.run(
+        "0",
+        "cd /tt || exit 99; echo old > u; for m in simple t; do install --backup=$m bad u 2> /dev/null; echo \"rc=$?\"; done; cat u; ls u*",
+    );
+    assert_eq!(alone, "rc=1\nrc=1\nold\nu\n");
+}
+
+/// 짧은 이름과 긴 이름은 하드 링크가 더 있는 파일이어도 같은 이름이다. 진짜 하드 링크의 두 이름은 아니다.
+#[test]
+fn a_short_name_is_not_another_link() {
+    let apart = Apart::new("short-name");
+    let found = apart.run(
+        "0",
+        "cd /tt || exit 99; echo A > 'a long file name.txt'; ln 'a long file name.txt' 'a long file name two.txt'
+         install 'a long file name.txt' 'a long file name two.txt'; stat -c %h a*; rm 'a long file name two.txt'
+         ln 'a long file name.txt' other; [ -e 'ALONGF~1.TXT' ] || { echo none; exit; }
+         install 'ALONGF~1.TXT' 'a long file name.txt'; echo \"rc=$?\"
+         ln -f 'a long file name.txt' 'ALONGF~1.TXT'; echo \"rc=$?\"; cat 'a long file name.txt'; stat -c %h other",
+    );
+    // 짧은 이름을 만들지 않게 해 둔 볼륨도 있다.
+    if found != "1\n1\nnone\n" {
+        assert_eq!(
+            found,
+            "1\n1\nrc=1\nrc=1\nA\n2\n\
+             install: 'ALONGF~1.TXT' and 'a long file name.txt' are the same file\n\
+             ln: 'a long file name.txt' and 'ALONGF~1.TXT' are the same file\n"
+        );
+    }
+}
+
+/// `install`이 놓는 것은 주인과 권한이 정한 대로다. 손대는 동안은 만든 사람만 읽는다.
+#[test]
+fn what_install_makes_has_the_wanted_owner_and_mode() {
+    let apart = Apart::new("install");
+    let found = apart.run(
+        "0",
+        "cd /tt; umask 0; echo A > f; printf '#!/bin/sh\nstat -c \"%%a %%u:%%g\" \"$1\"\n' > see; chmod 755 see
+         list() { stat -c '%a %u:%g %n' \"$@\"; }
+         umask 077; install f plain; install -m 666 f wide; install -d -m 2775 -g 1002 dir; install f dir/in
+         umask 0; install -o 1001 -g 1002 -m 4750 -s --strip-program=./see f given; install -d -o 1001 a/b
+         list plain wide dir dir/in given a a/b",
+    );
+    assert_eq!(
+        found,
+        "600 0:0\n755 0:0 plain\n666 0:0 wide\n2775 0:1002 dir\n755 0:1002 dir/in\n\
+         4750 1001:1002 given\n755 0:0 a\n755 1001:0 a/b\n"
+    );
+    let refused = apart.run(
+        "1000",
+        "cd /tt; install -m 600 f dir/x; install -o 0 f /home/x; echo \"rc=$?\"; stat -c %a dir/x",
+    );
+    assert!(refused.contains("rc=1"), "{refused}");
+    assert!(
+        refused.contains("install: cannot create regular file 'dir/x': Permission denied"),
+        "{refused}"
+    );
+}
+
+/// 쉘이 아닌 것이 도구를 불러도(`make install-strip`) 기호를 떼는 프로그램은 쉘이 찾아 띄우고, 쉘의 경로를 그대로 받는다.
+#[test]
+fn install_started_by_another_program_runs_strip_through_the_shell() {
+    let apart = Apart::new("install-strip");
+    std::fs::write(
+        apart.root().join("tt/strip"),
+        "#!/bin/sh\necho \"strip $1\"\n",
+    )
+    .unwrap();
+    std::fs::write(apart.root().join("tt/f"), "A\n").unwrap();
+    assert_eq!(apart.run("0", "chmod 755 /tt/strip"), "");
+    let install = apart.base.join("install.exe");
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_zacosh"), &install).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), &install).unwrap();
+    }
+    std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), apart.base.join("zacosh.exe")).unwrap();
+    let output = Command::new(&install)
+        .args(["-s", "--strip-program=/tt/strip", "/tt/f", "/tt/n"])
+        .env("ZACOSH_ROOT", apart.root())
+        .env("ZACOSH_EUID", "0")
+        .current_dir(&apart.base)
+        .output()
+        .unwrap();
+    assert_eq!(
+        (text(&output.stdout), text(&output.stderr)),
+        ("strip /tt/n\n".to_string(), String::new())
+    );
+    assert_eq!(std::fs::read(apart.root().join("tt/n")).unwrap(), b"A\n");
 }

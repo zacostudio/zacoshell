@@ -3,6 +3,7 @@
 //! 경로는 모두 절대 경로다. 도구가 받은 이름을 `ToolContext::resolve`로 바꿔서 넘긴다.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::time::{Duration, SystemTime};
@@ -229,6 +230,17 @@ pub trait Files {
     fn create_mode(&self, path: &str, how: Create, _mode: u32) -> io::Result<Box<dyn Write + '_>> {
         self.create(path, how)
     }
+    /// 없는 파일을 만들고 쓰려고 연다. [`Files::create_mode`]와 달리 권한이 `mode` 그대로다: `umask`를 빼지 않고 이름을 보고
+    /// 실행 비트를 켜지도 않는다 (`install`).
+    ///
+    /// 만든 것의 번호를 `made`에 적는다. 다 쓰지 못했을 때 [`Files::remove_made`]로 치운다.
+    fn create_exact(&self, path: &str, mode: u32, _made: &Made) -> io::Result<Box<dyn Write + '_>> {
+        self.create_mode(path, Create::New, mode)
+    }
+    /// `path`에 있는 것이 번호가 `made`인 파일이면 지운다. 그사이에 다른 것이 놓였으면 그대로 둔다.
+    fn remove_made(&self, _path: &str, _made: (u64, u64)) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// 있는 파일을 쓰려고 연다. 연 것에 적힌 주인과 권한을 `judge`가 된다고 해야 하고, 비우는 것은 그다음이다.
     fn create_judged(
         &self,
@@ -271,6 +283,11 @@ pub trait Files {
     fn remove_directory(&self, path: &str) -> io::Result<()>;
     /// 이름을 바꾼다. `to`에 파일이 있으면 덮어쓴다.
     fn rename(&self, from: &str, to: &str) -> io::Result<()>;
+    /// 이름을 바꾸되 `to`에 이미 있는 것은 덮지 않는다: [`io::ErrorKind::AlreadyExists`]다. 있는지 보는 것과 옮기는 것이 한
+    /// 번에 되어서, 다른 프로그램이 그사이에 놓은 것도 덮지 않는다.
+    fn rename_new(&self, _from: &str, _to: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     /// 파일의 내용과 속성, 수정 시각을 복사한다. 복사한 바이트 수를 돌려준다.
     fn copy_file(&self, from: &str, to: &str) -> io::Result<u64>;
     /// [`Files::copy_file`]과 같되, 대상의 시각은 원본의 것이 아니라 다 옮긴 때에 `now`가 준 것이다.
@@ -279,6 +296,40 @@ pub trait Files {
         let now = now();
         let _ = self.set_times(to, Some(now), Some(now));
         Ok(copied)
+    }
+    /// `from`의 내용을 [`Files::create_exact`]로 새로 만든 `to`에 옮긴다. `now`가 있으면 시각은 [`Files::copy_file_now`]의
+    /// 것이다.
+    fn copy_new(
+        &self,
+        from: &str,
+        to: &str,
+        mode: u32,
+        now: Option<&dyn Fn() -> SystemTime>,
+        made: &Made,
+    ) -> io::Result<u64> {
+        let mut source = self.open(from)?;
+        let mut target = self.create_exact(to, mode, made)?;
+        let copied = io::copy(&mut source, &mut target)?;
+        target.flush()?;
+        drop(target);
+        if let Some(now) = now.map(|now| now()) {
+            let _ = self.set_times(to, Some(now), Some(now));
+        }
+        Ok(copied)
+    }
+    /// 있는 파일의 길이를 바꾼다 (`truncate`). 연 파일의 지금 길이를 `length`에 주고 그것이 답한 길이로 한다. `None`이면 그대로
+    /// 둔다. 늘어난 곳은 디스크를 차지하지 않고 0으로 읽힌다. 길이가 없는 장치면 [`io::ErrorKind::InvalidInput`]이다.
+    fn resize(&self, path: &str, length: &mut dyn FnMut(u64) -> Option<u64>) -> io::Result<()> {
+        self.resize_judged(path, &|_, _| Ok(()), length)
+    }
+    /// [`Files::resize`]와 같되, 연 것에 적힌 주인과 권한을 `judge`가 된다고 해야 한다.
+    fn resize_judged(
+        &self,
+        _path: &str,
+        _judge: Judge<'_>,
+        _length: &mut dyn FnMut(u64) -> Option<u64>,
+    ) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
     /// [`Files::copy_file`]과 같되, `judges`가 원본과 (있던) 대상을 연 것에 적힌 것을 보고 된다고 해야 한다. 원본을 연
     /// 다음에 `make`가 대상을 새로 만들어 준다. 있는 파일에 쓸 것이면 `None`을 준다.
@@ -378,6 +429,9 @@ pub trait Files {
         self.open(path)
     }
 }
+
+/// 새로 만든 파일의 번호 ([`Files::file_number`])를 적는 곳. 아직 만들지 않았거나 번호가 없으면 `None`이다.
+pub type Made = Cell<Option<(u64, u64)>>;
 
 /// 읽을 파일과 쓸 파일이 같다는 오류의 번호. Windows가 쓰지 않는 자리(29번째 비트)의 것이다.
 pub const SAME_FILE: i32 = 0x2000_0001;

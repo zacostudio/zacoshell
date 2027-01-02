@@ -122,7 +122,7 @@ ln: '/c/Windows' leads to a system folder or one above it: deleting such a link 
 | `split` | 접미사가 모자랄 때 | 길이를 늘린다 (`-a`가 없으면) | 같다 |
 | `unexpand` | | 있음 | 없음 |
 
-### seq, sleep, yes, basename, dirname, realpath, env, which
+### seq, sleep, yes, basename, dirname, readlink, realpath, env, which
 
 | 도구 | 항목 | GNU (Linux) | zacosh |
 |---|---|---|---|
@@ -130,7 +130,7 @@ ln: '/c/Windows' leads to a system folder or one above it: deleting such a link 
 | `env` | `-S`, `--block-signal` 등 | 있음 | 없음 |
 | `which` | 출력 | 찾은 경로 | 같다. 붙여서 찾은 `.exe`는 Git Bash처럼 빼고 보여 준다 (`/usr/bin/ls`, `/c/Windows/system32/cmd`) |
 | `which` | 찾는 확장자 | 없음 | `PATHEXT`의 확장자를 붙여 본다. 확장자 없는 파일은 Linux 프로그램(ELF)이거나 `#!`로 시작하면 찾는다 |
-| `realpath` | 출력 | `/`로 시작하는 경로 | 같다 (가상 경로). 같은 폴더의 이름이 여럿이면 가장 구체적인 것이다: `/c/Users/me/AppData/Local/Temp`는 `/tmp` |
+| `readlink -f`, `realpath` | 출력 | `/`로 시작하는 경로 | 같다 (가상 경로). 같은 폴더의 이름이 여럿이면 가장 구체적인 것이다: `/c/Users/me/AppData/Local/Temp`는 `/tmp` |
 | `sleep` | 정밀도 | 나노초 | Windows 타이머 (약 1~15ms) |
 
 ### grep, find, xargs
@@ -231,7 +231,7 @@ Git for Windows의 도구가 Linux와 다르게 동작해서, zacosh가 Git Bash
 - `kill -- -1`은 "Operation not permitted"로 거절한다. bash에서는 그 사용자가 신호를 보낼 수 있는 모든 프로세스에 보내는 것이어서, 여기서는 한 번의 실수로 로그인한 사용자의 모든 Linux 프로그램이 끝난다.
 - `mv --no-preserve-root`와, 시스템 폴더의 파일을 `rm`과 `mv`가 거절하는 것은 GNU에 없다.
 
-### md5sum, sha1sum, sha256sum, base64, cmp, mktemp
+### md5sum, sha1sum, sha224sum, sha256sum, sha384sum, sha512sum, base64, cmp, mktemp
 
 | 항목 | GNU (Git Bash) | zacosh | 까닭 |
 |---|---|---|---|
@@ -240,6 +240,31 @@ Git for Windows의 도구가 Linux와 다르게 동작해서, zacosh가 Git Bash
 | Windows가 받지 않는 이름을 읽을 때 (줄바꿈, `?` 등) | `No such file or directory` | 같다 | Windows의 "잘못된 이름" 오류를 읽기에서는 "없다"로 바꿔 알린다. |
 | `mktemp` 이름의 글자 | 영문자와 숫자 62가지 | 같다. 다만 Windows는 대소문자를 가리지 않으므로 겹칠 수 있는 이름의 수가 적다 | 겹치면 다른 이름으로 다시 만든다(1000번까지). 파일은 "없을 때만 만들기"로 연다. |
 | `mktemp`가 만든 것의 권한 | 파일 `0600`, 디렉터리 `0700` | Windows의 상속된 권한 | 사용자 임시 폴더는 본인만 쓰게 되어 있다. T8에서 다시 본다. |
+
+### shuf, truncate
+
+| 도구 | 항목 | GNU (Linux) | zacosh |
+|---|---|---|---|
+| `shuf` | 같은 `--random-source`일 때의 차례 | — | 8.32와 같다. `-n`, `-r`, `-i`를 주거나 파이프로 읽어도 그렇다. 옵션이 없으면 Windows의 난수 생성기를 쓴다 |
+| `shuf` | `-o`의 파일을 열 수 없을 때 | 두 줄: 까닭, 그리고 `write error` | 까닭을 적은 줄만 |
+| `truncate` | 늘어난 파일 | 늘어난 곳은 자리를 차지하지 않는다 | 같다: 스파스 파일로 만든다. 스파스 파일이 없는 파일 시스템(FAT)에서는 Windows가 0으로 채운다 |
+| `truncate` | `-o`의 블록 하나 | 파일 시스템의 블록 크기 | 늘 4096 |
+
+### install
+
+| 항목 | GNU (Linux) | zacosh |
+|---|---|---|
+| 원본을 읽을 수 없고 대상이 있을 때 | 오류가 날 때는 대상을 이미 지웠다 (`-b`면 이름을 바꿨다) | 원본을 먼저 확인한다. 대상은 그대로 남는다 |
+| 링크를 자기 자신에게 (`install l l`) | 링크를 지우고 나서 복사에 실패한다 | `'l' and 'l' are the same file`이라 하고 링크는 남는다 |
+| `--backup=numbered`에서 다음 번호가 보이지 않게 쓰이고 있을 때 (쓸 수는 있으나 읽을 수 없는 폴더, 방금 다른 프로그램이 쓴 번호) | 8.32는 같은 번호를 끝없이 다시 해 본다 | 비어 있는 다음 번호를 쓴다. 쓰인 번호가 10,000개 이어지면 오류이고 대상은 그대로 남는다 |
+| 대소문자만 다른 이름으로 번호를 붙여 남긴 것 (`prog`에 대한 `PROG.~1~`) | 다른 파일의 백업이다 | `prog`의 백업으로 센다. Windows는 두 이름을 같은 것으로 본다 |
+| 백업한 뒤 복사에 실패했는데 그사이에 다른 프로그램이 그 자리에 파일을 놓았을 때 | 백업의 이름을 바꿔 그 파일을 덮는다 | 둘 다 남는다: `cannot un-backup 't': File exists; the old file stays in 't.~1~'` |
+| 한 파일의 Windows 짧은 이름과 긴 이름 (`install 'ALONGF~1.TXT' 'a long file name.txt'`) | — | 하드 링크가 더 있는 파일이어도 `are the same file` |
+| 이름이 `-`로 시작하는 대상에 `-s` | 8.32는 이름을 그대로 넘겨서 `strip`이 옵션으로 읽는다 | 나중 판처럼 `./-이름`을 넘긴다 |
+| `-d`가 디렉터리를 만들 수 없을 때 | 어떤 때는 `cannot change permissions of 'x': No such file or directory` | 늘 `cannot create directory 'x'`와 그 까닭 |
+| `-Z`, `--context`, `--preserve-context` | SELinux 컨텍스트를 정한다 | SELinux가 없다. 받아들이고, 그런 시스템에서 GNU가 하는 경고를 한다 |
+| 시스템 폴더(Windows, Program Files 등)에 이미 있는 대상 | 갈아 끼운다 | `-b`를 주어도 거절한다. 새 파일은 놓을 수 있다 |
+| 원본의 다른 데이터 스트림 | — | `cp`처럼 함께 복사한다 |
 
 ### od
 

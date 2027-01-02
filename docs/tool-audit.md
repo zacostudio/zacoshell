@@ -448,6 +448,13 @@ Three independent reviews read and ran the changes since 0.1.27, two of the Linu
 - Names that end in `/`, `/.` or `..` are the folder and never the link to it. `cp` was compared with GNU coreutils 8.32 in 117 cases. Known and left: `mv link/ x` moves the link where GNU refuses, and `link/..` is the folder that holds the link. The review of this part compared 646 commands with 0.1.28 and found that `chown -R user .` in a link to a system folder would have gone past the protection; the protection now judges the folder behind the dot.
 - Known and left: `cp -r` of 200 folders one inside the other takes 14 seconds (27 in 0.1.28). Not tested: a full disk, FAT volumes, network drives, and `mv` to another drive. Programs that swap folders during a copy were run only by the tests of the repository, not by the reviewer.
 
+## 0.1.30: new tools `install`, `readlink`, `shuf`, `truncate`, `sha224sum`, `sha384sum`, `sha512sum`
+
+- Compared with GNU coreutils 8.32 as `root` and as an ordinary user: 1,221 of 1,252 cases the same. The rest are differences kept on purpose, wording, or the order of a random choice. `make install` of a small C project and of GNU hello works.
+- The independent review checked the checksums of 368 files against Python, password hashes of the old and the new build, and whether `shuf` chooses evenly. It found one loss of data, fixed here: a numbered backup of `install` could overwrite an older one (another letter case, a folder that cannot be read, several at once). After the fix no content was lost in 240 rounds of eight installs at once; before it, 104 in 30 rounds. About a third of such installs still end with "File exists".
+- Speed: `sha512sum` of 500 MB takes 0.91 seconds, GNU 0.72. `shuf` and `install` are faster than GNU run as a Linux program here.
+- Not tested: a full disk, FAT volumes, and network drives.
+
 ## Remaining work
 
 - Using the state table for finding the matched span in `grep -o` and `sed`.

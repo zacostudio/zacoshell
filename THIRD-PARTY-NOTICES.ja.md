@@ -29,7 +29,7 @@ ZacoShellのツールは、元のプログラムと**同じ出力**を出すこ�
 
 | 元のプログラム | 該当するもの | ライセンス |
 |---|---|---|
-| GNU coreutils | `ls` `cat` `cp` `mv` `rm` `mkdir` `rmdir` `touch` `ln` `realpath` `env` `sleep` `tee` `yes` `seq` `head` `tail` `wc` `sort` `uniq` `cut` `tr` `paste` `nl` `tac` `fold` `expand` `comm` `join` `split` `stat` `du` `df` `chmod` `chown` `chgrp` `od` `base64` `md5sum` `sha1sum` `sha256sum` `mktemp` `basename` `dirname` `uname` `whoami` `id` `groups` `date` `expr` `timeout` `nproc` `hostname` | GPL-3.0-or-later |
+| GNU coreutils | `ls` `cat` `cp` `mv` `rm` `mkdir` `rmdir` `touch` `ln` `install` `readlink` `truncate` `shuf` `realpath` `env` `sleep` `tee` `yes` `seq` `head` `tail` `wc` `sort` `uniq` `cut` `tr` `paste` `nl` `tac` `fold` `expand` `comm` `join` `split` `stat` `du` `df` `chmod` `chown` `chgrp` `od` `base64` `md5sum` `sha1sum` `sha224sum` `sha256sum` `sha384sum` `sha512sum` `mktemp` `basename` `dirname` `uname` `whoami` `id` `groups` `date` `expr` `timeout` `nproc` `hostname` | GPL-3.0-or-later |
 | GNU grep, GNU sed, GNU awk(gawk), GNU diffutils(`diff`, `cmp`), GNU findutils(`find`, `xargs`) | 同じ名前のツール | GPL-3.0-or-later |
 | GNU bash | シェルのエラーと案内の文言、組み込みコマンドの出力 | GPL-3.0-or-later |
 | util-linux | `su` | GPL-2.0-or-later |
@@ -41,7 +41,7 @@ ZacoShellのツールは、元のプログラムと**同じ出力**を出すこ�
 
 - 「またはそれ以降のバージョン」であるGPL・LGPLの文言は、GPLバージョン3の条件で使う。本文は`licenses/GPL-3.0.txt`にある。AGPLバージョン3とGPLバージョン3は、それぞれの第13条に従ってひとつのプログラムにまとめて配布できる。
 - shadow-utilsとsudoのライセンス本文と著作権表示は`licenses/`にある。
-- この表は、2026-12-30に79個のツールの`--help`出力を元のプログラムと比べて確認したものである。GNUのツールはインストールされているGNUプログラムの出力と、shadow-utils・util-linux・sudo・glibc・rpm・dnfは各プロジェクトのソースにある文言と比べた。`passwd`は元のソースを入手できず、比べていない。
+- この表は、2026-12-30に79個のツールの`--help`出力を元のプログラムと比べて確認したものである。GNUのツールはインストールされているGNUプログラムの出力と、shadow-utils・util-linux・sudo・glibc・rpm・dnfは各プロジェクトのソースにある文言と比べた。後から加えた7つのツール(`install` `readlink` `sha224sum` `sha384sum` `sha512sum` `shuf` `truncate`)は、2027-01-02に同じ方法で比べた。`passwd`は元のソースを入手できず、比べていない。
 - `ps`、`which`、`rev`、`time`のヘルプは新しく書いたもので、元のプログラムの文言と同じ行はない。
 
 ## 4. 独自に実装した形式とアルゴリズム

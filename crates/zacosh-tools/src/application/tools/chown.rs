@@ -142,6 +142,12 @@ fn wanted(text: &str) -> Result<Wanted, String> {
     }
 }
 
+/// `who`가 주인과 그룹을 `old`에서 `new`로 바꿀 수 있는가. 주인은 `root`만 바꾼다. 그룹은 주인이 자기가 든 그룹으로만 바꾼다.
+pub(super) fn may_give(who: &account::Identity, old: (u32, u32), new: (u32, u32)) -> bool {
+    who.is_root()
+        || new.0 == old.0 && old.0 == who.user && (new.1 == old.1 || who.groups.contains(&new.1))
+}
+
 struct Job {
     wanted: Wanted,
     follow: bool,
@@ -206,11 +212,7 @@ impl Job {
             self.wanted.1.unwrap_or(old_group),
         );
         let who = unix::identity(context);
-        // 주인은 root만 바꾼다. 그룹은 주인이 자기가 든 그룹으로만 바꾼다.
-        let allowed = who.is_root()
-            || (new_user == old_user
-                && old_user == who.user
-                && (new_group == old_group || who.groups.contains(&new_group)));
+        let allowed = may_give(&who, (old_user, old_group), (new_user, new_group));
         let mut fine = true;
         let shown = |job: &Self, user: u32, group: u32| {
             job.names(

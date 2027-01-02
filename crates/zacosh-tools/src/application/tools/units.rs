@@ -89,6 +89,37 @@ pub(super) fn number(given: &str, letters: &str) -> (u64, Option<Problem>) {
     (value, problem)
 }
 
+/// 부호가 있고 단위를 붙일 수 있는 10진수 (`truncate -s`). 읽을 수 없으면 너무 커서 그런지를 준다.
+pub(super) fn signed(given: &str) -> Result<i64, bool> {
+    let (negative, body) = match given.as_bytes() {
+        [b'-', ..] => (true, &given[1..]),
+        [b'+', ..] => (false, &given[1..]),
+        _ => (false, given),
+    };
+    let end = body
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(body.len());
+    let (digits, suffix) = body.split_at(end);
+    // 수 없이 단위만 적으면 1이다. 부호 뒤에는 숫자가 와야 한다.
+    if digits.is_empty() && (suffix.is_empty() || body.len() != given.len()) {
+        return Err(false);
+    }
+    let (unit, problem) = number(&format!("1{suffix}"), "EgGkKmMPtTYZ0");
+    let zero = !digits.is_empty() && digits.bytes().all(|digit| digit == b'0');
+    match problem {
+        Some(Problem::TooLarge) if zero => return Ok(0),
+        Some(Problem::TooLarge) => return Err(true),
+        Some(_) => return Err(false),
+        None => {}
+    }
+    let value = match digits {
+        "" => 1,
+        digits => digits.parse::<u64>().map_err(|_| true)?,
+    };
+    let value = i128::from(value) * i128::from(unit);
+    i64::try_from(if negative { -value } else { value }).map_err(|_| true)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Unit {
     /// 이 크기로 나누어 올린 값에 `suffix`를 붙인다.

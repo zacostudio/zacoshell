@@ -1,4 +1,4 @@
-//! `md5sum`, `sha1sum`, `sha256sum`: 파일의 해시를 적거나 적어 둔 해시와 견준다.
+//! `md5sum`, `sha1sum`, `sha224sum`, `sha256sum`, `sha384sum`, `sha512sum`: 파일의 해시를 적거나 적어 둔 해시와 견준다.
 
 use std::io::{self, Read};
 
@@ -65,10 +65,31 @@ pub(crate) const SHA1SUM: Tool = Tool {
     usage_status: 1,
 };
 
+pub(crate) const SHA224SUM: Tool = Tool {
+    name: "sha224sum",
+    run: sha224,
+    help: help!("sha224sum", "SHA224", "224"),
+    usage_status: 1,
+};
+
 pub(crate) const SHA256SUM: Tool = Tool {
     name: "sha256sum",
     run: sha256,
     help: help!("sha256sum", "SHA256", "256"),
+    usage_status: 1,
+};
+
+pub(crate) const SHA384SUM: Tool = Tool {
+    name: "sha384sum",
+    run: sha384,
+    help: help!("sha384sum", "SHA384", "384"),
+    usage_status: 1,
+};
+
+pub(crate) const SHA512SUM: Tool = Tool {
+    name: "sha512sum",
+    run: sha512,
+    help: help!("sha512sum", "SHA512", "512"),
     usage_status: 1,
 };
 
@@ -80,8 +101,20 @@ fn sha1(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitS
     run(context, arguments, Algorithm::Sha1)
 }
 
+fn sha224(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
+    run(context, arguments, Algorithm::Sha224)
+}
+
 fn sha256(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
     run(context, arguments, Algorithm::Sha256)
+}
+
+fn sha384(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
+    run(context, arguments, Algorithm::Sha384)
+}
+
+fn sha512(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitStatus> {
+    run(context, arguments, Algorithm::Sha512)
 }
 
 const SPECS: &[Spec] = &[

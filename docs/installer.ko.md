@@ -27,7 +27,7 @@ GitHub에서는 `v0.1.9` 같은 태그를 올리면 워크플로(`.github/workfl
  ███╔╝  ██╔══██║██║     ██║   ██║
 ███████╗██║  ██║╚██████╗╚██████╔╝
 ╚══════╝╚═╝  ╚═╝ ╚═════╝ ╚═════╝ 
-Shell v0.1.30 · setup
+Shell v0.1.31 · setup
 
   Install to:        C:\Users\이름\AppData\Local\Programs\zacosh
   Add to user PATH:  yes

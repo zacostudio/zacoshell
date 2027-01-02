@@ -2,7 +2,7 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.31 (unreleased)
+## 0.1.31 (2027-01-02)
 
 - Linux programs look at files and open them faster: about 0.1 ms instead of 0.4 to look at one, 0.3 ms instead of 0.6 to open one. zsh with oh-my-zsh shows its prompt after 1.2 s instead of 1.5, and after 2.6 s instead of 3.5 when it builds its list of completions, as at the first start.
 

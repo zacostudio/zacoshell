@@ -27,7 +27,7 @@ Double-click the setup file or run it from a terminal. Administrator rights are 
  ███╔╝  ██╔══██║██║     ██║   ██║
 ███████╗██║  ██║╚██████╗╚██████╔╝
 ╚══════╝╚═╝  ╚═╝ ╚═════╝ ╚═════╝ 
-Shell v0.1.30 · setup
+Shell v0.1.31 · setup
 
   Install to:        C:\Users\name\AppData\Local\Programs\zacosh
   Add to user PATH:  yes

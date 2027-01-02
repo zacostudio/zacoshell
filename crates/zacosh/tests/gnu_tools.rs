@@ -100,7 +100,7 @@ fn install_copies_with_a_mode_and_replaces_the_target() {
 install f n; install -m 644 f n2; install -m u=rw,go=r g n3; install -m 4711 f n4; list n n2 n3 n4; echo old > n; ln n other; install -v g n; cat n other
 install -d a/b a/c; install -dv -m 750 x/y; install -dv x/y; list a a/b a/c x x/y; install -Dv -m 600 f p/q/r; list p p/q p/q/r; mkdir d; install -v f g d; install -t d -m 400 n2; list d/*; install -vT f d/f; install -Dvt new/er f; list new/er/f
 install -b f n3; install -v -S .old f n3; install --backup=t -v f n3; install -v --backup=existing g n3; ls n3*
-touch -d 2020-01-02 f; install -p f t; stat -c %Y t; stat -c %Y f; install f t; [ "$(stat -c %Y t)" != "$(stat -c %Y f)" ] && echo now; install -C f t; install -Cv f t; install -Cv -m 700 f t; echo C > f; install -Cv -m 700 f t; cat t
+touch -d '2020-01-02 00:00 +0900' f; install -p f t; stat -c %Y t; stat -c %Y f; install f t; [ "$(stat -c %Y t)" != "$(stat -c %Y f)" ] && echo now; install -C f t; install -Cv f t; install -Cv -m 700 f t; echo C > f; install -Cv -m 700 f t; cat t
 install -s --strip-program=./st -m 755 f s; list s; install -s --strip-program=false f s; echo "rc=$?"; ls s; install -s --strip-program=./missing f s; ln -s g l; install f l; list l; cat g; echo in | install -m 640 /dev/stdin i; cat i; install /dev/null e; list e
 for w in '' f 'f none/x' 'f f' './f f' 'none x' 'd x' 'f none/' 'f g n2' '-t none f' '-m 9 f x' '-T f g x' '-d f' '-D f f/x' '-o nobody9 f x' '-g nobody9 f x' '-t d -T f' '-C -p f x' '-C -s f x' '-d -s x' '--backup=zz f x' 'f ./f d'; do install $w; echo "$w rc=$?"; done
 rm d/g; mkdir d/g; install g d; echo "rc=$?"; list d/g

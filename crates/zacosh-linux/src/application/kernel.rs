@@ -663,7 +663,7 @@ impl Kernel {
             13 => self.signal_action(a[0], a[1], a[2]),
             14 => self.signal_mask(a[0], a[1], a[2]),
             15 => self.signal_return(thread),
-            34 => self.suspend(0),
+            34 => self.suspend(0, 0),
             36 => self.get_interval_timer(a[0], a[1]),
             37 => self.alarm(a[0]),
             38 => self.set_interval_timer(a[0], a[1], a[2]),
@@ -672,7 +672,7 @@ impl Kernel {
             // rt_sigqueueinfo: 딸린 값은 전하지 못하고 신호만 보낸다.
             129 => self.queue_signal(a[0], None, a[1], a[2]),
             297 => self.queue_signal(a[0], Some(a[1]), a[2], a[3]),
-            130 => self.suspend(a[0]),
+            130 => self.suspend(a[0], a[1]),
             222 => self.timer_create(a[0], a[1], a[2]),
             223 => self.timer_set(a[0], a[1], a[2], a[3]),
             224 => self.timer_get(a[0], a[1]),
@@ -839,13 +839,13 @@ impl Kernel {
             233 => self.epoll_control(a[0], a[1], a[2], a[3]),
             232 | 281 => {
                 if number == 281 {
-                    self.swap_mask(a[4])?;
+                    self.swap_mask(a[4], a[5])?;
                 }
                 let limit = u64::try_from(a[3] as i32).ok().map(Duration::from_millis);
                 self.epoll_wait(a[0], a[1], a[2], limit)
             }
             441 => {
-                self.swap_mask(a[4])?;
+                self.swap_mask(a[4], a[5])?;
                 let limit = if a[3] == 0 {
                     None
                 } else {
@@ -949,10 +949,17 @@ impl Kernel {
             436 => self.close_range(a[0], a[1], a[2]),
             439 => self.access(a[0], a[1], a[2], a[3]),
             270 => {
+                // 여섯째 인자는 가림의 주소와 크기를 적은 곳의 주소다.
+                let (mask, size) = if a[5] == 0 {
+                    (0, 0)
+                } else {
+                    (self.read_u64(a[5])?, self.read_u64(a[5] + 8)?)
+                };
                 let limit = self.select_limit(a[4], false)?;
+                self.swap_mask(mask, size)?;
                 self.select(a[0], [a[1], a[2], a[3]], limit)
             }
-            271 => self.poll_until(a[0], a[1], a[2]),
+            271 => self.poll_until(a[0], a[1], a[2], (a[3], a[4])),
             293 => self.pipe(a[0], a[1]),
             292 => self.duplicate(a[0], Some(a[1]), a[2] & 0x8_0000 != 0),
             302 => self.limit(a[1], a[3]),

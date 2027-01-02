@@ -936,6 +936,11 @@ pub trait Pause: Send {
 /// 열린 파일 하나.
 pub trait File {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, Errno>;
+    /// 기다리지 않고 읽는다. 읽을 것이 없으면 `EAGAIN`이다. 읽을 것이 있는지 본 뒤에 부르는데, 그사이 다른 프로세스가 가져가도
+    /// 기다리지 않아야 하는 파일만 따로 둔다.
+    fn read_now(&mut self, buffer: &mut [u8]) -> Result<usize, Errno> {
+        self.read(buffer)
+    }
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno>;
     /// 기다리지 않고 쓸 수 있는 만큼만 쓴다. 하나도 못 쓰면 `EAGAIN`이다.
     fn write_now(&mut self, bytes: &[u8]) -> Result<usize, Errno> {

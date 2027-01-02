@@ -798,6 +798,13 @@ impl Kernel {
             }
             return Some(value);
         }
+        // 신호로 끝난 것이 아니면 잠깐 바꿔 둔 가림부터 되돌린다. 그동안만 풀려 있던 신호는 막힌 채로 남는다.
+        if interrupted.is_none() {
+            let state = self.signals_of(id);
+            if let Some(mask) = state.restore_mask.take() {
+                state.mask = mask;
+            }
+        }
         let mut saved = thread.registers();
         let flags = thread.flags();
         loop {
@@ -1127,10 +1134,20 @@ impl Kernel {
         Ok(0)
     }
 
-    /// 시스템 콜이 도는 동안만 가림을 바꾼다 (`ppoll`, `pselect6`, `sigsuspend`).
-    pub(crate) fn swap_mask(&mut self, address: u64) -> Result<(), Errno> {
+    /// 부른 스레드가 지금 받을 수 있는 신호가 와 있는가.
+    pub(crate) fn has_signal(&mut self) -> bool {
+        let process = self.signals.queue.mask();
+        let state = self.signals_of(self.current_thread);
+        (state.queue.mask() | process) & !state.mask != 0
+    }
+
+    /// 시스템 콜이 도는 동안만 가림을 바꾼다 (`ppoll`, `pselect6`, `epoll_pwait`, `sigsuspend`). `size`는 가림의 크기다.
+    pub(crate) fn swap_mask(&mut self, address: u64, size: u64) -> Result<(), Errno> {
         if address == 0 {
             return Ok(());
+        }
+        if size != 8 {
+            return Err(Errno::EINVAL);
         }
         let mask = self.read_u64(address)? & !UNMASKABLE;
         let thread = self.current_thread;
@@ -1140,12 +1157,16 @@ impl Kernel {
             state.restore_mask = Some(state.mask);
         }
         state.mask = mask;
+        // 막혀 있던 사이에 온 신호는 다시 알려 주는 이가 없다. 여기서 깨워 두어야 기다림이 바로 끝난다.
+        if self.has_signal() {
+            self.current.kick(|| {});
+        }
         Ok(())
     }
 
     /// `pause`와 `rt_sigsuspend`: 처리기가 불릴 때까지 기다린다.
-    pub(crate) fn suspend(&mut self, mask: u64) -> Outcome {
-        self.swap_mask(mask)?;
+    pub(crate) fn suspend(&mut self, mask: u64, size: u64) -> Outcome {
+        self.swap_mask(mask, size)?;
         let wake = Arc::clone(&self.current);
         self.block(Box::new(move || {
             wake.wait(None, || false);

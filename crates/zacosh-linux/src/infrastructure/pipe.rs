@@ -7,7 +7,7 @@ use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, IntoRawHandle}
 
 use zacosh_win32::pipe::{self as win, Asker, Found};
 use zacosh_win32::process;
-use zacosh_win32::shared::coarse_now;
+use zacosh_win32::shared::{Turn, coarse_now};
 
 use super::pipe_table::{READ, Table, WRITE};
 use super::windows_host::errno;
@@ -20,6 +20,8 @@ use crate::domain::port::{
 const CAPACITY: usize = 64 << 10;
 /// 이만큼까지는 나뉘지 않고 한꺼번에 쓴다 (`PIPE_BUF`). 빈자리가 이보다 적으면 찬 것으로 친다.
 const ATOMIC: u32 = 4096;
+/// 기다리지 않고 읽는 이들이 서로의 차례를 기다리는 시간. 읽는 것은 아주 짧으므로 보통은 바로 온다.
+const TURN: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn value(file: &fs::File) -> u64 {
     file.as_raw_handle() as usize as u64
@@ -36,6 +38,8 @@ pub(super) struct Pipe {
     asker: Asker,
     /// 쓰는 쪽에 묻는 이.
     other: Asker,
+    /// 기다리지 않고 읽는 이들의 차례. 그렇게 읽을 때 만든다.
+    turn: Option<Turn>,
 }
 
 impl Pipe {
@@ -62,6 +66,7 @@ impl Pipe {
             told: [0; 2],
             asker: Asker::default(),
             other: Asker::default(),
+            turn: None,
         }
     }
 
@@ -282,6 +287,24 @@ impl File for Pipe {
         }
     }
 
+    /// Windows에는 한 번만 기다리지 않는 읽기가 없어서, 먼저 묻고 읽는다. 여러 프로세스가 한 바이트씩 나눠 갖는 파이프(GNU make의
+    /// 작업 표)에서는 그사이 남이 가져가면 다음 것이 올 때까지 멈추므로, 묻고 읽는 동안 차례를 쥔다.
+    fn read_now(&mut self, buffer: &mut [u8]) -> Result<usize, Errno> {
+        let turn = match self.turn.take() {
+            Some(turn) => turn,
+            None => match Turn::new(&format!("pipe-turn-{:x}", self.number)) {
+                Ok(turn) => turn,
+                Err(_) => return self.read(buffer),
+            },
+        };
+        let result = match turn.take(TURN) {
+            Some(_taken) if self.look() != Some(Found::Empty) => self.read(buffer),
+            _ => Err(Errno::EAGAIN),
+        };
+        self.turn = Some(turn);
+        result
+    }
+
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
         loop {
             let writer = self.writer.as_mut().ok_or(Errno::EBADF)?;
@@ -472,6 +495,57 @@ mod tests {
         assert_eq!((third.read(&mut buffer), buffer[0]), (Ok(1), b'e'));
         drop(writer);
         assert_eq!(again.read(&mut buffer), Ok(0));
+    }
+
+    #[test]
+    fn of_many_who_read_without_waiting_one_gets_the_byte() {
+        use std::sync::{Arc, Barrier, mpsc};
+        const READERS: usize = 4;
+        const ROUNDS: usize = 200;
+        let (reader, mut writer) = Pipe::pair(1000).unwrap();
+        let start = Arc::new(Barrier::new(READERS + 1));
+        let (sender, results) = mpsc::channel();
+        for _ in 0..READERS {
+            let (start, sender) = (Arc::clone(&start), sender.clone());
+            let mut reader = reader.again(open(true, false)).unwrap();
+            std::thread::spawn(move || {
+                for _ in 0..ROUNDS {
+                    start.wait();
+                    // 시스템 콜처럼, 읽을 것이 있는지 먼저 본다.
+                    let found = if reader.ready().read {
+                        reader.read_now(&mut [0])
+                    } else {
+                        Err(Errno::EAGAIN)
+                    };
+                    sender.send(found).unwrap();
+                }
+            });
+        }
+        for round in 0..ROUNDS {
+            writer.write(b"+").unwrap();
+            start.wait();
+            let found: Vec<_> = (0..READERS)
+                .map(|_| {
+                    results
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap_or_else(|_| panic!("round {round}: a read waits"))
+                })
+                .collect();
+            let got = found.iter().filter(|found| **found == Ok(1)).count();
+            let none = Err(Errno::EAGAIN);
+            assert_eq!(
+                got + found.iter().filter(|found| **found == none).count(),
+                READERS
+            );
+            assert!(got <= 1);
+            if got == 0 {
+                // 서로 묻느라 아무도 못 가져갔으면 남아 있다.
+                assert_eq!(
+                    writer.again(open(true, false)).unwrap().read_now(&mut [0]),
+                    Ok(1)
+                );
+            }
+        }
     }
 
     #[test]

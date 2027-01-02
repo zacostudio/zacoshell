@@ -15,7 +15,9 @@ use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle,
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     UnmapViewOfFile,
@@ -131,11 +133,17 @@ impl Drop for Held<'_> {
 }
 
 pub(crate) fn hold(mutex: &OwnedHandle) -> io::Result<Held<'_>> {
+    hold_within(mutex, INFINITE)?.ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+/// `limit`밀리초 안에 쥐지 못하면 `None`이다.
+pub(crate) fn hold_within(mutex: &OwnedHandle, limit: u32) -> io::Result<Option<Held<'_>>> {
     let busy = crate::shared::busy();
     // SAFETY: 살아 있는 뮤텍스 핸들이다. 쥔 프로세스가 죽었으면 `WAIT_ABANDONED`로 넘겨받는다: 든 값은 쓸 때마다
     // 확인하므로 그대로 이어 쓴다.
-    match unsafe { WaitForSingleObject(mutex.as_raw_handle(), INFINITE) } {
-        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Held(mutex, busy)),
+    match unsafe { WaitForSingleObject(mutex.as_raw_handle(), limit) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(Held(mutex, busy))),
+        WAIT_TIMEOUT => Ok(None),
         _ => Err(Win32Error::last().into()),
     }
 }

@@ -268,6 +268,44 @@ fn signals_reach_handlers_and_default_actions() {
 }
 
 #[test]
+fn a_wait_that_opens_the_mask_ends_with_the_signal() {
+    let folder = scratch("masks");
+    let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/linux/guest.elf");
+    // 고장 나면 영영 기다리는 것이 있다.
+    let mut child = zacosh()
+        .arg(program)
+        .arg("masks")
+        .current_dir(&folder)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed().as_secs() >= 60 {
+            child.kill().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    let mut expected = String::new();
+    for name in ["pselect", "ppoll", "epoll_pwait", "sigsuspend"] {
+        for case in [
+            "signal before the wait",
+            "signal during the wait",
+            "ready",
+            "no wait",
+            "ignored signal",
+        ] {
+            if name != "sigsuspend" || case.starts_with("signal") {
+                expected += &format!("{name}, {case}: true\n");
+            }
+        }
+    }
+    assert_eq!(text(&output.stdout), expected);
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
 fn sockets_connect_inside_this_computer() {
     let folder = scratch("sockets");
     let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/linux/guest.elf");

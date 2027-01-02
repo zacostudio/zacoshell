@@ -2003,9 +2003,13 @@ impl Kernel {
                         let mut opened = opened
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let result = opened.file.read(&mut buffer);
-                        let waits =
-                            result == Err(Errno::EAGAIN) && opened.flags & NON_BLOCKING == 0;
+                        let now = opened.flags & NON_BLOCKING != 0;
+                        let result = if now {
+                            opened.file.read_now(&mut buffer)
+                        } else {
+                            opened.file.read(&mut buffer)
+                        };
+                        let waits = result == Err(Errno::EAGAIN) && !now;
                         (result, waits.then(|| opened.file.pause()).flatten())
                     });
                     match read {

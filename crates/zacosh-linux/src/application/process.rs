@@ -263,18 +263,29 @@ impl Kernel {
                     }
                     kernel.write_bytes(address + index as u64 * 8 + 6, &events.to_le_bytes())?;
                 }
+                // 준비된 것이 없으면 기다리지 않기로 했어도 와 있는 신호가 먼저다.
+                if ready == 0 && kernel.has_signal() {
+                    return Err(Errno::ERESTARTNOHAND);
+                }
                 Ok(ready)
             }),
         )
     }
 
-    /// `ppoll`: 기다릴 시간이 `timespec`으로 온다.
-    pub(crate) fn poll_until(&mut self, address: u64, count: u64, time: u64) -> Outcome {
+    /// `ppoll`: 기다릴 시간이 `timespec`으로 오고, 기다리는 동안 쓸 가림(`mask`, 주소와 크기)도 온다.
+    pub(crate) fn poll_until(
+        &mut self,
+        address: u64,
+        count: u64,
+        time: u64,
+        mask: (u64, u64),
+    ) -> Outcome {
         let limit = if time == 0 {
             None
         } else {
             Some(self.read_duration(time)?)
         };
+        self.swap_mask(mask.0, mask.1)?;
         self.poll(address, count, limit)
     }
 
@@ -352,6 +363,9 @@ impl Kernel {
                             ready += 1;
                         }
                     }
+                }
+                if ready == 0 && kernel.has_signal() {
+                    return Err(Errno::ERESTARTNOHAND);
                 }
                 for (set, address) in out.iter().zip(sets) {
                     if address != 0 {

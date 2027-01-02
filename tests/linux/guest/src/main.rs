@@ -194,6 +194,25 @@ unsafe extern "C" {
     fn fork() -> i32;
     fn waitpid(process: i32, status: *mut i32, options: i32) -> i32;
     fn _exit(status: i32) -> !;
+    fn sigsuspend(mask: *const [u64; 16]) -> i32;
+    fn ppoll(files: *mut [i32; 2], count: u64, limit: *const [i64; 2], mask: *const [u64; 16]) -> i32;
+    fn pselect(
+        count: i32,
+        read: *mut [u64; 16],
+        write: *mut [u64; 16],
+        other: *mut [u64; 16],
+        limit: *const [i64; 2],
+        mask: *const [u64; 16],
+    ) -> i32;
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(poller: i32, what: i32, file: i32, event: *mut [u8; 12]) -> i32;
+    fn epoll_pwait(
+        poller: i32,
+        events: *mut [u32; 3],
+        room: i32,
+        limit: i32,
+        mask: *const [u64; 16],
+    ) -> i32;
 }
 
 static SEEN: [AtomicUsize; 65] = [const { AtomicUsize::new(0) }; 65];
@@ -375,6 +394,109 @@ fn signals() {
         println!("now dying of TERM");
         raise(TERM);
         println!("not reached");
+    }
+}
+
+/// 기다리는 동안만 막아 둔 신호를 푸는 시스템 콜들. 막아 둔 `SIGCHLD`로 자식이 끝난 것을 아는 프로그램(GNU make)이 쓴다.
+fn masks() {
+    const CHLD: i32 = 17;
+    const RESTART: i32 = 0x1000_0000;
+    const EINTR: Option<i32> = Some(4);
+    let open = [0u64; 16];
+    let block = 1u64 << (CHLD - 1);
+    let mut ends = [0i32; 2];
+    let poller = unsafe {
+        pipe(&mut ends);
+        sigprocmask(0, &block, std::ptr::null_mut());
+        let poller = epoll_create1(0);
+        epoll_ctl(poller, 1, ends[0], &mut [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        poller
+    };
+    let wait = |way: usize, millis: i64| -> (i32, Option<i32>) {
+        let limit = [millis / 1000, millis % 1000 * 1_000_000];
+        let result = unsafe {
+            match way {
+                0 => {
+                    let mut set = [0u64; 16];
+                    set[ends[0] as usize / 64] |= 1 << (ends[0] % 64);
+                    let none = std::ptr::null_mut;
+                    pselect(ends[0] + 1, &mut set, none(), none(), &limit, &open)
+                }
+                1 => ppoll(&mut [ends[0], 1], 1, &limit, &open),
+                2 => epoll_pwait(poller, &mut [0; 3], 1, millis as i32, &open),
+                _ => sigsuspend(&open),
+            }
+        };
+        let error = std::io::Error::last_os_error().raw_os_error();
+        (result, if result < 0 { error } else { None })
+    };
+    let pending = || {
+        let mut set = 0u64;
+        unsafe { sigpending(&mut set) };
+        set & block != 0
+    };
+    let blocked = || {
+        let mut set = 0u64;
+        unsafe { sigprocmask(0, std::ptr::null(), &mut set) };
+        set & block != 0
+    };
+    for (way, name) in ["pselect", "ppoll", "epoll_pwait", "sigsuspend"].into_iter().enumerate() {
+        handle(CHLD, note as *const () as usize, RESTART);
+        // 자식이 기다리기 전에 끝났든 기다리는 동안 끝나든, 기다림은 그 신호로 끝난다.
+        for late in [false, true] {
+            let before = seen(CHLD);
+            let child = unsafe { fork() };
+            if child == 0 {
+                if late {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                unsafe { _exit(0) };
+            }
+            while !late && !pending() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let held = seen(CHLD) == before;
+            let started = Instant::now();
+            let ended = wait(way, 10_000);
+            let soon = started.elapsed() < Duration::from_secs(8);
+            println!(
+                "{name}, signal {}: {}",
+                if late { "during the wait" } else { "before the wait" },
+                held && soon && ended == (-1, EINTR) && seen(CHLD) == before + 1 && blocked()
+            );
+            unsafe { waitpid(child, std::ptr::null_mut(), 0) };
+        }
+        if way == 3 {
+            break;
+        }
+        // 읽을 것이 있으면 그것을 알리고, 신호는 막힌 채로 남는다.
+        let before = seen(CHLD);
+        let mut byte = 0u8;
+        let found = unsafe {
+            let mut writer = std::mem::ManuallyDrop::new(std::fs::File::from_raw_fd(ends[1]));
+            writer.write_all(b"x").unwrap();
+            raise(CHLD);
+            let found = wait(way, 10_000);
+            read(ends[0], (&raw mut byte).cast(), 1);
+            found
+        };
+        println!("{name}, ready: {}", found == (1, None) && seen(CHLD) == before && pending());
+        // 기다리지 않아도 `pselect`와 `ppoll`은 신호를 받고, `epoll_pwait`는 받지 않는다.
+        let found = wait(way, 0);
+        let taken = seen(CHLD) - before;
+        let right = if way == 2 {
+            found == (0, None) && taken == 0 && pending()
+        } else {
+            found == (-1, EINTR) && taken == 1 && !pending()
+        };
+        println!("{name}, no wait: {right}");
+        // 처리기가 없으면 버려지는 신호는 기다림을 끝내지 않는다.
+        handle(CHLD, 0, 0);
+        unsafe { raise(CHLD) };
+        let started = Instant::now();
+        let found = wait(way, 300);
+        let waited = started.elapsed() >= Duration::from_millis(290);
+        println!("{name}, ignored signal: {}", found == (0, None) && waited && blocked());
     }
 }
 
@@ -681,6 +803,7 @@ fn main() {
         Some("threads") => return threads(),
         Some("children") => return children(),
         Some("signals") => return signals(),
+        Some("masks") => return masks(),
         Some("sockets") => return sockets(),
         Some("owner") => return owner(&arguments),
         Some("modes") => return modes(),

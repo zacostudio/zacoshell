@@ -11,6 +11,7 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - Fixed: `xargs`, `env`, `timeout` and `find -exec` started by `make` or another Linux program ran the Windows program of a name where the shell runs the Linux one (`strip`, for example). They now find the same program as the shell, scripts and Linux programs included.
 - Fixed: `sh` started by a Linux program put `/usr/bin` in front of `PATH`. A wrapper in `~/bin` is now used first.
 - Fixed: `nohup echo`, and `nohup` with `printf`, `test`, `true` and the like, failed with "No such file or directory" right after installing.
+- Fixed: `make -j2` and the like stopped in the middle when there was more to build than jobs.
 
 ## 0.1.29 (2027-01-02)
 

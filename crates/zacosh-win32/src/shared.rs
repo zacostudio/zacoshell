@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 
 use crate::error::Win32Error;
-use crate::fifo::{Held, event, held, hold, owned, set, wide};
+use crate::fifo::{Held, event, held, hold, hold_within, owned, set, wide};
 
 /// 프로세스마다 하나씩 있는, 멈춰 세우는 쪽과 멈춰 세워지는 쪽이 함께 보는 자리.
 struct Holds {
@@ -327,6 +327,27 @@ impl Grip<'_> {
     }
 }
 
+/// 여러 프로세스가 한 번에 하나씩 하는 일의 차례. 이름은 범위([`scope_by`])를 가리지 않는다.
+#[derive(Debug)]
+pub struct Turn(OwnedHandle);
+
+/// 차례를 쥐고 있는 동안.
+pub struct Taken<'a>(#[expect(dead_code, reason = "버려질 때 푼다")] Held<'a>);
+
+impl Turn {
+    pub fn new(name: &str) -> io::Result<Self> {
+        let name = wide(&format!("Local\\zacosh-{name}"));
+        // SAFETY: 이름은 0으로 끝나는 UTF-16이고 부르는 동안 살아 있다. 처음부터 쥐지는 않는다.
+        owned(unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) }).map(Self)
+    }
+
+    /// 차례를 얻는다. `limit` 안에 오지 않으면 `None`이다.
+    pub fn take(&self, limit: Duration) -> Option<Taken<'_>> {
+        let limit = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+        hold_within(&self.0, limit).ok().flatten().map(Taken)
+    }
+}
+
 /// 여러 프로세스가 함께 올리는 수. 읽는 데 잠금도 시스템 호출도 들지 않는다.
 #[derive(Debug)]
 pub struct Counter(Block);
@@ -561,6 +582,19 @@ mod tests {
     fn nothing_outside_a_block_is_touched() {
         let (block, _) = Block::create(&name("range"), 64).unwrap();
         block.hold().unwrap().read(61, &mut [0; 4]);
+    }
+
+    #[test]
+    fn a_turn_is_taken_by_one_at_a_time() {
+        let name = name("turn");
+        let (one, two) = (Turn::new(&name).unwrap(), Turn::new(&name).unwrap());
+        let taken = one.take(Duration::ZERO).unwrap();
+        let limit = Duration::from_millis(5);
+        std::thread::scope(|scope| {
+            assert!(scope.spawn(|| two.take(limit).is_none()).join().unwrap());
+            drop(taken);
+            assert!(scope.spawn(|| two.take(limit).is_some()).join().unwrap());
+        });
     }
 
     #[test]

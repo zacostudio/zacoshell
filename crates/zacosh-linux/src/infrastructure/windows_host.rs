@@ -636,23 +636,25 @@ fn windows(path: &str) -> String {
     vpath::mounts().to_windows(path)
 }
 
-/// 읽거나 실행하려는 경로. 그 이름의 파일이 없고 `.exe`를 붙인 것이 있으면 그것이다: Windows 프로그램을
-/// Linux 프로그램(쉘 등)이 확장자 없는 이름(`notepad`)으로 찾고 실행할 수 있다. 쓰거나 만드는 데에는 쓰지 않는다.
-fn existing(path: &str) -> String {
-    let native = windows(path);
-    let name = native.rsplit('/').next().unwrap_or("");
-    if name.is_empty() || name.contains('.') || fs::symlink_metadata(&native).is_ok() {
-        return native;
-    }
-    let program = format!("{native}.exe");
-    // Microsoft Store의 자리표시(`python3` 등)는 프로그램이 아니다. 확장자 없는 이름으로는 보이지 않게 해서
-    // Linux 쉘이 `PATH`의 다음 폴더에서 진짜를 찾게 한다. `.exe`까지 적으면 그대로 실행된다.
-    if fs::metadata(&program).is_ok_and(|found| found.is_file())
-        && !zacosh_win32::io::is_store_placeholder(std::path::Path::new(&program))
-    {
-        return program;
-    }
+/// 이 프로그램이 시작할 때 받은 `PATH`의 폴더들을 견주는 꼴로. 상대 경로와 빈 칸(현재 폴더)은 넣지 않는다.
+fn program_folders() -> &'static [String] {
+    static FOLDERS: OnceLock<Vec<String>> = OnceLock::new();
+    FOLDERS.get_or_init(|| {
+        let list = std::env::var_os("PATH").unwrap_or_default();
+        vpath::split_list(&list.to_string_lossy())
+            .iter()
+            .filter(|entry| vpath::is_absolute(entry))
+            .map(|entry| folder_key(&windows(entry)))
+            .collect()
+    })
+}
+
+/// 폴더의 이름을 견주는 꼴.
+fn folder_key(native: &str) -> String {
     native
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
 }
 
 pub(super) fn errno(error: io::Error) -> Errno {
@@ -1831,7 +1833,7 @@ fn zone_target() -> Option<String> {
     TARGET
         .get_or_init(|| {
             let target = format!("/usr/share/zoneinfo/{}", zacosh_win32::time::zone_id()?);
-            fs::metadata(existing(&target))
+            fs::metadata(windows(&target))
                 .is_ok_and(|metadata| metadata.is_file())
                 .then_some(target)
         })
@@ -2262,11 +2264,7 @@ impl Host for WindowsHost {
                 None => Err(Errno::ENXIO),
             };
         }
-        let native = if options.write || options.create || options.exact {
-            windows(path)
-        } else {
-            existing(path)
-        };
+        let native = windows(path);
         // POSIX 세마포어와 함께 쓰는 메모리의 파일이 놓이는 곳. Linux에는 언제나 있다.
         if options.write && path.starts_with("/dev/shm/") {
             let _ = fs::create_dir_all(windows("/dev/shm"));
@@ -2478,18 +2476,8 @@ impl Host for WindowsHost {
         if path == "/dev/tty" || path == "/dev/pts/0" {
             return Ok(terminal_status());
         }
-        let mut native = windows(path);
-        let mut look = Look::at(&native, follow);
-        if look
-            .as_ref()
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
-            let other = existing(path);
-            if other != native {
-                look = Look::at(&other, follow);
-                native = other;
-            }
-        }
+        let native = windows(path);
+        let look = Look::at(&native, follow);
         // 만들어 보여 주는 시간대 파일: 여는 것과 같은 값으로 답한다. glibc는 시각을 바꿀 때마다 이 파일이
         // 그대로인지 `stat`으로 본다. 없다고 답하면 그때마다 파일을 다시 읽는다.
         if path == "/etc/localtime" && look.is_err() && fs::symlink_metadata(&native).is_err() {
@@ -3119,7 +3107,7 @@ impl Host for WindowsHost {
         let (application, mut line) = match request.program {
             Program::Translator => (own.clone(), vec![own.to_string_lossy().into_owned()]),
             Program::Windows(path) => {
-                let native = existing(path).replace('/', "\\");
+                let native = windows(path).replace('/', "\\");
                 (PathBuf::from(&native), vec![native])
             }
         };
@@ -3465,8 +3453,39 @@ impl Host for WindowsHost {
         zacosh_win32::io::disk_space(&real).ok()
     }
 
+    fn keeps_programs(&self, folder: &str) -> bool {
+        program_folders().contains(&folder_key(&windows(folder)))
+    }
+
+    fn is_windows_place(&self, path: &str) -> bool {
+        let mounts = vpath::mounts();
+        let native = folder_key(&windows(path));
+        let inside = |place: &str| {
+            let place = folder_key(place);
+            !place.is_empty()
+                && native
+                    .strip_prefix(&place)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        vpath::has_drive(&native) && !inside(&mounts.root) && !inside(&mounts.tools)
+    }
+
+    fn windows_program(&mut self, path: &str) -> Option<String> {
+        let name = path.rsplit('/').next().unwrap_or("");
+        if name.is_empty() || name.contains('.') {
+            return None;
+        }
+        let program = format!("{path}.exe");
+        let native = windows(&program);
+        // Microsoft Store의 자리표시(`python3` 등)는 프로그램이 아니다. 확장자 없는 이름으로는 보이지 않게 해서
+        // Linux 쉘이 `PATH`의 다음 폴더에서 진짜를 찾게 한다. `.exe`까지 적으면 그대로 실행된다.
+        (fs::metadata(&native).is_ok_and(|found| found.is_file())
+            && !zacosh_win32::io::is_store_placeholder(std::path::Path::new(&native)))
+        .then_some(program)
+    }
+
     fn peek(&mut self, path: &str, length: usize) -> Result<Vec<u8>, Errno> {
-        let native = existing(path);
+        let native = windows(path);
         if fs::metadata(&native).map_err(errno)?.is_dir() {
             return Err(Errno::EACCES);
         }

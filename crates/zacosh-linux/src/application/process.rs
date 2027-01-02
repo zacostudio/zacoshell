@@ -784,7 +784,7 @@ impl Kernel {
     }
 
     /// 경로보다 길 수 있는 글 (인자, 환경 변수)을 읽는다.
-    fn read_text_long(&self, address: u64) -> Result<String, Errno> {
+    pub(super) fn read_text_long(&self, address: u64) -> Result<String, Errno> {
         let mut bytes = Vec::new();
         let mut at = address;
         while bytes.len() < (1 << 21) {
@@ -825,7 +825,16 @@ impl Kernel {
     /// 이름에서 얻으므로 링크를 따라간 이름으로 바꾸지 않는다: 바꿔야 찾을 수 있는 것(`/proc/self/exe`)만 바꾼다.
     fn runnable(&mut self, path: &str) -> Result<String, Errno> {
         use zacosh_kernel::domain::permission;
-        let (real, status) = self.existing(-100i64 as u64, path)?;
+        let (real, status) = match self.existing(super::files::HERE, path) {
+            // 그런 파일이 없고 `.exe`를 붙인 것이 있으면 그 Windows 프로그램이다 (`/c/Windows/notepad`). 바뀐 최상위
+            // 안에서는 Windows 프로그램을 실행하지 않는다.
+            Err(Errno::ENOENT) if self.root.is_empty() => {
+                let real = self.resolve(super::files::HERE, path)?;
+                let program = self.host.windows_program(&real).ok_or(Errno::ENOENT)?;
+                return self.runnable(&program);
+            }
+            found => found?,
+        };
         if status.kind != crate::domain::port::Kind::Regular || super::procfs::covers(&real) {
             return Err(Errno::EACCES);
         }

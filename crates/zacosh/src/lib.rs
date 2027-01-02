@@ -13,6 +13,7 @@ use std::thread;
 
 pub use zacosh_execution::application::Descriptor;
 use zacosh_execution::application::Host;
+pub use zacosh_execution::application::executor::SUBSHELL_OPTION;
 use zacosh_execution::infrastructure::win32_clock::Win32Clock;
 use zacosh_execution::infrastructure::win32_file_system::Win32FileSystem;
 use zacosh_execution::infrastructure::win32_process::Win32ProcessLauncher;
@@ -193,7 +194,8 @@ pub fn unlock_root() -> bool {
 /// 그 뒤에 루트 폴더의 `/usr/local/bin`과 `/usr/sbin`이 온다.
 ///
 /// 쉘 자신은 도구를 `PATH`와 상관없이 찾는다. 쉘이 띄운 프로그램이 `rm` 같은 도구를 찾을 때를 위한 것이다.
-/// 폴더가 없거나 이미 `PATH`에 있으면 그대로 둔다.
+/// 폴더가 없거나 이미 `PATH`에 있으면 그대로 둔다. `PATH`가 쉘의 꼴(`/usr/bin:/c/…`)이면 Linux 프로그램이나 이
+/// 쉘이 정한 것이므로 손대지 않는다: 앞에 무엇을 넣으면 `~/bin`에 둔 것보다 `/usr/bin`의 것이 먼저 잡힌다.
 pub fn add_tools_to_path(environment: &mut Vec<(String, String)>) {
     let Some(bin) = tools_folder() else {
         return;
@@ -218,6 +220,9 @@ pub fn add_tools_to_path(environment: &mut Vec<(String, String)>) {
         }
     };
     let path = &mut environment[index].1;
+    if !path.is_empty() && !zacosh_kernel::domain::vpath::is_windows_list(path) {
+        return;
+    }
     let missing: Vec<String> = folders
         .into_iter()
         .filter(|folder| {
@@ -793,6 +798,19 @@ pub struct Invocation<'a> {
     pub descriptors: Vec<(u32, Descriptor)>,
 }
 
+/// 쉘이 쓰는 Windows의 기능들.
+fn host() -> Host {
+    Host {
+        launcher: &Win32ProcessLauncher,
+        files: &Win32FileSystem,
+        streams: &Win32Streams,
+        clock: &Win32Clock,
+        signals: &Win32Signals,
+        history: &interactive::HISTORY,
+        tools: &tools::Bundled,
+    }
+}
+
 /// 쉘을 한 번 실행한다.
 pub fn run(mut invocation: Invocation<'_>) -> ExitStatus {
     // 잠긴 루트 폴더에서는 관리자 권한으로 도는 프로세스만 `root`다. 환경 변수로 `root`라고 해도 믿지 않는다.
@@ -816,15 +834,7 @@ pub fn run(mut invocation: Invocation<'_>) -> ExitStatus {
             stdio: invocation.stdio,
             descriptors: invocation.descriptors,
         },
-        Host {
-            launcher: &Win32ProcessLauncher,
-            files: &Win32FileSystem,
-            streams: &Win32Streams,
-            clock: &Win32Clock,
-            signals: &Win32Signals,
-            history: &interactive::HISTORY,
-            tools: &tools::Bundled,
-        },
+        host(),
     );
     match started {
         Start::Finished(status) => status,

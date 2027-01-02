@@ -116,6 +116,8 @@ pub struct Executor<'e> {
     job_report: Option<Sender<u32>>,
     /// 마지막으로 띄운 프로그램의 프로세스 번호.
     launched: Option<u32>,
+    /// 도구가 부탁한 명령이 있는지 보느라 방금 찾은 것 ([`run_for_tool`]). 바로 실행할 때 다시 찾지 않는다.
+    searched: Option<(String, Search)>,
     /// 이 프로세스가 `nohup 명령` 하나만 하려고 뜬 서브쉘이다 (`nohup 명령 &`을 넘겨받았거나
     /// `( nohup 명령 ) &`). bash에서는 그 서브쉘이 곧 `nohup`이 된다.
     sole_nohup: bool,
@@ -587,6 +589,38 @@ pub(crate) fn temporary_name(head: &str, state: &ShellState) -> String {
     format!("{head}-{}-{secret:016x}.tmp", state.real_process_id)
 }
 
+/// 프로그램을 찾은 결과와, 찾은 길.
+struct Search {
+    found: Option<String>,
+    search_path: String,
+    pathext: String,
+    directory: String,
+}
+
+/// 쉘 밖에서 실행 파일로 불린 도구(`make`가 띄운 `xargs`)가 부탁한 명령을 실행한다. 쉘 안의 도구와 같은 규칙으로
+/// 찾고 실행한다. 그런 명령이 없으면 `None`이다.
+///
+/// `state`는 [`standalone`]이 만든 것이다. 도구가 명령을 여러 번 띄워도 한 번 찾은 자리를 기억하도록 이어 쓴다.
+pub fn run_for_standalone(
+    state: &ShellState,
+    host: Host,
+    command: ToolCommand<'_>,
+) -> Option<ExitStatus> {
+    let status = run_for_tool(state, host, &state.shell_name, 0, command);
+    super::settle_follow_ups();
+    status
+}
+
+/// 쉘 밖의 도구 `name`이 명령을 실행할 때 쓸 쉘 상태. `descriptors`는 이 프로세스의 표준 입출력과 물려받은 파일이다.
+pub fn standalone(name: &str, descriptors: &[(u32, Descriptor)]) -> ShellState {
+    let mut state = ShellState::new(Vec::new(), "/", std::process::id());
+    state.shell_name = name.to_string();
+    for (number, stream) in descriptors {
+        state.descriptors.set(*number, stream.clone());
+    }
+    state
+}
+
 /// 도구가 부탁한 명령을 실행한다 (`env 명령`, `xargs 명령`). 그런 명령이 없으면 `None`이다.
 ///
 /// 유닉스라면 도구가 새 프로세스를 띄웠을 것이다. 여기서는 도구가 준 환경과 디렉터리로 새 쉘 상태를 만들어
@@ -609,6 +643,7 @@ fn run_for_tool(
     );
     child.shell_name = state.shell_name.clone();
     child.descriptors = state.descriptors.clone();
+    child.command_cache = Arc::clone(&state.command_cache);
     child.parent_process_id = state.process_id;
     // `sudo`가 부탁한 명령은 환경에 적힌 사용자로 돈다.
     child.adopt(command.environment);
@@ -624,10 +659,11 @@ fn run_for_tool(
         let _ = child.set("PATH", DEFAULT_SEARCH_PATH.to_string());
     }
     let mut executor = Executor::new(&mut child, host, name, depth + 1);
-    if !executor.is_builtin(program)
-        && builtins::locate(executor.state, host.files, program).is_none()
-    {
-        return None;
+    if !executor.is_builtin(program) {
+        let environment = executor.state.environment();
+        let search = executor.search(program, &environment);
+        search.found.as_ref()?;
+        executor.searched = Some((program.clone(), search));
     }
     let lookup = Lookup {
         functions: false,
@@ -830,6 +866,7 @@ impl<'e> Executor<'e> {
             argument_arrays: Vec::new(),
             job_report: None,
             launched: None,
+            searched: None,
             sole_nohup: false,
             whole: false,
             hands_over: false,
@@ -3425,6 +3462,93 @@ impl<'e> Executor<'e> {
         }
     }
 
+    /// 프로그램 `name`을 `environment`의 `PATH`에서 찾는다. 찾은 자리는 기억해 둔다.
+    fn search(&self, name: &str, environment: &[(String, String)]) -> Search {
+        let lookup = |wanted: &str| {
+            environment
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(wanted))
+                .map(|(_, value)| value.clone())
+        };
+        // 찾는 길은 쉘 변수 PATH다. 내보내지 않았어도 쓴다 (bash와 같다).
+        let search_path = lookup("PATH")
+            .or_else(|| self.state.get("PATH").map(str::to_string))
+            .unwrap_or_default();
+        let pathext = lookup("PATHEXT").unwrap_or_else(|| DEFAULT_PATHEXT.to_string());
+        let directory = self.state.directory().to_string();
+        let found = self.remembered(name, &search_path, &pathext, &directory);
+        Search {
+            found,
+            search_path,
+            pathext,
+            directory,
+        }
+    }
+
+    /// [`find_command`]와 같되, 전에 찾은 것이면 다시 찾지 않는다.
+    fn remembered(
+        &self,
+        name: &str,
+        search_path: &str,
+        pathext: &str,
+        directory: &str,
+    ) -> Option<String> {
+        let files = self.host.files;
+        // 찾은 자리를 기억해 둔다 (bash의 `hash`). `PATH`나 디렉터리가 바뀌면 다시 찾고, 기억한 파일이
+        // 사라졌어도 다시 찾는다. `hash -r`이 비운다.
+        let cached = !path::has_directory_part(name);
+        let key = format!("{search_path}\0{pathext}\0{directory}");
+        let entry = cached
+            .then(|| {
+                let table = self
+                    .state
+                    .command_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                table.get(name).cloned()
+            })
+            .flatten();
+        // 없다고 기억한 이름은 `PATH`의 폴더들이 그때 그대로일 때만 믿는다. 폴더에 파일이 생기거나 없어지면
+        // 폴더의 고친 시각이 바뀐다. 폴더마다 한 번만 묻는 것이라 이름과 확장자를 하나씩 찾는 것보다 싸다.
+        let missing = |stamps: &str| format!("{key}\0{stamps}");
+        let mut stamps = None;
+        let known_missing = entry.as_ref().is_some_and(|(at, file)| {
+            file.is_empty()
+                && *at == missing(stamps.insert(folder_stamps(search_path, directory, files)))
+        });
+        let remembered = entry
+            .filter(|(at, file)| *at == key && !file.is_empty())
+            .map(|(_, file)| file)
+            .filter(|file| files.is_file(file));
+        remembered.or_else(|| {
+            if known_missing {
+                return None;
+            }
+            let found = find_command(name, search_path, pathext, directory, files);
+            if cached {
+                let remember = match &found {
+                    Some(found) => (key.clone(), found.clone()),
+                    None => {
+                        let stamps = stamps
+                            .take()
+                            .unwrap_or_else(|| folder_stamps(search_path, directory, files));
+                        (missing(&stamps), String::new())
+                    }
+                };
+                let mut table = self
+                    .state
+                    .command_cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if table.len() >= 512 {
+                    table.clear();
+                }
+                table.insert(name.to_string(), remember);
+            }
+            found
+        })
+    }
+
     fn run_external(
         &mut self,
         arguments: &[String],
@@ -3440,67 +3564,16 @@ impl<'e> Executor<'e> {
                 .find(|(n, _)| n.eq_ignore_ascii_case(wanted))
                 .map(|(_, value)| value.clone())
         };
-        // 찾는 길은 쉘 변수 PATH다. 내보내지 않았어도 쓴다 (bash와 같다).
-        let search_path = lookup("PATH")
-            .or_else(|| self.state.get("PATH").map(str::to_string))
-            .unwrap_or_default();
-        let pathext = lookup("PATHEXT").unwrap_or_else(|| DEFAULT_PATHEXT.to_string());
-        let directory = self.state.directory().to_string();
+        let Search {
+            found,
+            search_path,
+            pathext,
+            directory,
+        } = match self.searched.take() {
+            Some((searched, search)) if searched == *name => search,
+            _ => self.search(name, &environment),
+        };
         let files = self.host.files;
-
-        // 찾은 자리를 기억해 둔다 (bash의 `hash`). `PATH`나 디렉터리가 바뀌면 다시 찾고, 기억한 파일이
-        // 사라졌어도 다시 찾는다. `hash -r`이 비운다.
-        let cached = !path::has_directory_part(name);
-        let key = format!("{search_path}\0{pathext}\0{directory}");
-        let entry = cached
-            .then(|| {
-                let table = self
-                    .state
-                    .command_cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                table.get(name.as_str()).cloned()
-            })
-            .flatten();
-        // 없다고 기억한 이름은 `PATH`의 폴더들이 그때 그대로일 때만 믿는다. 폴더에 파일이 생기거나 없어지면
-        // 폴더의 고친 시각이 바뀐다. 폴더마다 한 번만 묻는 것이라 이름과 확장자를 하나씩 찾는 것보다 싸다.
-        let missing = |stamps: &str| format!("{key}\0{stamps}");
-        let mut stamps = None;
-        let known_missing = entry.as_ref().is_some_and(|(at, file)| {
-            file.is_empty()
-                && *at == missing(stamps.insert(folder_stamps(&search_path, &directory, files)))
-        });
-        let remembered = entry
-            .filter(|(at, file)| *at == key && !file.is_empty())
-            .map(|(_, file)| file)
-            .filter(|file| files.is_file(file));
-        let found = remembered.or_else(|| {
-            if known_missing {
-                return None;
-            }
-            let found = find_command(name, &search_path, &pathext, &directory, files);
-            if cached {
-                let remember = match &found {
-                    Some(found) => (key.clone(), found.clone()),
-                    None => {
-                        let stamps = stamps
-                            .take()
-                            .unwrap_or_else(|| folder_stamps(&search_path, &directory, files));
-                        (missing(&stamps), String::new())
-                    }
-                };
-                let mut table = self
-                    .state
-                    .command_cache
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if table.len() >= 512 {
-                    table.clear();
-                }
-                table.insert(name.clone(), remember);
-            }
-            found
-        });
         let Some(file) = found else {
             if path::has_directory_part(name) {
                 if files.is_directory(&path::resolve(&directory, name)) {

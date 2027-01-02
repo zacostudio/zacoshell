@@ -161,7 +161,7 @@ ln: '/c/Windows' leads to a system folder or one above it: deleting such a link 
 | `xargs` | `-p` (실행 전에 묻기) | 터미널에서 답을 읽는다 | 물어보지만 답을 읽지 못해 실행하지 않는다 |
 | `xargs` | `-o` (터미널을 표준 입력으로) | 있음 | 받기만 한다. 실행하는 명령의 표준 입력은 비어 있다 |
 | `xargs` | `--show-limits` `--process-slot-var` | 있음 | 받기만 한다 |
-| `xargs`, `find -exec` | 실행하는 명령 | 프로그램만 | 쉘 안에서는 내장 명령(`echo` 등)과 도구도 바로 실행한다. `bin/xargs.exe`로 따로 실행하면 `PATH`의 프로그램만 |
+| `xargs`, `find -exec` | 실행하는 명령 | 프로그램만 | 쉘 안에서는 내장 명령(`echo` 등)과 도구도 바로 실행한다. Linux 프로그램(`make` 등)이 띄우면 이것들과 `env`, `timeout`, `nohup`은 같은 `PATH`에서 쉘이 찾는 것과 같은 명령을 찾는다. `cmd`나 PowerShell에서 띄우면 Windows 프로그램만, Windows의 순서로 찾는다 |
 
 ### sed
 
@@ -449,7 +449,7 @@ Red Hat Enterprise Linux 9와 같게 만들었다. 계정은 `/etc/passwd`·`/et
 | `usermod -u`, `groupmod -g` | 홈의 파일들의 번호도 바꾼다 | 계정 파일만 고친다. 그 뒤에 `userdel -r`은 홈이 그 사용자의 것이 아니라며(`not owned by`) 남긴다. `-f`를 적으면 지운다 | |
 | 홈이 시스템 폴더이거나 그 안이거나 그것을 품은 폴더일 때의 `userdel -r`, `usermod -m`, `useradd -m` | 제한 없음 | 종료 상태 12로 거절한다. `-f`를 적어도 그렇다. `userdel`은 계정은 지우고, `usermod`와 `useradd`는 아무것도 바꾸지 않는다. 어떤 폴더인지는 위의 "시스템 폴더로 가는 링크" 참고 | 실수로 Windows의 폴더를 비우거나 옮길 수 있다 |
 | `/etc/gshadow`, 그룹 암호(`newgrp`, `gpasswd` 암호) | 있다 | 없다. `gpasswd`는 `-a`, `-d`, `-M`만 | |
-| Windows 프로그램의 이름 | 해당 없음 | Linux 프로그램(zsh 등)이 읽거나 실행하려는 이름의 파일이 없고 `.exe`를 붙인 것이 있으면 그것을 쓴다 (`notepad` → `notepad.exe`). 이름에 점이 있으면 하지 않고, 파일을 만들거나 쓸 때도 하지 않는다. 폴더 목록에는 `.exe`가 붙은 이름 그대로 나온다 | Cygwin, MSYS와 같은 방식이다 |
+| Windows 프로그램의 이름 | 해당 없음 | 그 이름의 파일이 없고 이름에 점이 없으면, Linux 프로그램(bash, zsh, `make` 등)은 Windows 프로그램을 확장자 없이 이름이나 경로로 실행한다 (`notepad` → `notepad.exe`). 파일이 있는지 묻거나 읽을 때는, 그 프로그램의 `PATH`에 있는 Windows 폴더의 바로 아래를 가리킬 때만 `.exe`로 답한다. 프로그램이 도는 중에 `PATH`를 바꿔도(Python `venv`를 켤 때) 그렇다. `/`가 든 경로를 실행할 수 있는지 물으면(`[ -x "$JAVA_HOME/bin/java" ]`, git이 `.git/hooks/pre-commit`을 볼 때) 어느 폴더에서나 `.exe`로 답한다. 그 밖에서는 옆에 `f.exe`가 있어도 없는 `f`는 없는 것이고, `make`가 만들 것은 어느 폴더에서나 있는 그대로 보인다. 그래서 `PATH`에 없는 폴더의 온전한 경로를 `command -v`에 줄 때와, `root`로 도는 zsh의 `[ -x … ]`에는 `.exe`를 붙여야 한다. 폴더 목록에는 `.exe`가 붙은 이름 그대로 나온다 | Linux 쉘은 파일이 있는지 물어서 명령을 찾는다. 작업하는 폴더에서도 그렇게 답하면 `make`가 아무것도 만들지 않는다 |
 | Windows 프로그램에 넘기는 경로 | 해당 없음 | Linux 프로그램(zsh 등)이 Windows 프로그램을 띄울 때도 쉘이 하듯 인자와 환경 변수의 가상 경로를 Windows 경로로 바꾼다 (`notepad ~/.zshrc`). `MSYS_NO_PATHCONV=1`이나 `ZACOSH_NO_PATHCONV=1`이면 바꾸지 않는다. 쉘에 든 도구에게는 그대로 넘긴다 | Windows 프로그램은 `/home/…`을 모른다 |
 | `tar` | GNU tar | 패키지를 넣기 전에는 Windows에 든 `tar.exe`(bsdtar)가 실행된다. 이 프로그램은 끝에 `/`를 붙인 폴더를 읽지 못한다(`tar czf x.tar.gz ./폴더/` → `Couldn't visit directory`, PowerShell에서도 같다). `/`를 빼거나 `sudo dnf install tar`로 GNU tar를 넣는다 | Windows의 프로그램이고 쉘은 그 인자를 고치지 않는다 |
 | 시간대 | `/etc/localtime` | 루트에 그 파일이 없으면 Windows의 시간대(일광 절약 시간 규칙 포함)로 만든 것을 Linux 프로그램에 보여 준다. `TZ`를 정하면 그것을 따른다. 해마다 날짜가 다르게 적힌 시간대는 지금의 시차만 따른다 | Linux 프로그램이 시각을 UTC로 보여 주지 않게 한다 |

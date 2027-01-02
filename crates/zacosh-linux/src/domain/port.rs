@@ -276,8 +276,6 @@ pub struct Open {
     pub append: bool,
     /// 디렉터리여야 한다 (`O_DIRECTORY`).
     pub directory: bool,
-    /// 적은 이름만 찾는다. `.exe`를 붙인 이름은 찾지 않는다.
-    pub exact: bool,
 }
 
 /// 파일에 적힌 주인, 그룹, `st_mode`. 적히지 않은 것은 `None`이다.
@@ -1374,6 +1372,19 @@ pub trait Host {
     }
     /// `path`가 있는 파일 시스템의 크기: (전체, 빈 것, 이 사용자가 쓸 수 있는 것). 바이트다.
     fn space(&mut self, _path: &str) -> Option<(u64, u64, u64)> {
+        None
+    }
+    /// 이 프로그램이 시작할 때 받은 `PATH`에 든 폴더인가. Linux 프로그램이 거기서 이름을 찾으면 Windows 프로그램을
+    /// 확장자 없이 찾는 것일 수 있다.
+    fn keeps_programs(&self, _folder: &str) -> bool {
+        false
+    }
+    /// 드라이브에 있고, 가상 루트나 쉘의 도구 폴더 안이 아닌 경로인가: Windows 프로그램이 있을 만한 곳이다.
+    fn is_windows_place(&self, _path: &str) -> bool {
+        false
+    }
+    /// 확장자 없는 이름 `path`(그런 파일은 없다)로 부를 수 있는 Windows 프로그램: `.exe`를 붙인 경로.
+    fn windows_program(&mut self, _path: &str) -> Option<String> {
         None
     }
     /// Linux식 경로가 가리키는 파일이 있는가, 있다면 무엇으로 시작하는가 (앞의 몇 바이트).

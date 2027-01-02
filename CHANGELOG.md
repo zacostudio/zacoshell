@@ -7,6 +7,9 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - New tools: `install`, `readlink`, `shuf`, `truncate`, `sha512sum`, `sha384sum` and `sha224sum`, with the options and the output of GNU. `make install` and scripts that find their own folder with `readlink -f "$0"` now work without installing GNU coreutils.
 - `install` keeps the existing file when the new one cannot be read, and never overwrites an older numbered backup.
 - Fixed: `ln -f` with the short and the long Windows name of one file that has other hard links removed the long name. It now says that they are the same file.
+- Fixed: Linux programs such as `make` and `install` took a missing file `f` for `f.exe` beside it. `make` built nothing, and `install` deleted the old file and then failed. Windows programs still run without their extension.
+- Fixed: `xargs`, `env`, `timeout` and `find -exec` started by `make` or another Linux program ran the Windows program of a name where the shell runs the Linux one (`strip`, for example). They now find the same program as the shell, scripts and Linux programs included.
+- Fixed: `sh` started by a Linux program put `/usr/bin` in front of `PATH`. A wrapper in `~/bin` is now used first.
 
 ## 0.1.29 (2027-01-02)
 

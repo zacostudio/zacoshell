@@ -48,6 +48,10 @@ fn main() -> ExitCode {
         if let Some(code) = zacosh::run_as_setup(&program, &arguments) {
             return ExitCode::from(code);
         }
+        // 도구가 돌리는 스크립트의 서브쉘: 도구의 이름(`xargs.exe`)으로 떴어도 쉘이다.
+        if arguments.first().map(String::as_str) == Some(zacosh::SUBSHELL_OPTION) {
+            return shell(descriptors);
+        }
         // 도구로 불렸다. Ctrl+C는 Windows의 기본 동작대로 프로세스를 끝낸다.
         // 깊이 되부르는 도구(`awk`의 함수, `find`)가 있으므로 쉘처럼 스택이 큰 스레드에서 실행한다.
         let tool = thread::Builder::new()
@@ -70,6 +74,11 @@ fn main() -> ExitCode {
             }
         }
     }
+    shell(descriptors)
+}
+
+/// 쉘로 돈다.
+fn shell(descriptors: Vec<(u32, zacosh::Descriptor)>) -> ExitCode {
     zacosh::handle_console_events();
     // 쉘이 끝날 때까지 쥐고 있다가 원래 코드 페이지로 되돌린다.
     let _console = zacosh::utf8_console();

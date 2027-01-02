@@ -2447,7 +2447,7 @@ sudo sh -c 'echo "this is wrong" >> /etc/sudoers.d/bob'; sudo -n true; echo "rc=
          0\n\
          rc=0\n\
          root\n\
-         root /root /bin/bash /usr/bin:/usr/sbin:/sbin:/bin:/usr/sbin:/usr/bin me /usr/bin/sh -c echo \"$USER $HOME $SHELL $PATH $SUDO_USER $SUDO_COMMAND\"; echo \"[$MINE]\"\n\
+         root /root /bin/bash /sbin:/bin:/usr/sbin:/usr/bin me /usr/bin/sh -c echo \"$USER $HOME $SHELL $PATH $SUDO_USER $SUDO_COMMAND\"; echo \"[$MINE]\"\n\
          []\n\
          [kept]\n\
          rc=1\n\
@@ -2495,7 +2495,7 @@ sudo sh -c 'echo "this is wrong" >> /etc/sudoers.d/bob'; sudo -n true; echo "rc=
          /home/bob bob\n\
          /home/bob\n\
          -rw-r--r-- bob bob\n\
-         /usr/bin:/usr/sbin:/usr/local/bin:/usr/bin /home/bob /home/bob bob []\n\
+         /usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin /home/bob /home/bob bob []\n\
          rc=1\n\
          bob\n\
          1001\n\

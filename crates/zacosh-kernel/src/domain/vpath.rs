@@ -655,9 +655,36 @@ pub fn split_list(list: &str) -> Vec<String> {
     entries
 }
 
+/// 경로를 늘어놓은 값이 Windows 꼴인가: `;`로 나누었거나, `/`로 시작하는 것 없이 드라이브로 시작하는 것만 있다.
+pub fn is_windows_list(list: &str) -> bool {
+    if list.contains(';') {
+        return true;
+    }
+    let entries = split_list(list);
+    entries.iter().any(|entry| has_drive(entry))
+        && !entries.iter().any(|entry| entry.starts_with('/'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_of_windows_is_told_from_a_list_of_the_shell() {
+        for list in ["C:\\a;C:\\b", "C:\\a", "C:/a", "/usr/bin;C:\\a"] {
+            assert!(is_windows_list(list), "{list}");
+        }
+        for list in [
+            "/usr/bin:/c/a",
+            "/usr/bin",
+            "/usr/bin:C:/a",
+            ".:/usr/bin",
+            "bin",
+            "",
+        ] {
+            assert!(!is_windows_list(list), "{list}");
+        }
+    }
 
     fn mounts() -> Mounts {
         Mounts {

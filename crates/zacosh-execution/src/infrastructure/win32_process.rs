@@ -278,10 +278,21 @@ impl ProcessLauncher for Win32ProcessLauncher {
     }
 
     fn linux_runner(&self) -> Option<String> {
-        // 쉘의 실행 파일(과 그 이름만 다른 링크)만 Linux 프로그램을 실행할 줄 안다.
+        // 쉘의 실행 파일(과 그 이름만 다른 링크)만 Linux 프로그램을 실행할 줄 안다. 도구 폴더의 것들(`xargs.exe`)도
+        // 그 링크다.
         let program = std::env::current_exe().ok()?;
         let name = program.file_name()?.to_string_lossy().to_ascii_lowercase();
-        matches!(name.as_str(), "zacosh.exe" | "sh.exe" | "bash.exe")
+        let tools = &zacosh_kernel::domain::vpath::mounts().tools;
+        let in_tools = || {
+            !tools.is_empty()
+                && program.parent().is_some_and(|folder| {
+                    folder
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                        .eq_ignore_ascii_case(tools.trim_end_matches('/'))
+                })
+        };
+        (matches!(name.as_str(), "zacosh.exe" | "sh.exe" | "bash.exe") || in_tools())
             .then(|| program.to_string_lossy().replace('\\', "/"))
     }
 

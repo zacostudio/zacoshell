@@ -1633,3 +1633,340 @@ fn programs_read_keys_from_the_terminal_while_their_input_is_a_pipe() {
     );
     assert!(!shown.contains("^D"), "{shown:?}");
 }
+
+/// 손으로 짠 기계어: `path`로 시스템 콜 하나를 부르고, 돌려받은 오류 번호(되었으면 0)로 끝난다.
+/// 둘째와 셋째 인자는 `numbers`이고, 없으면 이 프로그램이 받은 인자들과 환경 변수들이다 (`execve`).
+fn one_call(number: u32, path: &str, numbers: Option<(u32, u32)>) -> Vec<u8> {
+    zacosh_linux::domain::elf::minimal(&one_call_code(number, path, numbers))
+}
+
+fn one_call_code(number: u32, path: &str, numbers: Option<(u32, u32)>) -> Vec<u8> {
+    let mut code = Vec::new();
+    match numbers {
+        Some((second, third)) => {
+            code.push(0xBE);
+            code.extend_from_slice(&second.to_le_bytes());
+            code.push(0xBA);
+            code.extend_from_slice(&third.to_le_bytes());
+        }
+        None => code.extend_from_slice(&[
+            0x48, 0x8D, 0x74, 0x24, 0x08, // lea rsi, [rsp+8]
+            0x48, 0x8B, 0x04, 0x24, // mov rax, [rsp]          ; argc
+            0x48, 0x8D, 0x54, 0xC4, 0x10, // lea rdx, [rsp+rax*8+16]
+        ]),
+    }
+    code.extend_from_slice(&[0x48, 0x8D, 0x3D, 0, 0, 0, 0]); // lea rdi, [rip + 거리]
+    let after = code.len();
+    code.push(0xB8);
+    code.extend_from_slice(&number.to_le_bytes());
+    code.extend_from_slice(&[
+        0x0F, 0x05, // syscall
+        0x31, 0xFF, // xor edi, edi
+        0x85, 0xC0, // test eax, eax
+        0x79, 0x04, // jns 끝내기
+        0xF7, 0xD8, // neg eax
+        0x89, 0xC7, // mov edi, eax
+        0xB8, 231, 0, 0, 0, 0x0F, 0x05, // exit_group
+    ]);
+    let distance = (code.len() - after) as u32;
+    code[after - 4..after].copy_from_slice(&distance.to_le_bytes());
+    code.extend_from_slice(path.as_bytes());
+    code.push(0);
+    code
+}
+
+/// 쉘의 꼴로 적은 경로 (`C:\x` → `/c/x`).
+fn virtual_path(path: &Path) -> String {
+    let path = path.to_str().unwrap().replace('\\', "/");
+    format!("/{}{}", path[..1].to_ascii_lowercase(), &path[2..])
+}
+
+/// 없는 파일 `f`를 물으면 옆의 `f.exe`로 답하지 않는다. `PATH`의 폴더에서 온전한 이름으로 찾을 때와 실행할 때만 답한다.
+#[test]
+fn a_missing_file_is_not_the_windows_program_beside_it() {
+    const ACCESS: u32 = 21;
+    const OPEN: u32 = 2;
+    const EXECUTE: u32 = 59;
+    let folder = scratch("beside");
+    // Windows 프로그램: 표준 입력의 명령을 읽는 쉘이다.
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    for name in ["f.exe", "sub/f.exe"] {
+        std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), folder.join(name)).unwrap();
+    }
+    let full = virtual_path(&folder.join("f"));
+    let windows = std::env::var("SystemRoot").unwrap() + "\\System32";
+    let on_path = format!("/usr/bin:{}", virtual_path(&folder));
+    let call = |number, path: &str, numbers, search: &str| {
+        std::fs::write(folder.join("ask"), one_call(number, path, numbers)).unwrap();
+        let mut command = zacosh();
+        command.arg("ask").current_dir(&folder).env("PATH", search);
+        run(&mut command, "exit 42\n").status.code()
+    };
+    let (found, missing) = (Some(0), Some(2));
+    // 작업하는 폴더는 `PATH`에 있든 없든 적힌 그대로다.
+    assert_eq!(call(ACCESS, "f", Some((0, 0)), &windows), missing);
+    assert_eq!(call(ACCESS, "f", Some((0, 0)), &on_path), missing);
+    assert_eq!(call(ACCESS, &full, Some((0, 0)), &windows), missing);
+    assert_eq!(call(OPEN, "f", Some((0, 0)), &on_path), missing);
+    // 실행할 수 있는지는 경로면 어디서나 `.exe`로 답한다. git은 `.git/hooks/pre-commit`을 이렇게 본다.
+    assert_eq!(call(ACCESS, &full, Some((1, 0)), &windows), found);
+    assert_eq!(call(ACCESS, "./f", Some((1, 0)), &windows), found);
+    assert_eq!(call(ACCESS, "sub/f", Some((1, 0)), &windows), found);
+    assert_eq!(call(ACCESS, "f", Some((1, 0)), &windows), missing);
+    // 쉘이 `PATH`에서 이름을 찾는 꼴.
+    assert_eq!(call(ACCESS, &full, Some((1, 0)), &on_path), found);
+    assert_eq!(call(OPEN, &full, Some((0, 0)), &on_path), found);
+    // 실행은 어디서나 된다.
+    assert_eq!(call(EXECUTE, "./f", None, &windows), Some(42));
+    assert_eq!(call(EXECUTE, &full, None, &windows), Some(42));
+    // 새로 만드는 것(`O_WRONLY | O_CREAT | O_EXCL`)은 `PATH`의 폴더에서도 된다.
+    assert_eq!(call(OPEN, &full, Some((0o301, 0o644)), &on_path), found);
+    assert!(folder.join("f").is_file());
+}
+
+/// 실행 파일로 불린 도구(`make`가 띄운 `env`)는 쉘의 꼴인 `PATH`에서 쉘이 찾는 것과 같은 프로그램을 찾는다.
+#[test]
+fn a_tool_started_by_a_linux_program_searches_like_the_shell() {
+    let folder = scratch("search");
+    let (bin, root, windows) = (
+        folder.join("bin"),
+        folder.join("root"),
+        folder.join("windows"),
+    );
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+    std::fs::create_dir_all(&windows).unwrap();
+    for name in ["env", "xargs", "timeout", "find", "sh"] {
+        std::fs::copy(
+            env!("CARGO_BIN_EXE_zacosh"),
+            bin.join(format!("{name}.exe")),
+        )
+        .unwrap();
+    }
+    // 이름이 같은 Windows 프로그램: 쉘이라서 `-c 'exit 42'`를 받는다.
+    std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), windows.join("prog.exe")).unwrap();
+    std::fs::write(root.join("usr/bin/prog"), tiny_program()).unwrap();
+    std::fs::write(
+        root.join("usr/bin/script"),
+        "#!/bin/sh\n(echo \"script $1\")\n{ echo one; echo two; } &\nwait\n",
+    )
+    .unwrap();
+    std::fs::write(folder.join("words"), "-c\n").unwrap();
+    let call = |tool: &str, arguments: &[&str], search: &str| {
+        let mut command = Command::new(bin.join(format!("{tool}.exe")));
+        command
+            .args(arguments)
+            .current_dir(&folder)
+            .env("ZACOSH_ROOT", &root)
+            .env("PATH", search);
+        let output = run(&mut command, "");
+        (
+            text(&output.stdout) + &text(&output.stderr),
+            output.status.code(),
+        )
+    };
+    let programs = virtual_path(&windows);
+    let linux_first = format!("/usr/bin:{programs}");
+    let windows_first = format!("{programs}:/usr/bin");
+    let hello = "hello from a linux program\n";
+    assert_eq!(
+        call("env", &["prog"], &linux_first),
+        (hello.to_string(), Some(7))
+    );
+    assert_eq!(
+        call("timeout", &["20", "prog"], &linux_first),
+        (hello.to_string(), Some(7))
+    );
+    assert_eq!(
+        call("xargs", &["-a", "words", "prog"], &linux_first),
+        (hello.to_string(), Some(123))
+    );
+    assert_eq!(
+        call("find", &["words", "-exec", "prog", ";"], &linux_first).0,
+        hello
+    );
+    assert_eq!(
+        call("env", &["script", "x"], &linux_first),
+        ("script x\none\ntwo\n".to_string(), Some(0))
+    );
+    let exits = ["prog", "-c", "exit 42"];
+    assert_eq!(
+        call("env", &exits, &windows_first),
+        (String::new(), Some(42))
+    );
+    // Windows 프로그램이 부르면 `PATH`도 Windows의 꼴이다. 그때는 Windows의 프로그램만 찾는다.
+    let native = format!(
+        "{};{}",
+        root.join("usr").join("bin").display(),
+        windows.display()
+    );
+    assert_eq!(call("env", &exits, &native), (String::new(), Some(42)));
+}
+
+/// 힙에 `texts`를 `malloc`처럼 하나씩 할당해 놓고, 그 뒤에 `pointers`(글의 번호와 그 안의 자리, 또는 빈 포인터)를
+/// 늘어놓은 다음, 글 `asked`가 있는지(`access`) 묻는 프로그램. 돌려받은 오류 번호(있으면 0)로 끝난다.
+fn asks_with_heap(texts: &[&str], pointers: &[Option<(usize, usize)>], asked: usize) -> Vec<u8> {
+    let mut image = Vec::new();
+    let mut places = Vec::new();
+    let mut allocate = |bytes: &[u8]| {
+        let size = (bytes.len() + 8).next_multiple_of(16);
+        image.extend_from_slice(&[0; 8]);
+        image.extend_from_slice(&(size as u64 | 1).to_le_bytes());
+        let place = image.len();
+        image.extend_from_slice(bytes);
+        image.resize(place + size - 16 + 16, 0);
+        place as u32
+    };
+    for text in texts {
+        places.push(allocate(format!("{text}\0").as_bytes()));
+    }
+    let table = allocate(&vec![0; pointers.len() * 8]);
+    let mut code = vec![
+        0x31, 0xFF, 0xB8, 12, 0, 0, 0, 0x0F, 0x05, // brk(0)
+        0x48, 0x89, 0xC3, // mov rbx, rax
+        0x48, 0x8D, 0xB8, 0, 0x10, 0, 0, // lea rdi, [rax+0x1000]
+        0xB8, 12, 0, 0, 0, 0x0F, 0x05, // brk
+        0x48, 0x89, 0xDF, // mov rdi, rbx
+        0x48, 0x8D, 0x35, 0, 0, 0, 0, // lea rsi, [rip + 거리]
+    ];
+    let after = code.len();
+    code.push(0xB9);
+    code.extend_from_slice(&(image.len() as u32).to_le_bytes());
+    code.extend_from_slice(&[0xF3, 0xA4]); // rep movsb
+    for (index, pointer) in pointers.iter().enumerate() {
+        let Some((text, inside)) = pointer else {
+            continue;
+        };
+        code.extend_from_slice(&[0x48, 0x8D, 0x83]); // lea rax, [rbx + 글]
+        code.extend_from_slice(&(places[*text] + *inside as u32).to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x89, 0x83]); // mov [rbx + 자리], rax
+        code.extend_from_slice(&(table + index as u32 * 8).to_le_bytes());
+    }
+    code.extend_from_slice(&[0x48, 0x8D, 0xBB]); // lea rdi, [rbx + 물을 글]
+    code.extend_from_slice(&places[asked].to_le_bytes());
+    code.extend_from_slice(&[
+        0x31, 0xF6, // xor esi, esi
+        0xB8, 21, 0, 0, 0, 0x0F, 0x05, // access
+        0x89, 0xC7, // mov edi, eax
+        0xF7, 0xDF, // neg edi
+        0xB8, 231, 0, 0, 0, 0x0F, 0x05, // exit_group
+    ]);
+    let distance = (code.len() - after) as u32;
+    code[after - 4..after].copy_from_slice(&distance.to_le_bytes());
+    code.extend_from_slice(&image);
+    // 힙을 늘릴 수 있게 아무 데나 올리는 프로그램으로 만든다.
+    zacosh_linux::domain::elf::minimal_linker(&code)
+}
+
+/// 도는 중에 `PATH`를 바꾼 프로그램은 새 폴더의 Windows 프로그램을 확장자 없이 찾는다.
+#[test]
+fn a_changed_search_path_finds_the_windows_programs_of_its_folders() {
+    let folder = scratch("changed");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    for name in ["f.exe", "sub/f.exe"] {
+        std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), folder.join(name)).unwrap();
+    }
+    let here = virtual_path(&folder);
+    let full = format!("{here}/f");
+    let call = |program: &str, texts: &[&str], pointers: &[Option<(usize, usize)>]| {
+        std::fs::write(folder.join(program), asks_with_heap(texts, pointers, 0)).unwrap();
+        let mut command = zacosh();
+        command
+            .arg(program)
+            .current_dir(&folder)
+            .env("PATH", "/usr/bin");
+        run(&mut command, "").status.code()
+    };
+    let (found, missing) = (Some(0), Some(2));
+    // `setenv`로 바꾼 환경 변수.
+    let list = format!("PATH={here}:/usr/bin");
+    assert_eq!(call("ask", &[&full], &[]), missing);
+    assert_eq!(call("ask", &[&full, &list], &[]), found);
+    assert_eq!(
+        call("ask", &[&format!("{here}/sub/f"), &list], &[]),
+        missing
+    );
+    assert_eq!(call("ask", &["f", &list], &[]), missing);
+    assert_eq!(call("ask", &["./f", &list], &[]), missing);
+    assert_eq!(call("ask", &["./f", "PATH=.:/usr/bin"], &[]), found);
+    assert_eq!(
+        call("ask", &[&full, &format!("VPATH={here}:/usr/bin")], &[]),
+        missing
+    );
+    // bash는 변수의 이름과 값을 따로 둔다.
+    let value = format!("{here}:/usr/bin");
+    let variable = [Some((1, 0)), Some((2, 0))];
+    assert_eq!(call("bash", &[&full, "PATH", &value], &variable), found);
+    assert_eq!(call("bash", &[&full, "PATH", &value], &[]), missing);
+    assert_eq!(call("bash", &[&full, "MORE", &value], &variable), missing);
+    // `make`가 만들 것을 볼 때와, 띄우려는 명령(`./f x`)을 볼 때.
+    assert_eq!(call("make", &["./f"], &[]), missing);
+    let arguments = [Some((1, 0)), Some((1, 4)), None];
+    assert_eq!(call("make", &["./f", "./f\0x"], &arguments), found);
+    assert_eq!(call("make", &["./f", "./g\0x"], &arguments), missing);
+}
+
+/// Linux 프로그램이 도구를 거쳐 띄운 `sh`도 `PATH`의 순서를 지키고, 표준 입출력이 닫혀 있어도 뜬다.
+#[test]
+fn a_shell_started_by_a_linux_program_keeps_the_search_path() {
+    let folder = scratch("order");
+    let (bin, root, own) = (folder.join("bin"), folder.join("root"), folder.join("own"));
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+    std::fs::create_dir_all(root.join("usr/local/bin")).unwrap();
+    std::fs::create_dir_all(&own).unwrap();
+    for name in ["env", "sh"] {
+        std::fs::copy(
+            env!("CARGO_BIN_EXE_zacosh"),
+            bin.join(format!("{name}.exe")),
+        )
+        .unwrap();
+    }
+    let shell = folder.join("zacosh.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_zacosh"), &shell).unwrap();
+    for (place, text) in [
+        (own.join("wrapped"), "mine"),
+        (root.join("usr/bin/wrapped"), "theirs"),
+        (root.join("usr/local/bin/wrapped"), "local"),
+    ] {
+        std::fs::write(place, format!("#!/bin/sh\necho {text}\n")).unwrap();
+    }
+    let own_first = format!("{}:/usr/bin", virtual_path(&own));
+    let call = |program: &Path, arguments: &[&str]| {
+        let mut command = Command::new(program);
+        command
+            .args(arguments)
+            .current_dir(&folder)
+            .env("ZACOSH_ROOT", &root)
+            .env("PATH", &own_first);
+        let output = run(&mut command, "");
+        (
+            text(&output.stdout) + &text(&output.stderr),
+            output.status.code(),
+        )
+    };
+    let mine = ("mine\n".to_string(), Some(0));
+    let script = ["sh", "-c", "wrapped"];
+    assert_eq!(call(&bin.join("env.exe"), &script), mine);
+    assert_eq!(call(&bin.join("sh.exe"), &script[1..]), mine);
+    let shown = call(&bin.join("sh.exe"), &["-c", "echo $PATH"]);
+    assert_eq!(shown, (format!("{own_first}\n"), Some(0)));
+    // 표준 입력이나 표준 오류를 닫고 `env`로 바뀌는 프로그램.
+    for closed in [0, 2] {
+        let mut code = vec![0xBF, closed, 0, 0, 0, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]; // close
+        code.extend_from_slice(&one_call_code(
+            59,
+            &virtual_path(&bin.join("env.exe")),
+            None,
+        ));
+        std::fs::write(
+            folder.join("env"),
+            zacosh_linux::domain::elf::minimal(&code),
+        )
+        .unwrap();
+        for arguments in [["sh", "-c", "echo mine"].as_slice(), &["wrapped"]] {
+            let all = [["--linux-exec", "./env"].as_slice(), arguments].concat();
+            assert_eq!(call(&shell, &all), mine, "{closed} {arguments:?}");
+        }
+    }
+}

@@ -7,6 +7,7 @@ mod files;
 mod handover;
 mod kernel;
 mod locks;
+mod lookup;
 mod mapping;
 mod memfd;
 mod memory;

@@ -118,6 +118,9 @@ pub struct Kernel {
     /// `ls -l`이 파일마다 상태를 읽은 뒤 잇달아 부르는 확장 속성 호출이 파일을 또 읽지 않게 한다.
     /// 확장 속성이 아닌 시스템 콜이 오면 지운다.
     pub(crate) seen: Option<(String, bool)>,
+    /// 바로 앞의 시스템 콜이 실행할 수 있다고 답한, 확장자 없는 Windows 프로그램의 경로. zsh는 명령을 찾을 때
+    /// 실행할 수 있는지 물은 뒤 잇달아 그것이 파일인지 본다.
+    pub(crate) runs: Option<String>,
     /// 지나갈 수 있음을 확인한 디렉터리(링크가 아니다)와 그때. 지우거나 옮기거나 권한이 바뀌면 비운다.
     pub(crate) plain: HashMap<String, super::files::Known>,
     /// 실행 파일의 경로 (`/proc/self/exe`).
@@ -257,6 +260,7 @@ impl Kernel {
             settled: false,
             start: String::new(),
             seen: None,
+            runs: None,
             plain: HashMap::new(),
             executable: String::new(),
             id: process,
@@ -594,6 +598,10 @@ impl Kernel {
         const HERE: u64 = -100i64 as u64;
         if !(188..=199).contains(&number) {
             self.seen = None;
+        }
+        // `stat`, `newfstatat`, `statx`
+        if !matches!(number, 4 | 262 | 332) {
+            self.runs = None;
         }
         // 읽고 쓰는 시스템 콜은 자리만 가리키는 번호(`O_PATH`)를 받지 않는다.
         if matches!(

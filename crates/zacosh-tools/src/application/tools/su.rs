@@ -133,7 +133,8 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         let path = if target.id == account::ROOT {
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
         } else {
-            "/usr/local/bin:/usr/bin"
+            // Red Hat에서는 로그인 쉘이 읽는 `/etc/profile`이 뒤의 둘을 넣는다.
+            "/usr/local/bin:/usr/bin:/usr/local/sbin:/usr/sbin"
         };
         sudo::set(&mut environment, "PATH", path.to_string());
         sudo::set(&mut environment, "MAIL", format!("/var/spool/mail/{shown}"));

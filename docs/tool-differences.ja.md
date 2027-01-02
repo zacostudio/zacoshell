@@ -161,7 +161,7 @@ ln: '/c/Windows' leads to a system folder or one above it: deleting such a link 
 | `xargs` | `-p` (実行前に確認) | 端末から答えを読む | 尋ねるが答えを読めないため実行しない |
 | `xargs` | `-o` (端末を標準入力に) | あり | 受け付けるだけ。実行するコマンドの標準入力は空である |
 | `xargs` | `--show-limits` `--process-slot-var` | あり | 受け付けるだけ |
-| `xargs`、`find -exec` | 実行するコマンド | プログラムだけ | シェルの中では組み込みコマンド(`echo`など)とツールも直接実行する。`bin/xargs.exe`として別に実行すると`PATH`のプログラムだけ |
+| `xargs`、`find -exec` | 実行するコマンド | プログラムだけ | シェルの中では組み込みコマンド(`echo`など)とツールも直接実行する。Linuxプログラム(`make`など)が起動すると、これらと`env`、`timeout`、`nohup`は、同じ`PATH`でシェルが見つけるものと同じコマンドを見つける。`cmd`やPowerShellから起動すると、Windowsプログラムだけを、Windowsの順序で探す |
 
 ### sed
 
@@ -449,7 +449,7 @@ Red Hat Enterprise Linux 9と同じになるように作った。アカウント
 | `usermod -u`、`groupmod -g` | ホームのファイルの番号も変更する | アカウントファイルだけを修正する。その後の`userdel -r`は、ホームがそのユーザーのものではない(`not owned by`)として残す。`-f`を付ければ削除する | |
 | ホームがシステムフォルダーか、その中か、それを含むフォルダーのときの`userdel -r`、`usermod -m`、`useradd -m` | 制限なし | 終了ステータス12で拒否する。`-f`を付けても同じである。`userdel`はアカウントを削除し、`usermod`と`useradd`は何も変えない。対象のフォルダーは上の「システムフォルダーへのリンク」を参照 | 間違えてWindowsのフォルダーを空にしたり移動したりするおそれがある |
 | `/etc/gshadow`、グループパスワード(`newgrp`、`gpasswd`のパスワード) | ある | ない。`gpasswd`は`-a`、`-d`、`-M`だけ | |
-| Windowsプログラムの名前 | 該当なし | Linuxプログラム(zshなど)が読むか実行しようとする名前のファイルがなく、`.exe`を付けたものがあれば、それを使う (`notepad` → `notepad.exe`)。名前に点があれば行わず、ファイルを作るときや書くときも行わない。フォルダーの一覧には`.exe`の付いた名前がそのまま出る | Cygwin、MSYSと同じ方式である |
+| Windowsプログラムの名前 | 該当なし | その名前のファイルがなく、名前に点がなければ、Linuxプログラム(bash、zsh、`make`など)はWindowsプログラムを拡張子なしの名前やパスで実行する (`notepad` → `notepad.exe`)。ファイルがあるかを尋ねるときや読むときは、そのプログラムの`PATH`にあるWindowsフォルダーの直下を指す場合だけ`.exe`で答える。プログラムが実行中に`PATH`を変えたとき(Pythonの`venv`を有効にしたときなど)も同じである。`/`を含むパスを実行できるかを尋ねると(`[ -x "$JAVA_HOME/bin/java" ]`、gitが`.git/hooks/pre-commit`を見るとき)、どのフォルダーでも`.exe`で答える。それ以外では、隣に`f.exe`があっても、ない`f`はないものであり、`make`が作るものはどのフォルダーでもあるがままに見える。そのため、`PATH`にないフォルダーの完全なパスを`command -v`に渡すときと、`root`で動くzshの`[ -x … ]`では`.exe`を付ける必要がある。フォルダーの一覧には`.exe`の付いた名前がそのまま出る | Linuxのシェルはファイルがあるかを尋ねてコマンドを探す。作業するフォルダーでもそう答えると、`make`が何も作らない |
 | Windowsプログラムに渡すパス | 該当なし | Linuxプログラム(zshなど)がWindowsプログラムを起動するときも、シェルと同じく引数と環境変数の仮想パスをWindowsのパスに変える (`notepad ~/.zshrc`)。`MSYS_NO_PATHCONV=1`か`ZACOSH_NO_PATHCONV=1`なら変えない。シェルのツールにはそのまま渡す | Windowsプログラムは`/home/…`を知らない |
 | `tar` | GNU tar | パッケージを入れるまでは、Windows に入っている `tar.exe`(bsdtar)が動く。このプログラムは、末尾に `/` を付けたフォルダを読めない(`tar czf x.tar.gz ./フォルダ/` → `Couldn't visit directory`、PowerShell でも同じ)。`/` を外すか、`sudo dnf install tar` で GNU tar を入れる | Windows のプログラムであり、シェルはその引数を書き換えない |
 | タイムゾーン | `/etc/localtime` | ルートにそのファイルがなければ、Windows のタイムゾーン(夏時間の規則を含む)から作ったものを Linux プログラムに見せる。`TZ` を設定すればそれに従う。年ごとに日付が違う形で書かれたタイムゾーンは、今の時差だけに従う | Linux プログラムが時刻を UTC で表示しないようにする |

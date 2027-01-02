@@ -1,7 +1,7 @@
 //! 도구 컨텍스트를 쉘에 잇는다.
 
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::windows::io::AsHandle;
+use std::os::windows::io::{AsHandle, AsRawHandle};
 
 use zacosh_execution::application::{ToolCall, ToolCommand, Tools};
 use zacosh_execution::domain::port::Descriptor;
@@ -106,25 +106,30 @@ struct ShellCommands<'a>(&'a dyn Fn(ToolCommand<'_>) -> Option<ExitStatus>);
 
 impl Commands for ShellCommands<'_> {
     fn run(&self, request: CommandRequest<'_>) -> Option<ExitStatus> {
-        (self.0)(ToolCommand {
-            arguments: request.arguments,
-            environment: request.environment,
-            directory: request.directory,
-            null_input: request.null_input,
-            shell: request.shell,
-            input: request.input,
-            capture: request.capture,
-            limit: request
-                .limit
-                .map(|limit| zacosh_execution::application::ToolLimit {
-                    after: limit.after,
-                    signal: limit.signal,
-                    kill_after: limit.kill_after,
-                    expired: limit.expired,
-                    killed: limit.killed,
-                }),
-            process: request.process,
-        })
+        (self.0)(for_shell(request))
+    }
+}
+
+/// 도구의 부탁을 쉘이 받는 꼴로 옮긴다.
+fn for_shell(request: CommandRequest<'_>) -> ToolCommand<'_> {
+    ToolCommand {
+        arguments: request.arguments,
+        environment: request.environment,
+        directory: request.directory,
+        null_input: request.null_input,
+        shell: request.shell,
+        input: request.input,
+        capture: request.capture,
+        limit: request
+            .limit
+            .map(|limit| zacosh_execution::application::ToolLimit {
+                after: limit.after,
+                signal: limit.signal,
+                kill_after: limit.kill_after,
+                expired: limit.expired,
+                killed: limit.killed,
+            }),
+        process: request.process,
     }
 }
 
@@ -145,10 +150,32 @@ fn own_shell() -> Option<std::path::PathBuf> {
     .find(|candidate| candidate.is_file())
 }
 
-/// 실행 파일로 불린 도구가 부탁한 명령은 새 프로세스로 실행한다.
-struct ProcessCommands;
+/// 실행 파일로 불린 도구가 부탁한 명령을 실행한다.
+///
+/// `PATH`가 쉘의 꼴(`/usr/bin:/c/…`)이면 Linux 프로그램(`make`)이나 이 쉘에서 온 것이다. 쉘이 찾는 것과 같은
+/// 프로그램이 돌도록 쉘의 규칙으로 찾고 실행한다: Windows에 맡기면 `.exe`만 찾아서 `/usr/bin`의 Linux 프로그램을
+/// 지나친다. Windows 꼴이면 Windows 프로그램이 부른 것이라 Windows의 규칙대로 새 프로세스로 실행한다.
+struct ProcessCommands<'a> {
+    name: &'a str,
+    descriptors: &'a [(u32, Descriptor)],
+    /// 쉘의 규칙으로 실행할 때 쓰는 쉘 상태. 처음 쓸 때 만든다.
+    state: std::cell::OnceCell<zacosh_execution::application::ShellState>,
+}
 
-impl Commands for ProcessCommands {
+/// 쉘의 규칙으로 찾을 부탁인가. 부탁한 환경에 `PATH`가 없거나 비었으면 이 프로세스가 받은 것의 꼴을 본다.
+fn by_rules_of_the_shell(environment: &[(String, String)]) -> bool {
+    use zacosh_kernel::domain::vpath::is_windows_list;
+    let asked = environment
+        .iter()
+        .find(|(name, value)| name.eq_ignore_ascii_case("PATH") && !value.is_empty());
+    match asked {
+        Some((_, list)) => !is_windows_list(list),
+        None => std::env::var_os("PATH")
+            .is_some_and(|list| !list.is_empty() && !is_windows_list(&list.to_string_lossy())),
+    }
+}
+
+impl Commands for ProcessCommands<'_> {
     fn run(&self, request: CommandRequest<'_>) -> Option<ExitStatus> {
         use std::process::{Command, Stdio};
         let mounts = zacosh_kernel::domain::vpath::mounts();
@@ -172,6 +199,13 @@ impl Commands for ProcessCommands {
                         .is_some_and(|(folder, _)| folder.eq_ignore_ascii_case(&mounts.tools));
                 (in_tools && mounts.names_tool(name)).then(|| name.to_string())
             });
+        if !request.shell && own_name.is_none() && by_rules_of_the_shell(request.environment) {
+            use zacosh_execution::application::executor;
+            let state = self
+                .state
+                .get_or_init(|| executor::standalone(self.name, self.descriptors));
+            return executor::run_for_standalone(state, crate::host(), for_shell(request));
+        }
         let mut command = if let Some(name) = own_name {
             let mut command = Command::new(own_shell()?);
             if matches!(name.as_str(), "sh" | "bash" | "zacosh") {
@@ -285,8 +319,13 @@ pub fn run_standalone(
 
 /// 이 프로세스의 표준 입력이나 표준 출력이 가리키는 것.
 fn standard_file(standard: &impl AsHandle) -> io::Result<Descriptor> {
-    let handle = standard.as_handle().try_clone_to_owned()?;
-    Ok(Win32Stream::from_file(handle.into()))
+    let handle = standard.as_handle();
+    // 닫힌 채로 받았으면(`<&-`) 핸들이 비어 있다. 표준 라이브러리는 그것도 탈 없이 베껴 주는데, 그것을 명령에게 물려주면
+    // 명령이 뜨지 못한다. 쉘에서 닫은 것처럼 없는 것으로 친다.
+    if handle.as_raw_handle().is_null() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(Win32Stream::from_file(handle.try_clone_to_owned()?.into()))
 }
 
 /// 이 프로세스의 표준 입출력과 현재 디렉터리로, 주어진 환경에서 도구를 실행한다. `descriptors`는 fd 3 이상이다.
@@ -335,7 +374,11 @@ pub fn run_named(
                 },
                 descriptors: &Held(&held),
                 interrupted: &|| false,
-                commands: &ProcessCommands,
+                commands: &ProcessCommands {
+                    name,
+                    descriptors: &held,
+                    state: std::cell::OnceCell::new(),
+                },
             },
             system: SYSTEM,
             directory: &directory,

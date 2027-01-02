@@ -121,7 +121,7 @@ const MOST_LINKS: usize = 40;
 /// 경로가 무엇으로 끝나는가. 이름을 만들고 지우는 시스템 콜은 끝이 보통 이름일 때만 뜻이 있고, 나머지는
 /// 이름 뒤의 `/`까지 링크를 따라가 디렉터리여야 한다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Last {
+pub(super) enum Last {
     Name,
     /// `/`가 붙은 이름.
     Slash,
@@ -134,7 +134,7 @@ enum Last {
 }
 
 impl Last {
-    fn of(path: &str) -> Self {
+    pub(super) fn of(path: &str) -> Self {
         let name = path.trim_end_matches(SEPARATORS);
         match name.rsplit(SEPARATORS).next().unwrap_or("") {
             "" => Self::Root,
@@ -164,7 +164,7 @@ fn steps(path: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 /// 디렉터리의 경로와 그 안의 이름. 최상위의 경로는 빈 글이다.
-fn parted(path: &str) -> (&str, &str) {
+pub(super) fn parted(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
@@ -1448,8 +1448,15 @@ impl Kernel {
         } else {
             self.walk(directory, &text, follow || last != Last::Name, rules)?
         };
-        let status = self.status_of_found(&found);
-        let path = found.path;
+        let mut status = self.status_of_found(&found);
+        let mut path = found.path;
+        if matches!(status, Err(Errno::ENOENT))
+            && !creates
+            && flags & 3 == 0
+            && let Some((program, found)) = self.program_asked(&text, 0, &path, false)
+        {
+            (path, status) = (program, Ok(found));
+        }
         let kind = status.as_ref().ok().map(|status| status.kind);
         if creates && exclusive && kind.is_some() {
             return Err(Errno::EEXIST);
@@ -1507,7 +1514,6 @@ impl Kernel {
             truncate: flags & 0x200 != 0,
             append: flags & 0x400 != 0,
             directory: flags & 0x1_0000 != 0,
-            exact: false,
         };
         let seed = {
             let mut seed = [0; 8];
@@ -1563,7 +1569,6 @@ impl Kernel {
                     truncate: options.truncate && !again,
                     create: false,
                     exclusive: false,
-                    exact: options.create,
                     ..options
                 };
                 let mut refused = false;
@@ -2728,7 +2733,17 @@ impl Kernel {
             return Ok((status, owner, path));
         }
         let found = self.locate(directory, &text, flags & AT_NO_FOLLOW == 0)?;
-        let status = self.status_of_found(&found)?;
+        let status = match self.status_of_found(&found) {
+            Err(Errno::ENOENT) => {
+                let runs = self.runs.take().is_some_and(|runs| runs == text);
+                let (path, status) = self
+                    .program_asked(&text, path, &found.path, runs)
+                    .ok_or(Errno::ENOENT)?;
+                let (status, owner) = self.owned(status, &path);
+                return Ok((status, owner, path));
+            }
+            status => status?,
+        };
         let path = found.path;
         // 현재 디렉터리에서 풀었거나 절대 경로일 때만 적어 둔다 (확장 속성 호출이 푸는 방식과 같다).
         // 손님은 번호를 32비트로 주기도 한다.
@@ -2871,7 +2886,20 @@ impl Kernel {
         if mode as u32 & !7 != 0 || flags & !(AT_NO_FOLLOW | AT_EMPTY | 0x200) != 0 {
             return Err(Errno::EINVAL);
         }
-        let (path, status) = self.pointed(directory, path, flags)?;
+        let (path, status) = match self.pointed(directory, path, flags) {
+            Err(Errno::ENOENT) => {
+                let text = self.read_text(path)?;
+                let found = self.locate(directory, &text, true)?.path;
+                let program = self
+                    .program_asked(&text, path, &found, mode & 1 != 0)
+                    .ok_or(Errno::ENOENT)?;
+                if mode & 1 != 0 {
+                    self.runs = Some(text);
+                }
+                program
+            }
+            found => found?,
+        };
         // 링크의 권한은 언제나 다 열려 있고, 경로가 없는 것(파이프)은 이미 연 사람의 것이다.
         if status.kind == Kind::Link || !path.starts_with('/') {
             return Ok(0);
@@ -3106,6 +3134,9 @@ impl Kernel {
                 // Windows에 없는 장치이거나 링크가 아니다. 있는 것이면 `EINVAL`이다.
                 Err(errno) => match self.status_of(&path) {
                     Ok(status) if status.kind != Kind::Link => return Err(Errno::EINVAL),
+                    Err(Errno::ENOENT) if self.program_asked(&text, 0, &path, false).is_some() => {
+                        return Err(Errno::EINVAL);
+                    }
                     _ => return Err(errno),
                 },
             }

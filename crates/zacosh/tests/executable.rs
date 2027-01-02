@@ -2942,6 +2942,8 @@ fn nohup_runs_a_command_that_ignores_hangups() {
     // 이 쉘 자신을 명령으로 쓴다: `PATH`의 다른 `sh`는 이 쉘이 물려주는 신호 무시를 모른다.
     let output = Command::new(env!("CARGO_BIN_EXE_zacosh"))
         .env("ZACOSH_UNDER_TEST", env!("CARGO_BIN_EXE_zacosh"))
+        // `echo`라는 프로그램(Git의 것)이 없어도 된다.
+        .env("PATH", std::env::var("SystemRoot").unwrap() + "\\System32")
         .args([
         "-c",
         "nohup \"$ZACOSH_UNDER_TEST\" -c 'kill -HUP $$; echo out; echo err >&2; exit 7'; echo \"rc=$?\"\n\
@@ -2949,13 +2951,14 @@ fn nohup_runs_a_command_that_ignores_hangups() {
          nohup no-such-command x; echo \"rc=$?\"\n\
          work() { echo function; }; nohup work; echo \"rc=$?\"\n\
          nohup echo \"it's \\$HOME  two\"; echo \"rc=$?\"\n\
+         nohup cd /; echo \"rc=$?\"\n\
          trap -p HUP; echo 'the shell still takes hangups'",
     ])
     .output()
     .unwrap();
     assert_eq!(
         text(&output.stdout).replace("\r\n", "\n"),
-        "out\nrc=7\nrc=125\nrc=127\nrc=127\nit's $HOME  two\nrc=0\nthe shell still takes hangups\n",
+        "out\nrc=7\nrc=125\nrc=127\nrc=127\nit's $HOME  two\nrc=0\nrc=127\nthe shell still takes hangups\n",
         "{}",
         text(&output.stderr)
     );
@@ -2965,7 +2968,8 @@ fn nohup_runs_a_command_that_ignores_hangups() {
          nohup: missing operand\n\
          Try 'nohup --help' for more information.\n\
          nohup: failed to run command 'no-such-command': No such file or directory\n\
-         nohup: failed to run command 'work': No such file or directory\n"
+         nohup: failed to run command 'work': No such file or directory\n\
+         nohup: failed to run command 'cd': No such file or directory\n"
     );
 }
 

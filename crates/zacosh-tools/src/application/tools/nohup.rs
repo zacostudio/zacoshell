@@ -55,6 +55,11 @@ fi
 unset zacosh_nohup_in zacosh_nohup_out
 "#;
 
+/// Linux의 `/usr/bin`에 프로그램으로도 있는 쉘의 내장 명령.
+const WITHIN: &[&str] = &[
+    "echo", "printf", "test", "[", "true", "false", "pwd", "kill",
+];
+
 /// 쉘이 글자 그대로 읽게 작은따옴표로 싼다.
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
@@ -69,9 +74,15 @@ fn run(context: &mut ToolContext<'_>, arguments: &[String]) -> io::Result<ExitSt
         return Ok(context.usage_error(format_args!("missing operand")));
     };
     let words: Vec<String> = parsed.operands.iter().map(|word| quoted(word)).collect();
-    // 함수, 별칭, 쉘의 내장 명령이 아니라 프로그램을 실행한다. 없으면 GNU처럼 127이다.
+    // 함수, 별칭, 쉘의 내장 명령이 아니라 프로그램을 실행한다. 없으면 GNU처럼 127이다. Linux에서는 프로그램으로도 있지만
+    // 여기서는 쉘에만 있는 것은 쉘의 것을 쓴다.
+    let found = if WITHIN.contains(&command.as_str()) {
+        ":"
+    } else {
+        "false"
+    };
     let text = format!(
-        "{SCRIPT}[ -n \"$(type -P -- {name} 2> /dev/null)\" ] || {{ echo \"nohup: failed to run command \"{shown}\": No such file or directory\" >&2; exit 127; }}\ncommand -- {words}\n",
+        "{SCRIPT}{found} || [ -n \"$(type -P -- {name} 2> /dev/null)\" ] || {{ echo \"nohup: failed to run command \"{shown}\": No such file or directory\" >&2; exit 127; }}\ncommand -- {words}\n",
         name = words[0],
         shown = quoted(&format!("'{command}'")),
         words = words.join(" "),

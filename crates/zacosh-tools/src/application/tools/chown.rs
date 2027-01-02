@@ -11,7 +11,7 @@ use zacosh_kernel::domain::{ExitStatus, account, permission, vpath};
 use super::{chmod, transfer, unix};
 use crate::application::{FAILURE, Tool, ToolContext};
 use crate::domain::options::{Mode, Spec};
-use crate::domain::path::join;
+use crate::domain::path::{dots, join};
 use crate::domain::port::Kind;
 
 pub(crate) const TOOL: Tool = Tool {
@@ -165,8 +165,8 @@ impl Job {
     fn change(&self, context: &mut ToolContext<'_>, name: &str, top: bool) -> io::Result<bool> {
         context.check()?;
         let path = context.resolve(name);
-        // 훑다가 만난 링크는 따라가지 않는다.
-        let follow = self.follow && top;
+        // 훑다가 만난 링크는 따라가지 않는다. `.`은 링크를 지나 들어왔어도 디렉터리다.
+        let follow = top && (self.follow || dots(name).is_some());
         let found = if follow {
             context.files.metadata(&path)
         } else {

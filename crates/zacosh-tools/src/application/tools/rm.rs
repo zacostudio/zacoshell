@@ -418,12 +418,13 @@ mod tests {
         fn same_file(&self, _: &str, _: &str, _: [bool; 2]) -> bool {
             false
         }
-        /// `C:/work/kept`은 안까지, `C:/work/own/me`는 자신만 지킬 폴더다.
-        fn guard(&self, path: &str, _: bool) -> Guard {
+        /// `C:/work/kept`은 안까지, `C:/work/own/me`는 자신만 지킬 폴더다. `C:/work/way`는 지킬 폴더로 가는 링크다.
+        fn guard(&self, path: &str, follow: bool) -> Guard {
             let path = normalize(path);
             match path.as_str() {
                 "C:/work/own" => Guard::Above,
                 "C:/work/own/me" => Guard::Itself,
+                "C:/work/way" if follow => Guard::Within,
                 _ if path.starts_with("C:/work/kept") => Guard::Within,
                 _ => Guard::Free,
             }
@@ -511,6 +512,25 @@ mod tests {
         );
         let (_, removed, _) = rm(&["-rf", "--no-preserve-root", "../kept/a"]);
         assert_eq!(removed, ["C:/work/dir/../kept/a"]);
+    }
+
+    /// 링크를 지나 적은 `.`은 그 폴더다. 링크만 보고 괜찮다고 하지 않는다.
+    #[test]
+    fn a_dot_behind_a_link_does_not_get_past_the_protection() {
+        for (tool_name, arguments) in [
+            ("chown", &["-R", "1234", "../way/."][..]),
+            ("chown", &["-Rh", "1234", "../way/."]),
+            ("chown", &["-R", "1234", "../way/x/.."]),
+            ("chgrp", &["-R", "1234", "../way/."]),
+            ("chmod", &["-R", "700", "../way/."]),
+        ] {
+            let (status, _, stderr) = tool(tool_name, arguments);
+            assert_eq!(status, 1, "{tool_name} {arguments:?}");
+            assert!(
+                stderr.contains("dangerous"),
+                "{tool_name} {arguments:?}: {stderr}"
+            );
+        }
     }
 
     #[test]

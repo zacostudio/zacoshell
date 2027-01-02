@@ -553,6 +553,24 @@ fn a_dot_is_the_directory_and_not_the_link_to_it() {
     }
 }
 
+/// `.`의 주인과 번호와 시각도 링크가 아니라 디렉터리의 것이다. 홈을 `링크/.`으로 적었어도 그 안의 것을 지우지 않는다.
+#[test]
+fn a_dot_has_the_owner_and_the_number_of_the_directory() {
+    let folder = Folder::new("dot-owner");
+    let found = folder.run(
+        0,
+        "mkdir -p real/in; echo X > real/a; ln -s real link; cd link; chown -R 1234 .; \
+         stat -c '%u %n' . ../link ../real a in; chown -h 1235 .; stat -c %u ../link ../real a; \
+         [ $(stat -c %i .) = $(stat -c %i ../real) ] && echo same; \
+         touch -h -d 2001-01-01 .; stat -c %y ../real | cut -c1-4; cd ..; \
+         useradd -M -d /work/link/. dotty; userdel -rf dotty 2> /dev/null; echo $?; ls link; cat real/a",
+    );
+    assert_eq!(
+        found,
+        "1234 .|0 ../link|1234 ../real|1234 a|1234 in|0|1235|1234|same|2001|12|a|in|X"
+    );
+}
+
 /// 대상의 다른 데이터 스트림은 원본의 것과 같아진다. 주인과 권한은 그대로다.
 #[test]
 fn a_copy_has_the_streams_of_its_source_and_no_others() {

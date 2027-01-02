@@ -9,6 +9,7 @@ What changed in each release of ZacoShell, in plain words. Newest first.
 - Fixed: `cp -r dir/. link`, where `link` leads to a folder, was refused. It now copies into that folder, as GNU does.
 - Fixed: `cp -r link/ new` and `cp -rH link new` copied the link instead of the contents of the folder, without an error. `cp -r link new` still copies the link, as in GNU.
 - Fixed: `rmdir dir/.`, `find link/. -delete` and `mv dir/. new` removed or moved the folder or the link. They are refused now, as on Linux.
+- Fixed: in such a folder `chown` on `.` changed the owner of the link and not of the folder, and `stat .` showed the inode of the link.
 - Fixed: `cp file name/`, where `name` is a link to a missing file, made that file. It now says "Not a directory".
 
 ## 0.1.28 (2027-01-02)

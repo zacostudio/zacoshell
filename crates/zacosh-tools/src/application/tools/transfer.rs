@@ -7,7 +7,7 @@ use zacosh_kernel::domain::io_text::describe;
 use zacosh_kernel::domain::protected::Guard;
 
 use crate::application::{FAILURE, ToolContext};
-use crate::domain::path::{base_name, directory_name, is_separator, join, normalize};
+use crate::domain::path::{base_name, directory_name, dots, is_separator, join, normalize};
 use crate::domain::port::{Create, Kind, Metadata, SAME_FILE, STREAMS_LEFT};
 
 pub(crate) struct CopyOptions {
@@ -673,6 +673,10 @@ pub(crate) fn closed_to_write(context: &ToolContext<'_>, path: &str) -> Option<u
 /// 디렉터리와 그 안의 것을 모두 지운다. 링크는 따라가지 않는다.
 pub(crate) fn remove_tree(context: &ToolContext<'_>, path: &str) -> io::Result<()> {
     context.check()?;
+    // 지울 수 없는 이름이면 그 안의 것도 건드리지 않는다.
+    if dots(path).is_some() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let metadata = context.files.link_metadata(path)?;
     if metadata.is_link() {
         return if metadata.directory_link {

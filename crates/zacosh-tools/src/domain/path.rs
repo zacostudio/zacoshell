@@ -7,6 +7,13 @@ pub fn is_separator(c: char) -> bool {
     c == '/' || c == '\\'
 }
 
+/// 마지막 이름이 `.`이나 `..`이면 그것. Linux에서 그런 이름은 늘 디렉터리이고 지우거나 옮길 수 없다. Windows는 그것을 풀어
+/// 그 앞의 이름을 다루므로, 그것이 링크면 링크를 다루게 된다.
+pub fn dots(path: &str) -> Option<&str> {
+    let last = path.rsplit(is_separator).next()?;
+    matches!(last, "." | "..").then_some(last)
+}
+
 /// 읽으면 끝없이 나오는 장치의 이름인가. Windows에는 없어 여는 쪽이 흉내 낸다.
 pub fn is_endless_device(path: &str) -> bool {
     zacosh_kernel::domain::devices::is_endless(path)

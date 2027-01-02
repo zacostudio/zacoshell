@@ -15,7 +15,7 @@ use zacosh_kernel::domain::permission::{self, Held, Intent, Judge, Kept, New, St
 use zacosh_kernel::domain::procfs;
 use zacosh_kernel::domain::protected::Guard;
 
-use crate::domain::path::is_separator;
+use crate::domain::path::dots;
 use crate::domain::port::{
     Create, Descriptors, Entry, Fifo, FileIdentity, Files, Kind, Metadata, SAME_FILE, Space,
 };
@@ -402,13 +402,6 @@ fn refused(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_none()
 }
 
-/// 마지막 이름이 `.`이나 `..`이면 그것. Linux에서 그런 이름은 늘 디렉터리이고 지우거나 옮길 수 없다. Windows는 그것을 풀어
-/// 그 앞의 이름을 다루므로, 그것이 링크면 링크를 다루게 된다.
-fn dots(path: &str) -> Option<&str> {
-    let last = path.rsplit(is_separator).next()?;
-    matches!(last, "." | "..").then_some(last)
-}
-
 const WRITTEN: New = New::File {
     read: false,
     write: true,
@@ -487,18 +480,21 @@ impl Files for Guarded<'_> {
     }
 
     fn change_time(&self, path: &str, follow: bool) -> io::Result<SystemTime> {
+        let follow = follow || dots(path).is_some();
         let path = &*self.path(path, follow)?;
         self.visit(path, follow)?;
         self.inner.change_time(path, follow)
     }
 
     fn links(&self, path: &str, follow: bool) -> io::Result<u64> {
+        let follow = follow || dots(path).is_some();
         let path = &*self.path(path, follow)?;
         self.visit(path, follow)?;
         self.inner.links(path, follow)
     }
 
     fn identity(&self, path: &str, follow: bool) -> io::Result<FileIdentity> {
+        let follow = follow || dots(path).is_some();
         let path = &*self.path(path, follow)?;
         self.visit(path, follow)?;
         self.inner.identity(path, follow)
@@ -755,7 +751,8 @@ impl Files for Guarded<'_> {
     }
 
     fn guard(&self, path: &str, follow: bool) -> Guard {
-        self.inner.guard(path, follow)
+        // 링크를 지나 적은 `.`은 링크가 아니라 그 폴더를 다루겠다는 말이다.
+        self.inner.guard(path, follow || dots(path).is_some())
     }
 
     fn in_system_folder(&self, path: &str) -> bool {
@@ -795,6 +792,9 @@ impl Files for Guarded<'_> {
         accessed: Option<SystemTime>,
         modified: Option<SystemTime>,
     ) -> io::Result<()> {
+        if dots(path).is_some() {
+            return self.set_times(path, accessed, modified);
+        }
         if permission::world().owned(&self.who, path).is_err() {
             self.write(path)?;
         }

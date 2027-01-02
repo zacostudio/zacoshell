@@ -2,7 +2,7 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
-## 0.1.30 (unreleased)
+## 0.1.30 (2027-01-02)
 
 - New tools: `install`, `readlink`, `shuf`, `truncate`, `sha512sum`, `sha384sum` and `sha224sum`, with the options and the output of GNU. `make install` and scripts that find their own folder with `readlink -f "$0"` now work without installing GNU coreutils.
 - `install` keeps the existing file when the new one cannot be read, and never overwrites an older numbered backup.

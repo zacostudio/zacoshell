@@ -2,9 +2,9 @@
 
 **English** | [한국어](progress.ko.md) | [日本語](progress.ja.md)
 
-Updated: 2027-01-01
+Updated: 2027-01-02
 
-Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pieces of work to gain more speed (the last line of T9.7 below) and the "Remaining work" in `docs/tool-audit.md`. 86 tools, 833 tests
+Now: all planned stages (S0–S9, T0–T9) are finished. What remains is two pieces of work to gain more speed (the last line of T9.7 below) and the "Remaining work" in `docs/tool-audit.md`. 93 tools, 859 tests
 
 ## Shell stages
 
@@ -132,6 +132,7 @@ The same as Red Hat Enterprise Linux 9 (rebuilt on 2026-12-29).
 - [x] The background subshell and the limits that were left (0.1.27) | A group, subshell, list, pipeline or function in the background is run by a new process (a script does not wait), `exec` redirections inside a group or function stay, a command substitution does not wait for a job that writes elsewhere, `/etc/localtime` is a link to the zone file, the small gap for ignored signals, the link errors of `ls -l`, a bundled `nohup`, `date` reads zone names in `TZ`, the status of `! command &` and the hidden readonly error
 - [x] Linux programs closer to Linux, and protection of system folders (0.1.28) | Pseudo-terminals (`tmux`, `vim`), Unix sockets, named pipes, file locks, shared memory, `chroot` (`rpm --root`), signals and job control. One table of links and one of mounts for the shell, its tools and Linux programs. No links to system folders, and `rm`, `mv`, `chmod -R`, `userdel -r` keep away from them. Descriptors 3 and up reach programs (`flock`), `kill` takes process groups, new tools `mkfifo` and `mknod`. Three independent reviews
 - [x] Faster `rm -r` and `cp -r`, links named as folders (0.1.29) | Half the time for `rm -r` and 40% less for `cp -r` with many files. `find .`, `ls -l` and `du` see the contents of a folder entered through a link. `cp -r dir/. link`, `cp -r link/ new`, `cp -rH`. Independent review
+- [x] New tools, parallel `make`, programs found as in the shell (0.1.30) | `install`, `readlink`, `shuf`, `truncate`, the larger SHA-2 sums. `make -jN` no longer hangs. A missing `f` is not taken for `f.exe`
 - [x] Linux programs | Run as the same user as the shell (`getuid`, owner, permission bits, the `chown` and `chmod` system calls)
 - [x] Security and performance review | Including an independent review. Fixed 3 critical issues (claiming `root` with the value `00`, swapping the executable, swapping the root folder) and 10 others. Read-side speed was brought back to what it was before the permission work. The results and the remaining limits are in `docs/tool-audit.md`
 - [x] Name | The official name is **ZacoShell** (no space; the installed app, Start menu, Windows Terminal profile, installer messages, `--version`, document titles). The name used for the command and files is `zacosh` (executable, messages, `ZACOSH_*`, data folder, crates). The former `zbsh` data folder is moved at first run and the old cache is discarded

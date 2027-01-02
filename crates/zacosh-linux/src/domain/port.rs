@@ -224,6 +224,8 @@ pub struct Status {
     pub changed: (i64, u32),
     /// 만들어진 때. 그런 것이 적히지 않는 것(파이프, `/proc`)이면 없다.
     pub born: Option<(i64, u32)>,
+    /// 파일에 적힌 주인과 그룹. 상태와 함께 읽었으면 권한(`permissions`)도 적힌 것이다. 아니면 없고, 따로 알아본다.
+    pub marked: Option<(u32, u32)>,
 }
 
 impl Status {
@@ -242,6 +244,7 @@ impl Status {
             accessed: (0, 0),
             changed: (0, 0),
             born: None,
+            marked: None,
         }
     }
 

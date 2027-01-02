@@ -2688,6 +2688,13 @@ impl Kernel {
         {
             return (status, owner);
         }
+        // 상태를 볼 때 함께 읽었다: 파일을 또 열지 않는다.
+        if matches!(status.kind, Kind::Regular | Kind::Directory)
+            && let Some(owner) = status.marked
+            && !path.starts_with("/dev/")
+        {
+            return (status, owner);
+        }
         let world = permission::world();
         let facts = if matches!(status.kind, Kind::Link | Kind::Pipe | Kind::Socket) {
             world.link_facts(path)
@@ -4049,6 +4056,7 @@ mod tests {
             accessed: (200, 6),
             changed: (300, 7),
             born: Some((50, 4)),
+            marked: None,
             ..Status::plain(Kind::Regular, 0o644, 7, 0x1234)
         };
         let u64_at =

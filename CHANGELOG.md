@@ -2,6 +2,10 @@
 
 What changed in each release of ZacoShell, in plain words. Newest first.
 
+## 0.1.31 (unreleased)
+
+- Linux programs look at files and open them faster: about 0.1 ms instead of 0.4 to look at one, 0.3 ms instead of 0.6 to open one. zsh with oh-my-zsh shows its prompt after 1.2 s instead of 1.5, and after 2.6 s instead of 3.5 when it builds its list of completions, as at the first start.
+
 ## 0.1.30 (2027-01-02)
 
 - New tools: `install`, `readlink`, `shuf`, `truncate`, `sha512sum`, `sha384sum` and `sha224sum`, with the options and the output of GNU. `make install` and scripts that find their own folder with `readlink -f "$0"` now work without installing GNU coreutils.

@@ -755,6 +755,8 @@ pub(super) struct Look {
     changed: Option<(i64, u32)>,
     /// 디스크에서 차지하는 바이트 수.
     room: u64,
+    /// 파일에 적힌 주인, 그룹, 권한. 셋이 다 적혀 있고 읽을 수 있을 때만 있다.
+    marks: Option<(u32, u32, u32)>,
 }
 
 /// NTFS가 시각을 적는 꼴(1601년부터 100나노초로 센 것)을 1970년부터의 초와 나노초로. 0은 적히지 않은 것이다.
@@ -777,10 +779,18 @@ impl Look {
         } else {
             0x0200_0000 | 0x0020_0000
         };
-        let opened = fs::OpenOptions::new()
-            .access_mode(0)
-            .custom_flags(flags)
-            .open(native)
+        let open = |access| {
+            fs::OpenOptions::new()
+                .access_mode(access)
+                .custom_flags(flags)
+                .open(native)
+        };
+        // 적힌 주인과 권한도 같은 핸들에서 읽는다. 그럴 권한이 없는 파일이면 상태만 본다.
+        let opened = open(zacosh_win32::attributes::READ_ACCESS)
+            .or_else(|error| match error.raw_os_error() {
+                Some(5) => open(0),
+                _ => Err(error),
+            })
             // 지워지는 중인 것은 없는 것이다.
             .map_err(zacosh_win32::attributes::precise);
         match opened {
@@ -799,6 +809,7 @@ impl Look {
                     facts: listed_facts(native),
                     tag: 0,
                     changed: None,
+                    marks: None,
                 })
             }
             Err(error) => Err(error),
@@ -832,6 +843,10 @@ impl Look {
                 .ok()
                 .and_then(from_ticks),
             room,
+            marks: match zacosh_win32::attributes::read(file.as_handle()) {
+                Ok((Some(user), Some(group), Some(mode))) => Some((user, group, mode)),
+                _ => None,
+            },
         })
     }
 
@@ -962,7 +977,11 @@ pub(super) fn status(path: &str, look: &Look) -> Status {
 
 fn with_mode(path: &str, look: &Look, open: Option<&fs::File>) -> Status {
     let mut status = status_but_mode(path, look);
-    if status.kind == Kind::Regular && runs(path, look.metadata.len(), open) {
+    // 권한이 적혀 있으면 내용을 볼 까닭이 없다.
+    if status.kind == Kind::Regular
+        && status.marked.is_none()
+        && runs(path, look.metadata.len(), open)
+    {
         status.permissions |= 0o111;
     }
     status
@@ -984,6 +1003,15 @@ fn status_but_mode(path: &str, look: &Look) -> Status {
     };
     if metadata.permissions().readonly() {
         permissions &= !0o222;
+    }
+    let marks = look
+        .marks
+        .filter(|_| matches!(kind, Kind::Regular | Kind::Directory));
+    if let Some((_, _, mode)) = marks {
+        permissions = mode & 0o7777;
+        if kind == Kind::Regular && metadata.permissions().readonly() {
+            permissions &= !0o222;
+        }
     }
     let mut links = look.facts.map_or(1, |facts| u64::from(facts.links));
     if links > 1
@@ -1019,6 +1047,7 @@ fn status_but_mode(path: &str, look: &Look) -> Status {
         accessed: time(metadata.accessed()),
         changed: look.changed.unwrap_or_else(|| time(metadata.modified())),
         born: metadata.created().ok().map(since_1970),
+        marked: marks.map(|(user, group, _)| (user, group)),
     }
 }
 
@@ -2265,6 +2294,13 @@ impl Host for WindowsHost {
             };
         }
         let native = windows(path);
+        // 거의 모든 경우: 있는 파일을 읽기만 한다. 디렉터리나 없는 이름이면 열리지 않고, 아래에서 가려낸다.
+        if options.read
+            && !(options.write || options.create || options.truncate || options.directory)
+            && let Ok(file) = fs::File::open(&native)
+        {
+            return Ok(Box::new(Regular::new(file, native, options.append)));
+        }
         // POSIX 세마포어와 함께 쓰는 메모리의 파일이 놓이는 곳. Linux에는 언제나 있다.
         if options.write && path.starts_with("/dev/shm/") {
             let _ = fs::create_dir_all(windows("/dev/shm"));
